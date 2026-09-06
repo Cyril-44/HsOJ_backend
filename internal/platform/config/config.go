@@ -7,19 +7,26 @@ import (
 )
 
 type Config struct {
-	AppEnv, HTTPAddr, DatabaseURL, RedisURL       string
-	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey string
-	MinIOUseSSL                                   bool
-	JWTAccessSecret, JWTRefreshSecret             string
-	AccessTokenTTL, RefreshTokenTTL               time.Duration
-	WebSocketAllowedOrigins                       []string
+	AppEnv, HTTPAddr, DatabaseURL, RedisURL                        string
+	JudgeJobsStream, JudgeResultsStream, JudgeGroup, JudgeConsumer string
+	JudgeReclaimAfter                                              time.Duration
+	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey                  string
+	MinIOUseSSL                                                    bool
+	JWTAccessSecret, JWTRefreshSecret                              string
+	AccessTokenTTL, RefreshTokenTTL                                time.Duration
+	WebSocketAllowedOrigins                                        []string
 }
 
 func Load() Config {
 	return Config{
 		AppEnv: os.Getenv("APP_ENV"), HTTPAddr: env("HTTP_ADDR", ":8080"),
 		DatabaseURL: os.Getenv("DATABASE_URL"), RedisURL: env("REDIS_URL", "localhost:6379"),
-		MinIOEndpoint: os.Getenv("MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("MINIO_ACCESS_KEY"),
+		JudgeJobsStream:    env("JUDGE_JOBS_STREAM", "oj:judge:jobs"),
+		JudgeResultsStream: env("JUDGE_RESULTS_STREAM", "oj:judge:results"),
+		JudgeGroup:         env("JUDGE_GROUP", "judge-workers"),
+		JudgeConsumer:      env("JUDGE_CONSUMER", "worker-1"),
+		JudgeReclaimAfter:  envDuration("JUDGE_RECLAIM_AFTER", 2*time.Minute),
+		MinIOEndpoint:      os.Getenv("MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("MINIO_ACCESS_KEY"),
 		MinIOSecretKey: os.Getenv("MINIO_SECRET_KEY"), MinIOUseSSL: envBool("MINIO_USE_SSL", false),
 		JWTAccessSecret:         env("JWT_ACCESS_SECRET", "development-access-secret"),
 		JWTRefreshSecret:        env("JWT_REFRESH_SECRET", "development-refresh-secret"),

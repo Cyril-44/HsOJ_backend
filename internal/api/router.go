@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 	"hsoj/internal/auth"
+	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
 	ws "hsoj/internal/platform/websocket"
@@ -13,13 +15,18 @@ import (
 )
 
 type Server struct {
-	cfg  config.Config
-	auth *auth.Service
-	hub  *ws.Hub
+	cfg   config.Config
+	auth  *auth.Service
+	hub   *ws.Hub
+	redis *redis.Client
 }
 
 func New(cfg config.Config) *Server {
-	return &Server{cfg: cfg, auth: auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL), hub: ws.New(cfg.WebSocketAllowedOrigins)}
+	var client *redis.Client
+	if cfg.RedisURL != "" {
+		client = redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
+	}
+	return &Server{cfg: cfg, auth: auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL), hub: ws.New(cfg.WebSocketAllowedOrigins), redis: client}
 }
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
@@ -168,13 +175,24 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]any{"items": []any{}, "nextCursor": nil})
 }
 func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
-	var x map[string]any
+	var x struct {
+		Job    *judge.Job     `json:"job"`
+		Fields map[string]any `json:"fields"`
+	}
 	if decode(r, &x) != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid submission", nil)
 		return
 	}
-	x["id"] = time.Now().UnixNano()
-	x["verdict"] = "Queued"
-	s.hub.Publish(ws.Event{Type: "submission.queued", Data: x})
-	httpx.Write(w, r, 202, x)
+	if x.Job != nil {
+		if _, err := judge.PublishJob(r.Context(), s.redis, s.cfg.JudgeJobsStream, *x.Job); err != nil {
+			httpx.Fail(w, r, 422, "invalid_judge_job", err.Error(), nil)
+			return
+		}
+	}
+	data := map[string]any{"id": time.Now().UnixNano(), "verdict": "Queued"}
+	if x.Fields != nil {
+		data["fields"] = x.Fields
+	}
+	s.hub.Publish(ws.Event{Type: "submission.queued", Data: data})
+	httpx.Write(w, r, 202, data)
 }

@@ -277,6 +277,22 @@ CREATE TABLE IF NOT EXISTS judge.runs (
  memory_used_kb integer CHECK (memory_used_kb >= 0), output_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL,
  error_message text, started_at timestamptz, finished_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS judge.case_results (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ job_id uuid NOT NULL REFERENCES judge.jobs(id) ON DELETE CASCADE,
+ run_id uuid NOT NULL REFERENCES judge.runs(id) ON DELETE CASCADE,
+ case_id uuid NOT NULL,
+ case_no integer NOT NULL CHECK (case_no > 0),
+ cpu_id integer CHECK (cpu_id >= 0),
+ status text NOT NULL, verdict judge.verdict NOT NULL, score numeric(8,3) NOT NULL DEFAULT 0,
+ time_ms integer CHECK (time_ms >= 0), wall_time_ms integer CHECK (wall_time_ms >= 0),
+ memory_kb integer CHECK (memory_kb >= 0), exit_code integer,
+ input_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL,
+ output_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL,
+ stderr_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL,
+ checker_message text, sandbox text, created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE (run_id, case_id)
+);
 CREATE TABLE IF NOT EXISTS judge.events (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid REFERENCES judge.submissions(id) ON DELETE CASCADE,
  run_id uuid REFERENCES judge.runs(id) ON DELETE CASCADE, event_type text NOT NULL, payload jsonb NOT NULL DEFAULT '{}'::jsonb,
@@ -350,6 +366,7 @@ CREATE INDEX IF NOT EXISTS idx_submissions_user_time ON judge.submissions(user_i
 CREATE INDEX IF NOT EXISTS idx_submissions_problem_time ON judge.submissions(problem_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_queue ON judge.jobs(status, created_at) WHERE status IN ('queued','leased');
 CREATE INDEX IF NOT EXISTS idx_runs_submission ON judge.runs(submission_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_case_results_job ON judge.case_results(job_id, case_no);
 CREATE INDEX IF NOT EXISTS idx_judge_events_submission ON judge.events(submission_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_room ON chat.messages(room_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit.events(entity_type, entity_id, created_at DESC);

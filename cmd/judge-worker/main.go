@@ -16,7 +16,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	client := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
-	w := judge.New("judge.jobs", "judge-workers", "worker-1")
+	w := judge.New(cfg.JudgeJobsStream, cfg.JudgeResultsStream, cfg.JudgeGroup, cfg.JudgeConsumer)
+	w.ReclaimAfter = cfg.JudgeReclaimAfter
 	if e := w.Run(ctx, client); e != nil && e != context.Canceled {
 		slog.Error("worker stopped", "error", e)
 		os.Exit(1)

@@ -19,7 +19,8 @@ go build ./cmd/judge-worker
 
 ## 环境变量
 
-`APP_ENV`、`HTTP_ADDR`、`DATABASE_URL`、`REDIS_URL`、`MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`MINIO_USE_SSL`、`JWT_ACCESS_SECRET`、`JWT_REFRESH_SECRET`、`ACCESS_TOKEN_TTL`、`REFRESH_TOKEN_TTL`、`WEBSOCKET_ALLOWED_ORIGINS`。
+除基础配置外，通信配置包括 `JUDGE_JOBS_STREAM`、`JUDGE_RESULTS_STREAM`、
+`JUDGE_GROUP`、`JUDGE_CONSUMER` 和 `JUDGE_RECLAIM_AFTER`。
 
 ## 启动
 
@@ -28,4 +29,9 @@ go run ./cmd/api
 go run ./cmd/judge-worker
 ```
 
-生产部署时 API 通过 Redis Stream `judge.jobs` 投递任务，Worker 使用私有 MinIO bucket 下载源文件/测试数据，使用 `isolate` 编译和运行用户代码，再通过事件总线更新提交状态。前端使用 `Authorization: Bearer <accessToken>`，通过 `/api/v1/ws` 接收事件，并在断线后用提交 REST 接口恢复状态。
+API 通过 `oj:judge:jobs` 投递版本化 `judge.job`，消息中的对象只携带短期
+MinIO URL、UUID、sha256 和大小；Worker 从 `judge-workers` 消费，结果写入
+`oj:judge:results`，成功发布结果后才 ACK。Worker 不连接 PostgreSQL，不接受用户
+shell 命令，执行边界统一通过 isolate。前端使用 Bearer Token 和 `/api/v1/ws`
+接收事件，并在断线后用提交 REST 接口恢复状态。详细协议见
+[`docs/judge-worker-communication.md`](./docs/judge-worker-communication.md)。

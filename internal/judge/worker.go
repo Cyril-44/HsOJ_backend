@@ -5,18 +5,40 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-type Worker struct{ Stream, Group, Consumer string }
-
-func New(stream, group, consumer string) *Worker {
-	return &Worker{Stream: stream, Group: group, Consumer: consumer}
+type Worker struct {
+	Stream, ResultStream, Group, Consumer string
+	ReclaimAfter                          time.Duration
+	seen                                  sync.Map
 }
+
+func New(stream, resultStream, group, consumer string) *Worker {
+	return &Worker{Stream: stream, ResultStream: resultStream, Group: group, Consumer: consumer, ReclaimAfter: 2 * time.Minute}
+}
+
 func (w *Worker) Run(ctx context.Context, client *redis.Client) error {
+	if err := ensureGroup(ctx, client, w.Stream, w.Group); err != nil {
+		return err
+	}
 	for {
+		reclaimed, err := w.reclaim(ctx, client)
+		if err != nil {
+			slog.Warn("judge pending reclaim failed", "error", err)
+		}
+		for _, message := range reclaimed {
+			if err := w.processMessage(ctx, client, message); err == nil {
+				if err := client.XAck(ctx, w.Stream, w.Group, message.ID).Err(); err != nil {
+					return err
+				}
+			} else {
+				slog.Error("reclaimed judge job failed", "messageId", message.ID, "error", err)
+			}
+		}
 		streams, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{
 			Group: w.Group, Consumer: w.Consumer, Streams: []string{w.Stream, ">"}, Count: 1, Block: time.Second,
 		}).Result()
@@ -39,25 +61,77 @@ func (w *Worker) Run(ctx context.Context, client *redis.Client) error {
 		}
 	}
 }
-func (w *Worker) processMessage(ctx context.Context, client *redis.Client, message redis.XMessage) error {
-	jobID, ok := message.Values["jobId"].(string)
-	if !ok || jobID == "" {
-		return fmt.Errorf("judge message %s has no jobId", message.ID)
+
+func ensureGroup(ctx context.Context, client *redis.Client, stream, group string) error {
+	err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err()
+	if err != nil && err.Error() != "BUSYGROUP Consumer Group name already exists" {
+		return err
 	}
-	return w.Process(ctx, jobID)
+	return nil
 }
-func Isolate(ctx context.Context, args ...string) error {
-	c := exec.CommandContext(ctx, "isolate", args...)
-	c.Stdout = nil
-	c.Stderr = nil
-	return c.Run()
+
+func (w *Worker) reclaim(ctx context.Context, client *redis.Client) ([]redis.XMessage, error) {
+	messages, _, err := client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+		Stream: w.Stream, Group: w.Group, Consumer: w.Consumer, MinIdle: w.ReclaimAfter, Start: "0-0", Count: 1,
+	}).Result()
+	return messages, err
 }
-func (w *Worker) Process(ctx context.Context, jobID string) error {
-	slog.Info("processing judge job", "jobId", jobID)
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(1 * time.Millisecond):
+
+func (w *Worker) processMessage(ctx context.Context, client *redis.Client, message redis.XMessage) error {
+	job, err := DecodeJob(message.Values)
+	if err != nil {
+		return fmt.Errorf("message %s: %w", message.ID, err)
+	}
+	key := job.IdempotencyKey()
+	if _, loaded := w.seen.LoadOrStore(key, struct{}{}); loaded {
 		return nil
 	}
+	result, err := w.Process(ctx, job)
+	if err != nil {
+		w.seen.Delete(key)
+		return err
+	}
+	envelope, err := EncodeEnvelope("judge.job_result", result)
+	if err != nil {
+		w.seen.Delete(key)
+		return err
+	}
+	if _, err = client.XAdd(ctx, &redis.XAddArgs{Stream: w.ResultStream, Values: map[string]any{
+		"schema_version": SchemaVersion, "message_type": "judge.job_result", "payload": envelope,
+	}}).Result(); err != nil {
+		w.seen.Delete(key)
+		return err
+	}
+	return nil
+}
+
+func (w *Worker) Process(ctx context.Context, job Job) (JobResult, error) {
+	if err := job.Validate(); err != nil {
+		return JobResult{}, err
+	}
+	slog.Info("processing judge job", "jobId", job.JobID, "attempt", job.Attempt)
+	select {
+	case <-ctx.Done():
+		return JobResult{}, ctx.Err()
+	default:
+	}
+	result := JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "system_error", CaseCount: len(job.TestCases), Compiler: job.Compiler, Isolate: job.Isolate}
+	// The execution adapter is intentionally isolated here: every future compile/run
+	// command must be invoked through isolate and never receive user shell commands.
+	for i, tc := range job.TestCases {
+		select {
+		case <-ctx.Done():
+			return JobResult{}, ctx.Err()
+		default:
+		}
+		result.CaseResults = append(result.CaseResults, CaseResult{
+			JobID: job.JobID, RunID: job.RunID, CaseID: tc.UUID, CaseNo: tc.CaseNo, CPUId: i % job.Policy.MaxParallelCases,
+			Status: "system_error", Verdict: "SystemError", Sandbox: "isolate-pending",
+		})
+	}
+	return result, nil
+}
+
+func Isolate(ctx context.Context, args ...string) error {
+	return exec.CommandContext(ctx, "isolate", args...).Run()
 }
