@@ -11,7 +11,7 @@ import (
 func TestRegisterAndProtectedMe(t *testing.T) {
 	s := New(config.Config{AccessTokenTTL: 15, RefreshTokenTTL: 60, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
 	body := `{"email":"a@example.com","password":"password123","displayName":"A"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {

@@ -21,23 +21,54 @@ paths:
     get:
       responses:
         "200": {description: Service health}
-  /api/v1/auth/register:
+  /auth/register:
     post:
       summary: Register a user
+      security: [{recaptchaToken: []}]
       responses:
         "201": {description: Created}
         "409": {description: Email already exists}
-  /api/v1/auth/login:
+  /auth/login:
     post:
       summary: Login
+      security: [{recaptchaToken: []}]
       responses:
         "200": {description: Authenticated}
-  /api/v1/me:
+  /auth/logout:
+    post:
+      summary: End the current session
+      security: [{recaptchaToken: []}]
+      responses:
+        "200": {description: Logged out}
+  /auth/refresh:
+    post:
+      summary: Rotate refresh token and issue a new access token
+      security: [{recaptchaToken: []}]
+      responses:
+        "200": {description: Token refreshed}
+  /i18n/locales:
+    get:
+      responses:
+        "200": {description: Available locales}
+  /i18n/translations:
+    get:
+      parameters:
+        - name: locale
+          in: query
+          schema: {type: string}
+      responses:
+        "200": {description: Translation namespace}
+  /me:
     get:
       security: [{bearerAuth: []}]
       responses:
         "200": {description: Current user}
-  /api/v1/problems:
+  /me/preferences:
+    patch:
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Updated preferences}
+  /problems:
     get:
       security: [{bearerAuth: []}]
       responses:
@@ -46,7 +77,32 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "201": {description: Problem created}
-  /api/v1/submissions:
+  /problems/{slug}:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200": {description: Problem detail}
+  /workspaces:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Caller workspaces}
+  /files/{id}/download-url:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200": {description: Short-lived download URL}
+  /submissions:
     get:
       security: [{bearerAuth: []}]
       responses:
@@ -55,7 +111,7 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "202": {description: Submission queued}
-  /api/v1/ws:
+  /ws:
     get:
       security: [{bearerAuth: []}]
       responses:

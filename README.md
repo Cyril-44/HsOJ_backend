@@ -62,7 +62,7 @@ JUDGE_PORT=9090 go run ./cmd/judge-worker
 API 通过 `oj:judge:jobs` 投递版本化 `judge.job`，消息中的对象只携带短期
 MinIO URL、UUID、sha256 和大小；Worker 从 `judge-workers` 消费，结果写入
 `oj:judge:results`，成功发布结果后才 ACK。Worker 不连接 PostgreSQL，不接受用户
-shell 命令，执行边界统一通过 isolate。前端使用 Bearer Token 和 `/api/v1/ws`
+shell 命令，执行边界统一通过 isolate。前端使用 Bearer Token 和 `/ws`
 接收事件，并在断线后用提交 REST 接口恢复状态。详细协议见
 [`docs/judge-worker-communication.md`](./docs/judge-worker-communication.md)。
 
@@ -90,7 +90,7 @@ curl http://127.0.0.1:9090/healthz
 ```
 
 API 文档位于 [`api/openapi.yaml`](./api/openapi.yaml)。前端连接
-`http://<api-host>:<HTTP_PORT>/api/v1`，WebSocket 连接
-`ws://<api-host>:<HTTP_PORT>/api/v1/ws`；`JUDGE_PORT` 只供部署探活和运维，
+`http://<api-host>:<HTTP_PORT>`，WebSocket 连接
+`ws://<api-host>:<HTTP_PORT>/ws`；`JUDGE_PORT` 只供部署探活和运维，
 不要暴露到公网。生产环境应将 API 和 Worker 放在同一私有网络，Worker 只访问
 Redis、MinIO 和 isolate。

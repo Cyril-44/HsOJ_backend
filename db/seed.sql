@@ -4,13 +4,13 @@ INSERT INTO i18n.locales (code, name, native_name) VALUES
 ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, native_name = EXCLUDED.native_name;
 
 INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_score) VALUES
- ('/api/v1/auth', 'v2_checkbox', 'auth', NULL),
- ('/api/v1/submissions', 'v3_score', 'submission', 0.50),
- ('/api/v1/posts', 'v3_score', 'content_publish', 0.50),
- ('/api/v1/comments', 'v3_score', 'comment_publish', 0.50),
- ('/api/v1/discussions', 'v3_score', 'discussion_publish', 0.50),
- ('/api/v1/clipboard', 'v3_score', 'clipboard_write', 0.50),
- ('/api/v1/admin', 'v2_checkbox', 'admin', NULL)
+ ('/auth', 'v2_checkbox', 'auth', NULL),
+ ('/submissions', 'v3_score', 'submission', 0.50),
+ ('/posts', 'v3_score', 'content_publish', 0.50),
+ ('/comments', 'v3_score', 'comment_publish', 0.50),
+ ('/discussions', 'v3_score', 'discussion_publish', 0.50),
+ ('/clipboard', 'v3_score', 'clipboard_write', 0.50),
+ ('/admin', 'v2_checkbox', 'admin', NULL)
 ON CONFLICT (route_prefix) DO UPDATE SET captcha_version = EXCLUDED.captcha_version,
  action = EXCLUDED.action, min_score = EXCLUDED.min_score;
 

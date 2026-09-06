@@ -3,7 +3,8 @@
 ## Scope and conventions
 
 This document is the implementation contract for the first complete API
-framework.  All business endpoints are rooted at `/api/v1`.  IDs are UUIDs;
+framework.  All business endpoints are rooted at `/` and have no versioned API
+path prefix.  IDs are UUIDs;
 lists use `limit` and an opaque `cursor`; a successful mutation returns the
 current representation and its immutable `revisionId` where applicable.
 
@@ -35,10 +36,10 @@ winning.  Initial policy rows are:
 
 | Prefix | Requirement |
 | --- | --- |
-| `/api/v1/auth` | reCAPTCHA v2 checkbox (register, login, password recovery, refresh-sensitive actions) |
-| `/api/v1/submissions` | reCAPTCHA v3 action `submission`, score >= configured threshold |
-| `/api/v1/posts`, `/api/v1/comments`, `/api/v1/discussions`, `/api/v1/clipboard` | reCAPTCHA v3 action for publishing/sharing/deleting |
-| `/api/v1/admin` | reCAPTCHA v2 checkbox plus admin authorization |
+| `/auth` | reCAPTCHA v2 checkbox (register, login, password recovery, refresh-sensitive actions) |
+| `/submissions` | reCAPTCHA v3 action `submission`, score >= configured threshold |
+| `/posts`, `/comments`, `/discussions`, `/clipboard` | reCAPTCHA v3 action for publishing/sharing/deleting |
+| `/admin` | reCAPTCHA v2 checkbox plus admin authorization |
 
 Read-only calls do not require a CAPTCHA token unless an abuse rule explicitly
 adds one.  The verifier must bind the expected v3 action and hostname, reject

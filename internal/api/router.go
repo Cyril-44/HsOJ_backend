@@ -33,7 +33,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
-	r.Route("/api/v1", func(r chi.Router) {
+	r.Group(func(r chi.Router) {
 		r.Post("/auth/register", s.register)
 		r.Post("/auth/login", s.login)
 		r.Post("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +102,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": s.auth.Refresh(u), "refreshTokenRotated": token != ""})
 }
 func (s *Server) setRefreshCookie(w http.ResponseWriter, u auth.User) {
-	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: s.auth.NewRefreshToken(u), Path: "/api/v1/auth", HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.RefreshTokenTTL.Seconds())})
+	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: s.auth.NewRefreshToken(u), Path: "/auth", HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.RefreshTokenTTL.Seconds())})
 }
 func (s *Server) locales(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, []map[string]any{{"code": "zh-CN", "name": "简体中文", "isDefault": true}, {"code": "en-US", "name": "English", "isDefault": false}})
