@@ -29,6 +29,9 @@ func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, co
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if err == redis.Nil {
+				continue
+			}
 			return err
 		}
 		for _, batch := range items {

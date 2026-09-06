@@ -46,6 +46,9 @@ func (w *Worker) Run(ctx context.Context, client *redis.Client) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if err == redis.Nil {
+				continue
+			}
 			return err
 		}
 		for _, stream := range streams {
