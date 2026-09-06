@@ -1,0 +1,28 @@
+# Copy to config.yaml for local/self-hosted non-secret settings. Do not commit
+# config.yaml. Environment variables always override this file and are the
+# preferred source for passwords, JWT keys and provider secrets.
+app_env: development
+http_port: 8080
+websocket_allowed_origins:
+  - http://localhost:5173
+
+judge:
+  port: 9090
+  jobs_stream: oj:judge:jobs
+  results_stream: oj:judge:results
+  group: judge-workers
+  consumer: worker-1
+  reclaim_after: 2m
+
+minio:
+  endpoint: 127.0.0.1:9000
+  use_ssl: false
+  # Set MINIO_ACCESS_KEY and MINIO_SECRET_KEY in the environment.
+
+recaptcha:
+  enabled: false
+  verify_url: https://www.google.com/recaptcha/api/siteverify
+  v3_min_score: 0.5
+  # Set RECAPTCHA_SITE_KEY and RECAPTCHA_SECRET_KEY in the environment.
+
+# Set DATABASE_URL, JWT_ACCESS_SECRET and JWT_REFRESH_SECRET in the environment.

@@ -19,6 +19,18 @@ go build ./cmd/judge-worker
 
 ## 环境变量
 
+### 配置文件与优先级
+
+可将 [`config.example.yaml`](./config.example.yaml) 复制为本地的
+`config.yaml`；启动时会自动读取它。也可用 `CONFIG_FILE=/path/config.yaml`
+指定路径。优先级为 **内置默认值 < YAML < 环境变量**，因此 Docker、systemd、
+Kubernetes Secret 注入的环境变量始终覆盖文件配置。
+
+`config.yaml` 已被 Git 忽略。不要将 `DATABASE_URL`、MinIO access/secret
+key、JWT secret 或 reCAPTCHA secret 写入其中；生产环境应通过 Secret 管理系统
+设置相应环境变量。详细配置表与 reCAPTCHA 策略见
+[`docs/configuration.md`](./docs/configuration.md)。
+
 ### 服务端口
 
 | 变量 | 默认值 | 说明 |

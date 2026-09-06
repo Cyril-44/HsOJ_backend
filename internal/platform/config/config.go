@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
@@ -18,29 +20,210 @@ type Config struct {
 	JWTAccessSecret, JWTRefreshSecret                              string
 	AccessTokenTTL, RefreshTokenTTL                                time.Duration
 	WebSocketAllowedOrigins                                        []string
+	RecaptchaEnabled                                               bool
+	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL       string
+	RecaptchaV3MinScore                                            float64
 }
 
-func Load() Config {
-	httpPort := envInt("HTTP_PORT", 8080)
-	judgePort := envInt("JUDGE_PORT", 9090)
-	httpAddr := env("HTTP_ADDR", fmt.Sprintf(":%d", httpPort))
-	judgeAddr := env("JUDGE_ADDR", fmt.Sprintf(":%d", judgePort))
+// Load applies defaults, optional YAML configuration, then environment
+// variables. Environment variables deliberately win so container secret
+// injection never requires modifying a mounted config file.
+func Load() (Config, error) {
+	cfg := defaults()
+	if path := env("CONFIG_FILE", "config.yaml"); path != "" {
+		if err := applyFile(&cfg, path); err != nil && !(path == "config.yaml" && os.IsNotExist(err)) {
+			return Config{}, fmt.Errorf("load config file %q: %w", path, err)
+		}
+	}
+	applyEnv(&cfg)
+	return cfg, nil
+}
+
+func defaults() Config {
 	return Config{
-		AppEnv: os.Getenv("APP_ENV"), HTTPAddr: httpAddr, HTTPPort: httpPort,
-		JudgeAddr: judgeAddr, JudgePort: judgePort,
-		DatabaseURL: os.Getenv("DATABASE_URL"), RedisURL: env("REDIS_URL", "localhost:6379"),
-		JudgeJobsStream:    env("JUDGE_JOBS_STREAM", "oj:judge:jobs"),
-		JudgeResultsStream: env("JUDGE_RESULTS_STREAM", "oj:judge:results"),
-		JudgeGroup:         env("JUDGE_GROUP", "judge-workers"),
-		JudgeConsumer:      env("JUDGE_CONSUMER", "worker-1"),
-		JudgeReclaimAfter:  envDuration("JUDGE_RECLAIM_AFTER", 2*time.Minute),
-		MinIOEndpoint:      os.Getenv("MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("MINIO_ACCESS_KEY"),
-		MinIOSecretKey: os.Getenv("MINIO_SECRET_KEY"), MinIOUseSSL: envBool("MINIO_USE_SSL", false),
-		JWTAccessSecret:         env("JWT_ACCESS_SECRET", "development-access-secret"),
-		JWTRefreshSecret:        env("JWT_REFRESH_SECRET", "development-refresh-secret"),
-		AccessTokenTTL:          envDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
-		RefreshTokenTTL:         envDuration("REFRESH_TOKEN_TTL", 30*24*time.Hour),
-		WebSocketAllowedOrigins: split(os.Getenv("WEBSOCKET_ALLOWED_ORIGINS")),
+		HTTPPort: 8080, JudgePort: 9090, RedisURL: "localhost:6379",
+		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
+		JudgeGroup: "judge-workers", JudgeConsumer: "worker-1", JudgeReclaimAfter: 2 * time.Minute,
+		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
+		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
+		WebSocketAllowedOrigins: []string{"http://localhost:5173"},
+		RecaptchaVerifyURL:      "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
+	}
+}
+
+type fileConfig struct {
+	AppEnv                  string   `yaml:"app_env"`
+	HTTPAddr                string   `yaml:"http_addr"`
+	HTTPPort                int      `yaml:"http_port"`
+	DatabaseURL             string   `yaml:"database_url"`
+	RedisURL                string   `yaml:"redis_url"`
+	WebSocketAllowedOrigins []string `yaml:"websocket_allowed_origins"`
+	Judge                   struct {
+		Addr          string `yaml:"addr"`
+		JobsStream    string `yaml:"jobs_stream"`
+		ResultsStream string `yaml:"results_stream"`
+		Group         string `yaml:"group"`
+		Consumer      string `yaml:"consumer"`
+		Port          int    `yaml:"port"`
+		ReclaimAfter  string `yaml:"reclaim_after"`
+	} `yaml:"judge"`
+	MinIO struct {
+		Endpoint  string `yaml:"endpoint"`
+		AccessKey string `yaml:"access_key"`
+		SecretKey string `yaml:"secret_key"`
+		UseSSL    bool   `yaml:"use_ssl"`
+	} `yaml:"minio"`
+	Auth struct {
+		JWTAccessSecret  string `yaml:"jwt_access_secret"`
+		JWTRefreshSecret string `yaml:"jwt_refresh_secret"`
+		AccessTokenTTL   string `yaml:"access_token_ttl"`
+		RefreshTokenTTL  string `yaml:"refresh_token_ttl"`
+	} `yaml:"auth"`
+	Recaptcha struct {
+		Enabled    bool    `yaml:"enabled"`
+		SiteKey    string  `yaml:"site_key"`
+		SecretKey  string  `yaml:"secret_key"`
+		VerifyURL  string  `yaml:"verify_url"`
+		V3MinScore float64 `yaml:"v3_min_score"`
+	} `yaml:"recaptcha"`
+}
+
+func applyFile(cfg *Config, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var f fileConfig
+	if err := yaml.Unmarshal(b, &f); err != nil {
+		return err
+	}
+	if f.AppEnv != "" {
+		cfg.AppEnv = f.AppEnv
+	}
+	if f.HTTPPort != 0 {
+		cfg.HTTPPort = f.HTTPPort
+	}
+	if f.HTTPAddr != "" {
+		cfg.HTTPAddr = f.HTTPAddr
+	}
+	if f.DatabaseURL != "" {
+		cfg.DatabaseURL = f.DatabaseURL
+	}
+	if f.RedisURL != "" {
+		cfg.RedisURL = f.RedisURL
+	}
+	if len(f.WebSocketAllowedOrigins) != 0 {
+		cfg.WebSocketAllowedOrigins = f.WebSocketAllowedOrigins
+	}
+	if f.Judge.Port != 0 {
+		cfg.JudgePort = f.Judge.Port
+	}
+	if f.Judge.Addr != "" {
+		cfg.JudgeAddr = f.Judge.Addr
+	}
+	if f.Judge.JobsStream != "" {
+		cfg.JudgeJobsStream = f.Judge.JobsStream
+	}
+	if f.Judge.ResultsStream != "" {
+		cfg.JudgeResultsStream = f.Judge.ResultsStream
+	}
+	if f.Judge.Group != "" {
+		cfg.JudgeGroup = f.Judge.Group
+	}
+	if f.Judge.Consumer != "" {
+		cfg.JudgeConsumer = f.Judge.Consumer
+	}
+	if f.Judge.ReclaimAfter != "" {
+		if d, e := time.ParseDuration(f.Judge.ReclaimAfter); e != nil {
+			return fmt.Errorf("judge.reclaim_after: %w", e)
+		} else {
+			cfg.JudgeReclaimAfter = d
+		}
+	}
+	if f.MinIO.Endpoint != "" {
+		cfg.MinIOEndpoint = f.MinIO.Endpoint
+	}
+	if f.MinIO.AccessKey != "" {
+		cfg.MinIOAccessKey = f.MinIO.AccessKey
+	}
+	if f.MinIO.SecretKey != "" {
+		cfg.MinIOSecretKey = f.MinIO.SecretKey
+	}
+	cfg.MinIOUseSSL = f.MinIO.UseSSL
+	if f.Auth.JWTAccessSecret != "" {
+		cfg.JWTAccessSecret = f.Auth.JWTAccessSecret
+	}
+	if f.Auth.JWTRefreshSecret != "" {
+		cfg.JWTRefreshSecret = f.Auth.JWTRefreshSecret
+	}
+	if f.Auth.AccessTokenTTL != "" {
+		if d, e := time.ParseDuration(f.Auth.AccessTokenTTL); e != nil {
+			return fmt.Errorf("auth.access_token_ttl: %w", e)
+		} else {
+			cfg.AccessTokenTTL = d
+		}
+	}
+	if f.Auth.RefreshTokenTTL != "" {
+		if d, e := time.ParseDuration(f.Auth.RefreshTokenTTL); e != nil {
+			return fmt.Errorf("auth.refresh_token_ttl: %w", e)
+		} else {
+			cfg.RefreshTokenTTL = d
+		}
+	}
+	cfg.RecaptchaEnabled = f.Recaptcha.Enabled
+	if f.Recaptcha.SiteKey != "" {
+		cfg.RecaptchaSiteKey = f.Recaptcha.SiteKey
+	}
+	if f.Recaptcha.SecretKey != "" {
+		cfg.RecaptchaSecretKey = f.Recaptcha.SecretKey
+	}
+	if f.Recaptcha.VerifyURL != "" {
+		cfg.RecaptchaVerifyURL = f.Recaptcha.VerifyURL
+	}
+	if f.Recaptcha.V3MinScore != 0 {
+		cfg.RecaptchaV3MinScore = f.Recaptcha.V3MinScore
+	}
+	return nil
+}
+
+func applyEnv(cfg *Config) {
+	cfg.AppEnv = env("APP_ENV", cfg.AppEnv)
+	cfg.HTTPPort = envInt("HTTP_PORT", cfg.HTTPPort)
+	cfg.JudgePort = envInt("JUDGE_PORT", cfg.JudgePort)
+	cfg.HTTPAddr = env("HTTP_ADDR", cfg.HTTPAddr)
+	cfg.JudgeAddr = env("JUDGE_ADDR", cfg.JudgeAddr)
+	cfg.DatabaseURL = env("DATABASE_URL", cfg.DatabaseURL)
+	cfg.RedisURL = env("REDIS_URL", cfg.RedisURL)
+	cfg.JudgeJobsStream = env("JUDGE_JOBS_STREAM", cfg.JudgeJobsStream)
+	cfg.JudgeResultsStream = env("JUDGE_RESULTS_STREAM", cfg.JudgeResultsStream)
+	cfg.JudgeGroup = env("JUDGE_GROUP", cfg.JudgeGroup)
+	cfg.JudgeConsumer = env("JUDGE_CONSUMER", cfg.JudgeConsumer)
+	cfg.JudgeReclaimAfter = envDuration("JUDGE_RECLAIM_AFTER", cfg.JudgeReclaimAfter)
+	cfg.MinIOEndpoint = env("MINIO_ENDPOINT", cfg.MinIOEndpoint)
+	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
+	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)
+	cfg.MinIOUseSSL = envBool("MINIO_USE_SSL", cfg.MinIOUseSSL)
+	cfg.JWTAccessSecret = env("JWT_ACCESS_SECRET", cfg.JWTAccessSecret)
+	cfg.JWTRefreshSecret = env("JWT_REFRESH_SECRET", cfg.JWTRefreshSecret)
+	cfg.AccessTokenTTL = envDuration("ACCESS_TOKEN_TTL", cfg.AccessTokenTTL)
+	cfg.RefreshTokenTTL = envDuration("REFRESH_TOKEN_TTL", cfg.RefreshTokenTTL)
+	if v := os.Getenv("WEBSOCKET_ALLOWED_ORIGINS"); v != "" {
+		cfg.WebSocketAllowedOrigins = split(v)
+	}
+	cfg.RecaptchaEnabled = envBool("RECAPTCHA_ENABLED", cfg.RecaptchaEnabled)
+	cfg.RecaptchaSiteKey = env("RECAPTCHA_SITE_KEY", cfg.RecaptchaSiteKey)
+	cfg.RecaptchaSecretKey = env("RECAPTCHA_SECRET_KEY", cfg.RecaptchaSecretKey)
+	cfg.RecaptchaVerifyURL = env("RECAPTCHA_VERIFY_URL", cfg.RecaptchaVerifyURL)
+	if v := os.Getenv("RECAPTCHA_V3_MIN_SCORE"); v != "" {
+		if x, e := strconv.ParseFloat(v, 64); e == nil && x >= 0 && x <= 1 {
+			cfg.RecaptchaV3MinScore = x
+		}
+	}
+	if cfg.HTTPAddr == "" {
+		cfg.HTTPAddr = fmt.Sprintf(":%d", cfg.HTTPPort)
+	}
+	if cfg.JudgeAddr == "" {
+		cfg.JudgeAddr = fmt.Sprintf(":%d", cfg.JudgePort)
 	}
 }
 func envInt(k string, d int) int {
