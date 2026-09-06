@@ -1,0 +1,6 @@
+/judge-worker
+/hsoj-api
+/hsoj-judge-worker
+.env
+.env.*
+!.env.example
