@@ -1,6 +1,6 @@
 # HsOJ Backend
 
-第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、鉴权用户、题目/提交占位接口和 WebSocket 事件通道；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)，设计说明见 [`docs/database-framework.md`](./docs/database-framework.md)。
+第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、鉴权用户、题目/提交占位接口和 WebSocket 事件通道；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)。
 
 ## 初始化
 

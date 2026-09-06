@@ -2,8 +2,20 @@ openapi: 3.0.3
 info:
   title: HsOJ API
   version: 0.1.0
+  description: |
+    This executable specification currently covers the implemented bootstrap
+    endpoints. The complete planned endpoint inventory and lifecycle contract
+    are normative in docs/structure.md and will be promoted here alongside
+    each implementation module.
+    All write operations use Idempotency-Key. CAPTCHA is resolved by inherited
+    server policy (auth and admin v2 checkbox; submissions/posts/community/
+    clipboard v3) and uses X-Recaptcha-Token when required.
 servers:
   - url: /
+x-hsoj-contract:
+  completeInventory: ../docs/structure.md#endpoint-inventory
+  revisionSemantics: ../docs/structure.md#scope-and-conventions
+  captchaPolicy: ../docs/structure.md#authentication-authorization-and-recaptcha
 paths:
   /healthz:
     get:
@@ -54,3 +66,8 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    recaptchaToken:
+      type: apiKey
+      in: header
+      name: X-Recaptcha-Token
+      description: Required only when the inherited auth.recaptcha_policies rule applies.

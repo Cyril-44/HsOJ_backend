@@ -3,6 +3,31 @@ INSERT INTO i18n.locales (code, name, native_name) VALUES
  ('en-US','English','English'), ('zh-CN','Chinese','简体中文')
 ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, native_name = EXCLUDED.native_name;
 
+INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_score) VALUES
+ ('/api/v1/auth', 'v2_checkbox', 'auth', NULL),
+ ('/api/v1/submissions', 'v3_score', 'submission', 0.50),
+ ('/api/v1/posts', 'v3_score', 'content_publish', 0.50),
+ ('/api/v1/comments', 'v3_score', 'comment_publish', 0.50),
+ ('/api/v1/discussions', 'v3_score', 'discussion_publish', 0.50),
+ ('/api/v1/clipboard', 'v3_score', 'clipboard_write', 0.50),
+ ('/api/v1/admin', 'v2_checkbox', 'admin', NULL)
+ON CONFLICT (route_prefix) DO UPDATE SET captcha_version = EXCLUDED.captcha_version,
+ action = EXCLUDED.action, min_score = EXCLUDED.min_score;
+
+INSERT INTO problem.type_definitions (code, display_name, executor_kind, configuration_schema) VALUES
+ ('traditional', 'Traditional', 'batch', '{}'::jsonb),
+ ('interactive', 'Interactive', 'interactive', '{"interactor": {"type": "object"}}'::jsonb),
+ ('communication', 'Communication', 'communication', '{"participants": {"type": "integer", "minimum": 2}}'::jsonb),
+ ('output_only', 'Output only', 'output_only', '{}'::jsonb)
+ON CONFLICT (code) DO UPDATE SET display_name = EXCLUDED.display_name,
+ executor_kind = EXCLUDED.executor_kind, configuration_schema = EXCLUDED.configuration_schema;
+
+INSERT INTO iam.roles (code, display_name, is_system) VALUES
+ ('platform_admin', 'Platform administrator', true), ('workspace_admin', 'Workspace administrator', true),
+ ('problem_admin', 'Problem administrator', true), ('problem_editor', 'Problem editor', true),
+ ('problem_viewer', 'Problem viewer', true)
+ON CONFLICT (code) DO NOTHING;
+
 INSERT INTO auth.users (email, username, display_name, password_hash, role)
 VALUES ('admin@example.invalid','admin','Development Admin',
         '$2b$12$C6UzMDM.H6dfI/f/IKcEe.8Y1f7x7f4xM7Yw7Yw7Yw7Yw7Yw7Yw','admin')

@@ -13,6 +13,8 @@ CREATE SCHEMA IF NOT EXISTS content;
 CREATE SCHEMA IF NOT EXISTS community;
 CREATE SCHEMA IF NOT EXISTS chat;
 CREATE SCHEMA IF NOT EXISTS audit;
+CREATE SCHEMA IF NOT EXISTS iam;
+CREATE SCHEMA IF NOT EXISTS clipboard;
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -33,6 +35,16 @@ ALTER TYPE judge.verdict ADD VALUE IF NOT EXISTS 'output_limit_exceeded';
 DO $$ BEGIN CREATE TYPE judge.job_status AS ENUM ('queued','leased','running','done','failed');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE storage.file_kind AS ENUM ('file','directory');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE iam.subject_kind AS ENUM ('user','team','workspace_role','system_role');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE iam.effect AS ENUM ('allow','deny');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE auth.captcha_version AS ENUM ('v2_checkbox','v3_score');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE audit.revision_state AS ENUM ('active','superseded','retracted');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE judge.problem_type AS ENUM ('traditional','interactive','communication','output_only');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- Authentication and localization
@@ -379,3 +391,226 @@ DROP TRIGGER IF EXISTS files_touch_updated_at ON storage.files;
 CREATE TRIGGER files_touch_updated_at BEFORE UPDATE ON storage.files FOR EACH ROW EXECUTE FUNCTION auth.touch_updated_at();
 DROP TRIGGER IF EXISTS problems_touch_updated_at ON problem.problems;
 CREATE TRIGGER problems_touch_updated_at BEFORE UPDATE ON problem.problems FOR EACH ROW EXECUTE FUNCTION auth.touch_updated_at();
+
+-- Platform contract extensions.  The immutable rows below are the authoritative
+-- history; a `current_*_id` pointer is only a convenient read model.  Retraction
+-- never deletes an authored version, which makes restore and compliance audit
+-- deterministic.
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS avatar_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL;
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT '';
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS signature text NOT NULL DEFAULT '';
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS profile_visibility text NOT NULL DEFAULT 'public'
+  CHECK (profile_visibility IN ('public','registered','private'));
+ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS problem_type judge.problem_type NOT NULL DEFAULT 'traditional';
+ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS current_revision_id uuid;
+ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS current_testdata_revision_id uuid;
+
+-- API-level anti-abuse policy: route prefixes inherit the closest matching
+-- policy.  A caller supplies a token only when the matching policy requires it.
+CREATE TABLE IF NOT EXISTS auth.recaptcha_policies (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), route_prefix text NOT NULL UNIQUE,
+ captcha_version auth.captcha_version NOT NULL, action text NOT NULL,
+ min_score numeric(3,2) CHECK (min_score >= 0 AND min_score <= 1),
+ is_enabled boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK ((captcha_version = 'v2_checkbox' AND min_score IS NULL) OR
+        (captcha_version = 'v3_score' AND min_score IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS auth.recaptcha_verifications (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), policy_id uuid NOT NULL REFERENCES auth.recaptcha_policies(id) ON DELETE RESTRICT,
+ user_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, action text NOT NULL,
+ score numeric(3,2), provider_response jsonb NOT NULL DEFAULT '{}'::jsonb,
+ remote_ip inet, verified_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth.login_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ email_attempted text NOT NULL DEFAULT '', session_id uuid REFERENCES auth.sessions(id) ON DELETE SET NULL,
+ outcome text NOT NULL CHECK (outcome IN ('success','failure','locked','logout','refresh','password_reset')),
+ failure_reason text, ip_address inet, user_agent text NOT NULL DEFAULT '', captcha_verification_id uuid REFERENCES auth.recaptcha_verifications(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- RBAC is global; grants are resource scoped and can target a user, a team, or
+-- workspace/system roles.  `resource_type/resource_id` intentionally supports
+-- future object kinds without schema rewrites.
+CREATE TABLE IF NOT EXISTS iam.roles (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text NOT NULL UNIQUE, display_name text NOT NULL,
+ is_system boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS iam.permissions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text NOT NULL UNIQUE, description text NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS iam.role_permissions (
+ role_id uuid NOT NULL REFERENCES iam.roles(id) ON DELETE CASCADE,
+ permission_id uuid NOT NULL REFERENCES iam.permissions(id) ON DELETE CASCADE, PRIMARY KEY (role_id, permission_id)
+);
+CREATE TABLE IF NOT EXISTS iam.subject_roles (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), subject_kind iam.subject_kind NOT NULL, subject_id uuid NOT NULL,
+ role_id uuid NOT NULL REFERENCES iam.roles(id) ON DELETE CASCADE, workspace_id uuid REFERENCES workspace.workspaces(id) ON DELETE CASCADE,
+ granted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, expires_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE NULLS NOT DISTINCT (subject_kind, subject_id, role_id, workspace_id)
+);
+CREATE TABLE IF NOT EXISTS iam.resource_grants (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), resource_type text NOT NULL, resource_id uuid NOT NULL,
+ subject_kind iam.subject_kind NOT NULL, subject_id uuid NOT NULL,
+ role_id uuid REFERENCES iam.roles(id) ON DELETE CASCADE, permission_id uuid REFERENCES iam.permissions(id) ON DELETE CASCADE,
+ effect iam.effect NOT NULL DEFAULT 'allow', granted_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ expires_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK (role_id IS NOT NULL OR permission_id IS NOT NULL),
+ UNIQUE (resource_type, resource_id, subject_kind, subject_id, role_id, permission_id)
+);
+
+CREATE TABLE IF NOT EXISTS auth.profile_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), display_name text NOT NULL, bio text NOT NULL DEFAULT '',
+ signature text NOT NULL DEFAULT '', avatar_file_id uuid REFERENCES storage.files(id) ON DELETE SET NULL,
+ profile_visibility text NOT NULL CHECK (profile_visibility IN ('public','registered','private')),
+ state audit.revision_state NOT NULL DEFAULT 'active', changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ change_reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (user_id, revision_no)
+);
+ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS current_profile_revision_id uuid REFERENCES auth.profile_revisions(id) ON DELETE SET NULL;
+
+-- MinIO objects are only materialized after a verified upload.  Multipart state
+-- is ephemeral, while file versions are retained for restore.
+CREATE TABLE IF NOT EXISTS storage.uploads (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE CASCADE,
+ requested_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT, path text NOT NULL, object_key text NOT NULL,
+ content_type text NOT NULL, expected_size_bytes bigint CHECK (expected_size_bytes >= 0), expected_checksum text,
+ multipart_upload_id text, status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','uploading','completed','aborted','expired')),
+ expires_at timestamptz NOT NULL, completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS storage.upload_parts (
+ upload_id uuid NOT NULL REFERENCES storage.uploads(id) ON DELETE CASCADE, part_no integer NOT NULL CHECK (part_no > 0),
+ etag text NOT NULL, size_bytes bigint NOT NULL CHECK (size_bytes >= 0), created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (upload_id, part_no)
+);
+CREATE TABLE IF NOT EXISTS storage.file_revision_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE CASCADE,
+ from_version_id uuid REFERENCES storage.file_versions(id) ON DELETE SET NULL, to_version_id uuid REFERENCES storage.file_versions(id) ON DELETE SET NULL,
+ action text NOT NULL CHECK (action IN ('create','replace','restore','delete','move','share')), actor_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS problem.type_definitions (
+ code text PRIMARY KEY, display_name text NOT NULL, executor_kind text NOT NULL,
+ configuration_schema jsonb NOT NULL DEFAULT '{}'::jsonb, is_enabled boolean NOT NULL DEFAULT true
+);
+CREATE TABLE IF NOT EXISTS problem.revision_type_configs (
+ revision_id uuid PRIMARY KEY REFERENCES problem.problem_revisions(id) ON DELETE CASCADE,
+ type_code text NOT NULL REFERENCES problem.type_definitions(code) ON DELETE RESTRICT,
+ config jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE TABLE IF NOT EXISTS problem.revision_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE CASCADE,
+ revision_id uuid NOT NULL REFERENCES problem.problem_revisions(id) ON DELETE CASCADE,
+ action text NOT NULL CHECK (action IN ('create','publish','retract','restore','set_current')),
+ actor_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS judge.testcase_groups (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), testdata_revision_id uuid NOT NULL REFERENCES judge.testdata_revisions(id) ON DELETE CASCADE,
+ name text NOT NULL, position integer NOT NULL DEFAULT 0 CHECK (position >= 0), score numeric(8,3) NOT NULL DEFAULT 0 CHECK (score >= 0),
+ dependency_group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL, checker_config jsonb NOT NULL DEFAULT '{}'::jsonb,
+ UNIQUE (testdata_revision_id, name)
+);
+ALTER TABLE judge.testcases ADD COLUMN IF NOT EXISTS group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL;
+ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS source_text text;
+ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS current_run_id uuid;
+CREATE TABLE IF NOT EXISTS judge.submission_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), trigger text NOT NULL CHECK (trigger IN ('submit','rejudge','appeal','admin')),
+ problem_revision_id uuid REFERENCES problem.problem_revisions(id) ON DELETE RESTRICT,
+ testdata_revision_id uuid REFERENCES judge.testdata_revisions(id) ON DELETE RESTRICT,
+ requested_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, state audit.revision_state NOT NULL DEFAULT 'active',
+ reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (submission_id, revision_no)
+);
+ALTER TABLE judge.jobs ADD COLUMN IF NOT EXISTS submission_revision_id uuid REFERENCES judge.submission_revisions(id) ON DELETE CASCADE;
+ALTER TABLE judge.runs ADD COLUMN IF NOT EXISTS submission_revision_id uuid REFERENCES judge.submission_revisions(id) ON DELETE CASCADE;
+
+CREATE TABLE IF NOT EXISTS content.post_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), post_id uuid NOT NULL REFERENCES content.posts(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), title text NOT NULL, body text NOT NULL,
+ state audit.revision_state NOT NULL DEFAULT 'active', changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (post_id, revision_no)
+);
+CREATE TABLE IF NOT EXISTS content.comment_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), comment_id uuid NOT NULL REFERENCES content.comments(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), body text NOT NULL, state audit.revision_state NOT NULL DEFAULT 'active',
+ changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (comment_id, revision_no)
+);
+ALTER TABLE content.posts ADD COLUMN IF NOT EXISTS current_revision_id uuid REFERENCES content.post_revisions(id) ON DELETE SET NULL;
+ALTER TABLE content.comments ADD COLUMN IF NOT EXISTS current_revision_id uuid REFERENCES content.comment_revisions(id) ON DELETE SET NULL;
+
+CREATE TABLE IF NOT EXISTS community.discussions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id uuid REFERENCES workspace.workspaces(id) ON DELETE CASCADE,
+ problem_id uuid REFERENCES problem.problems(id) ON DELETE CASCADE, author_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ title text NOT NULL, is_locked boolean NOT NULL DEFAULT false, is_pinned boolean NOT NULL DEFAULT false,
+ current_revision_id uuid, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ CHECK (workspace_id IS NOT NULL OR problem_id IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS community.discussion_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), discussion_id uuid NOT NULL REFERENCES community.discussions(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), title text NOT NULL, body text NOT NULL,
+ state audit.revision_state NOT NULL DEFAULT 'active', changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (discussion_id, revision_no)
+);
+DO $$ BEGIN
+ ALTER TABLE community.discussions ADD CONSTRAINT discussions_current_revision_fk FOREIGN KEY (current_revision_id) REFERENCES community.discussion_revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS community.discussion_posts (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), discussion_id uuid NOT NULL REFERENCES community.discussions(id) ON DELETE CASCADE,
+ parent_id uuid REFERENCES community.discussion_posts(id) ON DELETE CASCADE, author_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ current_revision_id uuid, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS community.discussion_post_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), post_id uuid NOT NULL REFERENCES community.discussion_posts(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), body text NOT NULL, state audit.revision_state NOT NULL DEFAULT 'active',
+ changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (post_id, revision_no)
+);
+DO $$ BEGIN
+ ALTER TABLE community.discussion_posts ADD CONSTRAINT discussion_posts_current_revision_fk FOREIGN KEY (current_revision_id) REFERENCES community.discussion_post_revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS clipboard.documents (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id uuid REFERENCES workspace.workspaces(id) ON DELETE CASCADE,
+ owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT, slug text NOT NULL, title text NOT NULL,
+ current_revision_id uuid, deleted_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE (workspace_id, slug)
+);
+CREATE TABLE IF NOT EXISTS clipboard.revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), document_id uuid NOT NULL REFERENCES clipboard.documents(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0), title text NOT NULL, markdown text NOT NULL, state audit.revision_state NOT NULL DEFAULT 'active',
+ changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (document_id, revision_no)
+);
+DO $$ BEGIN
+ ALTER TABLE clipboard.documents ADD CONSTRAINT clipboard_current_revision_fk FOREIGN KEY (current_revision_id) REFERENCES clipboard.revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS clipboard.shares (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), document_id uuid NOT NULL REFERENCES clipboard.documents(id) ON DELETE CASCADE,
+ token_hash text NOT NULL UNIQUE, permission text NOT NULL CHECK (permission IN ('read','comment','edit')),
+ expires_at timestamptz, revoked_at timestamptz, created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS audit.entity_revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), entity_type text NOT NULL, entity_id uuid NOT NULL, revision_id uuid NOT NULL,
+ revision_no integer NOT NULL, state audit.revision_state NOT NULL DEFAULT 'active', action text NOT NULL,
+ actor_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, occurred_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE (entity_type, entity_id, revision_no)
+);
+CREATE TABLE IF NOT EXISTS audit.http_requests (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), request_id uuid NOT NULL UNIQUE, actor_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ method text NOT NULL, route_template text NOT NULL, status_code integer NOT NULL, ip_address inet, user_agent text NOT NULL DEFAULT '',
+ latency_ms integer CHECK (latency_ms >= 0), created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS audit.admin_actions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ action text NOT NULL, target_type text NOT NULL, target_id uuid, before_state jsonb, after_state jsonb,
+ reason text NOT NULL, request_id uuid, created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_resource_grants_resource ON iam.resource_grants(resource_type, resource_id);
+CREATE INDEX IF NOT EXISTS idx_resource_grants_subject ON iam.resource_grants(subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS idx_login_events_user_time ON auth.login_events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_uploads_expiry ON storage.uploads(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_submission_revisions_submission ON judge.submission_revisions(submission_id, revision_no DESC);
+CREATE INDEX IF NOT EXISTS idx_discussion_posts_discussion ON community.discussion_posts(discussion_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_clipboard_documents_owner ON clipboard.documents(owner_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_http_actor_time ON audit.http_requests(actor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_revisions_entity ON audit.entity_revisions(entity_type, entity_id, revision_no DESC);
