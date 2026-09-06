@@ -6,9 +6,11 @@ import (
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 )
 
 func main() {
@@ -18,8 +20,25 @@ func main() {
 	client := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
 	w := judge.New(cfg.JudgeJobsStream, cfg.JudgeResultsStream, cfg.JudgeGroup, cfg.JudgeConsumer)
 	w.ReclaimAfter = cfg.JudgeReclaimAfter
+	health := &http.Server{Addr: cfg.JudgeAddr, Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(rw, r)
+			return
+		}
+		rw.WriteHeader(http.StatusOK)
+		_, _ = rw.Write([]byte(`{"status":"ok","service":"judge-worker"}`))
+	})}
+	go func() {
+		if e := health.ListenAndServe(); e != nil && e != http.ErrServerClosed {
+			slog.Error("worker health server stopped", "error", e)
+			stop()
+		}
+	}()
 	if e := w.Run(ctx, client); e != nil && e != context.Canceled {
 		slog.Error("worker stopped", "error", e)
 		os.Exit(1)
 	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = health.Shutdown(shutdownCtx)
 }

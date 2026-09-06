@@ -6,13 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 )
 
 func main() {
 	cfg := config.Load()
 	srv := api.New(cfg)
 	slog.Info("api listening", "addr", cfg.HTTPAddr)
-	if e := http.ListenAndServe(cfg.HTTPAddr, srv.Router()); e != nil {
+	server := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 10 * time.Second}
+	if e := server.ListenAndServe(); e != nil && e != http.ErrServerClosed {
 		slog.Error("api stopped", "error", e)
 		os.Exit(1)
 	}
