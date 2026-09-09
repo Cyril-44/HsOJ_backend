@@ -20,6 +20,8 @@ DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE problem.visibility AS ENUM ('public','private','unlisted','archived');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE problem.bank_kind AS ENUM ('local','remote');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE judge.submission_status AS ENUM
  ('queued','compiling','running','accepted','wrong_answer','time_limit','memory_limit',
   'output_limit_exceeded','runtime_error','compile_error','system_error');
@@ -44,9 +46,6 @@ DO $$ BEGIN CREATE TYPE auth.captcha_version AS ENUM ('v2_checkbox','v3_score');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE TYPE audit.revision_state AS ENUM ('active','superseded','retracted');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN CREATE TYPE judge.problem_type AS ENUM ('traditional','interactive','communication','output_only');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
 -- Authentication and localization
 CREATE TABLE IF NOT EXISTS auth.users (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL UNIQUE,
@@ -54,7 +53,7 @@ CREATE TABLE IF NOT EXISTS auth.users (
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
  preferred_locale text NOT NULL DEFAULT 'en-US', created_at timestamptz NOT NULL DEFAULT now(),
- updated_at timestamptz NOT NULL DEFAULT now()
+ updated_at timestamptz NOT NULL DEFAULT now(), default_code_open boolean NOT NULL DEFAULT false
 );
 CREATE TABLE IF NOT EXISTS auth.sessions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -156,14 +155,35 @@ CREATE TABLE IF NOT EXISTS storage.file_permissions (
  UNIQUE (file_id, user_id, team_id)
 );
 
+-- Problem banks. The first deployment has one primary, built-in local bank;
+-- remote adapters and synchronization fields are explicit so adapters can be
+-- added without changing problem identity or submission history.
+CREATE TABLE IF NOT EXISTS problem.banks (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ slug text NOT NULL UNIQUE CHECK (slug = lower(slug) AND slug ~ '^[a-z0-9][a-z0-9_-]{1,127}$'),
+ display_name text NOT NULL, kind problem.bank_kind NOT NULL DEFAULT 'local',
+ adapter text NOT NULL DEFAULT 'builtin' CHECK (adapter <> ''),
+ endpoint text, configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+ is_primary boolean NOT NULL DEFAULT false, is_enabled boolean NOT NULL DEFAULT true,
+ last_synced_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ CHECK ((kind = 'local' AND adapter = 'builtin') OR kind = 'remote')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_primary_local_problem_bank
+ ON problem.banks ((1)) WHERE is_primary AND kind = 'local';
+
 -- Problems: metadata is stable; all user-facing text and judge assets are components/revisions/files.
 CREATE TABLE IF NOT EXISTS problem.problems (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), workspace_id uuid REFERENCES workspace.workspaces(id) ON DELETE SET NULL,
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ bank_id uuid NOT NULL REFERENCES problem.banks(id) ON DELETE RESTRICT,
+ workspace_id uuid REFERENCES workspace.workspaces(id) ON DELETE SET NULL,
  owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, slug text NOT NULL UNIQUE,
- visibility problem.visibility NOT NULL DEFAULT 'private', time_limit_ms integer NOT NULL DEFAULT 1000 CHECK (time_limit_ms > 0),
- memory_limit_kb integer NOT NULL DEFAULT 262144 CHECK (memory_limit_kb > 0),
+ visibility problem.visibility NOT NULL DEFAULT 'private',
+ remote_problem_key text, remote_url text, remote_metadata jsonb, last_synced_at timestamptz,
+ current_revision_id uuid, current_testdata_revision_id uuid,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS remote_problem_identity
+ ON problem.problems (bank_id, remote_problem_key) WHERE remote_problem_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS problem.locales (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE CASCADE,
  locale_code text NOT NULL REFERENCES i18n.locales(code) ON DELETE RESTRICT, title text NOT NULL DEFAULT '',
@@ -171,7 +191,8 @@ CREATE TABLE IF NOT EXISTS problem.locales (
 );
 CREATE TABLE IF NOT EXISTS problem.problem_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE CASCADE,
- revision_no integer NOT NULL CHECK (revision_no > 0), created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ revision_no integer NOT NULL CHECK (revision_no > 0), visibility problem.visibility NOT NULL DEFAULT 'private',
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
  published_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (problem_id, revision_no)
 );
 -- Compatibility name used by early clients.
@@ -255,29 +276,69 @@ CREATE TABLE IF NOT EXISTS judge.language_limits (
 );
 CREATE TABLE IF NOT EXISTS judge.testdata_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_revision_id uuid NOT NULL REFERENCES problem.problem_revisions(id) ON DELETE CASCADE,
- revision_no integer NOT NULL CHECK (revision_no > 0), created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ revision_no integer NOT NULL CHECK (revision_no > 0),
+ source_revision_id uuid REFERENCES judge.testdata_revisions(id) ON DELETE SET NULL,
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, published_at timestamptz,
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (problem_revision_id, revision_no)
+);
+CREATE TABLE IF NOT EXISTS judge.testcase_groups (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), testdata_revision_id uuid NOT NULL REFERENCES judge.testdata_revisions(id) ON DELETE CASCADE,
+ name text NOT NULL, position integer NOT NULL DEFAULT 0 CHECK (position >= 0),
+ score_weight numeric(8,3) NOT NULL DEFAULT 1 CHECK (score_weight > 0),
+ dependency_group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL,
+ checker_config jsonb NOT NULL DEFAULT '{}'::jsonb,
+ UNIQUE (testdata_revision_id, name)
 );
 CREATE TABLE IF NOT EXISTS judge.testcases (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), testdata_revision_id uuid NOT NULL REFERENCES judge.testdata_revisions(id) ON DELETE CASCADE,
- position integer NOT NULL CHECK (position >= 0), input_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
+ group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE CASCADE,
+ position integer NOT NULL CHECK (position >= 0),
+ case_type text NOT NULL, config jsonb NOT NULL DEFAULT '{}'::jsonb,
+ input_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
  expected_output_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
  input_text text, expected_output text, weight numeric(8,3) NOT NULL DEFAULT 1 CHECK (weight > 0),
- CHECK (input_text IS NOT NULL OR input_file_id IS NOT NULL),
- CHECK (expected_output IS NOT NULL OR expected_output_file_id IS NOT NULL),
+ CHECK (input_text IS NOT NULL OR input_file_id IS NOT NULL OR case_type IN ('interactive','communication')),
+ CHECK (expected_output IS NOT NULL OR expected_output_file_id IS NOT NULL OR case_type IN ('interactive','communication')),
+ CHECK (
+  (case_type = 'traditional' AND (input_text IS NOT NULL OR input_file_id IS NOT NULL) AND (expected_output IS NOT NULL OR expected_output_file_id IS NOT NULL))
+  OR (case_type = 'output_only' AND input_text IS NULL AND input_file_id IS NULL AND (expected_output IS NOT NULL OR expected_output_file_id IS NOT NULL))
+  OR case_type IN ('interactive','communication')
+ ),
  UNIQUE (testdata_revision_id, position)
 );
 CREATE TABLE IF NOT EXISTS judge.submissions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ team_id uuid REFERENCES workspace.teams(id) ON DELETE SET NULL,
  problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE RESTRICT,
  revision_id uuid REFERENCES problem.problem_revisions(id) ON DELETE RESTRICT, language_id uuid NOT NULL REFERENCES judge.languages(id) ON DELETE RESTRICT,
  source_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
+ source_text text, source_sha256 char(64), is_open_source boolean NOT NULL DEFAULT false,
  status judge.submission_status NOT NULL DEFAULT 'queued', verdict judge.verdict NOT NULL DEFAULT 'queued',
  score numeric(5,2) NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
- created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz
+ created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+ CHECK (source_text IS NOT NULL OR source_file_id IS NOT NULL),
+ CHECK (source_text IS NULL OR source_sha256 IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_submissions_team_time ON judge.submissions(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_open_time ON judge.submissions(is_open_source, created_at DESC);
+CREATE TABLE IF NOT EXISTS judge.file_transfers (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
+ kind text NOT NULL CHECK (kind IN ('temp_directory','http_download','remote_adapter')),
+ root_path text, configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+ status text NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared','ready','consumed','failed','expired')),
+ expires_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ CHECK ((kind = 'temp_directory' AND root_path LIKE '/tmp/problem/%') OR kind <> 'temp_directory')
+);
+CREATE TABLE IF NOT EXISTS judge.transfer_objects (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), transfer_id uuid NOT NULL REFERENCES judge.file_transfers(id) ON DELETE CASCADE,
+ object_uuid uuid NOT NULL, role text NOT NULL, relative_path text,
+ download_url text, sha256 char(64), size_bytes bigint CHECK (size_bytes >= 0), configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+ created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (transfer_id, object_uuid, role),
+ CHECK (relative_path IS NULL OR (relative_path <> '' AND relative_path <> '.' AND relative_path !~ '^/' AND relative_path !~ '(^|/)\.\.(/|$)'))
 );
 CREATE TABLE IF NOT EXISTS judge.jobs (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
+ run_id uuid NOT NULL,
  status judge.job_status NOT NULL DEFAULT 'queued', attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
  leased_by text, leased_until timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -401,9 +462,14 @@ ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS bio text NOT NULL DEFAULT '';
 ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS signature text NOT NULL DEFAULT '';
 ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS profile_visibility text NOT NULL DEFAULT 'public'
   CHECK (profile_visibility IN ('public','registered','private'));
-ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS problem_type judge.problem_type NOT NULL DEFAULT 'traditional';
-ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS current_revision_id uuid;
-ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS current_testdata_revision_id uuid;
+DO $$ BEGIN
+ ALTER TABLE problem.problems ADD CONSTRAINT problems_current_revision_fk
+ FOREIGN KEY (current_revision_id) REFERENCES problem.problem_revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+ ALTER TABLE problem.problems ADD CONSTRAINT problems_current_testdata_revision_fk
+ FOREIGN KEY (current_testdata_revision_id) REFERENCES judge.testdata_revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 -- API-level anti-abuse policy: route prefixes inherit the closest matching
 -- policy.  A caller supplies a token only when the matching policy requires it.
@@ -504,25 +570,41 @@ CREATE TABLE IF NOT EXISTS problem.revision_events (
  action text NOT NULL CHECK (action IN ('create','publish','retract','restore','set_current')),
  actor_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS judge.testcase_groups (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), testdata_revision_id uuid NOT NULL REFERENCES judge.testdata_revisions(id) ON DELETE CASCADE,
- name text NOT NULL, position integer NOT NULL DEFAULT 0 CHECK (position >= 0), score numeric(8,3) NOT NULL DEFAULT 0 CHECK (score >= 0),
- dependency_group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL, checker_config jsonb NOT NULL DEFAULT '{}'::jsonb,
- UNIQUE (testdata_revision_id, name)
-);
-ALTER TABLE judge.testcases ADD COLUMN IF NOT EXISTS group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL;
-ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS source_text text;
+DO $$ BEGIN
+ ALTER TABLE judge.testcases ADD CONSTRAINT testcases_case_type_fk
+ FOREIGN KEY (case_type) REFERENCES problem.type_definitions(code) ON DELETE RESTRICT;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS idx_testcases_group_position ON judge.testcases(group_id, position);
+CREATE INDEX IF NOT EXISTS idx_testcase_groups_revision_position ON judge.testcase_groups(testdata_revision_id, position);
 ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS current_run_id uuid;
 CREATE TABLE IF NOT EXISTS judge.submission_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
+ team_id uuid REFERENCES workspace.teams(id) ON DELETE SET NULL,
  revision_no integer NOT NULL CHECK (revision_no > 0), trigger text NOT NULL CHECK (trigger IN ('submit','rejudge','appeal','admin')),
+ run_id uuid NOT NULL,
  problem_revision_id uuid REFERENCES problem.problem_revisions(id) ON DELETE RESTRICT,
  testdata_revision_id uuid REFERENCES judge.testdata_revisions(id) ON DELETE RESTRICT,
+ source_text text NOT NULL, source_sha256 char(64) NOT NULL, is_open_source boolean NOT NULL DEFAULT false,
+ status judge.submission_status NOT NULL DEFAULT 'queued', verdict judge.verdict NOT NULL DEFAULT 'queued',
+ score numeric(5,2) NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
+ total_time_ms bigint NOT NULL DEFAULT 0 CHECK (total_time_ms >= 0),
+ peak_memory_kb bigint NOT NULL DEFAULT 0 CHECK (peak_memory_kb >= 0),
+ transfer_id uuid REFERENCES judge.file_transfers(id) ON DELETE SET NULL,
  requested_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, state audit.revision_state NOT NULL DEFAULT 'active',
- reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (submission_id, revision_no)
+ reason text, created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+ UNIQUE (submission_id, revision_no)
 );
 ALTER TABLE judge.jobs ADD COLUMN IF NOT EXISTS submission_revision_id uuid REFERENCES judge.submission_revisions(id) ON DELETE CASCADE;
 ALTER TABLE judge.runs ADD COLUMN IF NOT EXISTS submission_revision_id uuid REFERENCES judge.submission_revisions(id) ON DELETE CASCADE;
+ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS current_submission_revision_id uuid;
+DO $$ BEGIN
+ ALTER TABLE judge.jobs ADD CONSTRAINT jobs_submission_revision_fk
+ FOREIGN KEY (submission_revision_id) REFERENCES judge.submission_revisions(id) ON DELETE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+ ALTER TABLE judge.submissions ADD CONSTRAINT submissions_current_revision_fk
+ FOREIGN KEY (current_submission_revision_id) REFERENCES judge.submission_revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 CREATE TABLE IF NOT EXISTS content.post_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), post_id uuid NOT NULL REFERENCES content.posts(id) ON DELETE CASCADE,

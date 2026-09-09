@@ -1,0 +1,176 @@
+package problem
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+func pointer[T any](value T) *T { return &value }
+
+type adminIdentityDirectory struct{}
+
+func (adminIdentityDirectory) IsAdmin(uuid.UUID) bool { return true }
+func (adminIdentityDirectory) TeamIDsForUser(uuid.UUID) []uuid.UUID {
+	return nil
+}
+
+func TestProblemTypeAndBankModel(t *testing.T) {
+	service := NewService(adminIdentityDirectory{})
+	banks := service.Banks()
+	if len(banks) != 1 || banks[0].Slug != "main" || banks[0].Kind != BankKindLocal || !banks[0].IsPrimary {
+		t.Fatalf("primary local bank not seeded: %#v", banks)
+	}
+	types := service.Types()
+	want := []string{"traditional", "interactive", "communication", "output_only"}
+	if len(types) != len(want) {
+		t.Fatalf("unexpected problem types: %#v", types)
+	}
+	for i, code := range want {
+		if types[i].Code != code || !types[i].IsEnabled {
+			t.Fatalf("problem type %q is not enabled: %#v", code, types[i])
+		}
+	}
+	if _, err := service.CreateBank(uuid.New(), BankInput{
+		Slug: "remote", DisplayName: "Remote", Kind: BankKindRemote, Adapter: "polygon",
+	}); !errors.Is(err, ErrRemoteBank) {
+		t.Fatalf("remote adapter should be explicitly unavailable: %v", err)
+	}
+}
+
+func TestProblemRevisionAndPermissionHistory(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	created, err := service.CreateProblem(owner, ProblemInput{
+		Slug: "traditional-problem", Locale: "zh-CN", Title: "传统题",
+		TypeCode: "traditional", Visibility: VisibilityPrivate,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil || created.CurrentRevision.RevisionNo != 1 {
+		t.Fatalf("create problem: %#v %v", created, err)
+	}
+
+	newTitle := "传统题 第二版"
+	updated, err := service.UpdateProblem(owner, created.Slug, ProblemUpdate{
+		Locales: &[]LocalizedContent{{Locale: "zh-CN", Title: newTitle, Statement: "new statement"}},
+	})
+	if err != nil || updated.CurrentRevision.RevisionNo != 2 || updated.CurrentRevision.Locales[0].Title != newTitle {
+		t.Fatalf("update problem: %#v %v", updated, err)
+	}
+	revisions, err := service.Revisions(owner, created.Slug)
+	if err != nil || len(revisions) != 2 {
+		t.Fatalf("revision history: %#v %v", revisions, err)
+	}
+	restored, err := service.RestoreRevision(owner, created.Slug, revisions[0].ID)
+	if err != nil || restored.CurrentRevision.RevisionNo != 3 || restored.CurrentRevision.Locales[0].Title != "传统题" {
+		t.Fatalf("restore revision: %#v %v", restored, err)
+	}
+
+	viewer := uuid.New()
+	if _, err := service.Problem(viewer, created.Slug); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("private problem leaked: %v", err)
+	}
+	if _, err := service.CreateGrant(owner, created.Slug, GrantInput{
+		Subject: SubjectUser, SubjectID: viewer, Permission: PermissionEdit, Effect: EffectAllow,
+		Reason: "grant editor for test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Problem(viewer, created.Slug); err != nil {
+		t.Fatalf("viewer grant ignored: %v", err)
+	}
+	if _, err := service.UpdateProblem(viewer, created.Slug, ProblemUpdate{}); err != nil {
+		t.Fatalf("editor grant ignored: %v", err)
+	}
+	if _, err := service.Grants(viewer, created.Slug); !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("editor unexpectedly manages grants: %v", err)
+	}
+}
+
+func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
+	tests := []struct {
+		typeCode string
+		config   map[string]any
+		caseIn   CaseInput
+	}{
+		{
+			typeCode: "traditional",
+			caseIn:   CaseInput{Input: Asset{Text: "1 2"}, ExpectedOutput: Asset{Text: "3"}},
+		},
+		{
+			typeCode: "interactive",
+			config:   map[string]any{"interactor": map[string]any{"entrypoint": "interactor"}},
+			caseIn:   CaseInput{Config: map[string]any{"channel": "stdio"}},
+		},
+		{
+			typeCode: "communication",
+			config:   map[string]any{"participants": float64(2)},
+			caseIn:   CaseInput{Config: map[string]any{"role": "server"}},
+		},
+		{
+			typeCode: "output_only",
+			caseIn:   CaseInput{ExpectedOutput: Asset{Text: "answer"}},
+		},
+	}
+
+	for _, tt := range tests {
+		service := NewService()
+		actor := uuid.New()
+		p, err := service.CreateProblem(actor, ProblemInput{
+			Slug: tt.typeCode, Locale: "en-US", Title: tt.typeCode,
+			TypeCode: tt.typeCode, TypeConfig: tt.config, Visibility: VisibilityPrivate,
+			TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		})
+		if err != nil {
+			t.Fatalf("%s create: %v", tt.typeCode, err)
+		}
+		revision, err := service.CreateTestData(actor, p.Slug, TestDataInput{Groups: []GroupInput{{
+			Name: "all", Cases: []CaseInput{tt.caseIn},
+		}}})
+		if err != nil {
+			t.Fatalf("%s testdata: %v", tt.typeCode, err)
+		}
+		if revision.RevisionNo != 1 || len(revision.Groups) != 1 || len(revision.Groups[0].Cases) != 1 {
+			t.Fatalf("%s unexpected revision: %#v", tt.typeCode, revision)
+		}
+		c := revision.Groups[0].Cases[0]
+		if c.Type != tt.typeCode {
+			t.Fatalf("%s case became %q", tt.typeCode, c.Type)
+		}
+		if _, err := service.PublishTestData(actor, p.Slug, revision.ID.String()); err != nil {
+			t.Fatalf("%s publish: %v", tt.typeCode, err)
+		}
+	}
+}
+
+func TestTestCaseMutationCreatesNewRevision(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	p, err := service.CreateProblem(owner, ProblemInput{
+		Slug: "mutation", Locale: "en-US", Title: "Mutation", TypeCode: "traditional",
+		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.CreateTestData(owner, p.Slug, TestDataInput{Groups: []GroupInput{{
+		Name: "samples", Cases: []CaseInput{{Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseID := created.Groups[0].Cases[0].ID
+	updated, err := service.UpdateCase(owner, caseID.String(), CaseInput{
+		Input:          Asset{Text: "3"},
+		ExpectedOutput: Asset{Text: "4"},
+		Weight:         pointer(2.0),
+	})
+	if err != nil || updated.RevisionNo != 2 || updated.Groups[0].Cases[0].Input.Text != "3" {
+		t.Fatalf("case update: %#v %v", updated, err)
+	}
+	final, err := service.DeleteCase(owner, updated.Groups[0].Cases[0].ID.String())
+	if err != nil || final.RevisionNo != 3 || len(final.Groups[0].Cases) != 0 {
+		t.Fatalf("case delete: %#v %v", final, err)
+	}
+}

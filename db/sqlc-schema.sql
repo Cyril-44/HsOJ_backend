@@ -1,4 +1,4 @@
--- sqlc parser compatibility schema. Runtime migrations use db/schema.sql.
+-- sqlc parser compatibility schema. The resettable canonical DDL is db/schema.sql.
 CREATE SCHEMA IF NOT EXISTS judge;
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE TABLE auth.users (
@@ -6,7 +6,9 @@ CREATE TABLE auth.users (
   email text NOT NULL,
   username text NOT NULL,
   display_name text NOT NULL,
-  preferred_locale text NOT NULL
+  preferred_locale text NOT NULL,
+  role text NOT NULL,
+  default_code_open boolean NOT NULL
 );
 CREATE TYPE judge.submission_status AS ENUM (
   'queued', 'compiling', 'running', 'accepted', 'wrong_answer',

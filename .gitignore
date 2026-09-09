@@ -1,4 +1,5 @@
 /judge-worker
+/bin/
 /hsoj-api
 /hsoj-judge-worker
 .env

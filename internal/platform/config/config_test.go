@@ -31,6 +31,7 @@ func TestLoadYAMLThenEnvironmentOverride(t *testing.T) {
 	}
 	t.Setenv("CONFIG_FILE", path)
 	t.Setenv("HTTP_PORT", "28080")
+	t.Setenv("RECAPTCHA_SECRET_KEY", "test-secret")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)

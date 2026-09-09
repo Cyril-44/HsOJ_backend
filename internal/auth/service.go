@@ -8,62 +8,138 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"net/mail"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
+var ErrEmailExists = errors.New("email already exists")
+var ErrInvalidProfile = errors.New("invalid profile")
+
+type ProfileVisibility string
+
+const (
+	ProfileVisibilityPublic     ProfileVisibility = "public"
+	ProfileVisibilityRegistered ProfileVisibility = "registered"
+	ProfileVisibilityPrivate    ProfileVisibility = "private"
+)
 
 type User struct {
 	ID              uuid.UUID `json:"id"`
 	Email           string    `json:"email"`
 	DisplayName     string    `json:"displayName"`
 	PreferredLocale string    `json:"preferredLocale"`
+	Role            string    `json:"role"`
+	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
+}
+type Team struct {
+	ID        uuid.UUID `json:"id"`
+	Name      string    `json:"name"`
+	OwnerID   uuid.UUID `json:"ownerId"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+type PublicProfile struct {
+	UserID            uuid.UUID         `json:"userId"`
+	DisplayName       string            `json:"displayName"`
+	Bio               string            `json:"bio"`
+	Signature         string            `json:"signature"`
+	AvatarURL         string            `json:"avatarUrl"`
+	ProfileVisibility ProfileVisibility `json:"profileVisibility"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
+}
+type ProfileRevision struct {
+	ID         uuid.UUID     `json:"id"`
+	RevisionNo int           `json:"revisionNo"`
+	Profile    PublicProfile `json:"profile"`
+	CreatedAt  time.Time     `json:"createdAt"`
+}
+type ProfileInput struct {
+	DisplayName       *string            `json:"displayName"`
+	Bio               *string            `json:"bio"`
+	Signature         *string            `json:"signature"`
+	AvatarURL         *string            `json:"avatarUrl"`
+	ProfileVisibility *ProfileVisibility `json:"profileVisibility"`
+}
+type PreferencesInput struct {
+	PreferredLocale *string `json:"preferredLocale"`
+	DefaultCodeOpen *bool   `json:"defaultCodeOpen"`
+}
+type CaptchaVerification struct {
+	Action     string    `json:"action"`
+	Score      float64   `json:"score,omitempty"`
+	Hostname   string    `json:"hostname,omitempty"`
+	VerifiedAt time.Time `json:"verifiedAt"`
+}
+type account struct {
+	user      User
+	hash      []byte
+	profile   PublicProfile
+	revisions []ProfileRevision
 }
 type Service struct {
-	mu    sync.RWMutex
-	users map[string]struct {
-		user User
-		hash []byte
-	}
+	mu                          sync.RWMutex
+	users                       map[string]*account
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration
 	refresh                     map[string]uuid.UUID
+	teams                       map[uuid.UUID]map[uuid.UUID]struct{}
+	teamDetails                 map[uuid.UUID]Team
+	captchaVerifications        []CaptchaVerification
 }
 
 func New(as, rs string, at, rt time.Duration) *Service {
-	return &Service{users: map[string]struct {
-		user User
-		hash []byte
-	}{}, refresh: map[string]uuid.UUID{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
+	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, teams: map[uuid.UUID]map[uuid.UUID]struct{}{}, teamDetails: map[uuid.UUID]Team{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
+}
+
+func (s *Service) RecordCaptchaVerification(verification CaptchaVerification) {
+	verification.VerifiedAt = time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.captchaVerifications = append(s.captchaVerifications, verification)
+	if len(s.captchaVerifications) > 1000 {
+		s.captchaVerifications = s.captchaVerifications[len(s.captchaVerifications)-1000:]
+	}
 }
 func (s *Service) Register(email, password, name string) (User, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	email = strings.ToLower(strings.TrimSpace(email))
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return User{}, "", err
+	}
 	if _, ok := s.users[email]; ok {
-		return User{}, "", errors.New("email already exists")
+		return User{}, "", ErrEmailExists
 	}
-	h, e := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if e != nil {
-		return User{}, "", e
+	if err := validatePassword(password); err != nil {
+		return User{}, "", err
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN"}
-	s.users[email] = struct {
-		user User
-		hash []byte
-	}{u, h}
+	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return User{}, "", err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 {
+		return User{}, "", ErrInvalidProfile
+	}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", DefaultCodeOpen: false}
+	p := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
+	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{ID: uuid.New(), RevisionNo: 1, Profile: p, CreatedAt: p.UpdatedAt}}}
 	return u, s.token(u, s.accessSecret, s.accessTTL, "access"), nil
 }
 func (s *Service) Login(email, password string) (User, string, error) {
 	s.mu.RLock()
 	x, ok := s.users[strings.ToLower(strings.TrimSpace(email))]
-	s.mu.RUnlock()
 	if !ok || bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
+		s.mu.RUnlock()
 		return User{}, "", ErrUnauthorized
 	}
-	return x.user, s.token(x.user, s.accessSecret, s.accessTTL, "access"), nil
+	u := x.user
+	s.mu.RUnlock()
+	return u, s.token(u, s.accessSecret, s.accessTTL, "access"), nil
 }
 func (s *Service) token(u User, secret string, ttl time.Duration, typ string) string {
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": u.ID.String(), "email": u.Email, "typ": typ, "exp": time.Now().Add(ttl).Unix(), "iat": time.Now().Unix()})
@@ -87,6 +163,9 @@ func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	}
 	claims, ok := t.Claims.(jwt.MapClaims)
 	if !ok {
+		return User{}, "", ErrUnauthorized
+	}
+	if typ, _ := claims["typ"].(string); typ != "refresh" {
 		return User{}, "", ErrUnauthorized
 	}
 	sum := sha256.Sum256([]byte(token))
@@ -118,6 +197,9 @@ func (s *Service) ParseAccess(token string) (uuid.UUID, error) {
 	if !ok {
 		return uuid.Nil, ErrUnauthorized
 	}
+	if typ, _ := claims["typ"].(string); typ != "access" {
+		return uuid.Nil, ErrUnauthorized
+	}
 	sub, ok := claims["sub"].(string)
 	if !ok {
 		return uuid.Nil, ErrUnauthorized
@@ -134,6 +216,310 @@ func (s *Service) UserByID(id uuid.UUID) (User, bool) {
 		}
 	}
 	return User{}, false
+}
+func (s *Service) SetRole(id uuid.UUID, role string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if role != "user" && role != "admin" {
+		return ErrInvalidProfile
+	}
+	x := s.accountByIDLocked(id)
+	if x == nil {
+		return ErrUnauthorized
+	}
+	x.user.Role = role
+	return nil
+}
+func (s *Service) IsAdmin(id uuid.UUID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	x := s.accountByIDLocked(id)
+	return x != nil && x.user.Role == "admin"
+}
+
+func (s *Service) CreateTeam(actor uuid.UUID, name string) (Team, error) {
+	name = strings.TrimSpace(name)
+	if actor == uuid.Nil || name == "" || len(name) > 128 {
+		return Team{}, ErrInvalidProfile
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accountByIDLocked(actor) == nil {
+		return Team{}, ErrUnauthorized
+	}
+	team := Team{ID: uuid.New(), Name: name, OwnerID: actor, CreatedAt: time.Now().UTC()}
+	s.teamDetails[team.ID] = team
+	s.teams[team.ID] = map[uuid.UUID]struct{}{actor: {}}
+	return team, nil
+}
+
+func (s *Service) TeamsForUser(actor uuid.UUID) []Team {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Team, 0, len(s.teams[actor]))
+	for teamID := range s.teams[actor] {
+		if team, ok := s.teamDetails[teamID]; ok {
+			out = append(out, team)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (s *Service) TeamMembers(actor, teamID uuid.UUID) ([]uuid.UUID, error) {
+	if !s.IsTeamMember(teamID, actor) {
+		return nil, ErrUnauthorized
+	}
+	members := s.TeamMemberIDs(teamID)
+	sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
+	return members, nil
+}
+
+func (s *Service) AddTeamMemberAs(actor, teamID, userID uuid.UUID) error {
+	if actor == uuid.Nil || userID == uuid.Nil {
+		return ErrInvalidProfile
+	}
+	if !s.IsTeamMember(teamID, actor) {
+		return ErrUnauthorized
+	}
+	s.mu.RLock()
+	team, ok := s.teamDetails[teamID]
+	s.mu.RUnlock()
+	if !ok || team.OwnerID != actor && !s.IsAdmin(actor) {
+		return ErrUnauthorized
+	}
+	return s.AddTeamMember(teamID, userID)
+}
+
+func (s *Service) AddTeamMember(teamID, userID uuid.UUID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(userID)
+	if x == nil {
+		return ErrUnauthorized
+	}
+	if s.teams[teamID] == nil {
+		s.teams[teamID] = map[uuid.UUID]struct{}{}
+	}
+	s.teams[teamID][userID] = struct{}{}
+	return nil
+}
+func (s *Service) IsTeamMember(teamID, userID uuid.UUID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.teams[teamID][userID]
+	return ok
+}
+func (s *Service) TeamMemberIDs(teamID uuid.UUID) []uuid.UUID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]uuid.UUID, 0, len(s.teams[teamID]))
+	for id := range s.teams[teamID] {
+		out = append(out, id)
+	}
+	return out
+}
+func (s *Service) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]uuid.UUID, 0)
+	for teamID, members := range s.teams {
+		if _, ok := members[userID]; ok {
+			out = append(out, teamID)
+		}
+	}
+	return out
+}
+func (s *Service) PublicProfileByID(id, viewerID uuid.UUID) (PublicProfile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, x := range s.users {
+		if x.user.ID == id {
+			profile := x.profile
+			if profile.ProfileVisibility == ProfileVisibilityPublic || viewerID == id ||
+				(profile.ProfileVisibility == ProfileVisibilityRegistered && viewerID != uuid.Nil) {
+				return profile, true
+			}
+			return PublicProfile{}, false
+		}
+	}
+	return PublicProfile{}, false
+}
+func (s *Service) ProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, x := range s.users {
+		if x.user.ID == id {
+			return append([]ProfileRevision(nil), x.revisions...), true
+		}
+	}
+	return nil, false
+}
+func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil {
+		return ProfileRevision{}, ErrUnauthorized
+	}
+	next := x.profile
+	if input.DisplayName != nil {
+		next.DisplayName = strings.TrimSpace(*input.DisplayName)
+	}
+	if input.Bio != nil {
+		next.Bio = strings.TrimSpace(*input.Bio)
+	}
+	if input.Signature != nil {
+		next.Signature = strings.TrimSpace(*input.Signature)
+	}
+	if input.AvatarURL != nil {
+		next.AvatarURL = strings.TrimSpace(*input.AvatarURL)
+	}
+	if input.ProfileVisibility != nil {
+		next.ProfileVisibility = *input.ProfileVisibility
+	}
+	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 ||
+		len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) ||
+		!validProfileVisibility(next.ProfileVisibility) {
+		return ProfileRevision{}, ErrInvalidProfile
+	}
+	if next == x.profile {
+		return x.revisions[len(x.revisions)-1], nil
+	}
+	x.user.DisplayName = next.DisplayName
+	x.profile = next
+	x.profile.UserID = id
+	x.profile.UpdatedAt = time.Now().UTC()
+	r := ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile, CreatedAt: x.profile.UpdatedAt}
+	x.revisions = append(x.revisions, r)
+	return r, nil
+}
+func (s *Service) RestoreProfile(id, revisionID uuid.UUID) (ProfileRevision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil {
+		return ProfileRevision{}, ErrUnauthorized
+	}
+	for _, old := range x.revisions {
+		if old.ID == revisionID {
+			x.user.DisplayName = old.Profile.DisplayName
+			x.profile = old.Profile
+			x.profile.UpdatedAt = time.Now().UTC()
+			r := ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile, CreatedAt: x.profile.UpdatedAt}
+			x.revisions = append(x.revisions, r)
+			return r, nil
+		}
+	}
+	return ProfileRevision{}, ErrInvalidProfile
+}
+func (s *Service) UpdatePreferences(id uuid.UUID, input PreferencesInput) (User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil {
+		return User{}, ErrUnauthorized
+	}
+	if input.PreferredLocale != nil {
+		locale := strings.TrimSpace(*input.PreferredLocale)
+		if !validLocale(locale) {
+			return User{}, ErrInvalidProfile
+		}
+		x.user.PreferredLocale = locale
+	}
+	if input.DefaultCodeOpen != nil {
+		x.user.DefaultCodeOpen = *input.DefaultCodeOpen
+	}
+	return x.user, nil
+}
+func (s *Service) ChangeEmail(id uuid.UUID, currentPassword, newEmail string) (User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil || bcrypt.CompareHashAndPassword(x.hash, []byte(currentPassword)) != nil {
+		return User{}, ErrUnauthorized
+	}
+	newEmail, err := normalizeEmail(newEmail)
+	if err != nil {
+		return User{}, err
+	}
+	if other, exists := s.users[newEmail]; exists && other != x {
+		return User{}, ErrEmailExists
+	}
+	if newEmail == x.user.Email {
+		return x.user, nil
+	}
+	delete(s.users, x.user.Email)
+	x.user.Email = newEmail
+	s.users[newEmail] = x
+	s.revokeRefreshLocked(id)
+	return x.user, nil
+}
+func (s *Service) ChangePassword(id uuid.UUID, currentPassword, newPassword string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil || bcrypt.CompareHashAndPassword(x.hash, []byte(currentPassword)) != nil {
+		return ErrUnauthorized
+	}
+	if err := validatePassword(newPassword); err != nil {
+		return err
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	x.hash = h
+	s.revokeRefreshLocked(id)
+	return nil
+}
+func validProfileVisibility(v ProfileVisibility) bool {
+	return v == ProfileVisibilityPublic || v == ProfileVisibilityRegistered || v == ProfileVisibilityPrivate
+}
+func validAvatarURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 2048 {
+		return false
+	}
+	parsed, err := url.ParseRequestURI(raw)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+func validLocale(locale string) bool {
+	return locale == "zh-CN" || locale == "en-US"
+}
+func normalizeEmail(raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	if email == "" || len(email) > 320 {
+		return "", ErrInvalidProfile
+	}
+	address, err := mail.ParseAddress(email)
+	if err != nil || address.Address != email {
+		return "", ErrInvalidProfile
+	}
+	return email, nil
+}
+func validatePassword(password string) error {
+	if len(password) < 12 || len(password) > 72 {
+		return ErrInvalidProfile
+	}
+	return nil
+}
+func (s *Service) accountByIDLocked(id uuid.UUID) *account {
+	for _, x := range s.users {
+		if x.user.ID == id {
+			return x
+		}
+	}
+	return nil
+}
+func (s *Service) revokeRefreshLocked(id uuid.UUID) {
+	for token, userID := range s.refresh {
+		if userID == id {
+			delete(s.refresh, token)
+		}
+	}
 }
 func (s *Service) ContextUser(ctx context.Context) (User, bool) {
 	u, ok := ctx.Value(userKey{}).(User)

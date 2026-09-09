@@ -1,0 +1,776 @@
+package judge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"hsoj/internal/problem"
+)
+
+var (
+	ErrSubmissionNotFound  = errors.New("submission not found")
+	ErrSubmissionForbidden = errors.New("submission permission denied")
+	ErrInvalidSubmission   = errors.New("invalid submission")
+	ErrJudgeUnavailable    = errors.New("judge is unavailable")
+)
+
+type ProblemStore interface {
+	Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error)
+	LatestPublishedTestData(actor uuid.UUID, slug string) (problem.TestDataRevision, error)
+	TestDataRevision(actor uuid.UUID, slug, id string) (problem.TestDataRevision, error)
+	Can(actor uuid.UUID, slug string, permission problem.Permission) bool
+}
+
+type IdentityStore interface {
+	IsAdmin(id uuid.UUID) bool
+	IsTeamMember(teamID, userID uuid.UUID) bool
+}
+
+type SubmissionStatus string
+
+const (
+	SubmissionStatusQueued  SubmissionStatus = "queued"
+	SubmissionStatusRunning SubmissionStatus = "running"
+	SubmissionStatusDone    SubmissionStatus = "done"
+	SubmissionStatusFailed  SubmissionStatus = "failed"
+)
+
+type SubmissionInput struct {
+	Actor          uuid.UUID
+	TeamID         uuid.UUID
+	ProblemSlug    string
+	Language       string
+	SourceText     string
+	DefaultOpen    bool
+	OpenSource     *bool
+	IdempotencyKey string
+}
+
+type Transfer struct {
+	Kind     string         `json:"kind"`
+	RootPath string         `json:"rootPath"`
+	Config   map[string]any `json:"config,omitempty"`
+}
+
+type SubmissionRevision struct {
+	ID                 uuid.UUID        `json:"id"`
+	RevisionNo         int              `json:"revisionNo"`
+	Trigger            string           `json:"trigger"`
+	JobID              uuid.UUID        `json:"jobId"`
+	RunID              string           `json:"runId"`
+	ProblemRevisionID  uuid.UUID        `json:"problemRevisionId"`
+	TestdataRevisionID uuid.UUID        `json:"testdataRevisionId"`
+	SourceSHA256       string           `json:"sourceSha256"`
+	IsOpenSource       bool             `json:"isOpenSource"`
+	Status             SubmissionStatus `json:"status"`
+	Verdict            string           `json:"verdict"`
+	Score              float64          `json:"score"`
+	TotalTimeMS        int64            `json:"totalTimeMs"`
+	PeakMemoryKB       int64            `json:"peakMemoryKb"`
+	CaseResults        []CaseRecord     `json:"cases"`
+	ExpectedCaseIDs    []string         `json:"-"`
+	CreatedAt          time.Time        `json:"createdAt"`
+	FinishedAt         *time.Time       `json:"finishedAt,omitempty"`
+}
+
+type CaseRecord struct {
+	CaseID         string  `json:"caseId"`
+	CaseNo         int     `json:"caseNo"`
+	Status         string  `json:"status"`
+	Verdict        string  `json:"verdict"`
+	Score          float64 `json:"score"`
+	TimeMS         int64   `json:"timeMs"`
+	WallTimeMS     int64   `json:"wallTimeMs"`
+	MemoryKB       int64   `json:"memoryKb"`
+	ExitCode       int     `json:"exitCode"`
+	CheckerMessage string  `json:"checkerMessage,omitempty"`
+	Sandbox        string  `json:"sandbox,omitempty"`
+}
+
+type Submission struct {
+	ID                uuid.UUID `json:"id"`
+	UserID            uuid.UUID `json:"userId"`
+	TeamID            uuid.UUID `json:"teamId,omitempty"`
+	ProblemID         uuid.UUID `json:"problemId"`
+	ProblemSlug       string    `json:"problemSlug"`
+	Language          string    `json:"language"`
+	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+type SubmissionView struct {
+	Submission
+	Source          *string              `json:"source,omitempty"`
+	SourceAvailable bool                 `json:"sourceAvailable"`
+	CodePermission  string               `json:"codePermission"`
+	CurrentRevision SubmissionRevision   `json:"currentRevision"`
+	Revisions       []SubmissionRevision `json:"revisions"`
+}
+
+type StoredSubmission struct {
+	Submission
+	source    string
+	transfer  Transfer
+	revisions []SubmissionRevision
+	jobs      map[uuid.UUID]uuid.UUID
+}
+
+type LiveEvent struct {
+	Type string         `json:"type"`
+	Data SubmissionView `json:"data"`
+}
+
+type subscriber struct {
+	id  int64
+	out chan LiveEvent
+}
+
+type idempotencyRecord struct {
+	Fingerprint string
+	Response    SubmissionView
+}
+
+type Service struct {
+	mu sync.RWMutex
+
+	problems    ProblemStore
+	identities  IdentityStore
+	items       map[uuid.UUID]*StoredSubmission
+	byJob       map[uuid.UUID]uuid.UUID
+	subscribers map[uuid.UUID]map[int64]subscriber
+	idempotency map[string]idempotencyRecord
+	nextSubID   int64
+}
+
+func NewService(problems ProblemStore, identities IdentityStore) *Service {
+	return &Service{
+		problems: problems, identities: identities,
+		items: map[uuid.UUID]*StoredSubmission{}, byJob: map[uuid.UUID]uuid.UUID{},
+		subscribers: map[uuid.UUID]map[int64]subscriber{},
+		idempotency: map[string]idempotencyRecord{},
+	}
+}
+
+type JobPublisher func(context.Context, Job) error
+
+func (s *Service) Create(ctx context.Context, input SubmissionInput, publish JobPublisher) (SubmissionView, error) {
+	input.ProblemSlug = strings.ToLower(strings.TrimSpace(input.ProblemSlug))
+	input.Language = strings.ToLower(strings.TrimSpace(input.Language))
+	if input.Actor == uuid.Nil || input.ProblemSlug == "" || !validSubmissionLanguage(input.Language) ||
+		len(input.SourceText) == 0 || len(input.SourceText) > 1024*1024 {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	if s.problems == nil || s.identities == nil {
+		return SubmissionView{}, ErrJudgeUnavailable
+	}
+	if input.TeamID != uuid.Nil && !s.identities.IsTeamMember(input.TeamID, input.Actor) {
+		return SubmissionView{}, ErrSubmissionForbidden
+	}
+	detail, err := s.problems.Problem(input.Actor, input.ProblemSlug)
+	if err != nil {
+		return SubmissionView{}, ErrSubmissionForbidden
+	}
+	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	testdata, err := s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
+	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	isOpen := input.DefaultOpen
+	if input.OpenSource != nil {
+		isOpen = *input.OpenSource
+	}
+	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
+	if len(idempotencyKey) > 255 {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	fingerprint := submissionFingerprint(input, isOpen)
+	releaseIdempotency := false
+	if idempotencyKey != "" {
+		s.mu.Lock()
+		if existing, exists := s.idempotency[idempotencyKey]; exists {
+			s.mu.Unlock()
+			if existing.Fingerprint != fingerprint || existing.Response.ID == uuid.Nil {
+				return SubmissionView{}, ErrInvalidSubmission
+			}
+			return existing.Response, nil
+		}
+		s.idempotency[idempotencyKey] = idempotencyRecord{Fingerprint: fingerprint}
+		s.mu.Unlock()
+		releaseIdempotency = true
+		defer func() {
+			if releaseIdempotency {
+				s.mu.Lock()
+				delete(s.idempotency, idempotencyKey)
+				s.mu.Unlock()
+			}
+		}()
+	}
+
+	now := time.Now().UTC()
+	id := uuid.New()
+	jobID := uuid.New()
+	sourceSum := sha256.Sum256([]byte(input.SourceText))
+	revision := SubmissionRevision{
+		ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID,
+		ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID,
+		SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen,
+		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
+	}
+	stored := &StoredSubmission{
+		Submission: Submission{
+			ID: id, UserID: input.Actor, TeamID: input.TeamID, ProblemID: detail.ID,
+			ProblemSlug: detail.Slug, Language: input.Language, CurrentRevisionID: revision.ID,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		source: input.SourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
+	}
+	job, transfer, err := buildTempJob(stored, detail.CurrentRevision, testdata, revision, input.SourceText)
+	if err != nil {
+		_ = os.RemoveAll(transfer.RootPath)
+		return SubmissionView{}, err
+	}
+	revision.RunID = job.RunID
+	revision.ExpectedCaseIDs = testCaseIDs(job.TestCases)
+	stored.revisions = []SubmissionRevision{revision}
+	stored.transfer = transfer
+	if publish != nil {
+		if err := publish(ctx, job); err != nil {
+			_ = os.RemoveAll(transfer.RootPath)
+			return SubmissionView{}, ErrJudgeUnavailable
+		}
+	}
+
+	s.mu.Lock()
+	view, err := s.viewLocked(input.Actor, stored)
+	if err != nil {
+		s.mu.Unlock()
+		return SubmissionView{}, err
+	}
+	s.items[id] = stored
+	s.byJob[jobID] = id
+	s.nextSubID++
+	if idempotencyKey != "" {
+		s.idempotency[idempotencyKey] = idempotencyRecord{Fingerprint: fingerprint, Response: view}
+	}
+	s.mu.Unlock()
+	releaseIdempotency = false
+	s.publish(id, LiveEvent{Type: "submission.created", Data: view})
+	return view, nil
+}
+
+func (s *Service) List(actor uuid.UUID) []SubmissionView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]StoredSubmission, 0, len(s.items))
+	for _, item := range s.items {
+		items = append(items, *item)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+	out := make([]SubmissionView, 0, len(items))
+	for i := range items {
+		if view, err := s.viewLocked(actor, &items[i]); err == nil {
+			// Lists report whether source is readable but do not dump up to 1 MiB
+			// of source for every open submission.
+			view.Source = nil
+			out = append(out, view)
+		}
+	}
+	return out
+}
+
+func (s *Service) View(actor, id uuid.UUID) (SubmissionView, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	stored, ok := s.items[id]
+	if !ok {
+		return SubmissionView{}, ErrSubmissionNotFound
+	}
+	return s.viewLocked(actor, stored)
+}
+
+func (s *Service) Result(actor, id uuid.UUID) (SubmissionView, error) {
+	return s.View(actor, id)
+}
+
+func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, publish JobPublisher) (SubmissionView, error) {
+	s.mu.Lock()
+	stored, ok := s.items[id]
+	if !ok {
+		s.mu.Unlock()
+		return SubmissionView{}, ErrSubmissionNotFound
+	}
+	if !s.canManageProblem(actor, stored.ProblemSlug) && !s.isSubmissionSubject(actor, stored) && !s.identities.IsAdmin(actor) {
+		s.mu.Unlock()
+		return SubmissionView{}, ErrSubmissionForbidden
+	}
+	old := stored.currentRevision()
+	testdata, err := s.problems.TestDataRevision(actor, stored.ProblemSlug, old.TestdataRevisionID.String())
+	if err != nil {
+		s.mu.Unlock()
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	jobID := uuid.New()
+	now := time.Now().UTC()
+	revision := SubmissionRevision{
+		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Trigger: "rejudge", JobID: jobID,
+		ProblemRevisionID: old.ProblemRevisionID, TestdataRevisionID: old.TestdataRevisionID,
+		SourceSHA256: old.SourceSHA256, IsOpenSource: old.IsOpenSource,
+		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
+	}
+	problemRevision, ok := s.problemRevisionByID(actor, stored, old.ProblemRevisionID)
+	if !ok {
+		s.mu.Unlock()
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	job, transfer, err := buildTempJob(stored, problemRevision, testdata, revision, stored.source)
+	if err != nil {
+		s.mu.Unlock()
+		_ = os.RemoveAll(transfer.RootPath)
+		return SubmissionView{}, err
+	}
+	revision.RunID = job.RunID
+	revision.ExpectedCaseIDs = testCaseIDs(job.TestCases)
+	if publish != nil {
+		if err = publish(ctx, job); err != nil {
+			s.mu.Unlock()
+			_ = os.RemoveAll(transfer.RootPath)
+			return SubmissionView{}, ErrJudgeUnavailable
+		}
+	}
+	stored.revisions = append(stored.revisions, revision)
+	stored.CurrentRevisionID = revision.ID
+	stored.UpdatedAt = now
+	stored.jobs[jobID] = stored.ID
+	s.byJob[jobID] = stored.ID
+	view, err := s.viewLocked(actor, stored)
+	s.mu.Unlock()
+	if err != nil {
+		return SubmissionView{}, err
+	}
+	s.publish(id, LiveEvent{Type: "submission.rejudge_queued", Data: view})
+	return view, nil
+}
+
+func (s *Service) ApplyResult(result JobResult) error {
+	jobID, err := uuid.Parse(result.JobID)
+	if err != nil {
+		return ErrInvalidSubmission
+	}
+	s.mu.Lock()
+	id, ok := s.byJob[jobID]
+	if !ok {
+		s.mu.Unlock()
+		return ErrSubmissionNotFound
+	}
+	stored := s.items[id]
+	ownerID := stored.UserID
+	transferRoot := ""
+	for i := range stored.revisions {
+		if stored.revisions[i].JobID != jobID {
+			continue
+		}
+		if !validJobResult(result, stored.revisions[i].ExpectedCaseIDs) {
+			s.mu.Unlock()
+			return ErrInvalidSubmission
+		}
+		now := time.Now().UTC()
+		stored.revisions[i].Status = statusFromVerdict(result.Verdict)
+		stored.revisions[i].Verdict = normalizeVerdict(result.Verdict)
+		stored.revisions[i].Score = result.Score
+		stored.revisions[i].TotalTimeMS = result.TotalTimeMS
+		stored.revisions[i].PeakMemoryKB = result.PeakMemoryKB
+		stored.revisions[i].CaseResults = caseRecordsFromResult(result.CaseResults)
+		stored.revisions[i].FinishedAt = &now
+		stored.UpdatedAt = now
+		transferRoot = filepath.Join("/tmp/problem", stored.ID.String(), fmt.Sprint(stored.revisions[i].RevisionNo))
+		break
+	}
+	s.mu.Unlock()
+	if transferRoot == "" {
+		return ErrSubmissionNotFound
+	}
+	_ = os.RemoveAll(transferRoot)
+	view, err := s.View(ownerID, id)
+	if err != nil {
+		return err
+	}
+	s.publish(id, LiveEvent{Type: "submission.updated", Data: view})
+	return nil
+}
+
+func (s *Service) ApplyResultEnvelope(envelope Envelope) error {
+	result, err := DecodeResult(envelope)
+	if err != nil {
+		return err
+	}
+	return s.ApplyResult(result)
+}
+
+func (s *Service) Subscribe(actor, id uuid.UUID) (<-chan LiveEvent, func(), error) {
+	if _, err := s.View(actor, id); err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	sub := subscriber{id: s.nextSubID + 1, out: make(chan LiveEvent, 8)}
+	s.nextSubID = sub.id
+	// Subscribers are stored on the submission in future versions; the current
+	// implementation keeps a global slice in extension map below.
+	s.addSubscriberLocked(id, sub)
+	s.mu.Unlock()
+	cancel := func() {
+		s.mu.Lock()
+		s.removeSubscriberLocked(id, sub.id)
+		s.mu.Unlock()
+	}
+	return sub.out, cancel, nil
+}
+
+func (s *Service) addSubscriberLocked(id uuid.UUID, sub subscriber) {
+	if s.subscribers[id] == nil {
+		s.subscribers[id] = map[int64]subscriber{}
+	}
+	s.subscribers[id][sub.id] = sub
+}
+
+func (s *Service) removeSubscriberLocked(id uuid.UUID, subscriberID int64) {
+	if subs := s.subscribers[id]; subs != nil {
+		if sub, ok := subs[subscriberID]; ok {
+			close(sub.out)
+			delete(subs, subscriberID)
+		}
+		if len(subs) == 0 {
+			delete(s.subscribers, id)
+		}
+	}
+}
+
+func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (SubmissionView, error) {
+	if !s.canViewSubmission(actor, stored) {
+		return SubmissionView{}, ErrSubmissionForbidden
+	}
+	canSeeCode := s.canSeeCode(actor, stored)
+	view := SubmissionView{
+		Submission: stored.Submission, SourceAvailable: canSeeCode,
+		CodePermission:  s.codePermission(actor, stored, canSeeCode),
+		CurrentRevision: stored.currentRevision(),
+		Revisions:       append([]SubmissionRevision(nil), stored.revisions...),
+	}
+	if canSeeCode {
+		source := stored.source
+		view.Source = &source
+	}
+	return view, nil
+}
+
+func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
+	if s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor) {
+		return true
+	}
+	if _, err := s.problems.Problem(actor, stored.ProblemSlug); err != nil {
+		return false
+	}
+	return stored.currentRevision().IsOpenSource || s.canManageProblem(actor, stored.ProblemSlug)
+}
+
+func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
+	return stored.currentRevision().IsOpenSource || s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor)
+}
+
+func (s *Service) isSubmissionSubject(actor uuid.UUID, stored *StoredSubmission) bool {
+	if actor == stored.UserID {
+		return true
+	}
+	return stored.TeamID != uuid.Nil && s.identities.IsTeamMember(stored.TeamID, actor)
+}
+
+func (s *Service) canManageProblem(actor uuid.UUID, slug string) bool {
+	return s.problems.Can(actor, slug, problem.PermissionEdit)
+}
+
+func (s *Service) problemRevisionByID(actor uuid.UUID, stored *StoredSubmission, id uuid.UUID) (problem.Revision, bool) {
+	detail, err := s.problems.Problem(actor, stored.ProblemSlug)
+	if err != nil {
+		return problem.Revision{}, false
+	}
+	for _, revision := range detail.Revisions {
+		if revision.ID == id {
+			return revision, true
+		}
+	}
+	return problem.Revision{}, false
+}
+
+func (stored *StoredSubmission) currentRevision() SubmissionRevision {
+	for _, revision := range stored.revisions {
+		if revision.ID == stored.CurrentRevisionID {
+			return revision
+		}
+	}
+	if len(stored.revisions) != 0 {
+		return stored.revisions[len(stored.revisions)-1]
+	}
+	return SubmissionRevision{}
+}
+
+func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source string) (Job, Transfer, error) {
+	root := filepath.Join("/tmp/problem", stored.ID.String(), fmt.Sprint(revision.RevisionNo))
+	if err := ensureTempRoot(root); err != nil {
+		return Job{}, Transfer{}, err
+	}
+	transfer := Transfer{
+		Kind: "temp_directory", RootPath: root,
+		Config: map[string]any{"owner": "api", "cleanup": "after_result_and_retention"},
+	}
+	sourceName := "source.txt"
+	sourceRef, err := writeTempObject(root, sourceName, uuid.New(), source)
+	if err != nil {
+		return Job{}, transfer, err
+	}
+	job := Job{
+		SchemaVersion: SchemaVersion, MessageType: "judge.job", JobID: revision.JobID.String(),
+		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemType: problemRevision.TypeCode,
+		Language: stored.Language, Source: sourceRef,
+		Policy: ExecutionPolicy{
+			TimeLimitMS: int64(problemRevision.TimeLimitMS), WallTimeLimitMS: int64(problemRevision.TimeLimitMS * 2),
+			MemoryLimitKB: int64(problemRevision.MemoryLimitKB), OutputLimitBytes: 64 * 1024 * 1024,
+			MaxProcesses: 64, MaxParallelCases: 1, NetworkDisabled: true,
+		},
+		Transfer: &TransferConfig{Kind: transfer.Kind, RootPath: root, Config: transfer.Config},
+	}
+	caseNo := 0
+	for _, group := range testdata.Groups {
+		for _, testCase := range group.Cases {
+			caseNo++
+			remoteCase := TestCase{UUID: testCase.ID.String(), CaseNo: caseNo, CaseType: testCase.Type}
+			if testCase.Input.Text != "" || testCase.Input.FileID != uuid.Nil {
+				if testCase.Input.FileID != uuid.Nil && testCase.Input.Text == "" {
+					return Job{}, transfer, ErrInvalidSubmission
+				}
+				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "input.txt"), uuid.New(), testCase.Input.Text)
+				if err != nil {
+					return Job{}, transfer, err
+				}
+				remoteCase.Input = ref
+			}
+			if testCase.ExpectedOutput.Text != "" || testCase.ExpectedOutput.FileID != uuid.Nil {
+				if testCase.ExpectedOutput.FileID != uuid.Nil && testCase.ExpectedOutput.Text == "" {
+					return Job{}, transfer, ErrInvalidSubmission
+				}
+				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "expected.txt"), uuid.New(), testCase.ExpectedOutput.Text)
+				if err != nil {
+					return Job{}, transfer, err
+				}
+				remoteCase.Expected = ref
+			}
+			remoteCase.Interactive = testCase.Type == "interactive"
+			job.TestCases = append(job.TestCases, remoteCase)
+		}
+	}
+	if err := job.Validate(); err != nil {
+		return Job{}, transfer, err
+	}
+	return job, transfer, nil
+}
+
+func writeTempObject(root, relative string, id uuid.UUID, content string) (ObjectRef, error) {
+	if err := validateTempRelativePath(relative); err != nil {
+		return ObjectRef{}, err
+	}
+	path := filepath.Join(root, relative)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return ObjectRef{}, err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ObjectRef{}, err
+	}
+	if _, err := file.WriteString(content); err != nil {
+		_ = file.Close()
+		return ObjectRef{}, err
+	}
+	if err := file.Close(); err != nil {
+		return ObjectRef{}, err
+	}
+	sum := sha256.Sum256([]byte(content))
+	return ObjectRef{
+		UUID: id.String(), TransferKind: "temp_file", Path: relative,
+		SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content)),
+	}, nil
+}
+
+func ensureTempRoot(root string) error {
+	if err := validateTempRoot(root); err != nil {
+		return err
+	}
+	parent := filepath.Dir(root)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(root, 0o700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	physicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	physicalParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return err
+	}
+	if physicalRoot != root || physicalParent != parent {
+		return errors.New("temporary transfer root must not traverse a symlink")
+	}
+	return os.Chmod(root, 0o700)
+}
+
+func countCases(testdata problem.TestDataRevision) int {
+	count := 0
+	for _, group := range testdata.Groups {
+		count += len(group.Cases)
+	}
+	return count
+}
+
+func submissionFingerprint(input SubmissionInput, isOpen bool) string {
+	sum := sha256.New()
+	_, _ = sum.Write([]byte(input.Actor.String()))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.TeamID.String()))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.ProblemSlug))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.Language))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(fmt.Sprintf("%d:%d", len(input.SourceText), len(input.IdempotencyKey))))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.SourceText))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(fmt.Sprintf("%t", isOpen)))
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func validSubmissionLanguage(language string) bool {
+	return language == "python3" || language == "go" || language == "cpp17"
+}
+
+func statusFromVerdict(verdict string) SubmissionStatus {
+	switch normalizeVerdict(verdict) {
+	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded", "runtime_error", "compile_error":
+		return SubmissionStatusDone
+	case "system_error":
+		return SubmissionStatusFailed
+	default:
+		return SubmissionStatusRunning
+	}
+}
+
+func normalizeVerdict(verdict string) string {
+	return strings.ToLower(strings.TrimSpace(verdict))
+}
+
+func caseRecordsFromResult(results []CaseResult) []CaseRecord {
+	if results == nil {
+		return nil
+	}
+	out := make([]CaseRecord, 0, len(results))
+	for _, result := range results {
+		out = append(out, CaseRecord{
+			CaseID: result.CaseID, CaseNo: result.CaseNo, Status: result.Status,
+			Verdict: normalizeVerdict(result.Verdict), Score: result.Score,
+			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.MemoryKB,
+			ExitCode: result.ExitCode, CheckerMessage: result.CheckerMessage, Sandbox: result.Sandbox,
+		})
+	}
+	return out
+}
+
+func validJobResult(result JobResult, expectedCaseIDs []string) bool {
+	if _, err := uuid.Parse(result.JobID); err != nil || result.RunID == "" {
+		return false
+	}
+	if _, err := uuid.Parse(result.RunID); err != nil || result.Attempt < 1 {
+		return false
+	}
+	if !validVerdict(result.Verdict) || result.Score < 0 || result.Score > 100 ||
+		result.TotalTimeMS < 0 || result.PeakMemoryKB < 0 {
+		return false
+	}
+	if result.CaseCount < 1 || len(result.CaseResults) != result.CaseCount ||
+		len(expectedCaseIDs) != len(result.CaseResults) {
+		return false
+	}
+	for i, item := range result.CaseResults {
+		if item.JobID != result.JobID || item.RunID != result.RunID ||
+			item.CaseNo != i+1 || item.CaseID != expectedCaseIDs[i] ||
+			item.Status == "" || !validVerdict(item.Verdict) ||
+			item.Score < 0 || item.Score > 100 || item.TimeMS < 0 ||
+			item.WallTimeMS < 0 || item.MemoryKB < 0 {
+			return false
+		}
+		if len(item.CheckerMessage) > 4096 || len(item.Sandbox) > 128 {
+			return false
+		}
+	}
+	return true
+}
+
+func validVerdict(verdict string) bool {
+	switch normalizeVerdict(verdict) {
+	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded",
+		"runtime_error", "compile_error", "system_error":
+		return true
+	default:
+		return false
+	}
+}
+
+func testCaseIDs(cases []TestCase) []string {
+	ids := make([]string, len(cases))
+	for i := range cases {
+		ids[i] = cases[i].UUID
+	}
+	return ids
+}
+
+func (s *Service) codePermission(actor uuid.UUID, stored *StoredSubmission, canSee bool) string {
+	if stored.currentRevision().IsOpenSource {
+		return "open"
+	}
+	if canSee {
+		if actor == stored.UserID {
+			return "owner"
+		}
+		if s.identities.IsAdmin(actor) {
+			return "admin"
+		}
+		if stored.TeamID != uuid.Nil {
+			return "team"
+		}
+		return "admin"
+	}
+	return "denied"
+}
+
+func (s *Service) publish(id uuid.UUID, event LiveEvent) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, sub := range s.subscribers[id] {
+		select {
+		case sub.out <- event:
+		default:
+		}
+	}
+}

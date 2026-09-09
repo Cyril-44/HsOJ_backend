@@ -8,27 +8,40 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-const SchemaVersion = "1"
+const SchemaVersion = "2"
 
 type ObjectRef struct {
-	UUID        string `json:"uuid"`
-	DownloadURL string `json:"download_url"`
-	SHA256      string `json:"sha256"`
-	SizeBytes   int64  `json:"size_bytes"`
+	UUID          string         `json:"uuid"`
+	DownloadURL   string         `json:"download_url,omitempty"`
+	TransferKind  string         `json:"transfer_kind,omitempty"`
+	Path          string         `json:"path,omitempty"`
+	SHA256        string         `json:"sha256"`
+	SizeBytes     int64          `json:"size_bytes"`
+	Configuration map[string]any `json:"configuration,omitempty"`
 }
 
 type TestCase struct {
 	UUID        string    `json:"uuid"`
 	CaseNo      int       `json:"case_no"`
+	CaseType    string    `json:"case_type"`
 	Input       ObjectRef `json:"input"`
 	Expected    ObjectRef `json:"expected_output"`
 	Checker     ObjectRef `json:"checker,omitempty"`
 	Interactive bool      `json:"interactive,omitempty"`
+}
+
+type TransferConfig struct {
+	Kind      string         `json:"kind"`
+	RootPath  string         `json:"root_path"`
+	Config    map[string]any `json:"config,omitempty"`
+	ExpiresAt *time.Time     `json:"expires_at,omitempty"`
 }
 
 type ExecutionPolicy struct {
@@ -54,6 +67,7 @@ type Job struct {
 	Source        ObjectRef       `json:"source"`
 	TestCases     []TestCase      `json:"testcases"`
 	Policy        ExecutionPolicy `json:"execution_policy"`
+	Transfer      *TransferConfig `json:"transfer,omitempty"`
 }
 
 type Envelope struct {
@@ -113,10 +127,21 @@ func (j Job) Validate() error {
 		if tc.UUID == "" || tc.CaseNo != i+1 {
 			return fmt.Errorf("testcase %d has invalid identity", i)
 		}
-		if err := tc.Input.Validate("testcase input"); err != nil {
+		if err := validateCaseAssets(tc); err != nil {
 			return err
 		}
-		if err := tc.Expected.Validate("testcase expected output"); err != nil {
+		if err := tc.Input.ValidateOptional("testcase input"); err != nil {
+			return err
+		}
+		if err := tc.Expected.ValidateOptional("testcase expected output"); err != nil {
+			return err
+		}
+		if err := tc.Checker.ValidateOptional("testcase checker"); err != nil {
+			return err
+		}
+	}
+	if j.Transfer != nil {
+		if err := j.Transfer.Validate(); err != nil {
 			return err
 		}
 	}
@@ -128,12 +153,27 @@ func (j Job) Validate() error {
 }
 
 func (o ObjectRef) Validate(name string) error {
-	if o.UUID == "" || o.DownloadURL == "" || o.SizeBytes < 0 {
-		return fmt.Errorf("%s must include uuid, download_url, and non-negative size_bytes", name)
+	if o.UUID == "" || o.SizeBytes < 0 {
+		return fmt.Errorf("%s must include uuid and non-negative size_bytes", name)
 	}
-	u, err := url.Parse(o.DownloadURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
-		return fmt.Errorf("%s download_url must be an HTTP(S) URL without credentials", name)
+	if o.DownloadURL == "" && o.TransferKind == "" && o.Path == "" {
+		return fmt.Errorf("%s must include a download_url or transfer reference", name)
+	}
+	if o.DownloadURL != "" {
+		if o.TransferKind != "" && o.TransferKind != "http_download" {
+			return fmt.Errorf("%s has conflicting download and transfer references", name)
+		}
+		u, err := url.Parse(o.DownloadURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+			return fmt.Errorf("%s download_url must be an HTTP(S) URL without credentials", name)
+		}
+	} else {
+		if err := validateTempRelativePath(o.Path); err != nil {
+			return fmt.Errorf("%s %w", name, err)
+		}
+		if o.TransferKind != "temp_file" {
+			return fmt.Errorf("%s has an unsupported transfer_kind", name)
+		}
 	}
 	if len(o.SHA256) != sha256.Size*2 {
 		return fmt.Errorf("%s sha256 must be a 64-character hex digest", name)
@@ -142,6 +182,103 @@ func (o ObjectRef) Validate(name string) error {
 		return fmt.Errorf("%s sha256 must be hexadecimal", name)
 	}
 	return nil
+}
+
+func (o ObjectRef) IsZero() bool {
+	return o.UUID == "" && o.DownloadURL == "" && o.Path == "" &&
+		o.SHA256 == "" && o.SizeBytes == 0 && len(o.Configuration) == 0
+}
+
+func (o ObjectRef) ValidateOptional(name string) error {
+	if o.IsZero() {
+		return nil
+	}
+	return o.Validate(name)
+}
+
+func validateCaseAssets(tc TestCase) error {
+	if tc.CaseType == "" {
+		return errors.New("testcase case_type is required")
+	}
+	switch tc.CaseType {
+	case "traditional":
+		if tc.Input.IsZero() || tc.Expected.IsZero() {
+			return errors.New("traditional testcase requires input and expected output")
+		}
+	case "output_only":
+		if !tc.Input.IsZero() || tc.Expected.IsZero() {
+			return errors.New("output-only testcase requires expected output and no input")
+		}
+	case "interactive", "communication":
+	default:
+		return fmt.Errorf("unsupported testcase case_type %q", tc.CaseType)
+	}
+	return nil
+}
+
+func (t TransferConfig) Validate() error {
+	if t.Kind != "temp_directory" {
+		return fmt.Errorf("unsupported transfer kind %q", t.Kind)
+	}
+	if err := validateTempRoot(t.RootPath); err != nil {
+		return err
+	}
+	if t.ExpiresAt != nil && t.ExpiresAt.Before(time.Now().UTC()) {
+		return errors.New("transfer retention window has expired")
+	}
+	return nil
+}
+
+func validateTempRoot(root string) error {
+	if root == "" || !filepath.IsAbs(root) {
+		return errors.New("temporary transfer root must be absolute")
+	}
+	clean := filepath.Clean(root)
+	if clean != root || clean == "/tmp/problem" || clean == "/tmp" || !strings.HasPrefix(clean, "/tmp/problem/") {
+		return errors.New("temporary transfer root must be a dedicated path below /tmp/problem")
+	}
+	return nil
+}
+
+func validateTempRelativePath(path string) error {
+	if path == "" || filepath.IsAbs(path) {
+		return errors.New("temporary transfer path must be relative")
+	}
+	clean := filepath.Clean(path)
+	if clean != path || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		return errors.New("temporary transfer path must not escape its root")
+	}
+	return nil
+}
+
+func (j Job) ResolveTempObject(ref ObjectRef) (string, error) {
+	if j.Transfer == nil || j.Transfer.Kind != "temp_directory" {
+		return "", errors.New("job does not use temporary-directory transfer")
+	}
+	if err := j.Transfer.Validate(); err != nil {
+		return "", err
+	}
+	if err := ref.ValidateOptional("object"); err != nil || ref.TransferKind != "temp_file" {
+		return "", errors.New("object is not a temporary-file reference")
+	}
+	if err := validateTempRelativePath(ref.Path); err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(j.Transfer.RootPath)
+	if err != nil {
+		return "", err
+	}
+	if err := validateTempRoot(root); err != nil {
+		return "", err
+	}
+	path, err := filepath.EvalSymlinks(filepath.Join(root, ref.Path))
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(path, root+string(filepath.Separator)) {
+		return "", errors.New("object path escapes its temporary transfer root")
+	}
+	return path, nil
 }
 
 func (j Job) IdempotencyKey() string { return fmt.Sprintf("%s:%d", j.JobID, j.Attempt) }
@@ -173,6 +310,23 @@ func DecodeJob(values map[string]any) (Job, error) {
 		return Job{}, err
 	}
 	return job, nil
+}
+
+func DecodeResult(envelope Envelope) (JobResult, error) {
+	if envelope.SchemaVersion != SchemaVersion || envelope.MessageType != "judge.job_result" {
+		return JobResult{}, errors.New("unsupported judge result envelope")
+	}
+	if envelope.Payload == "" {
+		return JobResult{}, errors.New("judge result payload is required")
+	}
+	var result JobResult
+	if err := json.Unmarshal([]byte(envelope.Payload), &result); err != nil {
+		return JobResult{}, fmt.Errorf("decode result: %w", err)
+	}
+	if result.JobID == "" || result.RunID == "" || result.Attempt < 1 {
+		return JobResult{}, errors.New("result identity is invalid")
+	}
+	return result, nil
 }
 
 func PublishJob(ctx context.Context, client *redis.Client, stream string, job Job) (string, error) {

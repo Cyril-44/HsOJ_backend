@@ -37,6 +37,7 @@ winning.  Initial policy rows are:
 | Prefix | Requirement |
 | --- | --- |
 | `/auth` | reCAPTCHA v2 checkbox (register, login, password recovery, refresh-sensitive actions) |
+| `/problems` | reCAPTCHA v3 action `problem_write`, score >= configured threshold |
 | `/submissions` | reCAPTCHA v3 action `submission`, score >= configured threshold |
 | `/posts`, `/comments`, `/discussions`, `/clipboard` | reCAPTCHA v3 action for publishing/sharing/deleting |
 | `/admin` | reCAPTCHA v2 checkbox plus admin authorization |
@@ -55,14 +56,14 @@ the revision/restore operations described above.
 | Area | Endpoints |
 | --- | --- |
 | System | `GET /healthz`, `GET /readyz`, `GET /version`, `GET /ws`, `GET /i18n/locales`, `GET /i18n/translations` |
-| Auth | `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/refresh`, `POST /auth/password/forgot`, `POST /auth/password/reset`, `POST /auth/email/verify`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}` |
-| Me/profile | `GET /me`, `PATCH /me/profile` (R), `GET /me/profile/revisions`, `POST /me/profile/revisions/{revisionId}/restore`, `PATCH /me/preferences`, `GET /users/{id}`, `GET /users/{id}/profile/revisions` (authorized) |
+| Auth and personal homepage | `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/refresh`, `GET /auth/me`, `PATCH /auth/profile` (R), `GET /auth/profile/revisions`, `POST /auth/profile/revisions/{revisionId}/restore`, `PATCH /auth/preferences`, `PATCH /auth/email` (current password), `PATCH /auth/password` (current password), `POST /auth/password/forgot`, `POST /auth/password/reset`, `POST /auth/email/verify`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `GET /users/{id}/profile` (visibility-aware homepage with signature; never exposes email) |
 | Workspaces/teams | `GET,POST /workspaces`, `GET,PATCH,DELETE /workspaces/{id}`, `GET,POST /workspaces/{id}/members`, `PATCH,DELETE /workspaces/{id}/members/{userId}`, `GET,POST /workspaces/{id}/invites`, `DELETE /workspaces/{id}/invites/{inviteId}`, `GET,POST /teams`, `GET,PATCH,DELETE /teams/{id}`, `GET,POST /teams/{id}/members`, `PATCH,DELETE /teams/{id}/members/{userId}` |
 | Roles/grants | `GET /roles`, `GET,POST /roles` (admin), `PATCH,DELETE /roles/{id}` (admin), `GET,POST /resources/{type}/{id}/grants`, `PATCH,DELETE /resources/{type}/{id}/grants/{grantId}` |
 | MinIO/cloud drive | `GET,POST /drives`, `GET,PATCH,DELETE /drives/{id}`, `GET /drives/{id}/nodes`, `POST /drives/{id}/uploads`, `POST /uploads/{id}/parts`, `POST /uploads/{id}/complete`, `DELETE /uploads/{id}`, `GET,PATCH,DELETE /files/{id}`, `GET /files/{id}/download-url`, `GET /files/{id}/versions`, `POST /files/{id}/versions/{versionId}/restore`, `GET,POST /files/{id}/permissions`, `PATCH,DELETE /files/{id}/permissions/{permissionId}` |
-| Problems | `GET,POST /problems`, `GET,PATCH,DELETE /problems/{slug}` (R), `GET /problems/{slug}/revisions`, `POST /problems/{slug}/revisions/{revisionId}/restore`, `POST /problems/{slug}/publish`, `GET,POST /problems/{slug}/locales`, `PATCH,DELETE /problems/{slug}/locales/{locale}`, `GET,POST /problems/{slug}/testdata-revisions`, `GET,PATCH /problems/{slug}/testdata-revisions/{id}`, `POST /problems/{slug}/testdata-revisions/{id}/publish`, `GET,POST /problems/{slug}/testdata-revisions/{id}/groups`, `GET,POST /problems/{slug}/testdata-revisions/{id}/cases`, `PATCH,DELETE /testcases/{id}` |
+| Problem banks/types | `GET,POST /problem-banks` (local now, remote adapter boundary reserved), `GET /problem-types` |
+| Problems | `GET,POST /problems`, `GET,PATCH,DELETE /problems/{slug}` (R), `POST /problems/{slug}/restore`, `GET /problems/{slug}/revisions`, `POST /problems/{slug}/revisions/{revisionId}/restore`, `POST /problems/{slug}/publish`, `GET,POST /problems/{slug}/locales`, `PATCH,DELETE /problems/{slug}/locales/{locale}`, `GET,POST /problems/{slug}/testdata-revisions`, `GET,PATCH /problems/{slug}/testdata-revisions/{id}`, `POST /problems/{slug}/testdata-revisions/{id}/publish`, `GET,POST /problems/{slug}/testdata-revisions/{id}/groups`, `GET /problems/{slug}/testdata-revisions/{id}/cases`, `POST /problems/{slug}/testdata-revisions/{id}/groups/{groupId}/cases`, `PATCH,DELETE /testcases/{id}`, `GET,POST /problems/{slug}/grants`, `PATCH,DELETE /problems/{slug}/grants/{grantId}` |
 | Problem taxonomy | `GET,POST /problem-types`, `PATCH /problem-types/{code}`, `GET,POST /tags`, `PATCH,DELETE /tags/{id}`, `GET,POST /problem-sets`, `GET,PATCH,DELETE /problem-sets/{id}`, `PUT,DELETE /problem-sets/{id}/problems/{problemId}` |
-| Languages/judging | `GET /languages`, `GET,POST /admin/languages`, `PATCH,DELETE /admin/languages/{id}`, `GET,POST /submissions`, `GET /submissions/{id}`, `GET /submissions/{id}/runs`, `GET /submissions/{id}/revisions`, `POST /submissions/{id}/rejudge`, `GET /submissions/{id}/result`, `GET /runs/{id}`, `GET /runs/{id}/cases`, `GET /runs/{id}/artifacts/{kind}/download-url` |
+| Languages/judging | `GET /languages`, `GET,POST /admin/languages`, `PATCH,DELETE /admin/languages/{id}`, `GET,POST /submissions`, `GET /submissions/{id}`, `GET /submissions/{id}/runs`, `GET /submissions/{id}/revisions`, `POST /submissions/{id}/rejudge`, `GET /submissions/{id}/result`, `GET /submissions/{id}/events`, `GET /runs/{id}`, `GET /runs/{id}/cases`, `GET /runs/{id}/artifacts/{kind}/download-url` |
 | Contests | `GET,POST /contests`, `GET,PATCH,DELETE /contests/{slug}`, `GET,POST /contests/{slug}/problems`, `PATCH,DELETE /contests/{slug}/problems/{problemId}`, `POST,DELETE /contests/{slug}/participants/me`, `GET /contests/{slug}/standings` |
 | Blogs | `GET,POST /posts`, `GET,PATCH,DELETE /posts/{slug}` (R), `GET /posts/{slug}/revisions`, `POST /posts/{slug}/revisions/{revisionId}/restore`, `GET,POST /posts/{slug}/comments`, `PATCH,DELETE /comments/{id}` (R), `GET /comments/{id}/revisions`, `POST /comments/{id}/revisions/{revisionId}/restore` |
 | Discussions | `GET,POST /discussions`, `GET,PATCH,DELETE /discussions/{id}` (R), `GET /discussions/{id}/revisions`, `POST /discussions/{id}/revisions/{revisionId}/restore`, `POST /discussions/{id}/lock`, `POST /discussions/{id}/pin`, `GET,POST /discussions/{id}/posts`, `PATCH,DELETE /discussion-posts/{id}` (R), `GET /discussion-posts/{id}/revisions`, `POST /discussion-posts/{id}/revisions/{revisionId}/restore` |
@@ -76,6 +77,38 @@ submission revision pinned to a problem revision and test-data revision; old
 runs remain visible to authorized users.  Judge workers may only report
 results through the internal result-consumer contract, never directly mutate a
 user-facing result endpoint.
+
+## Problem model
+
+The first problem bank is always the primary built-in `local` bank identified by
+`problem.banks(slug='main')`. A remote bank has a stable adapter/endpoint/configuration boundary, but remote adapters are not enabled until synchronization, caching, and fallback semantics are implemented. A problem never changes banks; a remote mirror is represented by bank-local identity and remote metadata.
+
+Problem types are registry rows rather than a hard-coded enum. The bootstrap enables traditional, interactive, communication, and output-only executors; each immutable problem revision binds a type plus JSON configuration. Test-data revisions are independently immutable. Mutating a group or case creates a new test-data revision rather than changing a published one.
+
+## Judge and source-permission model
+
+A submission records its subject (`user` or `team`), problem revision, published
+test-data revision, language, source hash, open-source choice, transfer method,
+and immutable submit/rejudge result revisions. Every result revision carries
+testcase-level status, verdict, score, time, memory, exit code, checker message,
+and sandbox identity.
+
+Source is never returned merely because a result is visible. A viewer can read
+open-source code; outside that open grant, only the submitting user, members of
+the submitting team, or an administrator can read closed source. Problem editors
+may administer and rejudge closed submissions but cannot read their source.
+Team and personal subjects always retain access to their own internally submitted
+code.
+
+The current transport is deliberately bounded to per-submission directories under
+`/tmp/problem/<submissionId>/<revisionNo>/`. Objects carry a relative path,
+SHA-256 checksum, and byte size, and workers resolve paths after symlink checks;
+`../`, absolute paths, and paths outside the dedicated root are rejected. The
+job transfer object also leaves explicit `http_download` and `remote_adapter`
+boundaries for future pluggable transports.
+
+The handoff prompt for a separate evaluator implementation is
+[`docs/judge-backend-prompt.md`](./judge-backend-prompt.md).
 
 ## Database ownership
 
@@ -91,11 +124,10 @@ user-facing result endpoint.
 | `contest`, `chat` | contest and real-time social data |
 | `audit` | append-only request, business revision and administrative action records |
 
-The canonical DDL is [`db/schema.sql`](../db/schema.sql).  It is an idempotent
-development bootstrap.  [`db/migrations/0002_platform_contract.sql`](../db/migrations/0002_platform_contract.sql)
-upgrades existing early-development databases; production deployments should
-replace this bootstrap-style bridge with a reviewed, forward-only DDL migration
-before real user data is admitted.
+The canonical resettable DDL is [`db/schema.sql`](../db/schema.sql), with
+development fixtures in [`db/seed.sql`](../db/seed.sql).  The database is still
+pre-release: change the SQL directly, recreate the database, and run both files.
+Freeze a migration baseline only before admitting production data.
 
 ## Implementation order
 

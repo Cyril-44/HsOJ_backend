@@ -12,7 +12,7 @@ import (
 )
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, email, username, display_name, preferred_locale
+SELECT id, email, username, display_name, preferred_locale, role, default_code_open
 FROM auth.users
 WHERE id = $1
 `
@@ -26,6 +26,8 @@ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (AuthUser, er
 		&i.Username,
 		&i.DisplayName,
 		&i.PreferredLocale,
+		&i.Role,
+		&i.DefaultCodeOpen,
 	)
 	return i, err
 }

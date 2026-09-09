@@ -8,8 +8,8 @@ test:
 generate:
 	sqlc generate
 build:
-	go build ./cmd/api
-	go build ./cmd/judge-worker
+	go build -o bin/api ./cmd/api
+	go build -o bin/judge-worker ./cmd/judge-worker
 run-api:
 	go run ./cmd/api
 run-worker:

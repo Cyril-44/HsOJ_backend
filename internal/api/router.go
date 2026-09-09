@@ -1,24 +1,40 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"hsoj/internal/auth"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
 	ws "hsoj/internal/platform/websocket"
+	"hsoj/internal/problem"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Server struct {
-	cfg   config.Config
-	auth  *auth.Service
-	hub   *ws.Hub
-	redis *redis.Client
+	cfg            config.Config
+	auth           *auth.Service
+	problemService *problem.Service
+	judgeService   *judge.Service
+	hub            *ws.Hub
+	redis          *redis.Client
+	idempotency    *idempotencyCache
+	captchaMu      sync.Mutex
+	captchaFailed  map[string][]time.Time
 }
 
 func New(cfg config.Config) *Server {
@@ -26,7 +42,14 @@ func New(cfg config.Config) *Server {
 	if cfg.RedisURL != "" {
 		client = redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
 	}
-	return &Server{cfg: cfg, auth: auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL), hub: ws.New(cfg.WebSocketAllowedOrigins), redis: client}
+	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
+	problemService := problem.NewService(authService)
+	return &Server{
+		cfg: cfg, auth: authService, problemService: problemService,
+		judgeService: judge.NewService(problemService, authService),
+		hub:          ws.New(cfg.WebSocketAllowedOrigins), redis: client,
+		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
+	}
 }
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
@@ -34,38 +57,148 @@ func (s *Server) Router() http.Handler {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
 	r.Group(func(r chi.Router) {
-		r.Post("/auth/register", s.register)
-		r.Post("/auth/login", s.login)
-		r.Post("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
-			httpx.Write(w, r, 200, map[string]any{"loggedOut": true})
+		r.Group(func(r chi.Router) {
+			r.Use(s.withIdempotency)
+			r.Use(s.requireAuthCaptcha)
+			r.Post("/auth/register", s.register)
+			r.Post("/auth/login", s.login)
+			r.Post("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+				httpx.Write(w, r, 200, map[string]any{"loggedOut": true})
+			})
+			r.Post("/auth/refresh", s.refresh)
 		})
-		r.Post("/auth/refresh", s.refresh)
+		r.Get("/users/{id}/profile", s.publicProfile)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
-		r.Get("/ws", s.hub.ServeHTTP)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
-			r.Get("/me", s.me)
-			r.Patch("/me/preferences", s.preferences)
+			r.Get("/ws", s.hub.ServeHTTP)
+			r.Get("/auth/me", s.me)
+			r.Get("/auth/profile/revisions", s.profileRevisions)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireAuthCaptcha)
+				r.Patch("/auth/profile", s.updateProfile)
+				r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
+				r.Patch("/auth/preferences", s.preferences)
+				r.Patch("/auth/email", s.changeEmail)
+				r.Patch("/auth/password", s.changePassword)
+			})
+			r.Get("/teams", s.teams)
+			r.Get("/teams/{teamId}/members", s.teamMembers)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Post("/teams", s.createTeam)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Post("/teams/{teamId}/members", s.addTeamMember)
+				})
+			})
 			r.Get("/problems", s.problems)
-			r.Post("/problems", s.createProblem)
 			r.Get("/problems/{slug}", s.problem)
+			r.Get("/problem-banks", s.problemBanks)
+			r.Get("/problem-types", s.problemTypes)
+			r.Get("/problems/{slug}/revisions", s.problemRevisions)
+			r.Get("/problems/{slug}/locales", s.problemLocales)
+			r.Get("/problems/{slug}/testdata-revisions", s.testdataRevisions)
+			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}", s.testdataRevision)
+			r.Get("/problems/{slug}/grants", s.problemGrants)
+			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}/cases", s.testCases)
+			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups", s.testCaseGroups)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("problem_write", true))
+				r.Post("/problems", s.createProblem)
+				r.Patch("/problems/{slug}", s.updateProblem)
+				r.Post("/problems/{slug}/locales", s.createProblemLocale)
+				r.Patch("/problems/{slug}/locales/{locale}", s.updateProblemLocale)
+				r.Delete("/problems/{slug}/locales/{locale}", s.deleteProblemLocale)
+				r.Post("/problems/{slug}/testdata-revisions", s.createTestdataRevision)
+				r.Patch("/problems/{slug}/testdata-revisions/{testdataRevisionId}", s.patchTestdataRevision)
+				r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups", s.createTestCaseGroup)
+				r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups/{groupId}/cases", s.createTestCase)
+				r.Patch("/testcases/{caseId}", s.updateTestCase)
+				r.Delete("/testcases/{caseId}", s.deleteTestCase)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/problems/{slug}", s.deleteProblem)
+					r.Post("/problems/{slug}/restore", s.restoreProblem)
+					r.Post("/problems/{slug}/revisions/{revisionId}/restore", s.restoreProblemRevision)
+					r.Post("/problems/{slug}/publish", s.publishProblemRevision)
+					r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/publish", s.publishTestdataRevision)
+					r.Post("/problems/{slug}/grants", s.createProblemGrant)
+					r.Patch("/problems/{slug}/grants/{grantId}", s.updateProblemGrant)
+					r.Delete("/problems/{slug}/grants/{grantId}", s.deleteProblemGrant)
+				})
+				r.Post("/problem-banks", s.createProblemBank)
+			})
 			r.Get("/workspaces", s.workspaces)
 			r.Get("/files/{id}/download-url", s.downloadURL)
 			r.Get("/submissions", s.submissions)
-			r.Post("/submissions", s.createSubmission)
+			r.Get("/submissions/{submissionId}", s.submission)
+			r.Get("/submissions/{submissionId}/result", s.submissionResult)
+			r.Get("/submissions/{submissionId}/revisions", s.submissionRevisions)
+			r.Get("/submissions/{submissionId}/events", s.submissionEvents)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("submission", true))
+				r.Post("/submissions", s.createSubmission)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
+				})
+			})
 		})
 	})
 	return r
 }
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+func decode(r *http.Request, v any) error {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Server) requireReason(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxIdempotentRequestBody+1))
+		_ = r.Body.Close()
+		if err != nil || len(body) > maxIdempotentRequestBody {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "privileged write requires a JSON reason", nil)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var input struct {
+			Reason string `json:"reason"`
+		}
+		if json.NewDecoder(r.Body).Decode(&input) != nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+			httpx.Fail(w, r, http.StatusBadRequest, "reason_required", "privileged writes require a non-empty reason", nil)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		next.ServeHTTP(w, r)
+	})
+}
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	var x struct{ Email, Password, DisplayName string }
-	if decode(r, &x) != nil || x.Email == "" || len(x.Password) < 8 {
-		httpx.Fail(w, r, 400, "invalid_input", "email and password are required", nil)
+	if decode(r, &x) != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid registration request", nil)
 		return
 	}
 	u, t, e := s.auth.Register(x.Email, x.Password, x.DisplayName)
+	if e == auth.ErrInvalidProfile {
+		httpx.Fail(w, r, 400, "invalid_input", "valid email, display name, and a password of at least 12 characters are required", nil)
+		return
+	}
 	if e != nil {
 		httpx.Fail(w, r, 409, "email_exists", e.Error(), nil)
 		return
@@ -130,39 +263,671 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), u)))
 	})
 }
+func (s *Server) requireAuthCaptcha(next http.Handler) http.Handler {
+	return s.requireRecaptcha("auth", false)(next)
+}
+
+func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !s.cfg.RecaptchaEnabled {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if s.cfg.RecaptchaSecretKey == "" {
+				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
+				return
+			}
+			ip := clientIP(r)
+			if s.captchaFailureLimited(ip) {
+				httpx.Fail(w, r, http.StatusTooManyRequests, "rate_limited", "too many reCAPTCHA failures; retry later", nil)
+				return
+			}
+			token := r.Header.Get("X-Recaptcha-Token")
+			if token == "" {
+				s.recordCaptchaFailure(ip)
+				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_required", "reCAPTCHA token is required", nil)
+				return
+			}
+			form := url.Values{"secret": {s.cfg.RecaptchaSecretKey}, "response": {token}}
+			if ip != "" {
+				form.Set("remoteip", ip)
+			}
+			request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.cfg.RecaptchaVerifyURL, strings.NewReader(form.Encode()))
+			if err != nil {
+				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
+				return
+			}
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			if err != nil {
+				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
+				return
+			}
+			defer response.Body.Close()
+			var result struct {
+				Success  bool    `json:"success"`
+				Action   string  `json:"action,omitempty"`
+				Score    float64 `json:"score,omitempty"`
+				Hostname string  `json:"hostname,omitempty"`
+			}
+			if response.StatusCode/100 != 2 || json.NewDecoder(response.Body).Decode(&result) != nil || !result.Success {
+				s.recordCaptchaFailure(ip)
+				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA verification failed", nil)
+				return
+			}
+			requestHost := strings.ToLower(hostOnly(r.Host))
+			responseHost := strings.ToLower(hostOnly(result.Hostname))
+			if responseHost != "" && responseHost != requestHost {
+				s.recordCaptchaFailure(ip)
+				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA hostname did not match", nil)
+				return
+			}
+			if v3 && (result.Action != action || result.Score < s.cfg.RecaptchaV3MinScore) {
+				s.recordCaptchaFailure(ip)
+				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA action or score did not match", nil)
+				return
+			}
+			s.auth.RecordCaptchaVerification(auth.CaptchaVerification{
+				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
+			})
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func hostOnly(host string) string {
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		return parsedHost
+	}
+	return host
+}
+
+func (s *Server) captchaFailureLimited(ip string) bool {
+	now := time.Now().UTC()
+	s.captchaMu.Lock()
+	defer s.captchaMu.Unlock()
+	failures := s.captchaFailed[ip][:0]
+	for _, at := range s.captchaFailed[ip] {
+		if now.Sub(at) < time.Minute {
+			failures = append(failures, at)
+		}
+	}
+	s.captchaFailed[ip] = failures
+	return len(failures) >= 10
+}
+
+func (s *Server) recordCaptchaFailure(ip string) {
+	now := time.Now().UTC()
+	s.captchaMu.Lock()
+	defer s.captchaMu.Unlock()
+	s.captchaFailed[ip] = append(s.captchaFailed[ip], now)
+}
+
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	httpx.Write(w, r, 200, u)
 }
-func (s *Server) preferences(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var x struct {
-		PreferredLocale string `json:"preferredLocale"`
-	}
-	if decode(r, &x) != nil || x.PreferredLocale == "" {
-		httpx.Fail(w, r, 400, "invalid_input", "preferredLocale is required", nil)
+func (s *Server) publicProfile(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid user id", nil)
 		return
 	}
-	u.PreferredLocale = x.PreferredLocale
-	httpx.Write(w, r, 200, u)
+	p, ok := s.auth.PublicProfileByID(id, s.optionalViewerID(r))
+	if !ok {
+		httpx.Fail(w, r, 404, "not_found", "user profile not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, p)
 }
+func (s *Server) optionalViewerID(r *http.Request) uuid.UUID {
+	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if token == "" {
+		return uuid.Nil
+	}
+	id, err := s.auth.ParseAccess(token)
+	if err != nil {
+		return uuid.Nil
+	}
+	if _, ok := s.auth.UserByID(id); !ok {
+		return uuid.Nil
+	}
+	return id
+}
+func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var x auth.ProfileInput
+	if decode(r, &x) != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid profile", nil)
+		return
+	}
+	revision, err := s.auth.UpdateProfile(u.ID, x)
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid profile", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, revision)
+}
+func (s *Server) profileRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revisions, ok := s.auth.ProfileHistory(u.ID)
+	if !ok {
+		httpx.Fail(w, r, 404, "not_found", "user not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+}
+func (s *Server) restoreProfile(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid revision id", nil)
+		return
+	}
+	revision, err := s.auth.RestoreProfile(u.ID, id)
+	if err != nil {
+		httpx.Fail(w, r, 404, "not_found", "profile revision not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, revision)
+}
+func (s *Server) preferences(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var x auth.PreferencesInput
+	if decode(r, &x) != nil || (x.PreferredLocale == nil && x.DefaultCodeOpen == nil) {
+		httpx.Fail(w, r, 400, "invalid_input", "preferredLocale or defaultCodeOpen is required", nil)
+		return
+	}
+	updated, err := s.auth.UpdatePreferences(u.ID, x)
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid preferredLocale", nil)
+		return
+	}
+	httpx.Write(w, r, 200, updated)
+}
+func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var x struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewEmail        string `json:"newEmail"`
+	}
+	if decode(r, &x) != nil || x.CurrentPassword == "" || x.NewEmail == "" {
+		httpx.Fail(w, r, 400, "invalid_input", "currentPassword and newEmail are required", nil)
+		return
+	}
+	updated, err := s.auth.ChangeEmail(u.ID, x.CurrentPassword, x.NewEmail)
+	if err == auth.ErrUnauthorized {
+		httpx.Fail(w, r, 401, "unauthorized", "current password is incorrect", nil)
+		return
+	}
+	if err == auth.ErrEmailExists {
+		httpx.Fail(w, r, 409, "email_exists", err.Error(), nil)
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid email", nil)
+		return
+	}
+	s.setRefreshCookie(w, updated)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"user": updated, "accessToken": s.auth.Refresh(updated)})
+}
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var x struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if decode(r, &x) != nil || x.CurrentPassword == "" || x.NewPassword == "" {
+		httpx.Fail(w, r, 400, "invalid_input", "currentPassword and newPassword are required", nil)
+		return
+	}
+	err := s.auth.ChangePassword(u.ID, x.CurrentPassword, x.NewPassword)
+	if err == auth.ErrUnauthorized {
+		httpx.Fail(w, r, 401, "unauthorized", "current password is incorrect", nil)
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "password must contain at least 12 characters", nil)
+		return
+	}
+	s.setRefreshCookie(w, u)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": s.auth.Refresh(u), "passwordChanged": true})
+}
+
+func (s *Server) teams(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.auth.TeamsForUser(u.ID)})
+}
+
+func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Name string `json:"name"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team", nil)
+		return
+	}
+	team, err := s.auth.CreateTeam(u.ID, input.Name)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, team)
+}
+
+func (s *Server) teamMembers(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	members, err := s.auth.TeamMembers(u.ID, teamID)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "team membership is required", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": members})
+}
+
+func (s *Server) addTeamMember(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	var input struct {
+		UserID uuid.UUID `json:"userId"`
+		Reason string    `json:"reason"`
+	}
+	if decode(r, &input) != nil || input.UserID == uuid.Nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "userId is required", nil)
+		return
+	}
+	if err := s.auth.AddTeamMemberAs(u.ID, teamID, input.UserID); err != nil {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "only team owners or admins may add members", nil)
+		return
+	}
+	members, err := s.auth.TeamMembers(u.ID, teamID)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "team membership update succeeded but could not be read", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": members})
+}
+
 func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
-	httpx.Write(w, r, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+	u, _ := s.auth.ContextUser(r.Context())
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.ListProblems(u.ID), "nextCursor": nil})
 }
 func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
-	var x map[string]any
+	u, _ := s.auth.ContextUser(r.Context())
+	var x problem.ProblemInput
 	if decode(r, &x) != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid problem", nil)
 		return
 	}
-	x["id"] = time.Now().UnixNano()
-	httpx.Write(w, r, 201, x)
+	if x.Visibility == "" {
+		x.Visibility = problem.VisibilityPrivate
+	}
+	if x.TimeLimitMS == 0 {
+		x.TimeLimitMS = 1000
+	}
+	if x.MemoryLimitKB == 0 {
+		x.MemoryLimitKB = 262144
+	}
+	created, err := s.problemService.CreateProblem(u.ID, x)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, created)
 }
 func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
-	httpx.Write(w, r, 200, map[string]any{
-		"slug": chi.URLParam(r, "slug"), "content_locale": r.URL.Query().Get("locale"),
-		"available_locales": []string{"zh-CN", "en-US"}, "components": []any{},
-	})
+	u, _ := s.auth.ContextUser(r.Context())
+	detail, err := s.problemService.Problem(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, detail)
+}
+func (s *Server) problemBanks(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.Banks()})
+}
+func (s *Server) createProblemBank(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.BankInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem bank", nil)
+		return
+	}
+	created, err := s.problemService.CreateBank(u.ID, input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, created)
+}
+func (s *Server) problemTypes(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.Types()})
+}
+func (s *Server) updateProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.ProblemUpdate
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem update", nil)
+		return
+	}
+	updated, err := s.problemService.UpdateProblem(u.ID, chi.URLParam(r, "slug"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	if err := s.problemService.DeleteProblem(u.ID, chi.URLParam(r, "slug")); err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+}
+func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	restored, err := s.problemService.RestoreProblem(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, restored)
+}
+func (s *Server) problemRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.Revisions(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) restoreProblemRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revisionID, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id", nil)
+		return
+	}
+	restored, err := s.problemService.RestoreRevision(u.ID, chi.URLParam(r, "slug"), revisionID)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, restored)
+}
+func (s *Server) publishProblemRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		RevisionID uuid.UUID `json:"revisionId"`
+		Reason     string    `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid publish request", nil)
+		return
+	}
+	published, err := s.problemService.PublishRevision(u.ID, chi.URLParam(r, "slug"), input.RevisionID)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, published)
+}
+func (s *Server) problemLocales(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.Locales(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) createProblemLocale(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.LocalizedContent
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
+		return
+	}
+	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), input.Locale, input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, updated)
+}
+func (s *Server) updateProblemLocale(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.LocalizedContent
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
+		return
+	}
+	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) deleteProblemLocale(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	updated, err := s.problemService.DeleteLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) testdataRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.TestDataRevisions(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) createTestdataRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.TestDataInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata revision", nil)
+		return
+	}
+	created, err := s.problemService.CreateTestData(u.ID, chi.URLParam(r, "slug"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, created)
+}
+func (s *Server) testdataRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, revision)
+}
+func (s *Server) patchTestdataRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.TestDataPatch
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata revision", nil)
+		return
+	}
+	updated, err := s.problemService.PatchTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) publishTestdataRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	published, err := s.problemService.PublishTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, published)
+}
+func (s *Server) testCaseGroups(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revision.Groups})
+}
+func (s *Server) createTestCaseGroup(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.GroupInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase group", nil)
+		return
+	}
+	updated, err := s.problemService.AddGroup(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, updated)
+}
+func (s *Server) testCases(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	items := make([]problem.Case, 0)
+	for _, group := range revision.Groups {
+		items = append(items, group.Cases...)
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) createTestCase(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.CaseInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase", nil)
+		return
+	}
+	updated, err := s.problemService.AddCase(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), chi.URLParam(r, "groupId"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, updated)
+}
+func (s *Server) updateTestCase(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.CaseInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase", nil)
+		return
+	}
+	updated, err := s.problemService.UpdateCase(u.ID, chi.URLParam(r, "caseId"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) deleteTestCase(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	updated, err := s.problemService.DeleteCase(u.ID, chi.URLParam(r, "caseId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+func (s *Server) problemGrants(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.Grants(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) createProblemGrant(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.GrantInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem grant", nil)
+		return
+	}
+	items, err := s.problemService.CreateGrant(u.ID, chi.URLParam(r, "slug"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": items})
+}
+func (s *Server) updateProblemGrant(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.GrantInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem grant", nil)
+		return
+	}
+	items, err := s.problemService.UpdateGrant(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "grantId"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) deleteProblemGrant(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.DeleteGrant(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "grantId"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+func (s *Server) writeProblemError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, problem.ErrInvalidInput):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem request", nil)
+	case errors.Is(err, problem.ErrSlugExists):
+		httpx.Fail(w, r, http.StatusConflict, "slug_exists", "problem or bank slug already exists", nil)
+	case errors.Is(err, problem.ErrRemoteBank):
+		httpx.Fail(w, r, http.StatusUnprocessableEntity, "remote_bank_unavailable", "remote problem banks are reserved for a future adapter", nil)
+	case errors.Is(err, problem.ErrUnauthorized):
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
+	case errors.Is(err, problem.ErrNotFound):
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem resource not found", nil)
+	default:
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "problem operation failed", nil)
+	}
 }
 func (s *Server) workspaces(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -172,27 +937,186 @@ func (s *Server) downloadURL(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]any{"fileId": chi.URLParam(r, "id"), "url": "", "expiresIn": 0})
 }
 func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
-	httpx.Write(w, r, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+	u, _ := s.auth.ContextUser(r.Context())
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.judgeService.List(u.ID), "nextCursor": nil})
 }
-func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
-	var x struct {
-		Job    *judge.Job     `json:"job"`
-		Fields map[string]any `json:"fields"`
-	}
-	if decode(r, &x) != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid submission", nil)
+
+func (s *Server) submission(w http.ResponseWriter, r *http.Request) {
+	s.writeSubmissionOrResult(w, r, false)
+}
+
+func (s *Server) submissionResult(w http.ResponseWriter, r *http.Request) {
+	s.writeSubmissionOrResult(w, r, true)
+}
+
+func (s *Server) writeSubmissionOrResult(w http.ResponseWriter, r *http.Request, resultOnly bool) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "submissionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission id", nil)
 		return
 	}
-	if x.Job != nil {
-		if _, err := judge.PublishJob(r.Context(), s.redis, s.cfg.JudgeJobsStream, *x.Job); err != nil {
-			httpx.Fail(w, r, 422, "invalid_judge_job", err.Error(), nil)
+	view, err := s.judgeService.View(u.ID, id)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	if resultOnly {
+		httpx.Write(w, r, http.StatusOK, view.CurrentRevision)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+func (s *Server) submissionRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "submissionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission id", nil)
+		return
+	}
+	view, err := s.judgeService.View(u.ID, id)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": view.Revisions})
+}
+
+func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "submissionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission id", nil)
+		return
+	}
+	events, cancel, err := s.judgeService.Subscribe(u.ID, id)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	defer cancel()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Request-ID", httpx.RequestID(r))
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	writeEvent(w, flusher, "stream.open", map[string]any{"submissionId": id.String()})
+	view, err := s.judgeService.View(u.ID, id)
+	if err == nil {
+		writeEvent(w, flusher, "submission.snapshot", view)
+	}
+	for {
+		select {
+		case <-r.Context().Done():
 			return
+		case _, ok := <-events:
+			if !ok {
+				return
+			}
+			current, viewErr := s.judgeService.View(u.ID, id)
+			if viewErr != nil {
+				return
+			}
+			writeEvent(w, flusher, "submission.updated", current)
 		}
 	}
-	data := map[string]any{"id": time.Now().UnixNano(), "verdict": "Queued"}
-	if x.Fields != nil {
-		data["fields"] = x.Fields
+}
+
+func writeEvent(w http.ResponseWriter, flusher http.Flusher, name string, data any) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
 	}
-	s.hub.Publish(ws.Event{Type: "submission.queued", Data: data})
-	httpx.Write(w, r, 202, data)
+	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, raw)
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		ProblemSlug string     `json:"problemSlug"`
+		TeamID      *uuid.UUID `json:"teamId,omitempty"`
+		Language    string     `json:"language"`
+		Source      string     `json:"source"`
+		OpenSource  *bool      `json:"openSource,omitempty"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission", nil)
+		return
+	}
+	teamID := uuid.Nil
+	if input.TeamID != nil {
+		teamID = *input.TeamID
+	}
+	var publisher judge.JobPublisher
+	if s.redis != nil {
+		publisher = func(ctx context.Context, job judge.Job) error {
+			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
+			return err
+		}
+	}
+	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
+		Actor: u.ID, TeamID: teamID, ProblemSlug: input.ProblemSlug, Language: input.Language,
+		SourceText: input.Source, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
+		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+	}, publisher)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusAccepted, created)
+}
+
+func (s *Server) rejudgeSubmission(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "submissionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission id", nil)
+		return
+	}
+	var publisher judge.JobPublisher
+	if s.redis != nil {
+		publisher = func(ctx context.Context, job judge.Job) error {
+			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
+			return err
+		}
+	}
+	updated, err := s.judgeService.Rejudge(r.Context(), u.ID, id, publisher)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusAccepted, updated)
+}
+
+func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, judge.ErrInvalidSubmission):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission request", nil)
+	case errors.Is(err, judge.ErrSubmissionForbidden):
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "submission permission denied", nil)
+	case errors.Is(err, judge.ErrSubmissionNotFound):
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "submission not found", nil)
+	case errors.Is(err, judge.ErrJudgeUnavailable):
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "judge_unavailable", "judge queue is unavailable", nil)
+	default:
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "submission operation failed", nil)
+	}
+}
+
+func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
+	return judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", func(_ context.Context, envelope judge.Envelope) error {
+		if err := s.judgeService.ApplyResultEnvelope(envelope); err != nil {
+			if errors.Is(err, judge.ErrSubmissionNotFound) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
 }

@@ -20,8 +20,17 @@ change.
 5. Use `config.yaml` for non-secret self-hosting defaults and environment
    variables/secret stores for credentials. Environment values override YAML.
 6. Preserve unrelated working-tree changes. When committing requested work,
-   specify Git identity `Codex <Codex@localhost>` directly per commit command
+   specify Git identity `GLM <GLM@localhost>` directly per commit command
    rather than modifying repository-local `user.name` and `user.email`
    configurations.
 7. Any new development constraints must be continuously documented and updated in
-   [`docs/development-constraints.md`](./development-constraints.md).
+   [`docs/development-constraints.md`](./development-constraints.md).8. While the database is pre-release, change `db/schema.sql` and `db/seed.sql`
+   directly, recreate the development database, and execute both files. Do not
+   reintroduce migration bridges before the first production-compatible schema
+   snapshot is frozen.
+9. Judge material transfer must pass through an explicit versioned adapter
+   contract. The temporary bootstrap adapter is restricted to per-submission
+   directories below `/tmp/problem/`; relative paths, checksums, byte sizes, and
+   symlink/escape checks are mandatory. Future HTTP and remote adapters must be
+   additive and must never expose permanent storage credentials to a worker or
+   client.

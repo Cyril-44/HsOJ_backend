@@ -119,4 +119,6 @@ type AuthUser struct {
 	Username        string      `json:"username"`
 	DisplayName     string      `json:"display_name"`
 	PreferredLocale string      `json:"preferred_locale"`
+	Role            string      `json:"role"`
+	DefaultCodeOpen bool        `json:"default_code_open"`
 }

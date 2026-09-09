@@ -8,8 +8,8 @@ info:
     are normative in docs/structure.md and will be promoted here alongside
     each implementation module.
     All write operations use Idempotency-Key. CAPTCHA is resolved by inherited
-    server policy (auth and admin v2 checkbox; submissions/posts/community/
-    clipboard v3) and uses X-Recaptcha-Token when required.
+    server policy (auth/admin v2 checkbox; problem writes, submissions, and
+    publishing/community actions v3) and uses X-Recaptcha-Token when required.
 servers:
   - url: /
 x-hsoj-contract:
@@ -23,25 +23,78 @@ paths:
         "200": {description: Service health}
   /auth/register:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Register a user
       security: [{recaptchaToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
       responses:
-        "201": {description: Created}
-        "409": {description: Email already exists}
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponseEnvelope'
+        "400":
+          description: Invalid registration input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "409":
+          description: Email already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /auth/login:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Login
       security: [{recaptchaToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
       responses:
-        "200": {description: Authenticated}
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponseEnvelope'
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /auth/logout:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: End the current session
       security: [{recaptchaToken: []}]
       responses:
         "200": {description: Logged out}
   /auth/refresh:
     post:
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       summary: Rotate refresh token and issue a new access token
       security: [{recaptchaToken: []}]
       responses:
@@ -58,26 +111,423 @@ paths:
           schema: {type: string}
       responses:
         "200": {description: Translation namespace}
-  /me:
+  /auth/me:
     get:
       security: [{bearerAuth: []}]
       responses:
-        "200": {description: Current user}
-  /me/preferences:
+        "200":
+          description: Current private account information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/profile:
     patch:
+      summary: Create a profile revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProfileUpdate'
+      responses:
+        "200":
+          description: Current or new immutable profile revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileRevisionEnvelope'
+        "400":
+          description: Invalid profile input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/profile/revisions:
+    get:
       security: [{bearerAuth: []}]
       responses:
-        "200": {description: Updated preferences}
+        "200":
+          description: Profile revision history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileRevisionListEnvelope'
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/profile/revisions/{revisionId}/restore:
+    post:
+      summary: Restore a profile revision by creating a new revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: revisionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        "200":
+          description: New restored profile revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileRevisionEnvelope'
+        "400":
+          description: Invalid revision ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "404":
+          description: Revision not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/preferences:
+    patch:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      summary: Update the caller's localization preference
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreferencesUpdate'
+      responses:
+        "200":
+          description: Updated account preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        "400":
+          description: Unsupported locale or invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/email:
+    patch:
+      summary: Change email after current-password verification
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailChangeRequest'
+      responses:
+        "200":
+          description: Email changed and refresh session rotated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponseEnvelope'
+        "400":
+          description: Invalid email or request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Current password incorrect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "409":
+          description: Email already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /auth/password:
+    patch:
+      summary: Change password after current-password verification
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        "200":
+          description: Password changed and refresh session rotated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordChangeEnvelope'
+        "400":
+          description: Invalid new password or request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "401":
+          description: Current password incorrect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /users/{id}/profile:
+    get:
+      summary: Visibility-aware personal-homepage profile and signature
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: |
+            Public, registered-user, or owner-visible profile. The response
+            includes the homepage signature and never includes an email address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicProfileEnvelope'
+        "400":
+          description: Invalid user ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "404":
+          description: User or visible profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /teams:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Teams visible to the caller
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamListEnvelope'}
+    post:
+      summary: Create a team and make the caller its owner
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamCreateRequest'}
+      responses:
+        "201":
+          description: Team created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamEnvelope'}
+        "400": {description: Invalid team, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/{teamId}/members:
+    parameters:
+      - name: teamId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Team member IDs
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamMemberListEnvelope'}
+        "403": {description: Not a team member, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    post:
+      summary: Add a user to a team
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamMemberAddRequest'}
+      responses:
+        "201":
+          description: Updated team members
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamMemberListEnvelope'}
+        "403": {description: Only owners or admins may add members, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problem-banks:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Problem banks, including the required primary local bank
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemBankListEnvelope'}
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    post:
+      summary: Admin-only creation of another built-in local bank; remote adapters are reserved
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemBankInput'}
+      responses:
+        "201":
+          description: Problem bank created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemBankEnvelope'}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Administrator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "422": {description: Remote adapter not implemented, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problem-types:
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Extensible problem type registry
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemTypeListEnvelope'}
   /problems:
     get:
       security: [{bearerAuth: []}]
       responses:
-        "200": {description: Problem list}
+        "200":
+          description: Visible problem summaries
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemSummaryListEnvelope'}
     post:
+      summary: Create a problem and its first immutable draft revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemCreateRequest'}
+      responses:
+        "201":
+          description: Problem created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problems/{slug}:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+    get:
       security: [{bearerAuth: []}]
       responses:
-        "201": {description: Problem created}
-  /problems/{slug}:
+        "200":
+          description: Problem detail and immutable revision history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    patch:
+      summary: Create a new immutable problem revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemUpdateRequest'}
+      responses:
+        "200":
+          description: Updated problem
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+        "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    delete:
+      summary: Retract a problem by creating a retracted revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Problem retracted}
+  /problems/{slug}/restore:
+    post:
+      summary: Restore a retracted problem as a new active revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored problem
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/revisions:
     get:
       security: [{bearerAuth: []}]
       parameters:
@@ -86,7 +536,383 @@ paths:
           required: true
           schema: {type: string}
       responses:
-        "200": {description: Problem detail}
+        "200":
+          description: Immutable problem revision history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemRevisionListEnvelope'}
+  /problems/{slug}/revisions/{revisionId}/restore:
+    post:
+      summary: Restore problem content by creating a new revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - name: revisionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: New restored revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/publish:
+    post:
+      summary: Publish a revision as a new immutable active revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemPublishRequest'}
+      responses:
+        "200":
+          description: Published problem
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/locales:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Current revision locales
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LocalizedContentListEnvelope'}
+    post:
+      summary: Add or replace localized content in a new problem revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LocalizedContent'}
+      responses:
+        "201":
+          description: Updated problem revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/locales/{locale}:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      - name: locale
+        in: path
+        required: true
+        schema: {type: string, enum: [zh-CN, en-US]}
+    patch:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LocalizedContent'}
+      responses:
+        "200":
+          description: Updated problem revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+    delete:
+      summary: Remove one locale by creating a new revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      responses:
+        "200":
+          description: Updated problem revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/testdata-revisions:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Immutable test-data revision history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionListEnvelope'}
+    post:
+      summary: Create a test-data revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestdataCreateRequest'}
+      responses:
+        "201":
+          description: Test-data revision created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /problems/{slug}/testdata-revisions/{testdataRevisionId}:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      - name: testdataRevisionId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Test-data revision with groups and cases
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+    patch:
+      summary: Create a new test-data revision from changes
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestdataPatchRequest'}
+      responses:
+        "200":
+          description: New test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /problems/{slug}/testdata-revisions/{testdataRevisionId}/publish:
+    post:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - name: testdataRevisionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Published test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /problems/{slug}/testdata-revisions/{testdataRevisionId}/groups:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      - name: testdataRevisionId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Testcase groups
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestCaseGroupListEnvelope'}
+    post:
+      summary: Add a group by creating a new test-data revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestCaseGroupInput'}
+      responses:
+        "201":
+          description: New test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /problems/{slug}/testdata-revisions/{testdataRevisionId}/cases:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - name: testdataRevisionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Testcases across all groups
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestCaseListEnvelope'}
+  /problems/{slug}/testdata-revisions/{testdataRevisionId}/groups/{groupId}/cases:
+    post:
+      summary: Add a testcase by creating a new test-data revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - name: testdataRevisionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: groupId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestCaseInput'}
+      responses:
+        "201":
+          description: New test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /testcases/{caseId}:
+    parameters:
+      - name: caseId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    patch:
+      summary: Update a testcase by creating a new test-data revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestCaseInput'}
+      responses:
+        "200":
+          description: New test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+    delete:
+      summary: Delete a testcase by creating a new test-data revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      responses:
+        "200":
+          description: New test-data revision
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+  /problems/{slug}/grants:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Resource grants for a problem
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
+    post:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemGrantInput'}
+      responses:
+        "201":
+          description: Created grants
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
+  /problems/{slug}/grants/{grantId}:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      - name: grantId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    patch:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemGrantInput'}
+      responses:
+        "200":
+          description: Updated grants
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
+    delete:
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Remaining grants
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
   /workspaces:
     get:
       security: [{bearerAuth: []}]
@@ -106,17 +932,131 @@ paths:
     get:
       security: [{bearerAuth: []}]
       responses:
-        "200": {description: Submission list}
+        "200":
+          description: Authorized submission history; closed records are filtered
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}
+        "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
+      summary: Submit code and create immutable submission revision 1
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmissionCreateRequest'}
+      responses:
+        "202":
+          description: Submission queued
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
+        "400": {description: Invalid submission, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Problem or team permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /submissions/{submissionId}:
+    parameters:
+      - name: submissionId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
       security: [{bearerAuth: []}]
       responses:
-        "202": {description: Submission queued}
+        "200":
+          description: Submission with current case results and immutable revision history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
+        "403": {description: Submission permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Submission not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /submissions/{submissionId}/result:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Current result revision, including testcase-level results
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionRevisionEnvelope'}
+  /submissions/{submissionId}/revisions:
+    get:
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Immutable submit/rejudge revision history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionRevisionListEnvelope'}
+  /submissions/{submissionId}/rejudge:
+    post:
+      summary: Create a new pinned submission revision and queue another job
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "202":
+          description: Rejudge queued
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
+        "403": {description: Rejudge permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /submissions/{submissionId}/events:
+    get:
+      summary: Authorized Server-Sent Events stream for live judge updates
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: |
+            `text/event-stream` emitting `submission.snapshot` and
+            `submission.updated`. The server reauthorizes every event and closes
+            the stream when permission is revoked.
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "403": {description: Submission permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /ws:
     get:
       security: [{bearerAuth: []}]
       responses:
         "101": {description: WebSocket upgrade}
 components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated key used to identify a retried write.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
   securitySchemes:
     bearerAuth:
       type: http
@@ -127,3 +1067,807 @@ components:
       in: header
       name: X-Recaptcha-Token
       description: Required only when the inherited auth.recaptcha_policies rule applies.
+  schemas:
+    RequestMeta:
+      type: object
+      required: [requestId]
+      properties:
+        requestId:
+          type: string
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        details: {}
+    ErrorEnvelope:
+      type: object
+      required: [data, meta, error]
+      properties:
+        data: {nullable: true}
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          $ref: '#/components/schemas/Error'
+    User:
+      type: object
+      required: [id, email, displayName, preferredLocale, role, defaultCodeOpen]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string, format: email}
+        displayName: {type: string, maxLength: 128}
+        preferredLocale:
+          type: string
+          enum: [zh-CN, en-US]
+        role: {type: string, enum: [user, moderator, admin]}
+        defaultCodeOpen: {type: boolean, description: Default open-source choice for new submissions}
+    UserEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/User'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    RegisterRequest:
+      type: object
+      required: [email, password, displayName]
+      additionalProperties: false
+      properties:
+        email: {type: string, format: email, maxLength: 320}
+        password: {type: string, minLength: 12, maxLength: 72, writeOnly: true}
+        displayName: {type: string, minLength: 1, maxLength: 128}
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email: {type: string, format: email, maxLength: 320}
+        password: {type: string, minLength: 12, maxLength: 72, writeOnly: true}
+    AuthResponse:
+      type: object
+      required: [user, accessToken]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        accessToken: {type: string}
+    AuthResponseEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/AuthResponse'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    ProfileVisibility:
+      type: string
+      enum: [public, registered, private]
+    PublicProfile:
+      type: object
+      required: [userId, displayName, bio, signature, avatarUrl, profileVisibility, updatedAt]
+      additionalProperties: false
+      properties:
+        userId: {type: string, format: uuid}
+        displayName: {type: string, maxLength: 128}
+        bio: {type: string, maxLength: 4096}
+        signature:
+          type: string
+          maxLength: 512
+          description: Personal-homepage signature shown only when profile visibility allows it.
+        avatarUrl: {type: string, maxLength: 2048, description: Empty means no avatar; non-empty values are HTTP(S) URLs.}
+        profileVisibility:
+          $ref: '#/components/schemas/ProfileVisibility'
+        updatedAt: {type: string, format: date-time}
+    PublicProfileEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/PublicProfile'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    ProfileUpdate:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        displayName: {type: string, minLength: 1, maxLength: 128}
+        bio: {type: string, maxLength: 4096}
+        signature: {type: string, maxLength: 512}
+        avatarUrl: {type: string, maxLength: 2048, description: Empty clears the avatar; otherwise an HTTP(S) URL.}
+        profileVisibility:
+          $ref: '#/components/schemas/ProfileVisibility'
+    ProfileRevision:
+      type: object
+      required: [id, revisionNo, profile, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        profile:
+          $ref: '#/components/schemas/PublicProfile'
+        createdAt: {type: string, format: date-time}
+    ProfileRevisionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/ProfileRevision'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    ProfileRevisionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProfileRevision'
+    ProfileRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/ProfileRevisionList'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    PreferencesUpdate:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        preferredLocale:
+          type: string
+          enum: [zh-CN, en-US]
+        defaultCodeOpen: {type: boolean}
+    EmailChangeRequest:
+      type: object
+      required: [currentPassword, newEmail]
+      additionalProperties: false
+      properties:
+        currentPassword: {type: string, writeOnly: true}
+        newEmail: {type: string, format: email, maxLength: 320}
+    PasswordChangeRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      additionalProperties: false
+      properties:
+        currentPassword: {type: string, writeOnly: true}
+        newPassword: {type: string, minLength: 12, maxLength: 72, writeOnly: true}
+    PasswordChangeResponse:
+      type: object
+      required: [accessToken, passwordChanged]
+      properties:
+        accessToken: {type: string}
+        passwordChanged: {type: boolean}
+    PasswordChangeEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/PasswordChangeResponse'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    ProblemVisibility:
+      type: string
+      enum: [public, unlisted, private, archived]
+    RevisionState:
+      type: string
+      enum: [draft, active, retracted]
+    ProblemBankKind:
+      type: string
+      enum: [local, remote]
+    ProblemBank:
+      type: object
+      required: [id, slug, displayName, kind, adapter, isPrimary, isEnabled, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        slug: {type: string}
+        displayName: {type: string}
+        kind: {$ref: '#/components/schemas/ProblemBankKind'}
+        adapter: {type: string}
+        endpoint: {type: string}
+        isPrimary: {type: boolean}
+        isEnabled: {type: boolean}
+        config:
+          type: object
+          additionalProperties: true
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    ProblemBankInput:
+      type: object
+      required: [slug, displayName]
+      additionalProperties: false
+      properties:
+        slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
+        displayName: {type: string, minLength: 1, maxLength: 128}
+        kind: {$ref: '#/components/schemas/ProblemBankKind'}
+        adapter: {type: string}
+        endpoint: {type: string}
+        isEnabled: {type: boolean}
+        config:
+          type: object
+          additionalProperties: true
+    ProblemBankEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemBank'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemBankList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemBank'}
+    ProblemBankListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemBankList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemType:
+      type: object
+      required: [code, displayName, executorKind, configurationSchema, isEnabled]
+      properties:
+        code: {type: string, enum: [traditional, interactive, communication, output_only]}
+        displayName: {type: string}
+        executorKind: {type: string}
+        configurationSchema:
+          type: object
+          additionalProperties: true
+        isEnabled: {type: boolean}
+    ProblemTypeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemType'}
+    ProblemTypeListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemTypeList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    LocalizedContent:
+      type: object
+      required: [locale, title]
+      additionalProperties: false
+      properties:
+        locale: {type: string, enum: [zh-CN, en-US]}
+        title: {type: string, minLength: 1, maxLength: 255}
+        statement: {type: string}
+        inputSpec: {type: string}
+        outputSpec: {type: string}
+    LocalizedContentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LocalizedContent'}
+    LocalizedContentListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/LocalizedContentList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemRevision:
+      type: object
+      required: [id, problemId, revisionNo, visibility, typeCode, typeConfig, timeLimitMs, memoryLimitKb, locales, createdBy, createdAt, state]
+      properties:
+        id: {type: string, format: uuid}
+        problemId: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
+        typeCode: {type: string}
+        typeConfig:
+          type: object
+          additionalProperties: true
+        timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
+        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
+        locales:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/LocalizedContent'}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        publishedAt: {type: string, format: date-time, nullable: true}
+        state: {$ref: '#/components/schemas/RevisionState'}
+    Problem:
+      type: object
+      required: [id, bankId, slug, ownerId, currentRevisionId, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        bankId: {type: string, format: uuid}
+        slug: {type: string}
+        ownerId: {type: string, format: uuid}
+        currentRevisionId: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        deletedAt: {type: string, format: date-time, nullable: true}
+    ProblemSummary:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [bank, currentRevision]
+          properties:
+            bank: {$ref: '#/components/schemas/ProblemBank'}
+            currentRevision: {$ref: '#/components/schemas/ProblemRevision'}
+    ProblemDetail:
+      allOf:
+        - $ref: '#/components/schemas/ProblemSummary'
+        - type: object
+          required: [revisions, grants]
+          properties:
+            revisions:
+              type: array
+              items: {$ref: '#/components/schemas/ProblemRevision'}
+            grants:
+              type: array
+              items: {$ref: '#/components/schemas/ProblemGrant'}
+    ProblemDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemDetail'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemSummaryList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemSummary'}
+    ProblemSummaryListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemSummaryList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemRevisionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemRevision'}
+    ProblemRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemRevisionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemCreateRequest:
+      type: object
+      required: [slug, locale, title, typeCode]
+      additionalProperties: false
+      properties:
+        slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
+        bankId: {type: string, format: uuid}
+        locale: {type: string, enum: [zh-CN, en-US]}
+        title: {type: string, minLength: 1, maxLength: 255}
+        statement: {type: string}
+        inputSpec: {type: string}
+        outputSpec: {type: string}
+        typeCode: {type: string}
+        typeConfig:
+          type: object
+          additionalProperties: true
+        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
+        timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
+        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
+    ProblemUpdateRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
+        typeCode: {type: string}
+        typeConfig:
+          type: object
+          additionalProperties: true
+        timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
+        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
+        locales:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/LocalizedContent'}
+    TestAsset:
+      type: object
+      properties:
+        text: {type: string}
+        fileId: {type: string, format: uuid}
+    TestCaseType:
+      type: string
+      enum: [traditional, interactive, communication, output_only]
+    TestCaseInput:
+      type: object
+      required: [type]
+      additionalProperties: false
+      properties:
+        type: {$ref: '#/components/schemas/TestCaseType'}
+        input: {$ref: '#/components/schemas/TestAsset'}
+        expectedOutput: {$ref: '#/components/schemas/TestAsset'}
+        weight: {type: number, exclusiveMinimum: 0}
+        config:
+          type: object
+          additionalProperties: true
+    TestCase:
+      allOf:
+        - $ref: '#/components/schemas/TestCaseInput'
+        - type: object
+          required: [id, testdataRevisionId, groupId, ordinal, weight]
+          properties:
+            id: {type: string, format: uuid}
+            testdataRevisionId: {type: string, format: uuid}
+            groupId: {type: string, format: uuid}
+            ordinal: {type: integer, minimum: 1}
+    TestCaseGroupInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        ordinal: {type: integer, minimum: 0}
+        scoreWeight: {type: number, exclusiveMinimum: 0}
+        dependencyGroupName: {type: string}
+        checkerConfig:
+          type: object
+          additionalProperties: true
+        cases:
+          type: array
+          items: {$ref: '#/components/schemas/TestCaseInput'}
+    TestCaseGroup:
+      allOf:
+        - $ref: '#/components/schemas/TestCaseGroupInput'
+        - type: object
+          required: [id, testdataRevisionId, name, ordinal, scoreWeight, cases]
+          properties:
+            id: {type: string, format: uuid}
+            testdataRevisionId: {type: string, format: uuid}
+            dependencyGroupId: {type: string, format: uuid}
+            cases:
+              type: array
+              items: {$ref: '#/components/schemas/TestCase'}
+    TestCaseGroupList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/TestCaseGroup'}
+    TestCaseGroupListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestCaseGroupList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestCaseList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/TestCase'}
+    TestCaseListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestCaseList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataRevision:
+      type: object
+      required: [id, problemId, problemRevisionId, revisionNo, createdBy, createdAt, groups]
+      properties:
+        id: {type: string, format: uuid}
+        problemId: {type: string, format: uuid}
+        problemRevisionId: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        sourceRevisionId: {type: string, format: uuid}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        publishedAt: {type: string, format: date-time, nullable: true}
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/TestCaseGroup'}
+    TestdataRevisionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestdataRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataRevisionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/TestdataRevision'}
+    TestdataRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestdataRevisionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataCreateRequest:
+      type: object
+      required: [groups]
+      additionalProperties: false
+      properties:
+        problemRevisionId: {type: string, format: uuid}
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/TestCaseGroupInput'}
+    TestdataPatchRequest:
+      type: object
+      required: [groups]
+      additionalProperties: false
+      properties:
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/TestCaseGroupInput'}
+    GrantSubjectKind:
+      type: string
+      enum: [user, team, workspace_role, system_role]
+    ProblemGrantPermission:
+      type: string
+      enum: [view, edit, manage]
+    GrantEffect:
+      type: string
+      enum: [allow, deny]
+    ProblemGrant:
+      type: object
+      required: [id, problemId, subjectKind, subjectId, permission, effect, createdBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        problemId: {type: string, format: uuid}
+        subjectKind: {$ref: '#/components/schemas/GrantSubjectKind'}
+        subjectId: {type: string, format: uuid}
+        permission: {$ref: '#/components/schemas/ProblemGrantPermission'}
+        effect: {$ref: '#/components/schemas/GrantEffect'}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+    ProblemGrantInput:
+      type: object
+      required: [subjectKind, subjectId, permission, effect, reason]
+      additionalProperties: false
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 2048}
+        subjectKind: {$ref: '#/components/schemas/GrantSubjectKind'}
+        subjectId: {type: string, format: uuid}
+        permission: {$ref: '#/components/schemas/ProblemGrantPermission'}
+        effect: {$ref: '#/components/schemas/GrantEffect'}
+        expiresAt: {type: string, format: date-time, nullable: true}
+    ProblemGrantList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemGrant'}
+    ProblemGrantListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemGrantList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    SubmissionStatus:
+      type: string
+      enum: [queued, running, done, failed]
+    CodePermission:
+      type: string
+      enum: [open, owner, team, admin, denied]
+      description: Why this viewer can or cannot read source; open records expose source to authenticated callers.
+    SubmissionCaseResult:
+      type: object
+      required: [caseId, caseNo, status, verdict, score, timeMs, wallTimeMs, memoryKb, exitCode]
+      properties:
+        caseId: {type: string}
+        caseNo: {type: integer, minimum: 1}
+        status: {type: string}
+        verdict: {type: string}
+        score: {type: number}
+        timeMs: {type: integer, format: int64}
+        wallTimeMs: {type: integer, format: int64}
+        memoryKb: {type: integer, format: int64}
+        exitCode: {type: integer}
+        checkerMessage: {type: string}
+        sandbox: {type: string}
+    SubmissionRevision:
+      type: object
+      required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, status, verdict, score, totalTimeMs, peakMemoryKb, cases, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        trigger: {type: string, enum: [submit, rejudge, appeal, admin]}
+        jobId: {type: string, format: uuid}
+        runId: {type: string, format: uuid}
+        problemRevisionId: {type: string, format: uuid}
+        testdataRevisionId: {type: string, format: uuid}
+        sourceSha256: {type: string, minLength: 64, maxLength: 64}
+        isOpenSource: {type: boolean}
+        status: {$ref: '#/components/schemas/SubmissionStatus'}
+        verdict: {type: string}
+        score: {type: number, minimum: 0, maximum: 100}
+        totalTimeMs: {type: integer, format: int64, minimum: 0}
+        peakMemoryKb: {type: integer, format: int64, minimum: 0}
+        cases:
+          type: array
+          items: {$ref: '#/components/schemas/SubmissionCaseResult'}
+        createdAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time, nullable: true}
+    Submission:
+      type: object
+      required: [id, userId, problemId, problemSlug, language, currentRevisionId, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        userId: {type: string, format: uuid}
+        teamId: {type: string, format: uuid, nullable: true}
+        problemId: {type: string, format: uuid}
+        problemSlug: {type: string}
+        language: {type: string}
+        currentRevisionId: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    SubmissionView:
+      allOf:
+        - $ref: '#/components/schemas/Submission'
+        - type: object
+          required: [sourceAvailable, codePermission, currentRevision, revisions]
+          properties:
+            source:
+              type: string
+              description: Present only when open-source policy or an owner/team/admin exception permits reading it.
+            sourceAvailable: {type: boolean}
+            codePermission: {$ref: '#/components/schemas/CodePermission'}
+            currentRevision: {$ref: '#/components/schemas/SubmissionRevision'}
+            revisions:
+              type: array
+              items: {$ref: '#/components/schemas/SubmissionRevision'}
+    SubmissionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/SubmissionView'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    SubmissionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SubmissionView'}
+        nextCursor: {nullable: true}
+    SubmissionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/SubmissionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    SubmissionRevisionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/SubmissionRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    SubmissionRevisionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SubmissionRevision'}
+    SubmissionRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/SubmissionRevisionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    SubmissionCreateRequest:
+      type: object
+      required: [problemSlug, language, source]
+      additionalProperties: false
+      properties:
+        problemSlug: {type: string}
+        teamId: {type: string, format: uuid, nullable: true}
+        language: {type: string, enum: [python3, go, cpp17]}
+        source: {type: string, minLength: 1, maxLength: 1048576}
+        openSource:
+        type: boolean
+        nullable: true
+        description: Overrides the account defaultCodeOpen preference.
+    PrivilegedReason:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    ProblemPublishRequest:
+      type: object
+      required: [revisionId, reason]
+      additionalProperties: false
+      properties:
+        revisionId: {type: string, format: uuid}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    Team:
+      type: object
+      required: [id, name, ownerId, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 128}
+        ownerId: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+    TeamCreateRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+    TeamEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Team'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TeamList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Team'}
+    TeamListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TeamList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TeamMemberAddRequest:
+      type: object
+      required: [userId, reason]
+      additionalProperties: false
+      properties:
+        userId: {type: string, format: uuid}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    TeamMemberList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {type: string, format: uuid}
+    TeamMemberListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TeamMemberList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}

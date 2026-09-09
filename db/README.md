@@ -12,15 +12,9 @@ psql hsoj -f db/schema.sql
 psql hsoj -f db/seed.sql
 ```
 
-`db/migrations/0001_initial.sql` is the initial psql migration and includes
-`db/schema.sql`. Migration runners that do not support `\ir` should execute
-`db/schema.sql` as the migration body instead.
-
-The platform-contract extension is documented in
-[`docs/structure.md`](../docs/structure.md). During this early resettable
-stage `0002_platform_contract.sql` re-runs the idempotent bootstrap to upgrade
-an existing development database. Before production data exists, squash the
-bootstrap migrations; afterwards use reviewed forward-only migrations.
+The database is still pre-release and resettable. Change `db/schema.sql`
+directly, recreate the database, and execute both SQL files. Do not add a
+migration layer until the first production-compatible snapshot is frozen.
 
 All business primary keys are UUIDs. Problem prose is not stored in fixed
 statement/input/output columns: localized `problem.components` belong to a
@@ -29,3 +23,19 @@ revision, while judge assets are `storage.files` linked through
 protected and executed only in a separate sandbox. Workspace teams,
 permissions, problem sets/tags, samples, and localized component content are
 first-class tables rather than JSON-only conventions.
+
+Problem banks are a first-class source boundary. The required bootstrap row is
+the primary built-in `local` bank named `main`; its `remote` counterpart is
+reserved for future adapters, with endpoint/configuration/synchronization
+columns already represented. Problem types are rows in
+`problem.type_definitions`, and each problem revision binds its type and JSON
+configuration through `problem.revision_type_configs`; the initial set is
+traditional, interactive, communication, and output-only.
+
+Submission history is immutable at the revision level. A submission revision pins
+the problem revision and published test-data revision, retains the source hash
+and open-source decision, records aggregate and testcase results, and references
+its transfer. The resettable bootstrap transport is a dedicated directory below
+`/tmp/problem/`; `judge.file_transfers` and `judge.transfer_objects` keep the
+kind, root, relative object path, checksum, and size so HTTP and remote adapters
+can later use the same contract without rewriting submissions.

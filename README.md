@@ -1,6 +1,6 @@
 # HsOJ Backend
 
-第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、鉴权用户、题目/提交占位接口和 WebSocket 事件通道；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)。
+第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、用户资料/安全设置、主(本地)题库、题目版本与测试点版本、权限授予、提交记录、实时 SSE 评测结果和 WebSocket 事件通道；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)。
 
 ## 初始化
 
@@ -8,13 +8,12 @@
 createdb hsoj
 psql "$DATABASE_URL" -f db/schema.sql
 psql "$DATABASE_URL" -f db/seed.sql
-# 生产环境可使用 db/migrations/0001_initial.sql 代替 schema.sql
 go mod download
 go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.27.0
 sqlc generate
 go test ./...
-go build ./cmd/api
-go build ./cmd/judge-worker
+go build -o bin/api ./cmd/api
+go build -o bin/judge-worker ./cmd/judge-worker
 ```
 
 ## 环境变量
@@ -59,12 +58,13 @@ HTTP_PORT=8080 go run ./cmd/api
 JUDGE_PORT=9090 go run ./cmd/judge-worker
 ```
 
-API 通过 `oj:judge:jobs` 投递版本化 `judge.job`，消息中的对象只携带短期
-MinIO URL、UUID、sha256 和大小；Worker 从 `judge-workers` 消费，结果写入
+API 通过 `oj:judge:jobs` 投递版本化 `judge.job`。当前早期传输 adapter 使用
+`/tmp/problem/<submissionId>/<revisionNo>/` 下的只读临时目录，对象携带相对路径、
+UUID、sha256 和大小；Worker 从 `judge-workers` 消费，结果写入
 `oj:judge:results`，成功发布结果后才 ACK。Worker 不连接 PostgreSQL，不接受用户
-shell 命令，执行边界统一通过 isolate。前端使用 Bearer Token 和 `/ws`
-接收事件，并在断线后用提交 REST 接口恢复状态。详细协议见
-[`docs/judge-worker-communication.md`](./docs/judge-worker-communication.md)。
+shell 命令，执行边界统一通过 isolate。前端使用 Bearer Token 订阅
+`/submissions/{id}/events` 获取实时结果，也可用提交 REST 接口恢复状态。
+Worker 实现交接提示词见 [`docs/judge-backend-prompt.md`](./docs/judge-backend-prompt.md)。
 
 ## 本地运行教程
 

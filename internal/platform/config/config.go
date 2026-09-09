@@ -36,6 +36,9 @@ func Load() (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
+	if cfg.RecaptchaEnabled && cfg.RecaptchaSecretKey == "" {
+		return Config{}, fmt.Errorf("RECAPTCHA_SECRET_KEY is required when reCAPTCHA is enabled")
+	}
 	return cfg, nil
 }
 
