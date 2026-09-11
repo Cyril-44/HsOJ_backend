@@ -16,6 +16,14 @@ restores with a new revision.  These semantics apply to profiles, problems,
 test data, submissions/rejudges, posts/comments, discussions and clipboard
 documents.  The immutable audit trail is never user-deletable.
 
+Implemented revision histories record both the actor and the motivation for
+the transition.  Profile revisions expose `changedBy` plus `reason`; problem and
+test-data revisions expose `createdBy` plus `reason`; submission revisions expose
+`requestedBy` plus `reason`.  The authenticated caller supplies the actor value;
+clients cannot spoof it.  Ordinary create/patch reasons are optional and bounded
+to 2,048 characters, while privileged lifecycle writes require a non-empty
+reason.
+
 Every write accepts `Idempotency-Key`; the server stores the key, request hash
 and response for a bounded retention period.  Every response carries
 `X-Request-ID`, and privileged writes require a non-empty `reason`.
@@ -29,6 +37,14 @@ system-role subjects, so a private problem can be limited to its owner, an
 administrator and a selected team.  The API never infers access merely from a
 problem's slug or a MinIO object key.
 
+The unified domain (tenant) model, per-user permission bitmaps, contest
+temporary-privilege bypass and administrative rank rules are specified in
+[`docs/domain-authorization.md`](./domain-authorization.md): domains are the
+tenant root (the global site is the zero-UUID root domain, teams are
+`kind='team'` domains), evaluation precedence is hard gates -> contest bypass
+-> domain override -> global override -> domain role -> global baseline ->
+fail closed, and deny always wins inside a layer.
+
 The client sends `X-Recaptcha-Token`; the server verifies it before executing
 the handler and writes an `auth.recaptcha_verifications` record.  Policies are
 prefix-inherited from `auth.recaptcha_policies`, with the longest route prefix
@@ -41,6 +57,9 @@ winning.  Initial policy rows are:
 | `/submissions` | reCAPTCHA v3 action `submission`, score >= configured threshold |
 | `/posts`, `/comments`, `/discussions`, `/clipboard` | reCAPTCHA v3 action for publishing/sharing/deleting |
 | `/admin` | reCAPTCHA v2 checkbox plus admin authorization |
+| `/domains` | reCAPTCHA v2 checkbox for domain administrative writes (member/permission management) |
+| `/contests` | reCAPTCHA v3 action `contest_submission` for contest writes |
+| `/teams/join` | reCAPTCHA v3 action `team_join` (join-by-uuid and join requests) |
 
 Read-only calls do not require a CAPTCHA token unless an abuse rule explicitly
 adds one.  The verifier must bind the expected v3 action and hostname, reject
@@ -64,7 +83,9 @@ the revision/restore operations described above.
 | Problems | `GET,POST /problems`, `GET,PATCH,DELETE /problems/{slug}` (R), `POST /problems/{slug}/restore`, `GET /problems/{slug}/revisions`, `POST /problems/{slug}/revisions/{revisionId}/restore`, `POST /problems/{slug}/publish`, `GET,POST /problems/{slug}/locales`, `PATCH,DELETE /problems/{slug}/locales/{locale}`, `GET,POST /problems/{slug}/testdata-revisions`, `GET,PATCH /problems/{slug}/testdata-revisions/{id}`, `POST /problems/{slug}/testdata-revisions/{id}/publish`, `GET,POST /problems/{slug}/testdata-revisions/{id}/groups`, `GET /problems/{slug}/testdata-revisions/{id}/cases`, `POST /problems/{slug}/testdata-revisions/{id}/groups/{groupId}/cases`, `PATCH,DELETE /testcases/{id}`, `GET,POST /problems/{slug}/grants`, `PATCH,DELETE /problems/{slug}/grants/{grantId}` |
 | Problem taxonomy | `GET,POST /problem-types`, `PATCH /problem-types/{code}`, `GET,POST /tags`, `PATCH,DELETE /tags/{id}`, `GET,POST /problem-sets`, `GET,PATCH,DELETE /problem-sets/{id}`, `PUT,DELETE /problem-sets/{id}/problems/{problemId}` |
 | Languages/judging | `GET /languages`, `GET,POST /admin/languages`, `PATCH,DELETE /admin/languages/{id}`, `GET,POST /submissions`, `GET /submissions/{id}`, `GET /submissions/{id}/runs`, `GET /submissions/{id}/revisions`, `POST /submissions/{id}/rejudge`, `GET /submissions/{id}/result`, `GET /submissions/{id}/events`, `GET /runs/{id}`, `GET /runs/{id}/cases`, `GET /runs/{id}/artifacts/{kind}/download-url` |
-| Contests | `GET,POST /contests`, `GET,PATCH,DELETE /contests/{slug}`, `GET,POST /contests/{slug}/problems`, `PATCH,DELETE /contests/{slug}/problems/{problemId}`, `POST,DELETE /contests/{slug}/participants/me`, `GET /contests/{slug}/standings` |
+| Contests | `GET,POST /contests`, `GET,PATCH,DELETE /contests/{slug}` (R), `GET,POST /contests/{slug}/problems`, `PATCH,DELETE /contests/{slug}/problems/{problemId}`, `POST,DELETE /contests/{slug}/participants/me`, `POST /contests/{slug}/submit`, `GET /contests/{slug}/scoreboard`, `GET /domains/{domainId}/contests/{contestId}/scoreboard` |
+| Domains/teams and permissions | `GET,POST /domains`, `GET,PATCH,DELETE /domains/{id}`, `POST /domains/{id}/transfer-owner`, `GET,POST /domains/{id}/members`, `PATCH,DELETE /domains/{id}/members/{userId}`, `POST /teams/join-by-uuid`, `GET,POST /domains/{id}/join-requests`, `POST /domains/{id}/join-requests/{requestId}/decide` (approve/reject/blacklist), `GET,POST /domains/{id}/blacklists`, `DELETE /domains/{id}/blacklists/{userId}`, `GET /domains/{id}/permission-catalog`, `POST /domains/{domainId}/admin/users/batch-permissions`, `GET /domains/{domainId}/admin/users/{userId}/permissions` |
+| User center | `GET /users/{id}/following`, `GET /users/{id}/followers`, `POST,DELETE /users/{id}/follow`, `GET /users/me/teams`, `GET,POST /users/me/favorites/{type}`, `DELETE /users/me/favorites/{type}/{targetId}` |
 | Blogs | `GET,POST /posts`, `GET,PATCH,DELETE /posts/{slug}` (R), `GET /posts/{slug}/revisions`, `POST /posts/{slug}/revisions/{revisionId}/restore`, `GET,POST /posts/{slug}/comments`, `PATCH,DELETE /comments/{id}` (R), `GET /comments/{id}/revisions`, `POST /comments/{id}/revisions/{revisionId}/restore` |
 | Discussions | `GET,POST /discussions`, `GET,PATCH,DELETE /discussions/{id}` (R), `GET /discussions/{id}/revisions`, `POST /discussions/{id}/revisions/{revisionId}/restore`, `POST /discussions/{id}/lock`, `POST /discussions/{id}/pin`, `GET,POST /discussions/{id}/posts`, `PATCH,DELETE /discussion-posts/{id}` (R), `GET /discussion-posts/{id}/revisions`, `POST /discussion-posts/{id}/revisions/{revisionId}/restore` |
 | Markdown clipboard | `GET,POST /clipboard`, `GET,PATCH,DELETE /clipboard/{id}` (R), `GET /clipboard/{id}/revisions`, `POST /clipboard/{id}/revisions/{revisionId}/restore`, `POST /clipboard/{id}/attachments`, `GET,POST /clipboard/{id}/shares`, `PATCH,DELETE /clipboard/{id}/shares/{shareId}`, `GET /shared/clipboard/{token}` |
@@ -115,7 +136,8 @@ The handoff prompt for a separate evaluator implementation is
 | Schema | Responsibility |
 | --- | --- |
 | `auth` | accounts, sessions, identities, CAPTCHA verification/policy, login history and profile revisions |
-| `iam` | roles, permission catalogue, subject-role bindings and scoped grants |
+| `iam` | roles, permission catalogue, subject-role bindings, scoped grants and per-user bitmask overrides |
+| `domain` | unified tenant registry (root domain + team domains), membership with rank roles, blacklists, join requests and domain role permission sets |
 | `workspace` | personal/team ownership, membership and invitations |
 | `storage` | MinIO upload sessions, object/file versions, directory view and grants |
 | `problem` | problem identity, localized revision components, type plug-ins and problem history |

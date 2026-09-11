@@ -3,6 +3,15 @@ INSERT INTO i18n.locales (code, name, native_name) VALUES
  ('en-US','English','English'), ('zh-CN','Chinese','简体中文')
 ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, native_name = EXCLUDED.native_name;
 
+-- The global root domain is structural: its zero-UUID id is the default
+-- domain_id for every problem/contest/discussion/blog.  Its owner is the site
+-- administrator and must be granted manually at the database level; the row
+-- below wires the development admin only as a local fixture.
+INSERT INTO domain.domains (id, kind, slug, name, description, owner_id, is_public, join_type)
+VALUES ('00000000-0000-0000-0000-000000000000', 'global', 'global', 'Global',
+        'System-wide root domain', NULL, true, 'closed')
+ON CONFLICT (id) DO NOTHING;
+
 INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_score) VALUES
  ('/auth', 'v2_checkbox', 'auth', NULL),
  ('/problems', 'v3_score', 'problem_write', 0.50),
@@ -11,7 +20,10 @@ INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_
  ('/comments', 'v3_score', 'comment_publish', 0.50),
  ('/discussions', 'v3_score', 'discussion_publish', 0.50),
  ('/clipboard', 'v3_score', 'clipboard_write', 0.50),
- ('/admin', 'v2_checkbox', 'admin', NULL)
+ ('/admin', 'v2_checkbox', 'admin', NULL),
+ ('/domains', 'v2_checkbox', 'domain_admin', NULL),
+ ('/contests', 'v3_score', 'contest_submission', 0.50),
+ ('/teams/join', 'v3_score', 'team_join', 0.50)
 ON CONFLICT (route_prefix) DO UPDATE SET captcha_version = EXCLUDED.captcha_version,
  action = EXCLUDED.action, min_score = EXCLUDED.min_score;
 
@@ -36,11 +48,51 @@ INSERT INTO iam.roles (code, display_name, is_system) VALUES
  ('problem_viewer', 'Problem viewer', true)
 ON CONFLICT (code) DO NOTHING;
 
-INSERT INTO iam.permissions (code, description) VALUES
- ('problem.view', 'View a problem and its visible history'),
- ('problem.edit', 'Create problem and testdata revisions'),
- ('problem.manage', 'Publish, retract, restore, and configure problem grants')
-ON CONFLICT (code) DO UPDATE SET description = EXCLUDED.description;
+INSERT INTO iam.permissions (code, description, group_code, bit_position) VALUES
+ ('problem.view', 'View a problem and its visible history', 'problem', 0),
+ ('problem.edit', 'Create problem and testdata revisions', 'problem', 1),
+ ('problem.manage', 'Publish, retract, restore, and configure problem grants', 'problem', 2),
+ ('problem.create', 'Create new problems in the domain', 'problem', 3),
+ ('contest.view', 'View contests and scoreboards', 'contest', 4),
+ ('contest.create', 'Create contests in the domain', 'contest', 5),
+ ('contest.participate', 'Register for and submit during contests', 'contest', 6),
+ ('discussion.view', 'View discussions and their posts', 'discussion', 7),
+ ('discussion.create', 'Open new discussions', 'discussion', 8),
+ ('discussion.reply', 'Reply inside discussions', 'discussion', 9),
+ ('discussion.moderate', 'Lock, pin, hide or remove discussions', 'discussion', 10),
+ ('blog.view', 'View blogs', 'blog', 11),
+ ('blog.create', 'Publish blogs', 'blog', 12),
+ ('blog.comment', 'Comment on blogs', 'blog', 13),
+ ('blog.moderate', 'Hide, restore or take down blogs', 'blog', 14),
+ ('submission.create', 'Submit code to the judge', 'submission', 15),
+ ('team.join', 'Join public/open teams by UUID or request', 'team', 16),
+ ('domain.manage', 'Change domain settings, exposure and join policy', 'domain', 17)
+ON CONFLICT (code) DO UPDATE SET description = EXCLUDED.description,
+ group_code = EXCLUDED.group_code, bit_position = EXCLUDED.bit_position;
+
+-- Domain role baselines: each higher role inherits every permission of the
+-- lower ones (member ⊂ admin ⊂ super_admin ⊂ owner).
+INSERT INTO domain.role_permissions (role, permission_id)
+SELECT 'member'::domain.role, p.id FROM iam.permissions p
+WHERE p.code IN ('problem.view','problem.create','contest.view','contest.participate',
+                 'submission.create','discussion.view','discussion.create','discussion.reply',
+                 'blog.view','blog.create','blog.comment','team.join')
+UNION ALL
+SELECT 'admin'::domain.role, p.id FROM iam.permissions p
+WHERE p.code IN ('problem.view','problem.create','problem.edit','problem.manage',
+                 'contest.view','contest.create','contest.participate','submission.create',
+                 'discussion.view','discussion.create','discussion.reply','discussion.moderate',
+                 'blog.view','blog.create','blog.comment','blog.moderate','team.join')
+UNION ALL
+SELECT 'super_admin'::domain.role, p.id FROM iam.permissions p
+WHERE p.code IN ('problem.view','problem.create','problem.edit','problem.manage',
+                 'contest.view','contest.create','contest.participate','submission.create',
+                 'discussion.view','discussion.create','discussion.reply','discussion.moderate',
+                 'blog.view','blog.create','blog.comment','blog.moderate',
+                 'team.join','domain.manage')
+UNION ALL
+SELECT 'owner'::domain.role, p.id FROM iam.permissions p
+ON CONFLICT DO NOTHING;
 
 INSERT INTO iam.role_permissions (role_id, permission_id)
 SELECT role.id, permission.id
@@ -148,3 +200,23 @@ FROM judge.testdata_revisions testdata
 JOIN problem.problem_revisions revision ON revision.id = testdata.problem_revision_id
 WHERE problems.slug = 'hello-world' AND revision.problem_id = problems.id
   AND revision.revision_no = 1 AND testdata.revision_no = 1;
+
+-- The root-domain owner is the site administrator.  This binding is
+-- intentionally database-level only (development fixture); the API never
+-- grants or transfers the root-domain owner role.
+INSERT INTO domain.members (domain_id, user_id, role, added_by)
+SELECT d.id, u.id, 'owner', u.id FROM domain.domains d, auth.users u
+WHERE d.kind = 'global' AND u.username = 'admin'
+ON CONFLICT DO NOTHING;
+
+-- Development-only public open-join team so /teams and /teams/join-by-uuid
+-- have local data to exercise.
+INSERT INTO domain.domains (kind, slug, name, description, owner_id, is_public, join_type, created_by)
+SELECT 'team', 'demo-team', 'Demo Team', 'Development fixture team', u.id, true, 'open', u.id
+FROM auth.users u WHERE u.username = 'admin'
+ON CONFLICT (slug) DO NOTHING;
+
+INSERT INTO domain.members (domain_id, user_id, role, added_by)
+SELECT d.id, u.id, 'owner', u.id FROM domain.domains d, auth.users u
+WHERE d.slug = 'demo-team' AND u.username = 'admin'
+ON CONFLICT DO NOTHING;

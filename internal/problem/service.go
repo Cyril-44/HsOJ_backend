@@ -12,11 +12,12 @@ import (
 )
 
 var (
-	ErrNotFound     = errors.New("not found")
-	ErrUnauthorized = errors.New("unauthorized")
-	ErrInvalidInput = errors.New("invalid input")
-	ErrSlugExists   = errors.New("slug already exists")
-	ErrRemoteBank   = errors.New("remote problem bank is not implemented")
+	ErrNotFound               = errors.New("not found")
+	ErrUnauthorized           = errors.New("unauthorized")
+	ErrInvalidInput           = errors.New("invalid input")
+	ErrSlugExists             = errors.New("slug already exists")
+	ErrRemoteBank             = errors.New("remote problem bank is not implemented")
+	ErrInvalidCurrentRevision = errors.New("problem current revision is invalid")
 )
 
 type BankKind string
@@ -94,6 +95,7 @@ type Revision struct {
 	MemoryLimitKB int                `json:"memoryLimitKb"`
 	Locales       []LocalizedContent `json:"locales"`
 	CreatedBy     uuid.UUID          `json:"createdBy"`
+	Reason        string             `json:"reason,omitempty"`
 	CreatedAt     time.Time          `json:"createdAt"`
 	PublishedAt   *time.Time         `json:"publishedAt,omitempty"`
 	State         State              `json:"state"`
@@ -122,6 +124,13 @@ type ProblemDetail struct {
 	Grants    []Grant    `json:"grants"`
 }
 
+type IntegrityIssue struct {
+	ProblemID         uuid.UUID `json:"problemId"`
+	Slug              string    `json:"slug"`
+	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
+	Reason            string    `json:"reason"`
+}
+
 type ProblemInput struct {
 	Slug          string         `json:"slug"`
 	BankID        *uuid.UUID     `json:"bankId,omitempty"`
@@ -135,6 +144,7 @@ type ProblemInput struct {
 	Visibility    Visibility     `json:"visibility"`
 	TimeLimitMS   int            `json:"timeLimitMs"`
 	MemoryLimitKB int            `json:"memoryLimitKb"`
+	Reason        string         `json:"reason,omitempty"`
 }
 
 type ProblemUpdate struct {
@@ -144,6 +154,7 @@ type ProblemUpdate struct {
 	TimeLimitMS   *int                `json:"timeLimitMs,omitempty"`
 	MemoryLimitKB *int                `json:"memoryLimitKb,omitempty"`
 	Locales       *[]LocalizedContent `json:"locales,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
 }
 
 type Asset struct {
@@ -183,6 +194,7 @@ type TestDataRevision struct {
 	RevisionNo        int        `json:"revisionNo"`
 	SourceRevisionID  uuid.UUID  `json:"sourceRevisionId,omitempty"`
 	CreatedBy         uuid.UUID  `json:"createdBy"`
+	Reason            string     `json:"reason,omitempty"`
 	CreatedAt         time.Time  `json:"createdAt"`
 	PublishedAt       *time.Time `json:"publishedAt,omitempty"`
 	Groups            []Group    `json:"groups"`
@@ -194,6 +206,7 @@ type CaseInput struct {
 	ExpectedOutput Asset          `json:"expectedOutput,omitempty"`
 	Weight         *float64       `json:"weight,omitempty"`
 	Config         map[string]any `json:"config,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
 }
 
 type GroupInput struct {
@@ -203,15 +216,18 @@ type GroupInput struct {
 	DependencyGroupName string         `json:"dependencyGroupName,omitempty"`
 	CheckerConfig       map[string]any `json:"checkerConfig,omitempty"`
 	Cases               []CaseInput    `json:"cases,omitempty"`
+	Reason              string         `json:"reason,omitempty"`
 }
 
 type TestDataInput struct {
 	ProblemRevisionID *uuid.UUID   `json:"problemRevisionId,omitempty"`
 	Groups            []GroupInput `json:"groups"`
+	Reason            string       `json:"reason,omitempty"`
 }
 
 type TestDataPatch struct {
 	Groups *[]GroupInput `json:"groups,omitempty"`
+	Reason string        `json:"reason,omitempty"`
 }
 
 type SubjectKind string
@@ -376,6 +392,30 @@ func (s *Service) Types() []TypeDefinition {
 	return out
 }
 
+func (s *Service) IntegrityIssues() []IntegrityIssue {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	issues := make([]IntegrityIssue, 0)
+	for _, p := range s.problems {
+		reason := ""
+		switch {
+		case p.CurrentRevisionID == uuid.Nil:
+			reason = "current_revision_id_is_zero"
+		default:
+			if _, ok := p.currentRevision(); !ok {
+				reason = "current_revision_does_not_exist"
+			}
+		}
+		if reason != "" {
+			issues = append(issues, IntegrityIssue{
+				ProblemID: p.ID, Slug: p.Slug, CurrentRevisionID: p.CurrentRevisionID, Reason: reason,
+			})
+		}
+	}
+	sort.Slice(issues, func(i, j int) bool { return issues[i].Slug < issues[j].Slug })
+	return issues
+}
+
 func (s *Service) ListProblems(actor uuid.UUID) []ProblemSummary {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -416,8 +456,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if !validVisibility(input.Visibility) || !validLimits(input.TimeLimitMS, input.MemoryLimitKB) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	locale := normalizeLocale(input.Locale)
-	if locale == "" || strings.TrimSpace(input.Title) == "" {
+	if !validLocale(input.Locale) || strings.TrimSpace(input.Title) == "" || !validRevisionReason(input.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	now := time.Now().UTC()
@@ -430,10 +469,10 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
 		Locales: []LocalizedContent{{
-			Locale: locale, Title: strings.TrimSpace(input.Title), Statement: input.Statement,
+			Locale: input.Locale, Title: strings.TrimSpace(input.Title), Statement: input.Statement,
 			InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
 		}},
-		CreatedBy: actor, CreatedAt: now, State: StateDraft,
+		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
@@ -452,6 +491,20 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 	return s.detailLocked(p), nil
 }
 
+// SystemProblem returns the problem without actor visibility filtering.  It
+// is reserved for backend evaluators (the contest temporary-privilege
+// bypass) that have already made their own authorization decision; it never
+// serves user-facing requests directly.
+func (s *Service) SystemProblem(slug string) (ProblemDetail, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil {
+		return ProblemDetail{}, ErrNotFound
+	}
+	return s.detailLocked(p), nil
+}
+
 func (s *Service) UpdateProblem(actor uuid.UUID, slug string, update ProblemUpdate) (ProblemDetail, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -459,12 +512,24 @@ func (s *Service) UpdateProblem(actor uuid.UUID, slug string, update ProblemUpda
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, pNotFound(p)
 	}
-	current := p.Current()
+	return s.updateProblemLocked(actor, p, update)
+}
+
+func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update ProblemUpdate) (ProblemDetail, error) {
+	current, ok := p.currentRevision()
+	if !ok {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	now := time.Now().UTC()
 	next := Revision{
-		ProblemID: p.ID, RevisionNo: len(p.revisions) + 1, Visibility: current.Visibility,
+		ID: uuid.New(), ProblemID: p.ID, RevisionNo: len(p.revisions) + 1, Visibility: current.Visibility,
 		TypeCode: current.TypeCode, TypeConfig: cloneMap(current.TypeConfig),
 		TimeLimitMS: current.TimeLimitMS, MemoryLimitKB: current.MemoryLimitKB,
-		Locales: cloneLocales(current.Locales), CreatedBy: actor, CreatedAt: time.Now().UTC(), State: StateDraft,
+		Locales: cloneLocales(current.Locales), CreatedBy: actor,
+		Reason: normalizeRevisionReason(update.Reason), CreatedAt: now, State: current.State,
+	}
+	if current.State == StateActive {
+		next.PublishedAt = &now
 	}
 	if update.Visibility != nil {
 		next.Visibility = *update.Visibility
@@ -485,16 +550,17 @@ func (s *Service) UpdateProblem(actor uuid.UUID, slug string, update ProblemUpda
 		next.Locales = cloneLocales(*update.Locales)
 	}
 	if !validVisibility(next.Visibility) || !s.validTypeLocked(next.TypeCode, next.TypeConfig) ||
-		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) || len(next.Locales) == 0 {
+		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) || !validLocales(next.Locales) ||
+		!validRevisionReason(update.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	p.revisions = append(p.revisions, next)
-	p.CurrentRevisionID = next.ID
-	p.UpdatedAt = next.CreatedAt
-	return s.detailLocked(p), nil
+	return s.commitRevisionLocked(p, next)
 }
 
-func (s *Service) DeleteProblem(actor uuid.UUID, slug string) error {
+func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
+	if !validRevisionReason(reason) {
+		return ErrInvalidInput
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -502,23 +568,31 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug string) error {
 		return ErrNotFound
 	}
 	now := time.Now().UTC()
-	current := p.Current()
+	current, ok := p.currentRevision()
+	if !ok {
+		return ErrInvalidCurrentRevision
+	}
 	current.ID = uuid.New()
 	current.RevisionNo = len(p.revisions) + 1
 	current.CreatedBy = actor
+	current.Reason = normalizeRevisionReason(reason)
 	current.CreatedAt = now
 	current.PublishedAt = nil
 	current.State = StateRetracted
 	current.Locales = cloneLocales(current.Locales)
 	current.TypeConfig = cloneMap(current.TypeConfig)
-	p.revisions = append(p.revisions, current)
-	p.CurrentRevisionID = current.ID
+	if _, err := s.commitRevisionLocked(p, current); err != nil {
+		return err
+	}
 	p.DeletedAt = &now
 	p.UpdatedAt = now
 	return nil
 }
 
-func (s *Service) RestoreProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemDetail, error) {
+	if !validRevisionReason(reason) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -541,13 +615,15 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug string) (ProblemDetail, e
 	source.ID = uuid.New()
 	source.RevisionNo = len(p.revisions) + 1
 	source.CreatedBy = actor
+	source.Reason = normalizeRevisionReason(reason)
 	source.CreatedAt = now
 	source.State = StateActive
 	source.PublishedAt = &now
 	source.Locales = cloneLocales(source.Locales)
 	source.TypeConfig = cloneMap(source.TypeConfig)
-	p.revisions = append(p.revisions, source)
-	p.CurrentRevisionID = source.ID
+	if _, err := s.commitRevisionLocked(p, source); err != nil {
+		return ProblemDetail{}, err
+	}
 	p.DeletedAt = nil
 	p.UpdatedAt = now
 	return s.detailLocked(p), nil
@@ -560,10 +636,13 @@ func (s *Service) Revisions(actor uuid.UUID, slug string) ([]Revision, error) {
 	if p == nil || !s.canReadLocked(actor, p) {
 		return nil, ErrNotFound
 	}
-	return append([]Revision(nil), p.revisions...), nil
+	return cloneRevisionsDescending(p.revisions), nil
 }
 
-func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.UUID) (ProblemDetail, error) {
+func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
+	if !validRevisionReason(reason) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -576,21 +655,25 @@ func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.
 			next.ID = uuid.New()
 			next.RevisionNo = len(p.revisions) + 1
 			next.CreatedBy = actor
+			next.Reason = normalizeRevisionReason(reason)
 			next.CreatedAt = time.Now().UTC()
-			next.PublishedAt = nil
-			next.State = StateDraft
+			next.PublishedAt = &next.CreatedAt
+			next.State = StateActive
 			next.Locales = cloneLocales(old.Locales)
 			next.TypeConfig = cloneMap(old.TypeConfig)
-			p.revisions = append(p.revisions, next)
-			p.CurrentRevisionID = next.ID
-			p.UpdatedAt = next.CreatedAt
-			return s.detailLocked(p), nil
+			return s.commitRevisionLocked(p, next)
 		}
 	}
 	return ProblemDetail{}, ErrNotFound
 }
 
-func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.UUID) (ProblemDetail, error) {
+func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
+	if revisionID == uuid.Nil {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	if !validRevisionReason(reason) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -602,24 +685,17 @@ func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.
 			continue
 		}
 		now := time.Now().UTC()
-		if old.PublishedAt != nil && old.State == StateActive {
-			p.CurrentRevisionID = old.ID
-			p.UpdatedAt = now
-			return s.detailLocked(p), nil
-		}
 		next := old
 		next.ID = uuid.New()
 		next.RevisionNo = len(p.revisions) + 1
 		next.CreatedBy = actor
+		next.Reason = normalizeRevisionReason(reason)
 		next.CreatedAt = now
 		next.PublishedAt = &now
 		next.State = StateActive
 		next.Locales = cloneLocales(old.Locales)
 		next.TypeConfig = cloneMap(old.TypeConfig)
-		p.revisions = append(p.revisions, next)
-		p.CurrentRevisionID = next.ID
-		p.UpdatedAt = now
-		return s.detailLocked(p), nil
+		return s.commitRevisionLocked(p, next)
 	}
 	return ProblemDetail{}, ErrNotFound
 }
@@ -632,19 +708,22 @@ func (s *Service) Locales(actor uuid.UUID, slug string) ([]LocalizedContent, err
 	return detail.CurrentRevision.Locales, nil
 }
 
-func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content LocalizedContent) (ProblemDetail, error) {
-	content.Locale = normalizeLocale(locale)
-	update := ProblemUpdate{Locales: &[]LocalizedContent{content}}
-	// Put replaces the single locale if it is the current default; otherwise add it.
-	s.mu.RLock()
+func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	if !validRevisionReason(reason) || !validLocale(locale) || !validLocale(content.Locale) || locale != content.Locale {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	content.Locale = locale
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
-	if p == nil {
-		s.mu.RUnlock()
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, ErrNotFound
 	}
-	current := p.Current()
+	current, ok := p.currentRevision()
+	if !ok {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
 	locales := cloneLocales(current.Locales)
-	s.mu.RUnlock()
 	found := false
 	for i := range locales {
 		if locales[i].Locale == content.Locale {
@@ -655,29 +734,34 @@ func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content
 	if !found {
 		locales = append(locales, content)
 	}
-	update.Locales = &locales
-	return s.UpdateProblem(actor, slug, update)
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &locales, Reason: reason})
 }
 
-func (s *Service) DeleteLocale(actor uuid.UUID, slug string, locale string) (ProblemDetail, error) {
-	s.mu.RLock()
+func (s *Service) DeleteLocale(actor uuid.UUID, slug string, locale, reason string) (ProblemDetail, error) {
+	if !validRevisionReason(reason) || !validLocale(locale) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
-	if p == nil {
-		s.mu.RUnlock()
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, ErrNotFound
 	}
-	locales := cloneLocales(p.Current().Locales)
-	s.mu.RUnlock()
+	current, ok := p.currentRevision()
+	if !ok {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	locales := cloneLocales(current.Locales)
 	filtered := locales[:0]
 	for _, item := range locales {
-		if item.Locale != normalizeLocale(locale) {
+		if item.Locale != locale {
 			filtered = append(filtered, item)
 		}
 	}
 	if len(filtered) == 0 || len(filtered) == len(locales) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	return s.UpdateProblem(actor, slug, ProblemUpdate{Locales: &filtered})
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &filtered, Reason: reason})
 }
 
 func (s *Service) TestDataRevisions(actor uuid.UUID, slug string) ([]TestDataRevision, error) {
@@ -715,7 +799,7 @@ func (s *Service) CreateTestData(actor uuid.UUID, slug string, input TestDataInp
 			return TestDataRevision{}, ErrNotFound
 		}
 	}
-	created, err := s.createTestDataLocked(actor, p, problemRevision.ID, input.Groups)
+	created, err := s.createTestDataLocked(actor, p, problemRevision.ID, input.Groups, input.Reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -744,6 +828,24 @@ func (s *Service) LatestPublishedTestData(actor uuid.UUID, slug string) (TestDat
 	return TestDataRevision{}, ErrNotFound
 }
 
+// SystemLatestPublishedTestData is the SystemProblem counterpart for the
+// judge pipeline: no actor visibility filter, same published-revision rule.
+func (s *Service) SystemLatestPublishedTestData(slug string) (TestDataRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil {
+		return TestDataRevision{}, ErrNotFound
+	}
+	for i := len(s.problemTestData[p.ID]) - 1; i >= 0; i-- {
+		revision := s.testdata[s.problemTestData[p.ID][i]]
+		if revision.PublishedAt != nil {
+			return revision, nil
+		}
+	}
+	return TestDataRevision{}, ErrNotFound
+}
+
 func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -767,7 +869,7 @@ func (s *Service) PatchTestData(actor uuid.UUID, slug, id string, patch TestData
 	if patch.Groups != nil {
 		groups = *patch.Groups
 	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups)
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, patch.Reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -776,7 +878,7 @@ func (s *Service) PatchTestData(actor uuid.UUID, slug, id string, patch TestData
 	return created, nil
 }
 
-func (s *Service) PublishTestData(actor uuid.UUID, slug, id string) (TestDataRevision, error) {
+func (s *Service) PublishTestData(actor uuid.UUID, slug, id, reason string) (TestDataRevision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, revisionID, ok := s.testdataContextLocked(slug, id)
@@ -787,7 +889,7 @@ func (s *Service) PublishTestData(actor uuid.UUID, slug, id string) (TestDataRev
 	if old.PublishedAt != nil {
 		return old, nil
 	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groupInputsFromGroups(old.Groups))
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groupInputsFromGroups(old.Groups), reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -807,7 +909,7 @@ func (s *Service) AddGroup(actor uuid.UUID, slug, testdataID string, input Group
 	}
 	old := s.testdata[oldID]
 	groups := append(groupInputsFromGroups(old.Groups), input)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups)
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -836,7 +938,7 @@ func (s *Service) AddCase(actor uuid.UUID, slug, testdataID, groupID string, inp
 	if !found {
 		return TestDataRevision{}, ErrNotFound
 	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups)
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -873,7 +975,7 @@ func (s *Service) UpdateCase(actor uuid.UUID, caseID string, input CaseInput) (T
 	groups[groupIndex].Cases[caseIndex].ExpectedOutput = input.ExpectedOutput
 	groups[groupIndex].Cases[caseIndex].Weight = input.Weight
 	groups[groupIndex].Cases[caseIndex].Config = cloneMap(input.Config)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups)
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -882,7 +984,7 @@ func (s *Service) UpdateCase(actor uuid.UUID, caseID string, input CaseInput) (T
 	return created, nil
 }
 
-func (s *Service) DeleteCase(actor uuid.UUID, caseID string) (TestDataRevision, error) {
+func (s *Service) DeleteCase(actor uuid.UUID, caseID, reason string) (TestDataRevision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var oldID uuid.UUID
@@ -906,7 +1008,7 @@ func (s *Service) DeleteCase(actor uuid.UUID, caseID string) (TestDataRevision, 
 	}
 	groups := groupInputsFromGroups(old.Groups)
 	groups[groupIndex].Cases = append(groups[groupIndex].Cases[:caseIndex], groups[groupIndex].Cases[caseIndex+1:]...)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups)
+	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, reason)
 	if err != nil {
 		return TestDataRevision{}, err
 	}
@@ -998,14 +1100,18 @@ func (s *Service) DeleteGrant(actor uuid.UUID, slug, grantID string) ([]Grant, e
 	return nil, ErrNotFound
 }
 
-func (s *Service) createTestDataLocked(actor uuid.UUID, p *storedProblem, problemRevisionID uuid.UUID, groups []GroupInput) (TestDataRevision, error) {
+func (s *Service) createTestDataLocked(actor uuid.UUID, p *storedProblem, problemRevisionID uuid.UUID, groups []GroupInput, reason string) (TestDataRevision, error) {
+	if !validRevisionReason(reason) {
+		return TestDataRevision{}, ErrInvalidInput
+	}
 	problemRevision, ok := p.revisionByID(problemRevisionID)
 	if !ok || !s.validTypeLocked(problemRevision.TypeCode, problemRevision.TypeConfig) {
 		return TestDataRevision{}, ErrInvalidInput
 	}
 	revision := TestDataRevision{
 		ID: uuid.New(), ProblemID: p.ID, ProblemRevisionID: problemRevisionID,
-		RevisionNo: len(s.problemTestData[p.ID]) + 1, CreatedBy: actor, CreatedAt: time.Now().UTC(),
+		RevisionNo: len(s.problemTestData[p.ID]) + 1, CreatedBy: actor,
+		Reason: normalizeRevisionReason(reason), CreatedAt: time.Now().UTC(),
 	}
 	seenGroups := map[string]uuid.UUID{}
 	for gi, input := range groups {
@@ -1117,10 +1223,16 @@ func (p *storedProblem) Current() Revision {
 			return p.revisions[i]
 		}
 	}
-	if len(p.revisions) != 0 {
-		return p.revisions[len(p.revisions)-1]
-	}
 	return Revision{}
+}
+
+func (p *storedProblem) currentRevision() (Revision, bool) {
+	for i := range p.revisions {
+		if p.revisions[i].ID == p.CurrentRevisionID {
+			return p.revisions[i], true
+		}
+	}
+	return Revision{}, false
 }
 
 func (p *storedProblem) revisionByID(id uuid.UUID) (Revision, bool) {
@@ -1138,9 +1250,22 @@ func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
 
 func (s *Service) detailLocked(p *storedProblem) ProblemDetail {
 	return ProblemDetail{
-		ProblemSummary: s.summaryLocked(p), Revisions: append([]Revision(nil), p.revisions...),
-		Grants: append([]Grant(nil), p.grants...),
+		ProblemSummary: s.summaryLocked(p), Revisions: cloneRevisionsDescending(p.revisions),
+		Grants: append(make([]Grant, 0, len(p.grants)), p.grants...),
 	}
+}
+
+func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (ProblemDetail, error) {
+	// This operation is the in-memory transaction boundary: both fields are
+	// mutated together while the service write lock is held. A real ID is
+	// allocated before the current pointer can reference it.
+	if revision.ID == uuid.Nil || revision.ProblemID != p.ID || revision.RevisionNo != len(p.revisions)+1 {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	p.revisions = append(p.revisions, revision)
+	p.CurrentRevisionID = revision.ID
+	p.UpdatedAt = revision.CreatedAt
+	return s.detailLocked(p), nil
 }
 
 func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
@@ -1233,12 +1358,33 @@ func validLimits(timeLimit, memoryLimit int) bool {
 	return timeLimit >= 100 && timeLimit <= 60000 && memoryLimit >= 1024 && memoryLimit <= 8*1024*1024
 }
 
-func normalizeLocale(locale string) string {
-	locale = strings.ToLower(strings.TrimSpace(locale))
-	if locale == "zh-cn" || locale == "en-us" {
-		return locale
+func validLocale(locale string) bool {
+	return locale == "zh-CN" || locale == "en-US"
+}
+
+func validLocales(locales []LocalizedContent) bool {
+	if len(locales) == 0 {
+		return false
 	}
-	return ""
+	seen := make(map[string]struct{}, len(locales))
+	for _, locale := range locales {
+		if !validLocale(locale.Locale) || strings.TrimSpace(locale.Title) == "" {
+			return false
+		}
+		if _, duplicate := seen[locale.Locale]; duplicate {
+			return false
+		}
+		seen[locale.Locale] = struct{}{}
+	}
+	return true
+}
+
+func validRevisionReason(reason string) bool {
+	return len(strings.TrimSpace(reason)) <= 2048
+}
+
+func normalizeRevisionReason(reason string) string {
+	return strings.TrimSpace(reason)
 }
 
 func validSubject(subject SubjectKind) bool {
@@ -1257,6 +1403,12 @@ func cloneLocales(in []LocalizedContent) []LocalizedContent {
 	}
 	out := make([]LocalizedContent, len(in))
 	copy(out, in)
+	return out
+}
+
+func cloneRevisionsDescending(in []Revision) []Revision {
+	out := append(make([]Revision, 0, len(in)), in...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].RevisionNo > out[j].RevisionNo })
 	return out
 }
 

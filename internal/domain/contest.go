@@ -1,0 +1,714 @@
+package domain
+
+import (
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrContestNotFound   = errors.New("contest not found")
+	ErrNotRegistered     = errors.New("contest registration required")
+	ErrContestNotRunning = errors.New("contest is not running")
+	ErrSubmissionLimit   = errors.New("contest submission limit reached")
+	ErrScoreboardHidden  = errors.New("scoreboard is hidden by contest policy")
+)
+
+type ContestFormat string
+
+const (
+	FormatFullyOpen ContestFormat = "fully_open"
+	FormatCSP       ContestFormat = "csp"
+	FormatNOI       ContestFormat = "noi"
+	FormatACM       ContestFormat = "acm"
+)
+
+type ContestVisibility string
+
+const (
+	VisibilityDomain ContestVisibility = "domain"
+	VisibilityGlobal ContestVisibility = "global"
+)
+
+type ContestParticipation string
+
+const (
+	ParticipationOpen          ContestParticipation = "open"
+	ParticipationDomainMembers ContestParticipation = "domain_members"
+	ParticipationInvite        ContestParticipation = "invite"
+)
+
+type ScoreBasis string
+
+const (
+	ScoreBasisBest ScoreBasis = "best"
+	ScoreBasisLast ScoreBasis = "last"
+)
+
+type ScoreboardVisibility string
+
+const (
+	ScoreboardLive   ScoreboardVisibility = "live"
+	ScoreboardHidden ScoreboardVisibility = "hidden"
+	ScoreboardFrozen ScoreboardVisibility = "frozen"
+)
+
+type ParticipantRole string
+
+const (
+	ParticipantContestant ParticipantRole = "contestant"
+	ParticipantObserver   ParticipantRole = "observer"
+	ParticipantManager    ParticipantRole = "manager"
+)
+
+type ContestProblem struct {
+	Label          string  `json:"label"`
+	ProblemSlug    string  `json:"problemSlug"`
+	Points         float64 `json:"points"`
+	MaxSubmissions int     `json:"maxSubmissions,omitempty"` // 0 = contest default
+}
+
+type Contest struct {
+	ID                       uuid.UUID            `json:"id"`
+	DomainID                 uuid.UUID            `json:"domainId"`
+	Name                     string               `json:"name"`
+	Slug                     string               `json:"slug,omitempty"`
+	StartsAt                 time.Time            `json:"startsAt"`
+	EndsAt                   time.Time            `json:"endsAt"`
+	Format                   ContestFormat        `json:"format"`
+	Visibility               ContestVisibility    `json:"visibility"`
+	Participation            ContestParticipation `json:"participation"`
+	ScoreBasis               ScoreBasis           `json:"scoreBasis"`
+	ScoreboardVisibility     ScoreboardVisibility `json:"scoreboardVisibility"`
+	OwnScoreVisible          bool                 `json:"ownScoreVisible"`
+	FreezeMinutes            int                  `json:"freezeMinutes,omitempty"`
+	ScoreboardUnfrozenAt     *time.Time           `json:"scoreboardUnfrozenAt,omitempty"`
+	PenaltyMinutes           int                  `json:"penaltyMinutes"`
+	MaxSubmissionsPerProblem int                  `json:"maxSubmissionsPerProblem,omitempty"`
+	Problems                 []ContestProblem     `json:"problems"`
+	CreatedBy                uuid.UUID            `json:"createdBy"`
+	CreatedAt                time.Time            `json:"createdAt"`
+}
+
+// Running reports whether now is inside the contest window [starts, ends).
+func (c Contest) Running(now time.Time) bool { return !now.Before(c.StartsAt) && now.Before(c.EndsAt) }
+
+// SubmissionSource feeds judge results into the derived scoreboard.
+type SubmissionSource interface {
+	ContestSubmissions(contestID uuid.UUID) []ContestSubmission
+}
+
+type ContestSubmission struct {
+	ID          uuid.UUID `json:"id"`
+	UserID      uuid.UUID `json:"userId"`
+	ProblemSlug string    `json:"problemSlug"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Status      string    `json:"status"`
+	Verdict     string    `json:"verdict"`
+	Score       float64   `json:"score"`
+}
+
+type ContestInput struct {
+	DomainID                 uuid.UUID
+	Name                     string
+	Slug                     string
+	StartsAt                 time.Time
+	EndsAt                   time.Time
+	Format                   ContestFormat
+	Visibility               ContestVisibility
+	Participation            ContestParticipation
+	FreezeMinutes            int
+	PenaltyMinutes           int
+	MaxSubmissionsPerProblem int
+	Problems                 []ContestProblem
+	// Now overrides time.Now for the creation timestamp in tests.
+	Now time.Time
+}
+
+// formatDefaults mirror the contract table in docs/domain-authorization.md.
+var formatDefaults = map[ContestFormat]struct {
+	basis    ScoreBasis
+	board    ScoreboardVisibility
+	ownScore bool
+}{
+	FormatFullyOpen: {ScoreBasisBest, ScoreboardLive, true},
+	FormatCSP:       {ScoreBasisLast, ScoreboardHidden, false},
+	FormatNOI:       {ScoreBasisBest, ScoreboardHidden, true},
+	FormatACM:       {ScoreBasisBest, ScoreboardFrozen, true},
+}
+
+// CreateContest validates the rules snapshot and registers the contest; the
+// creator becomes its manager participant.  Requires contest.create in the
+// domain (or platform admin).
+func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, error) {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	created, err := buildContest(actor, input, now)
+	if err != nil {
+		return Contest{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.domains[input.DomainID]; !exists {
+		return Contest{}, ErrNotFound
+	}
+	if created.Slug != "" {
+		if _, taken := s.bySlug[created.Slug]; taken {
+			return Contest{}, ErrInvalidInput
+		}
+	}
+	if !s.identities.IsAdmin(actor) {
+		role, isMember := s.members[input.DomainID][actor]
+		if !isMember || roleBaselines[role]&PermContestCreate == 0 {
+			return Contest{}, ErrForbidden
+		}
+	}
+	s.contests[created.ID] = &created
+	if created.Slug != "" {
+		s.bySlug[created.Slug] = created.ID
+	}
+	if s.participants[created.ID] == nil {
+		s.participants[created.ID] = map[uuid.UUID]ParticipantRole{}
+	}
+	s.participants[created.ID][actor] = ParticipantManager
+	return created, nil
+}
+
+func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, error) {
+	input.Name = strings.TrimSpace(input.Name)
+	if actor == uuid.Nil || input.Name == "" || len(input.Name) > 128 {
+		return Contest{}, ErrInvalidInput
+	}
+	defaults, ok := formatDefaults[input.Format]
+	if !ok {
+		return Contest{}, ErrInvalidInput
+	}
+	if input.StartsAt.IsZero() || input.EndsAt.IsZero() || !input.EndsAt.After(input.StartsAt) {
+		return Contest{}, ErrInvalidInput
+	}
+	if input.FreezeMinutes < 0 || input.PenaltyMinutes < 0 || input.MaxSubmissionsPerProblem < 0 {
+		return Contest{}, ErrInvalidInput
+	}
+	if input.Format == FormatNOI && input.MaxSubmissionsPerProblem <= 0 {
+		return Contest{}, ErrInvalidInput
+	}
+	visibility := input.Visibility
+	if visibility == "" {
+		visibility = VisibilityDomain
+	}
+	if visibility != VisibilityDomain && visibility != VisibilityGlobal {
+		return Contest{}, ErrInvalidInput
+	}
+	participation := input.Participation
+	if participation == "" {
+		participation = ParticipationDomainMembers
+	}
+	if participation != ParticipationOpen && participation != ParticipationDomainMembers && participation != ParticipationInvite {
+		return Contest{}, ErrInvalidInput
+	}
+	penalty := input.PenaltyMinutes
+	if penalty == 0 {
+		penalty = 20
+	}
+	freeze := input.FreezeMinutes
+	if input.Format == FormatACM && freeze == 0 {
+		freeze = 60
+	}
+	labels := make(map[string]struct{}, len(input.Problems))
+	for _, problem := range input.Problems {
+		label := strings.ToUpper(strings.TrimSpace(problem.Label))
+		if label == "" || strings.TrimSpace(problem.ProblemSlug) == "" || problem.Points < 0 {
+			return Contest{}, ErrInvalidInput
+		}
+		if _, duplicate := labels[label]; duplicate {
+			return Contest{}, ErrInvalidInput
+		}
+		labels[label] = struct{}{}
+	}
+	if len(input.Problems) == 0 {
+		return Contest{}, ErrInvalidInput
+	}
+	problems := make([]ContestProblem, len(input.Problems))
+	copy(problems, input.Problems)
+	for i := range problems {
+		problems[i].Label = strings.ToUpper(strings.TrimSpace(problems[i].Label))
+		problems[i].ProblemSlug = strings.TrimSpace(problems[i].ProblemSlug)
+	}
+	slug := strings.ToLower(strings.TrimSpace(input.Slug))
+	if slug != "" && !validDomainSlug(slug) {
+		return Contest{}, ErrInvalidInput
+	}
+	return Contest{
+		ID: uuid.New(), DomainID: input.DomainID, Name: input.Name, Slug: slug,
+		StartsAt: input.StartsAt, EndsAt: input.EndsAt,
+		Format: input.Format, Visibility: visibility, Participation: participation,
+		ScoreBasis: defaults.basis, ScoreboardVisibility: defaults.board,
+		OwnScoreVisible: defaults.ownScore, FreezeMinutes: freeze,
+		PenaltyMinutes: penalty, MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
+		Problems: problems, CreatedBy: actor, CreatedAt: now,
+	}, nil
+}
+
+func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.contests[id]
+	if !ok {
+		return Contest{}, false
+	}
+	return *c, true
+}
+
+// ContestProblemByLabel resolves a contest problem label (A, B, C, ...) to
+// its linked problem so callers can count prior submissions before the
+// capped submit gate runs.
+func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (ContestProblem, bool) {
+	label = strings.ToUpper(strings.TrimSpace(label))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ContestProblem{}, false
+	}
+	for _, problem := range c.Problems {
+		if problem.Label == label {
+			return problem, true
+		}
+	}
+	return ContestProblem{}, false
+}
+
+// Register records a contest participant, enforcing the participation
+// policy: open accepts anyone, domain_members requires domain membership
+// with contest.participate, invite requires a valid token.
+func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error {
+	if !s.identities.IsActiveUser(actor) {
+		return ErrForbidden
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ErrContestNotFound
+	}
+	switch c.Participation {
+	case ParticipationOpen:
+	case ParticipationDomainMembers:
+		role, isMember := s.members[c.DomainID][actor]
+		if (!isMember || roleBaselines[role]&PermContestParticipate == 0) && !s.identities.IsAdmin(actor) {
+			return ErrForbidden
+		}
+	case ParticipationInvite:
+		token := strings.TrimSpace(inviteToken)
+		if _, valid := s.invites[contestID][token]; !valid && token != "" {
+			return ErrForbidden
+		}
+		if token == "" && !s.identities.IsAdmin(actor) {
+			return ErrForbidden
+		}
+	}
+	if s.participants[contestID] == nil {
+		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
+	}
+	if _, exists := s.participants[contestID][actor]; !exists {
+		s.participants[contestID][actor] = ParticipantContestant
+	}
+	return nil
+}
+
+// SetParticipantRole manages observer/manager assignments (administrative
+// seam used by tests and future manager endpoints).
+func (s *Service) SetParticipantRole(actor, contestID, userID uuid.UUID, role ParticipantRole) error {
+	if role != ParticipantContestant && role != ParticipantObserver && role != ParticipantManager {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ErrContestNotFound
+	}
+	if !s.isDomainAdminLocked(c.DomainID, actor) {
+		return ErrForbidden
+	}
+	if s.participants[contestID] == nil {
+		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
+	}
+	s.participants[contestID][userID] = role
+	return nil
+}
+
+func (s *Service) ParticipantRole(contestID, userID uuid.UUID) (ParticipantRole, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	role, ok := s.participants[contestID][userID]
+	return role, ok
+}
+
+// ResolveSubmitTarget validates a contest submission and returns the linked
+// problem.  This is the temporary-privilege gate: registered participants
+// may read and submit the contest's problems — including private ones —
+// while the contest runs; existing is the caller's submission count for the
+// target problem so caps are enforced before the judge pipeline starts.
+func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, existing int, now time.Time) (ContestProblem, Contest, error) {
+	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
+		return ContestProblem{}, Contest{}, ErrForbidden
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ContestProblem{}, Contest{}, ErrContestNotFound
+	}
+	if role, registered := s.participants[contestID][actor]; !registered || role == ParticipantObserver {
+		return ContestProblem{}, Contest{}, ErrNotRegistered
+	}
+	if !c.Running(now) {
+		return ContestProblem{}, Contest{}, ErrContestNotRunning
+	}
+	label = strings.ToUpper(strings.TrimSpace(label))
+	for _, problem := range c.Problems {
+		if problem.Label != label {
+			continue
+		}
+		cap := c.MaxSubmissionsPerProblem
+		if problem.MaxSubmissions > 0 && (cap == 0 || problem.MaxSubmissions < cap) {
+			cap = problem.MaxSubmissions
+		}
+		if cap > 0 && existing >= cap {
+			return ContestProblem{}, Contest{}, ErrSubmissionLimit
+		}
+		return problem, *c, nil
+	}
+	return ContestProblem{}, Contest{}, ErrContestNotFound
+}
+
+// ContestProblemBypass reports whether the temporary in-contest privilege
+// applies to problemSlug: it belongs to a running contest the actor is
+// registered for.  It grants exactly problem reading and submissions and
+// expires automatically when the window closes because nothing is persisted.
+func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now time.Time) bool {
+	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, c := range s.contests {
+		if !c.Running(now) {
+			continue
+		}
+		linked := false
+		for _, problem := range c.Problems {
+			if problem.ProblemSlug == problemSlug {
+				linked = true
+				break
+			}
+		}
+		if !linked {
+			continue
+		}
+		if role, registered := s.participants[c.ID][actor]; registered && role != ParticipantObserver {
+			return true
+		}
+	}
+	return false
+}
+
+// UnfreezeScoreboard lets contest managers reveal a frozen ACM board early.
+func (s *Service) UnfreezeScoreboard(actor, contestID uuid.UUID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ErrContestNotFound
+	}
+	if role, registered := s.participants[contestID][actor]; !registered || role != ParticipantManager {
+		if !s.isDomainAdminLocked(c.DomainID, actor) {
+			return ErrForbidden
+		}
+	}
+	now := time.Now().UTC()
+	c.ScoreboardUnfrozenAt = &now
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Scoreboard
+
+type FreezeInfo struct {
+	IsFrozen        bool       `json:"isFrozen"`
+	FreezeStartedAt *time.Time `json:"freezeStartedAt,omitempty"`
+	UnfrozenAt      *time.Time `json:"unfrozenAt,omitempty"`
+	Bypassed        bool       `json:"bypassed"`
+}
+
+type ScoreboardProblemEntry struct {
+	Label          string     `json:"label"`
+	Score          float64    `json:"score"`
+	IsSolved       bool       `json:"isSolved"`
+	Attempts       int        `json:"attempts"`
+	PenaltyMinutes int        `json:"penaltyMinutes"`
+	FirstSolvedAt  *time.Time `json:"firstSolvedAt,omitempty"`
+	Frozen         bool       `json:"frozen"`
+}
+
+type ScoreboardEntry struct {
+	Rank           int                      `json:"rank"`
+	UserID         uuid.UUID                `json:"userId"`
+	DisplayName    string                   `json:"displayName,omitempty"`
+	TotalScore     float64                  `json:"totalScore"`
+	SolvedCount    int                      `json:"solvedCount"`
+	PenaltyMinutes int                      `json:"penaltyMinutes"`
+	Problems       []ScoreboardProblemEntry `json:"problems"`
+
+	lastImprovedAt time.Time `json:"-"`
+}
+
+type Scoreboard struct {
+	ContestID   uuid.UUID         `json:"contestId"`
+	Format      ContestFormat     `json:"format"`
+	GeneratedAt time.Time         `json:"generatedAt"`
+	Freeze      FreezeInfo        `json:"freeze"`
+	Entries     []ScoreboardEntry `json:"entries"`
+}
+
+// Scoreboard derives the format-aware ranking from the judge submission
+// feed; nothing is stored, so rejudges re-rank automatically.
+func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Time) (Scoreboard, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.mu.RLock()
+	c, ok := s.contests[contestID]
+	if !ok || c.DomainID != domainID {
+		s.mu.RUnlock()
+		return Scoreboard{}, ErrContestNotFound
+	}
+	viewerRole, viewerRegistered := s.participants[contestID][viewer]
+	domainRole, inDomain := s.members[domainID][viewer]
+	submissions := s.contestSubmissionsLocked(contestID)
+	blacklisted := false
+	if _, banned := s.blacklists[domainID][viewer]; banned {
+		blacklisted = true
+	}
+	s.mu.RUnlock()
+
+	// Board access: domain-visibility contests require membership or
+	// registration; global contests are readable by any authenticated
+	// caller; blacklisted callers never see the board.
+	if !s.identities.IsActiveUser(viewer) {
+		return Scoreboard{}, ErrForbidden
+	}
+	if blacklisted {
+		return Scoreboard{}, ErrForbidden
+	}
+	if !s.identities.IsAdmin(viewer) && c.Visibility == VisibilityDomain && !inDomain && !viewerRegistered {
+		return Scoreboard{}, ErrForbidden
+	}
+	privileged := s.identities.IsAdmin(viewer) ||
+		(viewerRegistered && viewerRole == ParticipantManager) ||
+		(inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin))
+
+	board := Scoreboard{
+		ContestID: c.ID, Format: c.Format, GeneratedAt: now,
+		Entries: []ScoreboardEntry{},
+	}
+
+	// csp/noi keep the board sealed until the contest ends; managers and
+	// domain/platform admins always see the live board.
+	if !privileged && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
+		return Scoreboard{}, ErrScoreboardHidden
+	}
+
+	freezeStart := time.Time{}
+	if c.FreezeMinutes > 0 {
+		freezeStart = c.EndsAt.Add(-time.Duration(c.FreezeMinutes) * time.Minute)
+	}
+	unfrozen := c.EndsAt
+	if c.ScoreboardUnfrozenAt != nil && c.ScoreboardUnfrozenAt.Before(unfrozen) {
+		unfrozen = *c.ScoreboardUnfrozenAt
+	}
+	cutoff := time.Time{}
+	frozen := false
+	if c.ScoreboardVisibility == ScoreboardFrozen && !freezeStart.IsZero() &&
+		!now.Before(freezeStart) && now.Before(unfrozen) {
+		frozen = !privileged
+		if frozen {
+			// Masking applies to non-privileged viewers only; managers and
+			// admins always score the full submission feed.
+			cutoff = freezeStart
+		}
+	}
+	board.Freeze = FreezeInfo{
+		IsFrozen: frozen,
+		Bypassed: c.ScoreboardVisibility == ScoreboardFrozen && privileged && !freezeStart.IsZero() && now.Before(unfrozen),
+	}
+	if !freezeStart.IsZero() {
+		start, end := freezeStart, unfrozen
+		board.Freeze.FreezeStartedAt, board.Freeze.UnfrozenAt = &start, &end
+	}
+
+	byUser := map[uuid.UUID][]ContestSubmission{}
+	for _, submission := range submissions {
+		byUser[submission.UserID] = append(byUser[submission.UserID], submission)
+	}
+	for userID, items := range byUser {
+		sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.Before(items[j].CreatedAt) })
+		entry := buildScoreboardEntry(*c, userID, items, frozen, cutoff)
+		entry.DisplayName = s.identities.DisplayName(userID)
+		board.Entries = append(board.Entries, entry)
+	}
+	sort.Slice(board.Entries, func(i, j int) bool {
+		a, b := board.Entries[i], board.Entries[j]
+		if c.Format == FormatACM {
+			if a.SolvedCount != b.SolvedCount {
+				return a.SolvedCount > b.SolvedCount
+			}
+			if a.PenaltyMinutes != b.PenaltyMinutes {
+				return a.PenaltyMinutes < b.PenaltyMinutes
+			}
+		} else {
+			if a.TotalScore != b.TotalScore {
+				return a.TotalScore > b.TotalScore
+			}
+			if !a.lastImprovedAt.Equal(b.lastImprovedAt) {
+				return a.lastImprovedAt.Before(b.lastImprovedAt)
+			}
+		}
+		return a.UserID.String() < b.UserID.String()
+	})
+	// Competition ranking: tied entries share a rank.
+	for i := range board.Entries {
+		if i > 0 && scoreboardTied(*c, board.Entries[i-1], board.Entries[i]) {
+			board.Entries[i].Rank = board.Entries[i-1].Rank
+		} else {
+			board.Entries[i].Rank = i + 1
+		}
+	}
+	return board, nil
+}
+
+func scoreboardTied(c Contest, a, b ScoreboardEntry) bool {
+	if c.Format == FormatACM {
+		return a.SolvedCount == b.SolvedCount && a.PenaltyMinutes == b.PenaltyMinutes
+	}
+	return a.TotalScore == b.TotalScore && a.lastImprovedAt.Equal(b.lastImprovedAt)
+}
+
+func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission, frozen bool, cutoff time.Time) ScoreboardEntry {
+	problemIndex := map[string]int{}
+	for i, problem := range c.Problems {
+		problemIndex[problem.ProblemSlug] = i
+	}
+	entry := ScoreboardEntry{
+		UserID:   userID,
+		Problems: make([]ScoreboardProblemEntry, len(c.Problems)),
+	}
+	for i, problem := range c.Problems {
+		entry.Problems[i] = ScoreboardProblemEntry{Label: problem.Label}
+	}
+	hasLateSubmissions := map[int]bool{}
+	finished := make([]ContestSubmission, 0, len(items))
+	for _, submission := range items {
+		index, linked := problemIndex[submission.ProblemSlug]
+		if !linked {
+			continue
+		}
+		if !cutoff.IsZero() && !submission.CreatedAt.Before(cutoff) {
+			// Frozen view: submissions inside the freeze window are masked
+			// away but remembered so the affected cell can be flagged.
+			hasLateSubmissions[index] = true
+			continue
+		}
+		if submission.Verdict != "" && submission.Verdict != "queued" {
+			finished = append(finished, submission)
+		}
+	}
+	running := map[int]float64{}
+	for _, submission := range finished {
+		index := problemIndex[submission.ProblemSlug]
+		target := &entry.Problems[index]
+		target.Attempts++
+		switch c.Format {
+		case FormatACM:
+			if submission.Verdict == "accepted" && !target.IsSolved {
+				target.IsSolved = true
+				solvedAt := submission.CreatedAt
+				target.FirstSolvedAt = &solvedAt
+				target.PenaltyMinutes = int(submission.CreatedAt.Sub(c.StartsAt).Minutes()) +
+					(target.Attempts-1)*c.PenaltyMinutes
+			}
+		case FormatCSP:
+			target.Score = submission.Score // last submission counts
+			if submission.Verdict == "accepted" && target.FirstSolvedAt == nil {
+				solvedAt := submission.CreatedAt
+				target.FirstSolvedAt = &solvedAt
+			}
+		default: // fully_open / noi: best score, first accepted breaks ties
+			if submission.Score > target.Score {
+				target.Score = submission.Score
+			}
+			if submission.Verdict == "accepted" && target.FirstSolvedAt == nil {
+				solvedAt := submission.CreatedAt
+				target.FirstSolvedAt = &solvedAt
+				target.IsSolved = true
+			}
+		}
+		if submission.Score > running[index] {
+			running[index] = submission.Score
+		}
+	}
+	for i := range entry.Problems {
+		problem := &entry.Problems[i]
+		if frozen && hasLateSubmissions[i] {
+			problem.Frozen = true
+		}
+		entry.TotalScore += problem.Score
+		if problem.IsSolved {
+			entry.SolvedCount++
+			entry.PenaltyMinutes += problem.PenaltyMinutes
+		}
+	}
+	entry.lastImprovedAt = improvementTime(c, finished, problemIndex, running, entry.TotalScore)
+	return entry
+}
+
+// improvementTime reports when the running best total first reached the
+// final total (earliest-solve tiebreak); for last-basis formats it is the
+// time of the last finished submission.
+func improvementTime(c Contest, finished []ContestSubmission, problemIndex map[string]int, best map[int]float64, total float64) time.Time {
+	if total == 0 {
+		return time.Time{}
+	}
+	if c.ScoreBasis == ScoreBasisLast {
+		return finished[len(finished)-1].CreatedAt
+	}
+	running := map[int]float64{}
+	for _, submission := range finished {
+		index := problemIndex[submission.ProblemSlug]
+		if submission.Score > running[index] {
+			running[index] = submission.Score
+		}
+		sum := 0.0
+		for _, score := range running {
+			sum += score
+		}
+		if sum >= total {
+			return submission.CreatedAt
+		}
+	}
+	_ = best // best totals are recomputed chronologically above
+	return time.Time{}
+}
+
+func (s *Service) contestSubmissionsLocked(contestID uuid.UUID) []ContestSubmission {
+	if s.submissions == nil {
+		return nil
+	}
+	return s.submissions.ContestSubmissions(contestID)
+}

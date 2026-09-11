@@ -1,0 +1,261 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"hsoj/internal/domain"
+	"hsoj/internal/judge"
+	"hsoj/internal/platform/httpx"
+	"hsoj/internal/problem"
+)
+
+// contestProblemStore layers the contest temporary-privilege bypass on top of
+// the normal problem visibility rules used by the judge pipeline.
+type contestProblemStore struct {
+	judge.ProblemStore
+	system  systemProblemStore
+	domains *domain.Service
+}
+
+// systemProblemStore is the visibility-free read surface reserved for the
+// bypass; *problem.Service implements it.
+type systemProblemStore interface {
+	SystemProblem(slug string) (problem.ProblemDetail, error)
+	SystemLatestPublishedTestData(slug string) (problem.TestDataRevision, error)
+}
+
+func (s contestProblemStore) bypass(actor uuid.UUID, slug string) bool {
+	return s.domains.ContestProblemBypass(actor, slug, time.Now().UTC())
+}
+
+func (s contestProblemStore) Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error) {
+	if s.bypass(actor, slug) {
+		if detail, err := s.system.SystemProblem(slug); err == nil {
+			return detail, nil
+		}
+	}
+	return s.ProblemStore.Problem(actor, slug)
+}
+
+func (s contestProblemStore) LatestPublishedTestData(actor uuid.UUID, slug string) (problem.TestDataRevision, error) {
+	if s.bypass(actor, slug) {
+		if revision, err := s.system.SystemLatestPublishedTestData(slug); err == nil {
+			return revision, nil
+		}
+	}
+	return s.ProblemStore.LatestPublishedTestData(actor, slug)
+}
+
+func (s contestProblemStore) Can(actor uuid.UUID, slug string, permission problem.Permission) bool {
+	if permission == problem.PermissionView && s.bypass(actor, slug) {
+		return true
+	}
+	return s.ProblemStore.Can(actor, slug, permission)
+}
+
+// contestSubmissionSource adapts the judge feed to the scoreboard source.
+type contestSubmissionSource struct {
+	judge *judge.Service
+}
+
+func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domain.ContestSubmission {
+	items := s.judge.ContestSubmissions(contestID)
+	out := make([]domain.ContestSubmission, 0, len(items))
+	for _, item := range items {
+		out = append(out, domain.ContestSubmission{
+			ID: item.ID, UserID: item.UserID, ProblemSlug: item.ProblemSlug,
+			CreatedAt: item.CreatedAt, Status: string(item.Status),
+			Verdict: item.Verdict, Score: item.Score,
+		})
+	}
+	return out
+}
+
+// parseDomainID accepts a UUID plus the `0` alias for the global root
+// domain.
+func parseDomainID(raw string) (uuid.UUID, error) {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" || raw == "0" || raw == uuid.Nil.String() {
+		return domain.GlobalDomainID, nil
+	}
+	return uuid.Parse(raw)
+}
+
+func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
+	var rankErr *domain.RankError
+	switch {
+	case errors.As(err, &rankErr):
+		offenders := make([]string, 0, len(rankErr.Offenders))
+		for _, id := range rankErr.Offenders {
+			offenders = append(offenders, id.String())
+		}
+		httpx.Fail(w, r, http.StatusForbidden, "permission_hierarchy_violation",
+			"actor rank is insufficient for one or more targets", map[string]any{"userIds": offenders})
+	case errors.Is(err, domain.ErrInvalidInput):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain request", nil)
+	case errors.Is(err, domain.ErrConflictingMasks):
+		httpx.Fail(w, r, http.StatusBadRequest, "conflicting_masks", "allow, deny and clear permissions must be disjoint", nil)
+	case errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrContestNotFound):
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "domain resource not found", nil)
+	case errors.Is(err, domain.ErrBlacklisted):
+		httpx.Fail(w, r, http.StatusForbidden, "domain_blacklisted", "user is permanently blacklisted in this domain", nil)
+	case errors.Is(err, domain.ErrJoinClosed):
+		httpx.Fail(w, r, http.StatusForbidden, "join_closed", "team does not accept joins", nil)
+	case errors.Is(err, domain.ErrNotRegistered):
+		httpx.Fail(w, r, http.StatusForbidden, "contest_registration_required", "contest registration is required", nil)
+	case errors.Is(err, domain.ErrContestNotRunning):
+		httpx.Fail(w, r, http.StatusForbidden, "contest_not_running", "contest is not running", nil)
+	case errors.Is(err, domain.ErrSubmissionLimit):
+		httpx.Fail(w, r, http.StatusForbidden, "submission_limit_exceeded", "contest submission limit reached", nil)
+	case errors.Is(err, domain.ErrScoreboardHidden):
+		httpx.Fail(w, r, http.StatusForbidden, "scoreboard_hidden", "scoreboard is hidden until the contest ends", nil)
+	case errors.Is(err, domain.ErrForbidden):
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
+	default:
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "domain operation failed", nil)
+	}
+}
+
+func (s *Server) joinTeamByUUID(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		UUID        string `json:"uuid"`
+		InviteToken string `json:"inviteToken"`
+		Message     string `json:"message"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid join request", nil)
+		return
+	}
+	teamID, err := uuid.Parse(strings.TrimSpace(input.UUID))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team uuid", nil)
+		return
+	}
+	outcome, err := s.domainService.JoinByUUID(u.ID, teamID, input.InviteToken, input.Message)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, outcome)
+}
+
+func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
+		return
+	}
+	var input struct {
+		Scope   string `json:"scope"`
+		Updates []struct {
+			UserID uuid.UUID `json:"userId"`
+			Allow  []string  `json:"allow"`
+			Deny   []string  `json:"deny"`
+			Clear  []string  `json:"clear"`
+		} `json:"updates"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil || input.Scope == "" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch permission request", nil)
+		return
+	}
+	updates := make([]domain.BatchPermissionUpdate, 0, len(input.Updates))
+	for _, item := range input.Updates {
+		updates = append(updates, domain.BatchPermissionUpdate{
+			UserID: item.UserID, Allow: item.Allow, Deny: item.Deny, Clear: item.Clear,
+		})
+	}
+	views, err := s.domainService.BatchUpdatePermissions(u.ID, domainID, input.Scope, updates, input.Reason)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": views})
+}
+
+func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
+		return
+	}
+	var input struct {
+		ProblemLabel string     `json:"problemLabel"`
+		Language     string     `json:"language"`
+		Source       string     `json:"source"`
+		OpenSource   *bool      `json:"openSource"`
+		TeamID       *uuid.UUID `json:"teamId"`
+		Reason       string     `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest submission", nil)
+		return
+	}
+	now := time.Now().UTC()
+	target, ok := s.domainService.ContestProblemByLabel(contestID, input.ProblemLabel)
+	if !ok {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
+		return
+	}
+	existing := 0
+	for _, submission := range s.judgeService.ContestSubmissions(contestID) {
+		if submission.UserID == u.ID && submission.ProblemSlug == target.ProblemSlug {
+			existing++
+		}
+	}
+	if _, _, err := s.domainService.ResolveSubmitTarget(u.ID, contestID, input.ProblemLabel, existing, now); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	teamID := uuid.Nil
+	if input.TeamID != nil {
+		teamID = *input.TeamID
+	}
+	var publisher judge.JobPublisher
+	if s.redis != nil {
+		publisher = func(ctx context.Context, job judge.Job) error {
+			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
+			return err
+		}
+	}
+	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
+		Actor: u.ID, TeamID: teamID, ContestID: contestID, ProblemSlug: target.ProblemSlug,
+		Language: input.Language, SourceText: input.Source, DefaultOpen: u.DefaultCodeOpen,
+		OpenSource: input.OpenSource, Reason: input.Reason,
+		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+	}, publisher)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusAccepted, created)
+}
+
+func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
+		return
+	}
+	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
+		return
+	}
+	board, err := s.domainService.Scoreboard(u.ID, domainID, contestID, time.Now().UTC())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, board)
+}

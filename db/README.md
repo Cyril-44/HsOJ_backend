@@ -1,8 +1,8 @@
 # Database
 
-HsOJ uses PostgreSQL and separates tables into `auth`, `i18n`, `workspace`,
-`storage`, `problem`, `judge`, `contest`, `content`, `community`, `chat`, and
-`audit` schemas.
+HsOJ uses PostgreSQL and separates tables into `auth`, `i18n`, `iam`, `domain`,
+`workspace`, `storage`, `problem`, `judge`, `contest`, `content`, `community`,
+`chat`, `clipboard`, and `audit` schemas.
 
 ## Local setup
 
@@ -32,6 +32,13 @@ columns already represented. Problem types are rows in
 configuration through `problem.revision_type_configs`; the initial set is
 traditional, interactive, communication, and output-only.
 
+Implemented immutable revision tables retain transition metadata:
+`auth.profile_revisions.changed_by/change_reason`,
+`problem.problem_revisions.created_by/reason`,
+`judge.testdata_revisions.created_by/reason`, and
+`judge.submission_revisions.requested_by/reason`.  Actor columns are populated
+from the authenticated operation, never from a client-provided actor field.
+
 Submission history is immutable at the revision level. A submission revision pins
 the problem revision and published test-data revision, retains the source hash
 and open-source decision, records aggregate and testcase results, and references
@@ -39,3 +46,21 @@ its transfer. The resettable bootstrap transport is a dedicated directory below
 `/tmp/problem/`; `judge.file_transfers` and `judge.transfer_objects` keep the
 kind, root, relative object path, checksum, and size so HTTP and remote adapters
 can later use the same contract without rewriting submissions.
+
+`problem.current_revision_integrity_violations` reports problems whose current
+revision pointer is null/zero, missing, or belongs to another problem. For an
+early-development database containing pre-FK dirty rows,
+`problem.repair_current_revision_pointers()` repoints each affected problem to
+its highest revision in one SQL statement.
+
+The `domain` schema is the unified tenant model: the global site is the root
+domain with the fixed zero-UUID id (seeded in `db/seed.sql`), and every team
+is a `kind='team'` domain whose primary key doubles as the unguessable handle
+for private-team access. Problems, contests, discussions and blogs carry a
+NOT NULL `domain_id` defaulting to the root domain. Per-user permission
+overrides are disjoint bigint bitmaps (`allow_mask`/`deny_mask`) over the
+`iam.permissions` catalogue (`bit_position` 0..63, `group_code` for the
+grouped admin UI); `iam.user_permissions` is the global scope and
+`iam.domain_user_permissions` the per-domain scope. Evaluation precedence and
+the administrative rank rules are specified in
+[`docs/domain-authorization.md`](../docs/domain-authorization.md).

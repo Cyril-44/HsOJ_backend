@@ -192,7 +192,7 @@ CREATE TABLE IF NOT EXISTS problem.locales (
 CREATE TABLE IF NOT EXISTS problem.problem_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE CASCADE,
  revision_no integer NOT NULL CHECK (revision_no > 0), visibility problem.visibility NOT NULL DEFAULT 'private',
- created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text,
  published_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (problem_id, revision_no)
 );
 -- Compatibility name used by early clients.
@@ -278,7 +278,7 @@ CREATE TABLE IF NOT EXISTS judge.testdata_revisions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), problem_revision_id uuid NOT NULL REFERENCES problem.problem_revisions(id) ON DELETE CASCADE,
  revision_no integer NOT NULL CHECK (revision_no > 0),
  source_revision_id uuid REFERENCES judge.testdata_revisions(id) ON DELETE SET NULL,
- created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, published_at timestamptz,
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, reason text, published_at timestamptz,
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (problem_revision_id, revision_no)
 );
 CREATE TABLE IF NOT EXISTS judge.testcase_groups (
@@ -470,6 +470,42 @@ DO $$ BEGIN
  ALTER TABLE problem.problems ADD CONSTRAINT problems_current_testdata_revision_fk
  FOREIGN KEY (current_testdata_revision_id) REFERENCES judge.testdata_revisions(id) ON DELETE SET NULL;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE OR REPLACE VIEW problem.current_revision_integrity_violations AS
+SELECT p.id, p.slug, p.current_revision_id,
+       CASE
+         WHEN p.current_revision_id IS NULL THEN 'current_revision_id_is_null'
+         WHEN p.current_revision_id = '00000000-0000-0000-0000-000000000000'::uuid THEN 'current_revision_id_is_zero'
+         WHEN r.id IS NULL THEN 'current_revision_does_not_exist'
+         ELSE 'current_revision_belongs_to_another_problem'
+       END AS reason
+FROM problem.problems p
+LEFT JOIN problem.problem_revisions r
+  ON r.id = p.current_revision_id AND r.problem_id = p.id
+WHERE p.current_revision_id IS NULL
+   OR p.current_revision_id = '00000000-0000-0000-0000-000000000000'::uuid
+   OR r.id IS NULL;
+CREATE OR REPLACE FUNCTION problem.repair_current_revision_pointers()
+RETURNS SETOF problem.problems
+LANGUAGE SQL AS $$
+WITH latest AS (
+  SELECT DISTINCT ON (problem_id) id, problem_id
+  FROM problem.problem_revisions
+  ORDER BY problem_id, revision_no DESC
+), repaired AS (
+  UPDATE problem.problems p
+  SET current_revision_id = latest.id, updated_at = now()
+  FROM latest
+  WHERE p.id = latest.problem_id
+    AND (p.current_revision_id IS NULL
+      OR p.current_revision_id = '00000000-0000-0000-0000-000000000000'::uuid
+      OR NOT EXISTS (
+        SELECT 1 FROM problem.problem_revisions valid
+        WHERE valid.id = p.current_revision_id AND valid.problem_id = p.id
+      ))
+  RETURNING p.*
+)
+SELECT * FROM repaired;
+$$;
 
 -- API-level anti-abuse policy: route prefixes inherit the closest matching
 -- policy.  A caller supplies a token only when the matching policy requires it.
@@ -696,3 +732,204 @@ CREATE INDEX IF NOT EXISTS idx_discussion_posts_discussion ON community.discussi
 CREATE INDEX IF NOT EXISTS idx_clipboard_documents_owner ON clipboard.documents(owner_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_http_actor_time ON audit.http_requests(actor_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_revisions_entity ON audit.entity_revisions(entity_type, entity_id, revision_no DESC);
+
+-- Unified domain (tenant) model.  Every piece of content belongs to exactly one
+-- domain; the global site is the special root domain whose id is the zero UUID
+-- (the UUID analogue of `domain_id = 0`).  A team IS a domain of kind `team`,
+-- so membership, blacklist and role machinery is shared by teams and the root
+-- domain.  The root-domain owner is the site administrator and is assigned
+-- manually at the database level, never through the API.
+CREATE SCHEMA IF NOT EXISTS domain;
+DO $$ BEGIN CREATE TYPE domain.kind AS ENUM ('global','team');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE domain.role AS ENUM ('member','admin','super_admin','owner');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE domain.join_type AS ENUM ('open','invite','closed');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE TABLE IF NOT EXISTS domain.domains (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ kind domain.kind NOT NULL DEFAULT 'team',
+ slug text UNIQUE,
+ name text NOT NULL,
+ description text NOT NULL DEFAULT '',
+ owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ is_public boolean NOT NULL DEFAULT true,
+ join_type domain.join_type NOT NULL DEFAULT 'invite',
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ CHECK (kind <> 'team' OR owner_id IS NOT NULL),
+ CHECK (kind <> 'global' OR join_type = 'closed')
+);
+DROP TRIGGER IF EXISTS domains_touch_updated_at ON domain.domains;
+CREATE TRIGGER domains_touch_updated_at BEFORE UPDATE ON domain.domains
+ FOR EACH ROW EXECUTE FUNCTION auth.touch_updated_at();
+CREATE TABLE IF NOT EXISTS domain.members (
+ domain_id uuid NOT NULL REFERENCES domain.domains(id) ON DELETE CASCADE,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ role domain.role NOT NULL DEFAULT 'member',
+ joined_at timestamptz NOT NULL DEFAULT now(),
+ added_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ PRIMARY KEY (domain_id, user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_domain_single_owner ON domain.members(domain_id) WHERE role = 'owner';
+CREATE TABLE IF NOT EXISTS domain.blacklists (
+ domain_id uuid NOT NULL REFERENCES domain.domains(id) ON DELETE CASCADE,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ reason text NOT NULL DEFAULT '',
+ added_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (domain_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS domain.join_requests (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ domain_id uuid NOT NULL REFERENCES domain.domains(id) ON DELETE CASCADE,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','blacklisted','withdrawn')),
+ message text NOT NULL DEFAULT '',
+ decided_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ decided_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_join_request_pending ON domain.join_requests(domain_id, user_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_join_requests_user ON domain.join_requests(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_domain_members_user ON domain.members(user_id);
+CREATE INDEX IF NOT EXISTS idx_domain_blacklists_user ON domain.blacklists(user_id);
+
+-- Fine-grained per-user overrides.  Permission bits are catalogued in
+-- iam.permissions(bit_position); allow_mask/deny_mask are bigint bitmaps where
+-- a set allow bit forces the permission on and a set deny bit forces it off.
+-- Overrides are disjoint by constraint; when both are unset the decision falls
+-- through to the domain role and then the global baseline.
+ALTER TABLE iam.permissions ADD COLUMN IF NOT EXISTS bit_position integer CHECK (bit_position BETWEEN 0 AND 63);
+ALTER TABLE iam.permissions ADD COLUMN IF NOT EXISTS group_code text NOT NULL DEFAULT 'general';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_permissions_bit_position ON iam.permissions(bit_position) WHERE bit_position IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_permissions_group ON iam.permissions(group_code);
+CREATE TABLE IF NOT EXISTS domain.role_permissions (
+ role domain.role NOT NULL,
+ permission_id uuid NOT NULL REFERENCES iam.permissions(id) ON DELETE CASCADE,
+ PRIMARY KEY (role, permission_id)
+);
+CREATE TABLE IF NOT EXISTS iam.user_permissions (
+ user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+ allow_mask bigint NOT NULL DEFAULT 0 CHECK (allow_mask >= 0),
+ deny_mask bigint NOT NULL DEFAULT 0 CHECK (deny_mask >= 0),
+ CHECK ((allow_mask & deny_mask) = 0),
+ updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ reason text, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS iam.domain_user_permissions (
+ domain_id uuid NOT NULL REFERENCES domain.domains(id) ON DELETE CASCADE,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ allow_mask bigint NOT NULL DEFAULT 0 CHECK (allow_mask >= 0),
+ deny_mask bigint NOT NULL DEFAULT 0 CHECK (deny_mask >= 0),
+ CHECK ((allow_mask & deny_mask) = 0),
+ updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ reason text, updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (domain_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_domain_user_permissions_user ON iam.domain_user_permissions(user_id);
+
+-- Content ownership: problems, contests, discussions and blogs all carry the
+-- domain they were created in.  Existing rows default to the global root
+-- domain (zero UUID, seeded in db/seed.sql).
+ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS domain_id uuid NOT NULL
+  DEFAULT '00000000-0000-0000-0000-000000000000' REFERENCES domain.domains(id) ON DELETE RESTRICT;
+ALTER TABLE problem.problems ADD COLUMN IF NOT EXISTS is_globally_exposed boolean NOT NULL DEFAULT false;
+ALTER TABLE content.posts ADD COLUMN IF NOT EXISTS domain_id uuid NOT NULL
+  DEFAULT '00000000-0000-0000-0000-000000000000' REFERENCES domain.domains(id) ON DELETE RESTRICT;
+ALTER TABLE content.posts ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'private'
+  CHECK (visibility IN ('public','domain','private'));
+ALTER TABLE content.posts ADD COLUMN IF NOT EXISTS moderation_state text NOT NULL DEFAULT 'published'
+  CHECK (moderation_state IN ('published','hidden','removed'));
+ALTER TABLE community.discussions ADD COLUMN IF NOT EXISTS domain_id uuid NOT NULL
+  DEFAULT '00000000-0000-0000-0000-000000000000' REFERENCES domain.domains(id) ON DELETE RESTRICT;
+ALTER TABLE community.discussions ADD COLUMN IF NOT EXISTS moderation_state text NOT NULL DEFAULT 'published'
+  CHECK (moderation_state IN ('published','hidden','removed'));
+CREATE INDEX IF NOT EXISTS idx_problems_domain ON problem.problems(domain_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_domain ON content.posts(domain_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discussions_domain ON community.discussions(domain_id, updated_at DESC);
+
+-- Contest engine.  Format rows decide ranking semantics:
+--   fully_open: free submissions, live public scoreboard, best score + earliest solve.
+--   csp:        free submissions, scoreboard/own score hidden during the contest, last submission counts.
+--   noi:        per-problem submission cap, own score visible in real time, scoreboard hidden, best score.
+--   acm:        solved count + penalty, scoreboard frozen for the trailing freeze_minutes window.
+-- freeze_minutes + scoreboard_unfrozen_at realize the ACM freeze board; a
+-- contest manager may unfreeze early by setting scoreboard_unfrozen_at.
+DO $$ BEGIN CREATE TYPE contest.format AS ENUM ('fully_open','csp','noi','acm');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE contest.visibility AS ENUM ('domain','global');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE contest.participation AS ENUM ('open','domain_members','invite');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE contest.score_basis AS ENUM ('best','last');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN CREATE TYPE contest.scoreboard_visibility AS ENUM ('live','hidden','frozen');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS domain_id uuid NOT NULL
+  DEFAULT '00000000-0000-0000-0000-000000000000' REFERENCES domain.domains(id) ON DELETE RESTRICT;
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS format contest.format NOT NULL DEFAULT 'fully_open';
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS visibility contest.visibility NOT NULL DEFAULT 'domain';
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS participation contest.participation NOT NULL DEFAULT 'domain_members';
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS score_basis contest.score_basis NOT NULL DEFAULT 'best';
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS scoreboard_visibility contest.scoreboard_visibility NOT NULL DEFAULT 'live';
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS own_score_visible boolean NOT NULL DEFAULT true;
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS freeze_minutes integer CHECK (freeze_minutes >= 0);
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS scoreboard_unfrozen_at timestamptz;
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS penalty_minutes integer NOT NULL DEFAULT 20 CHECK (penalty_minutes >= 0);
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS max_submissions_per_problem integer CHECK (max_submissions_per_problem > 0);
+ALTER TABLE contest.contests ADD COLUMN IF NOT EXISTS current_revision_id uuid;
+-- Contest rules are ranking-relevant mutable state, so every change leaves an
+-- immutable snapshot revision (dispute audit + restore semantics).
+CREATE TABLE IF NOT EXISTS contest.revisions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ contest_id uuid NOT NULL REFERENCES contest.contests(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK (revision_no > 0),
+ name text NOT NULL, description text NOT NULL DEFAULT '',
+ starts_at timestamptz NOT NULL, ends_at timestamptz NOT NULL,
+ format contest.format NOT NULL, visibility contest.visibility NOT NULL,
+ participation contest.participation NOT NULL, score_basis contest.score_basis NOT NULL,
+ scoreboard_visibility contest.scoreboard_visibility NOT NULL, own_score_visible boolean NOT NULL,
+ freeze_minutes integer, penalty_minutes integer, max_submissions_per_problem integer,
+ state audit.revision_state NOT NULL DEFAULT 'active',
+ changed_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ reason text, created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE (contest_id, revision_no)
+);
+DO $$ BEGIN
+ ALTER TABLE contest.contests ADD CONSTRAINT contests_current_revision_fk
+ FOREIGN KEY (current_revision_id) REFERENCES contest.revisions(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+ALTER TABLE contest.problems ADD COLUMN IF NOT EXISTS label text;
+ALTER TABLE contest.problems ADD COLUMN IF NOT EXISTS max_submissions integer CHECK (max_submissions > 0);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_contest_problem_label ON contest.problems(contest_id, label) WHERE label IS NOT NULL;
+ALTER TABLE contest.participants ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'contestant'
+  CHECK (role IN ('contestant','observer','manager'));
+CREATE TABLE IF NOT EXISTS contest.invitations (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ contest_id uuid NOT NULL REFERENCES contest.contests(id) ON DELETE CASCADE,
+ user_id uuid REFERENCES auth.users(id) ON DELETE CASCADE, email text NOT NULL DEFAULT '',
+ token_hash text NOT NULL UNIQUE,
+ invited_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ expires_at timestamptz NOT NULL, accepted_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_contests_domain_start ON contest.contests(domain_id, starts_at DESC);
+CREATE INDEX IF NOT EXISTS idx_contest_participants_user ON contest.participants(user_id);
+CREATE INDEX IF NOT EXISTS idx_contest_invitations_contest ON contest.invitations(contest_id, created_at DESC);
+-- Submissions record their contest so scoreboards and submission caps are a
+-- single indexed query; contest_id doubles as the temporary-privilege link.
+ALTER TABLE judge.submissions ADD COLUMN IF NOT EXISTS contest_id uuid REFERENCES contest.contests(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_submissions_contest_time ON judge.submissions(contest_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_contest_user_problem
+  ON judge.submissions(contest_id, user_id, problem_id) WHERE contest_id IS NOT NULL;
+
+-- User center relations.  community.follows already models follow/followed
+-- pairs; favorites cover blog, discussion, problem and contest bookmarks.
+CREATE INDEX IF NOT EXISTS idx_follows_followed ON community.follows(followed_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS community.favorites (
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ target_type text NOT NULL CHECK (target_type IN ('post','discussion','problem','contest')),
+ target_id uuid NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (user_id, target_type, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_favorites_target ON community.favorites(target_type, target_id);

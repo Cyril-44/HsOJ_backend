@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"hsoj/internal/auth"
+	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
@@ -30,6 +31,7 @@ type Server struct {
 	auth           *auth.Service
 	problemService *problem.Service
 	judgeService   *judge.Service
+	domainService  *domain.Service
 	hub            *ws.Hub
 	redis          *redis.Client
 	idempotency    *idempotencyCache
@@ -44,10 +46,19 @@ func New(cfg config.Config) *Server {
 	}
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
 	problemService := problem.NewService(authService)
+	domainService := domain.NewService(authService)
+	// The judge problem store is wrapped with the contest temporary-privilege
+	// bypass: registered participants may read and submit a contest's private
+	// problems while the contest runs.
+	judgeService := judge.NewService(contestProblemStore{
+		ProblemStore: problemService, system: problemService, domains: domainService,
+	}, authService)
+	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
 	return &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
-		judgeService: judge.NewService(problemService, authService),
-		hub:          ws.New(cfg.WebSocketAllowedOrigins), redis: client,
+		judgeService:  judgeService,
+		domainService: domainService,
+		hub:           ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 	}
 }
@@ -147,6 +158,22 @@ func (s *Server) Router() http.Handler {
 					r.Use(s.requireReason)
 					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
 				})
+			})
+			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("team_join", true))
+				r.Post("/teams/join-by-uuid", s.joinTeamByUUID)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("domain_admin", false))
+				r.Post("/domains/{domainId}/admin/users/batch-permissions", s.batchPermissions)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("contest_submission", true))
+				r.Post("/contests/{contestId}/submit", s.contestSubmit)
 			})
 		})
 	})
@@ -432,7 +459,14 @@ func (s *Server) restoreProfile(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid revision id", nil)
 		return
 	}
-	revision, err := s.auth.RestoreProfile(u.ID, id)
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid profile restore request", nil)
+		return
+	}
+	revision, err := s.auth.RestoreProfile(u.ID, id, input.Reason)
 	if err != nil {
 		httpx.Fail(w, r, 404, "not_found", "profile revision not found", nil)
 		return
@@ -638,7 +672,14 @@ func (s *Server) updateProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	if err := s.problemService.DeleteProblem(u.ID, chi.URLParam(r, "slug")); err != nil {
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem retraction request", nil)
+		return
+	}
+	if err := s.problemService.DeleteProblem(u.ID, chi.URLParam(r, "slug"), input.Reason); err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
@@ -646,7 +687,14 @@ func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	restored, err := s.problemService.RestoreProblem(u.ID, chi.URLParam(r, "slug"))
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem restore request", nil)
+		return
+	}
+	restored, err := s.problemService.RestoreProblem(u.ID, chi.URLParam(r, "slug"), input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -669,7 +717,14 @@ func (s *Server) restoreProblemRevision(w http.ResponseWriter, r *http.Request) 
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id", nil)
 		return
 	}
-	restored, err := s.problemService.RestoreRevision(u.ID, chi.URLParam(r, "slug"), revisionID)
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision restore request", nil)
+		return
+	}
+	restored, err := s.problemService.RestoreRevision(u.ID, chi.URLParam(r, "slug"), revisionID, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -686,7 +741,7 @@ func (s *Server) publishProblemRevision(w http.ResponseWriter, r *http.Request) 
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid publish request", nil)
 		return
 	}
-	published, err := s.problemService.PublishRevision(u.ID, chi.URLParam(r, "slug"), input.RevisionID)
+	published, err := s.problemService.PublishRevision(u.ID, chi.URLParam(r, "slug"), input.RevisionID, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -704,12 +759,15 @@ func (s *Server) problemLocales(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) createProblemLocale(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.LocalizedContent
+	var input struct {
+		problem.LocalizedContent
+		Reason string `json:"reason"`
+	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
 		return
 	}
-	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), input.Locale, input)
+	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), input.Locale, input.LocalizedContent, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -718,12 +776,15 @@ func (s *Server) createProblemLocale(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) updateProblemLocale(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.LocalizedContent
+	var input struct {
+		problem.LocalizedContent
+		Reason string `json:"reason"`
+	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
 		return
 	}
-	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input)
+	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input.LocalizedContent, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -732,7 +793,14 @@ func (s *Server) updateProblemLocale(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) deleteProblemLocale(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	updated, err := s.problemService.DeleteLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"))
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale deletion request", nil)
+		return
+	}
+	updated, err := s.problemService.DeleteLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -787,7 +855,14 @@ func (s *Server) patchTestdataRevision(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) publishTestdataRevision(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	published, err := s.problemService.PublishTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata publish request", nil)
+		return
+	}
+	published, err := s.problemService.PublishTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -860,7 +935,14 @@ func (s *Server) updateTestCase(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) deleteTestCase(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	updated, err := s.problemService.DeleteCase(u.ID, chi.URLParam(r, "caseId"))
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase deletion request", nil)
+		return
+	}
+	updated, err := s.problemService.DeleteCase(u.ID, chi.URLParam(r, "caseId"), input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -915,6 +997,8 @@ func (s *Server) deleteProblemGrant(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) writeProblemError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, problem.ErrInvalidCurrentRevision):
+		httpx.Fail(w, r, http.StatusInternalServerError, "invalid_problem_revision_state", "problem current revision is invalid", nil)
 	case errors.Is(err, problem.ErrInvalidInput):
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem request", nil)
 	case errors.Is(err, problem.ErrSlugExists):
@@ -1044,6 +1128,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 		Language    string     `json:"language"`
 		Source      string     `json:"source"`
 		OpenSource  *bool      `json:"openSource,omitempty"`
+		Reason      string     `json:"reason,omitempty"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission", nil)
@@ -1063,6 +1148,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ProblemSlug: input.ProblemSlug, Language: input.Language,
 		SourceText: input.Source, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
+		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	}, publisher)
 	if err != nil {
@@ -1086,7 +1172,14 @@ func (s *Server) rejudgeSubmission(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 	}
-	updated, err := s.judgeService.Rejudge(r.Context(), u.ID, id, publisher)
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid rejudge request", nil)
+		return
+	}
+	updated, err := s.judgeService.Rejudge(r.Context(), u.ID, id, input.Reason, publisher)
 	if err != nil {
 		s.writeJudgeError(w, r, err)
 		return

@@ -62,7 +62,7 @@ func TestProfileHistoryAndSensitiveChanges(t *testing.T) {
 	if !ok || len(history) != 3 {
 		t.Fatalf("unexpected history: %#v", history)
 	}
-	restored, err := s.RestoreProfile(u.ID, history[0].ID)
+	restored, err := s.RestoreProfile(u.ID, history[0].ID, "restore profile regression")
 	if err != nil || restored.RevisionNo != 4 || restored.Profile.DisplayName != "Original" {
 		t.Fatalf("restore: %#v %v", restored, err)
 	}

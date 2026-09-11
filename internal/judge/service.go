@@ -53,7 +53,9 @@ type SubmissionInput struct {
 	SourceText     string
 	DefaultOpen    bool
 	OpenSource     *bool
+	Reason         string
 	IdempotencyKey string
+	ContestID      uuid.UUID
 }
 
 type Transfer struct {
@@ -72,6 +74,8 @@ type SubmissionRevision struct {
 	TestdataRevisionID uuid.UUID        `json:"testdataRevisionId"`
 	SourceSHA256       string           `json:"sourceSha256"`
 	IsOpenSource       bool             `json:"isOpenSource"`
+	RequestedBy        uuid.UUID        `json:"requestedBy"`
+	Reason             string           `json:"reason,omitempty"`
 	Status             SubmissionStatus `json:"status"`
 	Verdict            string           `json:"verdict"`
 	Score              float64          `json:"score"`
@@ -101,6 +105,7 @@ type Submission struct {
 	ID                uuid.UUID `json:"id"`
 	UserID            uuid.UUID `json:"userId"`
 	TeamID            uuid.UUID `json:"teamId,omitempty"`
+	ContestID         uuid.UUID `json:"contestId,omitempty"`
 	ProblemID         uuid.UUID `json:"problemId"`
 	ProblemSlug       string    `json:"problemSlug"`
 	Language          string    `json:"language"`
@@ -168,7 +173,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	input.ProblemSlug = strings.ToLower(strings.TrimSpace(input.ProblemSlug))
 	input.Language = strings.ToLower(strings.TrimSpace(input.Language))
 	if input.Actor == uuid.Nil || input.ProblemSlug == "" || !validSubmissionLanguage(input.Language) ||
-		len(input.SourceText) == 0 || len(input.SourceText) > 1024*1024 {
+		len(input.SourceText) == 0 || len(input.SourceText) > 1024*1024 || !validRevisionReason(input.Reason) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	if s.problems == nil || s.identities == nil {
@@ -227,11 +232,12 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID,
 		ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID,
 		SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen,
+		RequestedBy: input.Actor, Reason: strings.TrimSpace(input.Reason),
 		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
 	}
 	stored := &StoredSubmission{
 		Submission: Submission{
-			ID: id, UserID: input.Actor, TeamID: input.TeamID, ProblemID: detail.ID,
+			ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
 			ProblemSlug: detail.Slug, Language: input.Language, CurrentRevisionID: revision.ID,
 			CreatedAt: now, UpdatedAt: now,
 		},
@@ -291,6 +297,40 @@ func (s *Service) List(actor uuid.UUID) []SubmissionView {
 	return out
 }
 
+// ContestSubmission is the scoreboard feed record for one contest-linked
+// submission, carrying its current verdict and score.
+type ContestSubmission struct {
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	ProblemSlug string
+	CreatedAt   time.Time
+	Status      SubmissionStatus
+	Verdict     string
+	Score       float64
+}
+
+// ContestSubmissions returns every submission linked to a contest in
+// chronological order.  It backs the derived scoreboard; visibility
+// filtering happens in the scoreboard layer, not here.
+func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]ContestSubmission, 0)
+	for _, stored := range s.items {
+		if stored.ContestID != contestID {
+			continue
+		}
+		current := stored.currentRevision()
+		items = append(items, ContestSubmission{
+			ID: stored.ID, UserID: stored.UserID, ProblemSlug: stored.ProblemSlug,
+			CreatedAt: stored.CreatedAt, Status: current.Status, Verdict: current.Verdict,
+			Score: current.Score,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.Before(items[j].CreatedAt) })
+	return items
+}
+
 func (s *Service) View(actor, id uuid.UUID) (SubmissionView, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -305,7 +345,10 @@ func (s *Service) Result(actor, id uuid.UUID) (SubmissionView, error) {
 	return s.View(actor, id)
 }
 
-func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, publish JobPublisher) (SubmissionView, error) {
+func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason string, publish JobPublisher) (SubmissionView, error) {
+	if !validRevisionReason(reason) {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
 	s.mu.Lock()
 	stored, ok := s.items[id]
 	if !ok {
@@ -328,6 +371,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, publish JobP
 		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Trigger: "rejudge", JobID: jobID,
 		ProblemRevisionID: old.ProblemRevisionID, TestdataRevisionID: old.TestdataRevisionID,
 		SourceSHA256: old.SourceSHA256, IsOpenSource: old.IsOpenSource,
+		RequestedBy: actor, Reason: strings.TrimSpace(reason),
 		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
 	}
 	problemRevision, ok := s.problemRevisionByID(actor, stored, old.ProblemRevisionID)
@@ -650,6 +694,8 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.TeamID.String()))
 	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.ContestID.String()))
+	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.ProblemSlug))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.Language))
@@ -664,6 +710,10 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 
 func validSubmissionLanguage(language string) bool {
 	return language == "python3" || language == "go" || language == "cpp17"
+}
+
+func validRevisionReason(reason string) bool {
+	return len(strings.TrimSpace(reason)) <= 2048
 }
 
 func statusFromVerdict(verdict string) SubmissionStatus {

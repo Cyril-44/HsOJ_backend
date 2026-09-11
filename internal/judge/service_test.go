@@ -32,7 +32,7 @@ func newJudgeFixture(t *testing.T) (*Service, *auth.Service, uuid.UUID, uuid.UUI
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := problems.PublishRevision(owner.ID, "judge-task", created.CurrentRevision.ID)
+	published, err := problems.PublishRevision(owner.ID, "judge-task", created.CurrentRevision.ID, "publish judge fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func newJudgeFixture(t *testing.T) (*Service, *auth.Service, uuid.UUID, uuid.UUI
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedTestdata, err := problems.PublishTestData(owner.ID, "judge-task", testdata.ID.String())
+	publishedTestdata, err := problems.PublishTestData(owner.ID, "judge-task", testdata.ID.String(), "publish judge testdata")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestSubmissionTemporaryTransferHistoryAndCodePermissions(t *testing.T) {
 		t.Fatalf("result was not stored: %#v %v", finished, err)
 	}
 
-	rejudged, err := service.Rejudge(context.Background(), ownerID, created.ID, nil)
+	rejudged, err := service.Rejudge(context.Background(), ownerID, created.ID, "rejudge regression", nil)
 	if err != nil || len(rejudged.Revisions) != 2 || rejudged.CurrentRevision.RevisionNo != 2 {
 		t.Fatalf("rejudge revision: %#v %v", rejudged, err)
 	}

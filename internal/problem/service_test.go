@@ -62,7 +62,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	if err != nil || len(revisions) != 2 {
 		t.Fatalf("revision history: %#v %v", revisions, err)
 	}
-	restored, err := service.RestoreRevision(owner, created.Slug, revisions[0].ID)
+	restored, err := service.RestoreRevision(owner, created.Slug, revisions[len(revisions)-1].ID, "restore problem regression")
 	if err != nil || restored.CurrentRevision.RevisionNo != 3 || restored.CurrentRevision.Locales[0].Title != "传统题" {
 		t.Fatalf("restore revision: %#v %v", restored, err)
 	}
@@ -85,6 +85,40 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	}
 	if _, err := service.Grants(viewer, created.Slug); !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrNotFound) {
 		t.Fatalf("editor unexpectedly manages grants: %v", err)
+	}
+}
+
+func TestProblemCurrentRevisionIntegrityDiagnostics(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	created, err := service.CreateProblem(owner, ProblemInput{
+		Slug: "integrity", Locale: "en-US", Title: "Integrity", TypeCode: "traditional",
+		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := service.problems[created.ID]
+	originalID := stored.CurrentRevisionID
+
+	stored.CurrentRevisionID = uuid.Nil
+	issues := service.IntegrityIssues()
+	if len(issues) != 1 || issues[0].ProblemID != created.ID || issues[0].Reason != "current_revision_id_is_zero" {
+		t.Fatalf("zero pointer was not diagnosed: %#v", issues)
+	}
+	if _, err := service.UpdateProblem(owner, "integrity", ProblemUpdate{}); err != ErrInvalidCurrentRevision {
+		t.Fatalf("update used a fallback revision: %v", err)
+	}
+
+	stored.CurrentRevisionID = uuid.New()
+	issues = service.IntegrityIssues()
+	if len(issues) != 1 || issues[0].Reason != "current_revision_does_not_exist" {
+		t.Fatalf("missing pointer was not diagnosed: %#v", issues)
+	}
+
+	stored.CurrentRevisionID = originalID
+	if issues = service.IntegrityIssues(); len(issues) != 0 {
+		t.Fatalf("valid pointer reported issues: %#v", issues)
 	}
 }
 
@@ -138,7 +172,7 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		if c.Type != tt.typeCode {
 			t.Fatalf("%s case became %q", tt.typeCode, c.Type)
 		}
-		if _, err := service.PublishTestData(actor, p.Slug, revision.ID.String()); err != nil {
+		if _, err := service.PublishTestData(actor, p.Slug, revision.ID.String(), "publish testdata regression"); err != nil {
 			t.Fatalf("%s publish: %v", tt.typeCode, err)
 		}
 	}
@@ -169,7 +203,7 @@ func TestTestCaseMutationCreatesNewRevision(t *testing.T) {
 	if err != nil || updated.RevisionNo != 2 || updated.Groups[0].Cases[0].Input.Text != "3" {
 		t.Fatalf("case update: %#v %v", updated, err)
 	}
-	final, err := service.DeleteCase(owner, updated.Groups[0].Cases[0].ID.String())
+	final, err := service.DeleteCase(owner, updated.Groups[0].Cases[0].ID.String(), "delete testcase regression")
 	if err != nil || final.RevisionNo != 3 || len(final.Groups[0].Cases) != 0 {
 		t.Fatalf("case delete: %#v %v", final, err)
 	}

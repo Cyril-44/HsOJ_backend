@@ -55,6 +55,8 @@ type ProfileRevision struct {
 	ID         uuid.UUID     `json:"id"`
 	RevisionNo int           `json:"revisionNo"`
 	Profile    PublicProfile `json:"profile"`
+	ChangedBy  uuid.UUID     `json:"changedBy"`
+	Reason     string        `json:"reason,omitempty"`
 	CreatedAt  time.Time     `json:"createdAt"`
 }
 type ProfileInput struct {
@@ -63,6 +65,7 @@ type ProfileInput struct {
 	Signature         *string            `json:"signature"`
 	AvatarURL         *string            `json:"avatarUrl"`
 	ProfileVisibility *ProfileVisibility `json:"profileVisibility"`
+	Reason            string             `json:"reason,omitempty"`
 }
 type PreferencesInput struct {
 	PreferredLocale *string `json:"preferredLocale"`
@@ -127,7 +130,10 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	}
 	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", DefaultCodeOpen: false}
 	p := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
-	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{ID: uuid.New(), RevisionNo: 1, Profile: p, CreatedAt: p.UpdatedAt}}}
+	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
+		ID: uuid.New(), RevisionNo: 1, Profile: p, ChangedBy: u.ID, Reason: "register",
+		CreatedAt: p.UpdatedAt,
+	}}}
 	return u, s.token(u, s.accessSecret, s.accessTTL, "access"), nil
 }
 func (s *Service) Login(email, password string) (User, string, error) {
@@ -235,6 +241,22 @@ func (s *Service) IsAdmin(id uuid.UUID) bool {
 	defer s.mu.RUnlock()
 	x := s.accountByIDLocked(id)
 	return x != nil && x.user.Role == "admin"
+}
+
+// IsActiveUser reports whether the account exists and is usable; the domain
+// permission evaluator treats missing accounts as a hard deny.
+func (s *Service) IsActiveUser(id uuid.UUID) bool {
+	_, ok := s.UserByID(id)
+	return ok
+}
+
+// DisplayName resolves a display name for scoreboard rendering.
+func (s *Service) DisplayName(id uuid.UUID) string {
+	u, ok := s.UserByID(id)
+	if !ok {
+		return ""
+	}
+	return u.DisplayName
 }
 
 func (s *Service) CreateTeam(actor uuid.UUID, name string) (Team, error) {
@@ -380,7 +402,7 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 	}
 	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 ||
 		len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) ||
-		!validProfileVisibility(next.ProfileVisibility) {
+		!validProfileVisibility(next.ProfileVisibility) || !validRevisionReason(input.Reason) {
 		return ProfileRevision{}, ErrInvalidProfile
 	}
 	if next == x.profile {
@@ -390,11 +412,14 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 	x.profile = next
 	x.profile.UserID = id
 	x.profile.UpdatedAt = time.Now().UTC()
-	r := ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile, CreatedAt: x.profile.UpdatedAt}
+	r := ProfileRevision{
+		ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile,
+		ChangedBy: id, Reason: strings.TrimSpace(input.Reason), CreatedAt: x.profile.UpdatedAt,
+	}
 	x.revisions = append(x.revisions, r)
 	return r, nil
 }
-func (s *Service) RestoreProfile(id, revisionID uuid.UUID) (ProfileRevision, error) {
+func (s *Service) RestoreProfile(id, revisionID uuid.UUID, reason string) (ProfileRevision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -403,10 +428,16 @@ func (s *Service) RestoreProfile(id, revisionID uuid.UUID) (ProfileRevision, err
 	}
 	for _, old := range x.revisions {
 		if old.ID == revisionID {
+			if !validRevisionReason(reason) {
+				return ProfileRevision{}, ErrInvalidProfile
+			}
 			x.user.DisplayName = old.Profile.DisplayName
 			x.profile = old.Profile
 			x.profile.UpdatedAt = time.Now().UTC()
-			r := ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile, CreatedAt: x.profile.UpdatedAt}
+			r := ProfileRevision{
+				ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: x.profile,
+				ChangedBy: id, Reason: strings.TrimSpace(reason), CreatedAt: x.profile.UpdatedAt,
+			}
 			x.revisions = append(x.revisions, r)
 			return r, nil
 		}
@@ -505,6 +536,11 @@ func validatePassword(password string) error {
 		return ErrInvalidProfile
 	}
 	return nil
+}
+
+func validRevisionReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	return len(reason) <= 2048
 }
 func (s *Service) accountByIDLocked(id uuid.UUID) *account {
 	for _, x := range s.users {

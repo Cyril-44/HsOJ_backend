@@ -141,7 +141,7 @@ func TestProfileEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil || len(history.Data.Items) != 2 {
 		t.Fatalf("unexpected profile history: %s (%v)", rec.Body.String(), err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/auth/profile/revisions/"+history.Data.Items[0].ID+"/restore", nil)
+	req = httptest.NewRequest(http.MethodPost, "/auth/profile/revisions/"+history.Data.Items[0].ID+"/restore", strings.NewReader(`{"reason":"restore profile regression"}`))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
@@ -375,6 +375,199 @@ func TestProblemResourcePermissions(t *testing.T) {
 	}
 }
 
+func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
+	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	registerRequest := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(`{
+		"email":"problem-lifecycle@example.com","password":"password1234","displayName":"Lifecycle"
+	}`))
+	registerRecord := httptest.NewRecorder()
+	s.Router().ServeHTTP(registerRecord, registerRequest)
+	if registerRecord.Code != http.StatusCreated {
+		t.Fatalf("register: status=%d body=%s", registerRecord.Code, registerRecord.Body.String())
+	}
+	loginRequest := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{
+		"email":"problem-lifecycle@example.com","password":"password1234"
+	}`))
+	loginRecord := httptest.NewRecorder()
+	s.Router().ServeHTTP(loginRecord, loginRequest)
+	if loginRecord.Code != http.StatusOK {
+		t.Fatalf("login: status=%d body=%s", loginRecord.Code, loginRecord.Body.String())
+	}
+	var loginResponse struct {
+		Data struct {
+			AccessToken string `json:"accessToken"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(loginRecord.Body.Bytes(), &loginResponse); err != nil {
+		t.Fatal(err)
+	}
+	token := loginResponse.Data.AccessToken
+
+	type revision struct {
+		ID            string                     `json:"id"`
+		ProblemID     string                     `json:"problemId"`
+		RevisionNo    int                        `json:"revisionNo"`
+		Visibility    string                     `json:"visibility"`
+		TimeLimitMS   int                        `json:"timeLimitMs"`
+		MemoryLimitKB int                        `json:"memoryLimitKb"`
+		Locales       []problem.LocalizedContent `json:"locales"`
+		State         string                     `json:"state"`
+	}
+	type detail struct {
+		ID                uuid.UUID         `json:"id"`
+		CurrentRevisionID string            `json:"currentRevisionId"`
+		CurrentRevision   revision          `json:"currentRevision"`
+		Revisions         []revision        `json:"revisions"`
+		Grants            []json.RawMessage `json:"grants"`
+	}
+	do := func(method, path, body string) (*httptest.ResponseRecorder, detail) {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		record := httptest.NewRecorder()
+		s.Router().ServeHTTP(record, request)
+		var response struct {
+			Data detail `json:"data"`
+		}
+		if record.Code >= 200 && record.Code < 300 {
+			if err := json.Unmarshal(record.Body.Bytes(), &response); err != nil {
+				t.Fatalf("%s %s decode: %v body=%s", method, path, err, record.Body.String())
+			}
+		}
+		return record, response.Data
+	}
+
+	record, _ := do(http.MethodGet, "/problem-banks", "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"slug":"main"`) {
+		t.Fatalf("problem banks bootstrap check: status=%d body=%s", record.Code, record.Body.String())
+	}
+	record, _ = do(http.MethodGet, "/problem-types", "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"code":"traditional"`) {
+		t.Fatalf("problem types bootstrap check: status=%d body=%s", record.Code, record.Body.String())
+	}
+
+	record, created := do(http.MethodPost, "/problems", `{
+		"slug":"lifecycle-problem","locale":"zh-CN","title":"第一版",
+		"statement":"初始描述","typeCode":"traditional","typeConfig":{},
+		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
+	}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create problem: status=%d body=%s", record.Code, record.Body.String())
+	}
+	if created.CurrentRevision.ID == uuid.Nil.String() || created.CurrentRevision.RevisionNo != 1 {
+		t.Fatalf("create did not return persistent revision 1: %#v", created)
+	}
+	if created.CurrentRevisionID != created.CurrentRevision.ID || created.ID == uuid.Nil {
+		t.Fatalf("create current pointer mismatch: %#v", created)
+	}
+	if created.Grants == nil || len(created.Grants) != 0 {
+		t.Fatalf("create grants must be an empty array, got %#v", created.Grants)
+	}
+	if len(created.CurrentRevision.Locales) != 1 || created.CurrentRevision.Locales[0].Locale != "zh-CN" {
+		t.Fatalf("create locale was not preserved exactly: %#v", created.CurrentRevision.Locales)
+	}
+
+	record, updated := do(http.MethodPatch, "/problems/lifecycle-problem", `{
+		"locales":[
+			{"locale":"zh-CN","title":"第二版","statement":"第二版描述"},
+			{"locale":"en-US","title":"Version 2","statement":"Second statement"}
+		]
+	}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("first patch: status=%d body=%s", record.Code, record.Body.String())
+	}
+	if updated.CurrentRevision.RevisionNo != 2 || updated.CurrentRevision.ID == uuid.Nil.String() ||
+		updated.CurrentRevisionID != updated.CurrentRevision.ID {
+		t.Fatalf("first patch did not create and point to revision 2: %#v", updated)
+	}
+	if updated.CurrentRevision.Visibility != "private" || updated.CurrentRevision.TimeLimitMS != 1000 ||
+		updated.CurrentRevision.MemoryLimitKB != 262144 || updated.CurrentRevision.Locales[0].Locale != "zh-CN" ||
+		updated.CurrentRevision.Locales[1].Locale != "en-US" {
+		t.Fatalf("first patch did not inherit and preserve current values: %#v", updated.CurrentRevision)
+	}
+
+	publishBody := fmt.Sprintf(`{"revisionId":%q,"reason":"publish regression revision"}`, updated.CurrentRevision.ID)
+	record, published := do(http.MethodPost, "/problems/lifecycle-problem/publish", publishBody)
+	if record.Code != http.StatusOK || published.CurrentRevision.RevisionNo != 3 ||
+		published.CurrentRevision.State != "active" || published.CurrentRevision.ID == uuid.Nil.String() ||
+		published.CurrentRevisionID != published.CurrentRevision.ID {
+		t.Fatalf("publish revision 2: status=%d body=%s", record.Code, record.Body.String())
+	}
+
+	record, _ = do(http.MethodPost, "/problems/lifecycle-problem/publish", `{"revisionId":"00000000-0000-0000-0000-000000000000","reason":"invalid"}`)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("zero revision UUID was accepted: status=%d body=%s", record.Code, record.Body.String())
+	}
+
+	record, activePatch := do(http.MethodPatch, "/problems/lifecycle-problem", `{
+		"visibility":"public","timeLimitMs":3000,"memoryLimitKb":524288,
+		"locales":[
+			{"locale":"zh-CN","title":"第三版","statement":"第三版新描述","inputSpec":"新输入","outputSpec":"新输出"},
+			{"locale":"en-US","title":"Version 3","statement":"Third statement"}
+		]
+	}`)
+	if record.Code != http.StatusOK || activePatch.CurrentRevision.RevisionNo != 4 ||
+		activePatch.CurrentRevision.ID == uuid.Nil.String() || activePatch.CurrentRevisionID != activePatch.CurrentRevision.ID {
+		t.Fatalf("patch after publish: status=%d body=%s", record.Code, record.Body.String())
+	}
+	current := activePatch.CurrentRevision
+	if current.State != "active" || current.Visibility != "public" || current.TimeLimitMS != 3000 ||
+		current.MemoryLimitKB != 524288 || current.Locales[0].Title != "第三版" ||
+		current.Locales[0].Statement != "第三版新描述" || current.Locales[0].Locale != "zh-CN" ||
+		current.Locales[1].Locale != "en-US" {
+		t.Fatalf("patch after publish lost requested changes: %#v", current)
+	}
+
+	record, nextPatch := do(http.MethodPatch, "/problems/lifecycle-problem", `{
+		"locales":[{"locale":"zh-CN","title":"第四版","statement":"第四版描述"}]
+	}`)
+	if record.Code != http.StatusOK || nextPatch.CurrentRevision.RevisionNo != 5 ||
+		nextPatch.CurrentRevision.State != "active" || nextPatch.CurrentRevisionID != nextPatch.CurrentRevision.ID {
+		t.Fatalf("active repeated patch: status=%d body=%s", record.Code, record.Body.String())
+	}
+
+	restorePath := "/problems/lifecycle-problem/revisions/" + activePatch.CurrentRevision.ID + "/restore"
+	record, restored := do(http.MethodPost, restorePath, `{"reason":"restore lifecycle regression"}`)
+	if record.Code != http.StatusOK || restored.CurrentRevision.RevisionNo != 6 ||
+		restored.CurrentRevision.State != "active" || restored.CurrentRevisionID != restored.CurrentRevision.ID ||
+		restored.CurrentRevision.Locales[0].Title != "第三版" {
+		t.Fatalf("restore historical revision: status=%d body=%s", record.Code, record.Body.String())
+	}
+
+	record, fetched := do(http.MethodGet, "/problems/lifecycle-problem", "")
+	if record.Code != http.StatusOK || fetched.CurrentRevisionID != fetched.CurrentRevision.ID ||
+		fetched.CurrentRevision.ID != restored.CurrentRevision.ID || fetched.CurrentRevision.State != "active" {
+		t.Fatalf("GET after lifecycle mutations: status=%d body=%s", record.Code, record.Body.String())
+	}
+	seen := map[string]bool{}
+	previous := len(fetched.Revisions) + 1
+	for _, item := range fetched.Revisions {
+		if item.ID == uuid.Nil.String() || seen[item.ID] {
+			t.Fatalf("invalid or duplicate revision ID: %#v", item)
+		}
+		if item.RevisionNo >= previous {
+			t.Fatalf("revisions are not in descending order: %#v", fetched.Revisions)
+		}
+		seen[item.ID] = true
+		previous = item.RevisionNo
+	}
+
+	record, _ = do(http.MethodPost, "/problems", `{
+		"slug":"bad-locale","locale":"zh-cn","title":"Bad locale","typeCode":"traditional",
+		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
+	}`)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("lowercase locale was silently normalized: status=%d body=%s", record.Code, record.Body.String())
+	}
+	record, _ = do(http.MethodPost, "/problems", `{
+		"slug":"unknown-locale","locale":"fr-FR","title":"Unknown locale","typeCode":"traditional",
+		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
+	}`)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("unknown locale was accepted: status=%d body=%s", record.Code, record.Body.String())
+	}
+}
+
 func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
 	owner, token, err := s.auth.Register("submission-owner@example.com", "password1234", "Owner")
@@ -388,7 +581,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := s.problemService.PublishRevision(owner.ID, "submission-task", created.CurrentRevision.ID)
+	published, err := s.problemService.PublishRevision(owner.ID, "submission-task", created.CurrentRevision.ID, "publish submission fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +596,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedTestdata, err := s.problemService.PublishTestData(owner.ID, "submission-task", testdata.ID.String())
+	publishedTestdata, err := s.problemService.PublishTestData(owner.ID, "submission-task", testdata.ID.String(), "publish submission testdata")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +722,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := s.problemService.PublishRevision(owner.ID, "team-task", created.CurrentRevision.ID)
+	published, err := s.problemService.PublishRevision(owner.ID, "team-task", created.CurrentRevision.ID, "publish team fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +735,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishTestData(owner.ID, "team-task", testdata.ID.String()); err != nil {
+	if _, err := s.problemService.PublishTestData(owner.ID, "team-task", testdata.ID.String(), "publish team testdata"); err != nil {
 		t.Fatal(err)
 	}
 	teamID, err := uuid.Parse(team.Data.ID)
@@ -564,5 +757,179 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "team-secret()") ||
 		!strings.Contains(record.Body.String(), `"codePermission":"team"`) {
 		t.Fatalf("team member cannot read internal submission: %d %s", record.Code, record.Body.String())
+	}
+}
+
+func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
+	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	user, token, err := s.auth.Register("revision-metadata@example.com", "password1234", "Metadata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		record := httptest.NewRecorder()
+		s.Router().ServeHTTP(record, request)
+		return record
+	}
+
+	record := do(http.MethodPatch, "/auth/profile", `{
+		"displayName":"Metadata Updated","bio":"metadata bio","reason":"profile update regression"
+	}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("profile update reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var profileRevision struct {
+		Data struct {
+			ChangedBy string `json:"changedBy"`
+			Reason    string `json:"reason"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &profileRevision); err != nil {
+		t.Fatal(err)
+	}
+	if profileRevision.Data.ChangedBy != user.ID.String() || profileRevision.Data.Reason != "profile update regression" {
+		t.Fatalf("profile revision metadata missing: %#v", profileRevision.Data)
+	}
+
+	record = do(http.MethodPost, "/problems", `{
+		"slug":"metadata-problem","locale":"zh-CN","title":"Metadata","typeCode":"traditional",
+		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144,
+		"reason":"problem creation regression"
+	}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("problem create reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var created struct {
+		Data struct {
+			CurrentRevision struct {
+				ID        string `json:"id"`
+				CreatedBy string `json:"createdBy"`
+				Reason    string `json:"reason"`
+			} `json:"currentRevision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Data.CurrentRevision.CreatedBy != user.ID.String() ||
+		created.Data.CurrentRevision.Reason != "problem creation regression" {
+		t.Fatalf("problem revision metadata missing: %#v", created.Data.CurrentRevision)
+	}
+
+	record = do(http.MethodPatch, "/problems/metadata-problem", `{
+		"timeLimitMs":2000,"reason":"problem patch regression"
+	}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("problem patch reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var patched struct {
+		Data struct {
+			CurrentRevision struct {
+				ID        string `json:"id"`
+				CreatedBy string `json:"createdBy"`
+				Reason    string `json:"reason"`
+			} `json:"currentRevision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.Data.CurrentRevision.ID == created.Data.CurrentRevision.ID ||
+		patched.Data.CurrentRevision.CreatedBy != user.ID.String() ||
+		patched.Data.CurrentRevision.Reason != "problem patch regression" {
+		t.Fatalf("patched problem revision metadata missing: %#v", patched.Data.CurrentRevision)
+	}
+
+	publishBody := fmt.Sprintf(`{"revisionId":%q,"reason":"problem publish regression"}`, patched.Data.CurrentRevision.ID)
+	record = do(http.MethodPost, "/problems/metadata-problem/publish", publishBody)
+	if record.Code != http.StatusOK {
+		t.Fatalf("problem publish reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var published struct {
+		Data struct {
+			CurrentRevision struct {
+				CreatedBy string `json:"createdBy"`
+				Reason    string `json:"reason"`
+			} `json:"currentRevision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &published); err != nil {
+		t.Fatal(err)
+	}
+	if published.Data.CurrentRevision.CreatedBy != user.ID.String() ||
+		published.Data.CurrentRevision.Reason != "problem publish regression" {
+		t.Fatalf("published problem revision metadata missing: %#v", published.Data.CurrentRevision)
+	}
+
+	testdataBody := fmt.Sprintf(`{
+		"problemRevisionId":%q,
+		"reason":"testdata creation regression",
+		"groups":[{"name":"samples","cases":[{"type":"traditional","input":{"text":"1"},"expectedOutput":{"text":"2"}}]}]
+	}`, patched.Data.CurrentRevision.ID)
+	record = do(http.MethodPost, "/problems/metadata-problem/testdata-revisions", testdataBody)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("testdata create reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var testdata struct {
+		Data struct {
+			ID        string `json:"id"`
+			CreatedBy string `json:"createdBy"`
+			Reason    string `json:"reason"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &testdata); err != nil {
+		t.Fatal(err)
+	}
+	if testdata.Data.CreatedBy != user.ID.String() || testdata.Data.Reason != "testdata creation regression" {
+		t.Fatalf("testdata revision metadata missing: %#v", testdata.Data)
+	}
+
+	record = do(http.MethodPost, "/problems/metadata-problem/testdata-revisions/"+testdata.Data.ID+"/publish", `{
+		"reason":"testdata publish regression"
+	}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("testdata publish reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	if !strings.Contains(record.Body.String(), `"createdBy":"`+user.ID.String()+`"`) ||
+		!strings.Contains(record.Body.String(), `"reason":"testdata publish regression"`) {
+		t.Fatalf("published testdata revision metadata missing: %s", record.Body.String())
+	}
+
+	record = do(http.MethodPost, "/submissions", `{
+		"problemSlug":"metadata-problem","language":"python3","source":"print(2)",
+		"reason":"submission regression"
+	}`)
+	if record.Code != http.StatusAccepted {
+		t.Fatalf("submission reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	var submission struct {
+		Data struct {
+			ID              string `json:"id"`
+			CurrentRevision struct {
+				RequestedBy string `json:"requestedBy"`
+				Reason      string `json:"reason"`
+			} `json:"currentRevision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &submission); err != nil {
+		t.Fatal(err)
+	}
+	if submission.Data.CurrentRevision.RequestedBy != user.ID.String() ||
+		submission.Data.CurrentRevision.Reason != "submission regression" {
+		t.Fatalf("submission revision metadata missing: %#v", submission.Data.CurrentRevision)
+	}
+
+	record = do(http.MethodPost, "/submissions/"+submission.Data.ID+"/rejudge", `{
+		"reason":"rejudge regression"
+	}`)
+	if record.Code != http.StatusAccepted {
+		t.Fatalf("rejudge reason: status=%d body=%s", record.Code, record.Body.String())
+	}
+	if !strings.Contains(record.Body.String(), `"requestedBy":"`+user.ID.String()+`"`) ||
+		!strings.Contains(record.Body.String(), `"reason":"rejudge regression"`) {
+		t.Fatalf("rejudge revision metadata missing: %s", record.Body.String())
 	}
 }

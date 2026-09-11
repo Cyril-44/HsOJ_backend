@@ -8,7 +8,8 @@ info:
     are normative in docs/structure.md and will be promoted here alongside
     each implementation module.
     All write operations use Idempotency-Key. CAPTCHA is resolved by inherited
-    server policy (auth/admin v2 checkbox; problem writes, submissions, and
+    server policy (auth/admin/domain-admin v2 checkbox; problem writes,
+    submissions, contest submissions, team joins, and
     publishing/community actions v3) and uses X-Recaptcha-Token when required.
 servers:
   - url: /
@@ -184,6 +185,11 @@ paths:
           required: true
           schema: {type: string, format: uuid}
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevisionReason'}
       responses:
         "200":
           description: New restored profile revision
@@ -396,6 +402,153 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TeamMemberListEnvelope'}
         "403": {description: Only owners or admins may add members, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/join-by-uuid:
+    post:
+      summary: Join a team (including a private team) by its UUID handle
+      description: |
+        Resolves a team domain by its unguessable UUID. Blacklisted users are
+        rejected permanently regardless of the team's current join policy.
+        `join_type=open` joins immediately; `invite` requires a valid invite
+        token (or creates a pending join request when the deployment prefers
+        moderation); `closed` rejects the join.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /teams/join, action: team_join, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamJoinByUuidRequest'}
+      responses:
+        "200":
+          description: Joined (or join request recorded for invite-type teams)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TeamJoinResultEnvelope'}
+        "400": {description: Invalid UUID or request, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403":
+          description: |
+            Team is closed, the caller is blacklisted, or the join type is
+            invite-only without a valid token. Blacklist denials are permanent
+            even if the team later becomes public/open.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        "404": {description: No team with that UUID, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /domains/{domainId}/admin/users/batch-permissions:
+    post:
+      summary: Batch-apply per-user permission overrides inside a domain
+      description: |
+        Administrative batch update of the per-user override bitmaps. Entries
+        are validated as one transaction: `allow` force-enables permissions,
+        `deny` force-disables them, `clear` returns them to inherit. Hierarchy
+        is rank-checked per entry — an Admin cannot manage SuperAdmins or the
+        Owner, and promoting anyone to Admin or above requires at least
+        SuperAdmin. Every applied entry writes an audit.admin_actions row.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v2_checkbox, policy: /domains, action: domain_admin}
+      parameters:
+        - $ref: '#/components/parameters/DomainId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchPermissionsRequest'}
+      responses:
+        "200":
+          description: Applied overrides (grouped permission catalogue view)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchPermissionsResultEnvelope'}
+        "400": {description: Conflicting allow/deny masks or invalid permission codes, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403":
+          description: |
+            Rank insufficient for at least one entry (Admin cannot manage
+            SuperAdmin/Owner; promotion to Admin requires SuperAdmin). No entry
+            is applied. The offending userIds are listed in error.details.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        "404": {description: Domain not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /contests/{contestId}/submit:
+    post:
+      summary: Submit code to a contest problem and create submission revision 1
+      description: |
+        Requires contest registration (contest.participants) and the contest
+        window to be open. Registered participants receive the temporary
+        in-contest view+submit privilege for the contest's problems, including
+        private ones; the privilege expires automatically at ends_at.
+        Format-specific limits apply before queueing: NOI per-problem
+        submission caps and ACM/CSP rule checks.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters:
+        - name: contestId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestSubmitRequest'}
+      responses:
+        "202":
+          description: Submission queued with contest linkage
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
+        "400": {description: Invalid submission or problem label, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403":
+          description: |
+            Not registered, contest not running, submission cap reached
+            (submission_limit_exceeded), or problem permission denied.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        "404": {description: Contest or contest problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /domains/{domainId}/contests/{contestId}/scoreboard:
+    get:
+      summary: Contest scoreboard with format-aware ranking and ACM freeze handling
+      description: |
+        Ranking semantics per format. fully_open: live board, best score,
+        earliest-solve tiebreak. csp: `403 scoreboard_hidden` while the contest
+        runs; the board appears after ends_at and scores use the last
+        submission per problem. noi: board hidden to participants during the
+        contest; own scores are visible in real time elsewhere. acm: rank by
+        solved count then penalty; while `ends_at - freeze_minutes <= now <
+        scoreboard_unfrozen_at` the non-privileged response is computed only
+        from submissions created before the freeze start, affected rows carry
+        `frozen: true` and masked scores, and `data.freeze` reports the
+        window. Contest managers (role=manager), domain admins and site admins
+        always receive the live board (`data.freeze.bypassed=true`).
+      security: [{bearerAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/DomainId'
+        - name: contestId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Format-aware scoreboard
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ScoreboardEnvelope'}
+        "400": {description: Invalid IDs, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403":
+          description: |
+            Scoreboard hidden by format policy (csp/noi during the contest) or
+            domain visibility denied for non-members.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        "404": {description: Contest not found in this domain, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /problem-banks:
     get:
       security: [{bearerAuth: []}]
@@ -537,7 +690,7 @@ paths:
           schema: {type: string}
       responses:
         "200":
-          description: Immutable problem revision history
+          description: Immutable problem revision history ordered by revisionNo descending
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemRevisionListEnvelope'}
@@ -644,6 +797,11 @@ paths:
       summary: Remove one locale by creating a new revision
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevisionReason'}
       responses:
         "200":
           description: Updated problem revision
@@ -841,6 +999,11 @@ paths:
       summary: Delete a testcase by creating a new test-data revision
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevisionReason'}
       responses:
         "200":
           description: New test-data revision
@@ -1057,6 +1220,16 @@ components:
         type: string
         minLength: 1
         maxLength: 255
+    DomainId:
+      name: domainId
+      in: path
+      required: true
+      description: |
+        Domain (team) UUID. The global root domain is addressed with the zero
+        UUID or the literal `0`.
+      schema:
+        type: string
+        example: 00000000-0000-0000-0000-000000000000
   securitySchemes:
     bearerAuth:
       type: http
@@ -1181,14 +1354,17 @@ components:
         avatarUrl: {type: string, maxLength: 2048, description: Empty clears the avatar; otherwise an HTTP(S) URL.}
         profileVisibility:
           $ref: '#/components/schemas/ProfileVisibility'
+        reason: {type: string, maxLength: 2048}
     ProfileRevision:
       type: object
-      required: [id, revisionNo, profile, createdAt]
+      required: [id, revisionNo, profile, changedBy, createdAt]
       properties:
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}
         profile:
           $ref: '#/components/schemas/PublicProfile'
+        changedBy: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
         createdAt: {type: string, format: date-time}
     ProfileRevisionEnvelope:
       type: object
@@ -1350,6 +1526,7 @@ components:
         statement: {type: string}
         inputSpec: {type: string}
         outputSpec: {type: string}
+        reason: {type: string, maxLength: 2048, writeOnly: true}
     LocalizedContentList:
       type: object
       required: [items]
@@ -1383,6 +1560,7 @@ components:
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
         createdBy: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
         createdAt: {type: string, format: date-time}
         publishedAt: {type: string, format: date-time, nullable: true}
         state: {$ref: '#/components/schemas/RevisionState'}
@@ -1415,6 +1593,7 @@ components:
             revisions:
               type: array
               items: {$ref: '#/components/schemas/ProblemRevision'}
+              description: Immutable history ordered by revisionNo descending.
             grants:
               type: array
               items: {$ref: '#/components/schemas/ProblemGrant'}
@@ -1472,6 +1651,7 @@ components:
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
+        reason: {type: string, maxLength: 2048}
     ProblemUpdateRequest:
       type: object
       minProperties: 1
@@ -1488,6 +1668,7 @@ components:
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
+        reason: {type: string, maxLength: 2048}
     TestAsset:
       type: object
       properties:
@@ -1508,6 +1689,7 @@ components:
         config:
           type: object
           additionalProperties: true
+        reason: {type: string, maxLength: 2048}
     TestCase:
       allOf:
         - $ref: '#/components/schemas/TestCaseInput'
@@ -1533,6 +1715,7 @@ components:
         cases:
           type: array
           items: {$ref: '#/components/schemas/TestCaseInput'}
+        reason: {type: string, maxLength: 2048}
     TestCaseGroup:
       allOf:
         - $ref: '#/components/schemas/TestCaseGroupInput'
@@ -1583,6 +1766,7 @@ components:
         revisionNo: {type: integer, minimum: 1}
         sourceRevisionId: {type: string, format: uuid}
         createdBy: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
         createdAt: {type: string, format: date-time}
         publishedAt: {type: string, format: date-time, nullable: true}
         groups:
@@ -1618,6 +1802,7 @@ components:
         groups:
           type: array
           items: {$ref: '#/components/schemas/TestCaseGroupInput'}
+        reason: {type: string, maxLength: 2048}
     TestdataPatchRequest:
       type: object
       required: [groups]
@@ -1626,6 +1811,7 @@ components:
         groups:
           type: array
           items: {$ref: '#/components/schemas/TestCaseGroupInput'}
+        reason: {type: string, maxLength: 2048}
     GrantSubjectKind:
       type: string
       enum: [user, team, workspace_role, system_role]
@@ -1697,7 +1883,7 @@ components:
         sandbox: {type: string}
     SubmissionRevision:
       type: object
-      required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, status, verdict, score, totalTimeMs, peakMemoryKb, cases, createdAt]
+      required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, verdict, score, totalTimeMs, peakMemoryKb, cases, createdAt]
       properties:
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}
@@ -1708,6 +1894,8 @@ components:
         testdataRevisionId: {type: string, format: uuid}
         sourceSha256: {type: string, minLength: 64, maxLength: 64}
         isOpenSource: {type: boolean}
+        requestedBy: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
         status: {$ref: '#/components/schemas/SubmissionStatus'}
         verdict: {type: string}
         score: {type: number, minimum: 0, maximum: 100}
@@ -1799,9 +1987,15 @@ components:
         language: {type: string, enum: [python3, go, cpp17]}
         source: {type: string, minLength: 1, maxLength: 1048576}
         openSource:
-        type: boolean
-        nullable: true
-        description: Overrides the account defaultCodeOpen preference.
+          type: boolean
+          nullable: true
+          description: Overrides the account defaultCodeOpen preference.
+        reason: {type: string, maxLength: 2048}
+    RevisionReason:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string, maxLength: 2048}
     PrivilegedReason:
       type: object
       required: [reason]
@@ -1869,5 +2063,196 @@ components:
       required: [data, meta]
       properties:
         data: {$ref: '#/components/schemas/TeamMemberList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TeamJoinByUuidRequest:
+      type: object
+      required: [uuid]
+      additionalProperties: false
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          description: The team domain's UUID handle; this is the only way to reach a private team.
+        inviteToken:
+          type: string
+          description: Required when the team's join_type is `invite`.
+        message:
+          type: string
+          maxLength: 2048
+          description: Optional application note stored on the join request.
+    TeamDomain:
+      type: object
+      required: [id, kind, name, isPublic, joinType]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [team]}
+        slug: {type: string}
+        name: {type: string}
+        description: {type: string}
+        isPublic: {type: boolean}
+        joinType: {type: string, enum: [open, invite, closed]}
+        ownerId: {type: string, format: uuid, nullable: true}
+        createdAt: {type: string, format: date-time}
+    TeamJoinResult:
+      type: object
+      required: [team, status]
+      properties:
+        team: {$ref: '#/components/schemas/TeamDomain'}
+        status:
+          type: string
+          enum: [joined, pending]
+          description: "`pending` when the team is invite-only and requests require approval."
+    TeamJoinResultEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TeamJoinResult'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    PermissionCode:
+      type: string
+      description: Permission catalogue code; bits are assigned in iam.permissions.
+      enum:
+        [problem.view, problem.edit, problem.manage, problem.create,
+         contest.view, contest.create, contest.participate,
+         discussion.view, discussion.create, discussion.reply, discussion.moderate,
+         blog.view, blog.create, blog.comment, blog.moderate,
+         submission.create, team.join, domain.manage]
+    BatchPermissionUpdate:
+      type: object
+      required: [userId]
+      additionalProperties: false
+      properties:
+        userId: {type: string, format: uuid}
+        allow:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+          description: Permissions force-enabled for this user (override ON).
+        deny:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+          description: Permissions force-disabled for this user (override OFF).
+        clear:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+          description: Permissions returned to inherit (override removed).
+    BatchPermissionsRequest:
+      type: object
+      required: [updates, reason]
+      additionalProperties: false
+      properties:
+        scope:
+          type: string
+          enum: [domain, global]
+          default: domain
+          description: Whether the overrides apply inside this domain only or site-wide.
+        updates:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: '#/components/schemas/BatchPermissionUpdate'}
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+    UserPermissionOverride:
+      type: object
+      required: [userId, allowPermissions, denyPermissions]
+      properties:
+        userId: {type: string, format: uuid}
+        allowPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+        denyPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+    BatchPermissionsResult:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/UserPermissionOverride'}
+    BatchPermissionsResultEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/BatchPermissionsResult'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestFormat:
+      type: string
+      enum: [fully_open, csp, noi, acm]
+    ContestSubmitRequest:
+      type: object
+      required: [problemLabel, language, source]
+      additionalProperties: false
+      properties:
+        problemLabel:
+          type: string
+          minLength: 1
+          maxLength: 8
+          description: Contest-scoped problem label (A, B, C, ...).
+        language: {type: string}
+        source: {type: string}
+        openSource: {type: boolean}
+        teamId:
+          type: string
+          format: uuid
+          description: Optional team subject; defaults to the submitting user.
+        reason: {type: string, maxLength: 2048}
+    ScoreboardFreeze:
+      type: object
+      required: [isFrozen]
+      properties:
+        isFrozen: {type: boolean}
+        freezeStartedAt: {type: string, format: date-time, nullable: true}
+        unfrozenAt: {type: string, format: date-time, nullable: true}
+        bypassed:
+          type: boolean
+          description: True when the viewer is a contest manager/admin and sees the live board.
+    ScoreboardProblemEntry:
+      type: object
+      required: [label, score]
+      properties:
+        label: {type: string}
+        score: {type: number}
+        isSolved: {type: boolean}
+        attempts: {type: integer}
+        penaltyMinutes: {type: integer}
+        firstSolvedAt: {type: string, format: date-time, nullable: true}
+        frozen:
+          type: boolean
+          description: True when this cell changed inside the ACM freeze window and is masked.
+    ScoreboardEntry:
+      type: object
+      required: [rank, userId, problems]
+      properties:
+        rank: {type: integer}
+        userId: {type: string, format: uuid}
+        displayName: {type: string}
+        totalScore: {type: number}
+        solvedCount: {type: integer}
+        penaltyMinutes: {type: integer}
+        problems:
+          type: array
+          items: {$ref: '#/components/schemas/ScoreboardProblemEntry'}
+    Scoreboard:
+      type: object
+      required: [contestId, format, generatedAt, entries, freeze]
+      properties:
+        contestId: {type: string, format: uuid}
+        format: {$ref: '#/components/schemas/ContestFormat'}
+        generatedAt: {type: string, format: date-time}
+        freeze: {$ref: '#/components/schemas/ScoreboardFreeze'}
+        entries:
+          type: array
+          items: {$ref: '#/components/schemas/ScoreboardEntry'}
+    ScoreboardEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Scoreboard'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
