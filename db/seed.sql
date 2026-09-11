@@ -19,6 +19,7 @@ INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_
  ('/posts', 'v3_score', 'content_publish', 0.50),
  ('/comments', 'v3_score', 'comment_publish', 0.50),
  ('/discussions', 'v3_score', 'discussion_publish', 0.50),
+ ('/discussion-posts', 'v3_score', 'discussion_publish', 0.50),
  ('/clipboard', 'v3_score', 'clipboard_write', 0.50),
  ('/admin', 'v2_checkbox', 'admin', NULL),
  ('/domains', 'v2_checkbox', 'domain_admin', NULL),

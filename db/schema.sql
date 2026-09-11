@@ -933,3 +933,13 @@ CREATE TABLE IF NOT EXISTS community.favorites (
  PRIMARY KEY (user_id, target_type, target_id)
 );
 CREATE INDEX IF NOT EXISTS idx_favorites_target ON community.favorites(target_type, target_id);
+
+-- Tieba-style content: blog comments and discussion floor posts share the
+-- comment component.  floor_no is the per-target sequential floor assigned
+-- atomically on creation (0 for legacy rows); markdown bodies are searched
+-- and sorted through the per-target indexes below.
+ALTER TABLE content.comments ADD COLUMN IF NOT EXISTS floor_no integer NOT NULL DEFAULT 0 CHECK (floor_no >= 0);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_comment_floor ON content.comments(post_id, floor_no) WHERE floor_no > 0;
+CREATE INDEX IF NOT EXISTS idx_comments_post_time ON content.comments(post_id, created_at);
+ALTER TABLE community.discussion_posts ADD COLUMN IF NOT EXISTS floor_no integer NOT NULL DEFAULT 0 CHECK (floor_no >= 0);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_discussion_post_floor ON community.discussion_posts(discussion_id, floor_no) WHERE floor_no > 0;

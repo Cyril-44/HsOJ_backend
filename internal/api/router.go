@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"hsoj/internal/auth"
+	"hsoj/internal/content"
 	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
@@ -32,6 +33,7 @@ type Server struct {
 	problemService *problem.Service
 	judgeService   *judge.Service
 	domainService  *domain.Service
+	contentService *content.Service
 	hub            *ws.Hub
 	redis          *redis.Client
 	idempotency    *idempotencyCache
@@ -47,6 +49,7 @@ func New(cfg config.Config) *Server {
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
 	problemService := problem.NewService(authService)
 	domainService := domain.NewService(authService)
+	contentService := content.NewService(domainService, authService)
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
 	// problems while the contest runs.
@@ -56,9 +59,10 @@ func New(cfg config.Config) *Server {
 	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
 	return &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
-		judgeService:  judgeService,
-		domainService: domainService,
-		hub:           ws.New(cfg.WebSocketAllowedOrigins), redis: client,
+		judgeService:   judgeService,
+		domainService:  domainService,
+		contentService: contentService,
+		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 	}
 }
@@ -174,6 +178,71 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests/{contestId}/submit", s.contestSubmit)
+			})
+			// Blogs, comments and discussions: reads are open to authorized
+			// viewers; writes inherit the v3 policies seeded for /posts,
+			// /comments, /discussions and /discussion-posts.
+			r.Get("/posts", s.listPosts)
+			r.Get("/posts/{slug}", s.getPost)
+			r.Get("/posts/{slug}/revisions", s.postRevisions)
+			r.Get("/posts/{slug}/comments", s.listPostComments)
+			r.Get("/comments/{id}/revisions", s.commentRevisions)
+			r.Get("/discussions", s.listDiscussions)
+			r.Get("/discussions/{id}", s.getDiscussion)
+			r.Get("/discussions/{id}/revisions", s.discussionRevisions)
+			r.Get("/discussions/{id}/posts", s.listFloors)
+			r.Get("/discussion-posts/{id}/revisions", s.floorRevisions)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("content_publish", true))
+				r.Post("/posts", s.createPost)
+				r.Patch("/posts/{slug}", s.updatePost)
+				r.Post("/posts/{slug}/moderate", s.moderatePost)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/posts/{slug}", s.deletePost)
+					r.Post("/posts/{slug}/restore", s.restorePost)
+					r.Post("/posts/{slug}/revisions/{revisionId}/restore", s.restorePostRevision)
+				})
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("comment_publish", true))
+				r.Post("/posts/{slug}/comments", s.createComment)
+				r.Patch("/comments/{id}", s.updateComment)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/comments/{id}", s.deleteComment)
+					r.Post("/comments/{id}/restore", s.restoreComment)
+					r.Post("/comments/{id}/revisions/{revisionId}/restore", s.restoreCommentRevision)
+				})
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("discussion_publish", true))
+				r.Post("/discussions", s.createDiscussion)
+				r.Patch("/discussions/{id}", s.updateDiscussion)
+				r.Post("/discussions/{id}/lock", s.lockDiscussion)
+				r.Post("/discussions/{id}/pin", s.pinDiscussion)
+				r.Post("/discussions/{id}/moderate", s.moderateDiscussion)
+				r.Post("/discussions/{id}/posts", s.createFloor)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/discussions/{id}", s.deleteDiscussion)
+					r.Post("/discussions/{id}/restore", s.restoreDiscussion)
+					r.Post("/discussions/{id}/revisions/{revisionId}/restore", s.restoreDiscussionRevision)
+				})
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("discussion_publish", true))
+				r.Patch("/discussion-posts/{id}", s.updateFloor)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/discussion-posts/{id}", s.deleteFloor)
+					r.Post("/discussion-posts/{id}/restore", s.restoreFloor)
+					r.Post("/discussion-posts/{id}/revisions/{revisionId}/restore", s.restoreFloorRevision)
+				})
 			})
 		})
 	})

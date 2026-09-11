@@ -1,0 +1,311 @@
+package content
+
+import (
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"hsoj/internal/domain"
+)
+
+// The comment component is shared verbatim by blog comments and discussion
+// floors: both are markdown replies with a sequential floor number, an
+// optional parent floor (贴吧“回复某楼”), immutable revision history and the
+// same search/sort list contract.
+
+type Reply struct {
+	ID         uuid.UUID     `json:"id"`
+	ParentID   uuid.UUID     `json:"parentId,omitempty"`
+	Floor      int           `json:"floor"`
+	AuthorID   uuid.UUID     `json:"authorId"`
+	Body       string        `json:"body"`
+	RevisionNo int           `json:"revisionNo"`
+	State      RevisionState `json:"state"`
+	CreatedAt  time.Time     `json:"createdAt"`
+	UpdatedAt  time.Time     `json:"updatedAt"`
+	DeletedAt  *time.Time    `json:"deletedAt,omitempty"`
+}
+
+type ReplyView struct {
+	Reply
+	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
+}
+
+type ReplyRevision struct {
+	ID         uuid.UUID     `json:"id"`
+	RevisionNo int           `json:"revisionNo"`
+	Body       string        `json:"body"`
+	State      RevisionState `json:"state"`
+	ChangedBy  uuid.UUID     `json:"changedBy"`
+	Reason     string        `json:"reason,omitempty"`
+	CreatedAt  time.Time     `json:"createdAt"`
+}
+
+type storedReply struct {
+	Reply
+	domainID  uuid.UUID // owning domain, cached from the parent resource
+	targetID  uuid.UUID // owning blog/discussion
+	revisions []ReplyRevision
+}
+
+// replyStore holds one comment universe (blog comments or discussion
+// floors).  Floors are assigned atomically per target; moderatePermission is
+// the domain bit that lets moderators police this universe.
+type replyStore struct {
+	items     map[uuid.UUID]*storedReply
+	order     map[uuid.UUID][]uuid.UUID
+	nextFloor map[uuid.UUID]int
+	counts    map[uuid.UUID]int // active replies per target
+
+	moderatePermission domain.Permission
+}
+
+func newReplyStore(moderatePermission domain.Permission) replyStore {
+	return replyStore{
+		items:              map[uuid.UUID]*storedReply{},
+		order:              map[uuid.UUID][]uuid.UUID{},
+		nextFloor:          map[uuid.UUID]int{},
+		counts:             map[uuid.UUID]int{},
+		moderatePermission: moderatePermission,
+	}
+}
+
+func (s *Service) createReply(store *replyStore, actor, domainID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
+	if !validBody(body) {
+		return ReplyView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if parentID != uuid.Nil {
+		parent, ok := store.items[parentID]
+		if !ok || parent.TargetOf() != targetID || parent.State != StateActive {
+			return ReplyView{}, ErrInvalidInput
+		}
+	}
+	store.nextFloor[targetID]++
+	floor := store.nextFloor[targetID]
+	now := time.Now().UTC()
+	revision := ReplyRevision{
+		ID: uuid.New(), RevisionNo: 1, Body: body, State: StateActive,
+		ChangedBy: actor, Reason: "create", CreatedAt: now,
+	}
+	stored := &storedReply{
+		Reply: Reply{
+			ID: uuid.New(), ParentID: parentID, Floor: floor, AuthorID: actor,
+			Body: body, RevisionNo: 1, State: StateActive, CreatedAt: now, UpdatedAt: now,
+		},
+		domainID:  domainID,
+		targetID:  targetID,
+		revisions: []ReplyRevision{revision},
+	}
+	store.items[stored.ID] = stored
+	store.order[targetID] = append(store.order[targetID], stored.ID)
+	store.counts[targetID]++
+	return stored.view(s.names), nil
+}
+
+func (s *Service) updateReply(store *replyStore, actor, replyID uuid.UUID, body, reason string) (ReplyView, error) {
+	if !validBody(body) || !optionalReason(reason) {
+		return ReplyView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := store.items[replyID]
+	if !ok {
+		return ReplyView{}, ErrNotFound
+	}
+	if actor != stored.AuthorID || stored.DeletedAt != nil {
+		return ReplyView{}, ErrForbidden
+	}
+	now := time.Now().UTC()
+	revision := ReplyRevision{
+		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Body: body, State: StateActive,
+		ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
+	}
+	stored.revisions[len(stored.revisions)-1].State = StateSuperseded
+	stored.revisions = append(stored.revisions, revision)
+	stored.Body = body
+	stored.RevisionNo = revision.RevisionNo
+	stored.UpdatedAt = now
+	return stored.view(s.names), nil
+}
+
+// retractReply hides a reply (logical delete).  The author may retract their
+// own; domain moderators may retract any.  Privileged write: reason required.
+func (s *Service) retractReply(store *replyStore, actor, replyID uuid.UUID, reason string) error {
+	if !validReason(reason) {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := store.items[replyID]
+	if !ok {
+		return ErrNotFound
+	}
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+		return ErrForbidden
+	}
+	if stored.DeletedAt != nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	stored.DeletedAt = &now
+	stored.State = StateRetracted
+	stored.UpdatedAt = now
+	store.counts[stored.TargetOf()]--
+	return nil
+}
+
+func (s *Service) restoreReply(store *replyStore, actor, replyID uuid.UUID, reason string) (ReplyView, error) {
+	if !validReason(reason) {
+		return ReplyView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := store.items[replyID]
+	if !ok {
+		return ReplyView{}, ErrNotFound
+	}
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+		return ReplyView{}, ErrForbidden
+	}
+	if stored.DeletedAt == nil {
+		return stored.view(s.names), nil
+	}
+	now := time.Now().UTC()
+	stored.DeletedAt = nil
+	stored.State = StateActive
+	stored.UpdatedAt = now
+	store.counts[stored.TargetOf()]++
+	return stored.view(s.names), nil
+}
+
+func (s *Service) replyRevisions(store *replyStore, actor, replyID uuid.UUID) ([]ReplyRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	stored, ok := store.items[replyID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	// Revision history is visible to the author and to domain moderators
+	// (audit); ordinary readers only ever see active replies in lists.
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+		return nil, ErrForbidden
+	}
+	return append([]ReplyRevision(nil), stored.revisions...), nil
+}
+
+// restoreReplyRevision creates a new active revision copied from a
+// historical one; history itself is never rewritten.
+func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisionID uuid.UUID, reason string) (ReplyView, error) {
+	if !validReason(reason) {
+		return ReplyView{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := store.items[replyID]
+	if !ok {
+		return ReplyView{}, ErrNotFound
+	}
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+		return ReplyView{}, ErrForbidden
+	}
+	for _, historical := range stored.revisions {
+		if historical.ID != revisionID {
+			continue
+		}
+		now := time.Now().UTC()
+		revision := ReplyRevision{
+			ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Body: historical.Body,
+			State: StateActive, ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
+		}
+		stored.revisions[len(stored.revisions)-1].State = StateSuperseded
+		stored.revisions = append(stored.revisions, revision)
+		stored.Body = historical.Body
+		stored.RevisionNo = revision.RevisionNo
+		stored.State = StateActive
+		stored.DeletedAt = nil
+		stored.UpdatedAt = now
+		return stored.view(s.names), nil
+	}
+	return ReplyView{}, ErrNotFound
+}
+
+// listReplies is the shared search/sort endpoint core.  canView is decided
+// by the caller (blog visibility or discussion readability); the floor store
+// additionally accepts any active reader of the thread.
+func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) {
+	query, offset, err := normalizeListQuery(query)
+	if err != nil {
+		return Page{}, err
+	}
+	if query.Sort != "floor" && query.Sort != "createdAt" {
+		return Page{}, ErrInvalidInput
+	}
+	needle := strings.ToLower(query.Q)
+	s.mu.RLock()
+	views := make([]ReplyView, 0, 8)
+	for _, stored := range store.items {
+		if stored.State != StateActive {
+			continue
+		}
+		if query.AuthorID != uuid.Nil && stored.AuthorID != query.AuthorID {
+			continue
+		}
+		// Flat 贴吧 view by default: every floor appears in sequence; a
+		// parent filter narrows the listing to one branch (回复某楼).
+		if query.ParentID != nil && *query.ParentID != stored.ParentID {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(stored.Body), needle) {
+			continue
+		}
+		views = append(views, stored.view(s.names))
+	}
+	s.mu.RUnlock()
+	sort.Slice(views, func(i, j int) bool {
+		cmp := compareReplies(views[i], views[j], query.Sort)
+		if query.Order == "desc" {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+	end := offset + query.Limit
+	if end > len(views) {
+		end = len(views)
+	}
+	next := ""
+	if end < len(views) {
+		next = encodeCursor(end)
+	}
+	return Page{Items: views[offset:end], NextCursor: next}, nil
+}
+
+func compareReplies(a, b ReplyView, key string) int {
+	switch key {
+	case "floor":
+		if a.Floor != b.Floor {
+			if a.Floor < b.Floor {
+				return -1
+			}
+			return 1
+		}
+	default:
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+	}
+	return strings.Compare(a.ID.String(), b.ID.String())
+}
+
+func (stored *storedReply) view(names Names) ReplyView {
+	view := ReplyView{Reply: stored.Reply, AuthorDisplayName: names.DisplayName(stored.AuthorID)}
+	if stored.ParentID == uuid.Nil {
+		view.ParentID = uuid.Nil
+	}
+	return view
+}
+
+// TargetOf returns the owning blog/discussion of a reply.
+func (stored *storedReply) TargetOf() uuid.UUID { return stored.targetID }

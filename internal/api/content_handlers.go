@@ -1,0 +1,747 @@
+package api
+
+import (
+	"net/http"
+	"strconv"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"hsoj/internal/content"
+	"hsoj/internal/platform/httpx"
+)
+
+func (s *Server) writeContentError(w http.ResponseWriter, r *http.Request, err error) {
+	switch err {
+	case content.ErrInvalidInput:
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid content request", nil)
+	case content.ErrSlugExists:
+		httpx.Fail(w, r, http.StatusConflict, "slug_exists", "slug already exists", nil)
+	case content.ErrNotFound:
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "content resource not found", nil)
+	case content.ErrLocked:
+		httpx.Fail(w, r, http.StatusConflict, "discussion_locked", "discussion is locked; floors are frozen", nil)
+	case content.ErrForbidden:
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
+	default:
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "content operation failed", nil)
+	}
+}
+
+// pathUUID parses a uuid path parameter.
+func pathUUID(r *http.Request, name string) (uuid.UUID, error) {
+	return uuid.Parse(chi.URLParam(r, name))
+}
+
+// contentListQuery parses the shared comment/blog search-and-sort contract:
+// q (markdown substring), sort, order, limit, cursor, authorId, parentId.
+func contentListQuery(r *http.Request) content.ListQuery {
+	params := r.URL.Query()
+	query := content.ListQuery{
+		Q: params.Get("q"), Sort: params.Get("sort"), Order: params.Get("order"),
+		Cursor: params.Get("cursor"),
+	}
+	if raw := params.Get("limit"); raw != "" {
+		if limit, err := strconv.Atoi(raw); err == nil {
+			query.Limit = limit
+		}
+	}
+	if raw := params.Get("authorId"); raw != "" {
+		if id, err := uuid.Parse(raw); err == nil {
+			query.AuthorID = id
+		}
+	}
+	if raw := params.Get("parentId"); raw != "" {
+		if id, err := uuid.Parse(raw); err == nil {
+			query.ParentID = &id
+		}
+	}
+	return query
+}
+
+func optionalDomainID(r *http.Request, name string) (uuid.UUID, bool) {
+	raw := r.URL.Query().Get(name)
+	if raw == "" {
+		return uuid.Nil, false
+	}
+	id, err := parseDomainID(raw)
+	if err != nil {
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// ---------------------------------------------------------------------------
+// Blogs
+
+func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	query := content.PostQuery{ListQuery: contentListQuery(r)}
+	if id, ok := optionalDomainID(r, "domainId"); ok {
+		query.DomainID = &id
+	}
+	if raw := r.URL.Query().Get("visibility"); raw != "" {
+		visibility := content.Visibility(raw)
+		query.Visibility = &visibility
+	}
+	page, err := s.contentService.ListPosts(u.ID, query)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		DomainID   uuid.UUID `json:"domainId"`
+		Slug       string    `json:"slug"`
+		Title      string    `json:"title"`
+		Body       string    `json:"body"`
+		Visibility string    `json:"visibility"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid blog request", nil)
+		return
+	}
+	post, revisions, err := s.contentService.CreatePost(u.ID, content.PostInput{
+		DomainID: input.DomainID, Slug: input.Slug, Title: input.Title,
+		Body: input.Body, Visibility: content.Visibility(input.Visibility),
+	})
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"post": post, "revisions": revisions})
+}
+
+func (s *Server) getPost(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	post, revisions, err := s.contentService.Post(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+}
+
+func (s *Server) updatePost(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Title      *string `json:"title"`
+		Body       *string `json:"body"`
+		Visibility *string `json:"visibility"`
+		Reason     string  `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid blog update", nil)
+		return
+	}
+	update := content.PostUpdate{Title: input.Title, Body: input.Body, Reason: input.Reason}
+	if input.Visibility != nil {
+		visibility := content.Visibility(*input.Visibility)
+		update.Visibility = &visibility
+	}
+	post, revisions, err := s.contentService.UpdatePost(u.ID, chi.URLParam(r, "slug"), update)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+}
+
+func (s *Server) deletePost(w http.ResponseWriter, r *http.Request) {
+	s.postReasonAction(w, r, func(actor uuid.UUID, slug, reason string) error {
+		return s.contentService.DeletePost(actor, slug, reason)
+	}, nil)
+}
+
+func (s *Server) restorePost(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid restore request", nil)
+		return
+	}
+	post, revisions, err := s.contentService.RestorePost(u.ID, chi.URLParam(r, "slug"), input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+}
+
+func (s *Server) postRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	_, revisions, err := s.contentService.Post(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+}
+
+func (s *Server) restorePostRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	revisionID, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision restore request", nil)
+		return
+	}
+	post, revisions, err := s.contentService.RestorePostRevision(u.ID, chi.URLParam(r, "slug"), revisionID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+}
+
+func (s *Server) moderatePost(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		State  string `json:"state"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid moderation request", nil)
+		return
+	}
+	post, err := s.contentService.ModeratePost(u.ID, chi.URLParam(r, "slug"), content.ModerationState(input.State), input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post})
+}
+
+// postReasonAction reads {"reason":...} bodies for DELETE handlers.
+func (s *Server) postReasonAction(w http.ResponseWriter, r *http.Request, run func(actor uuid.UUID, slug, reason string) error, _ any) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := run(u.ID, chi.URLParam(r, "slug"), input.Reason); err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+}
+
+// ---------------------------------------------------------------------------
+// Blog comments (shared comment component, part one)
+
+func (s *Server) listPostComments(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	page, err := s.contentService.ListComments(u.ID, chi.URLParam(r, "slug"), contentListQuery(r))
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) createComment(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		ParentID uuid.UUID `json:"parentId"`
+		Body     string    `json:"body"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment", nil)
+		return
+	}
+	view, err := s.contentService.CreateComment(u.ID, chi.URLParam(r, "slug"), input.ParentID, input.Body)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, view)
+}
+
+func (s *Server) updateComment(w http.ResponseWriter, r *http.Request) {
+	s.updateReply(w, r, func(actor, id uuid.UUID, body, reason string) (any, error) {
+		return s.contentService.UpdateComment(actor, id, body, reason)
+	})
+}
+
+func (s *Server) deleteComment(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	commentID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := s.contentService.DeleteComment(u.ID, commentID, input.Reason); err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) restoreComment(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	commentID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid restore request", nil)
+		return
+	}
+	view, err := s.contentService.RestoreComment(u.ID, commentID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+func (s *Server) commentRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	commentID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	revisions, err := s.contentService.CommentRevisions(u.ID, commentID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+}
+
+func (s *Server) restoreCommentRevision(w http.ResponseWriter, r *http.Request) {
+	s.restoreReplyRevision(w, r, func(actor, id, revisionID uuid.UUID, reason string) (any, error) {
+		return s.contentService.RestoreCommentRevision(actor, id, revisionID, reason)
+	})
+}
+
+// updateReply is the shared PATCH body for comments and floors.
+func (s *Server) updateReply(w http.ResponseWriter, r *http.Request, run func(actor, id uuid.UUID, body, reason string) (any, error)) {
+	u, _ := s.auth.ContextUser(r.Context())
+	replyID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reply id", nil)
+		return
+	}
+	var input struct {
+		Body   string `json:"body"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reply update", nil)
+		return
+	}
+	view, err := run(u.ID, replyID, input.Body, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+func (s *Server) restoreReplyRevision(w http.ResponseWriter, r *http.Request, run func(actor, id, revisionID uuid.UUID, reason string) (any, error)) {
+	u, _ := s.auth.ContextUser(r.Context())
+	replyID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reply id", nil)
+		return
+	}
+	revisionID, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision restore request", nil)
+		return
+	}
+	view, err := run(u.ID, replyID, revisionID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+// ---------------------------------------------------------------------------
+// Discussions (tieba mode)
+
+func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	query := content.DiscussionQuery{ListQuery: contentListQuery(r)}
+	if id, ok := optionalDomainID(r, "domainId"); ok {
+		query.DomainID = &id
+	}
+	if raw := r.URL.Query().Get("pinned"); raw != "" {
+		pinned := raw == "true"
+		query.Pinned = &pinned
+	}
+	page, err := s.contentService.ListDiscussions(u.ID, query)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) createDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		DomainID uuid.UUID `json:"domainId"`
+		Title    string    `json:"title"`
+		Body     string    `json:"body"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion request", nil)
+		return
+	}
+	discussion, revisions, err := s.contentService.CreateDiscussion(u.ID, content.DiscussionInput{
+		DomainID: input.DomainID, Title: input.Title, Body: input.Body,
+	})
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"discussion": discussion, "revisions": revisions})
+}
+
+func (s *Server) discussionAction(w http.ResponseWriter, r *http.Request, run func() (any, error)) {
+	payload, err := run()
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, payload)
+}
+
+func (s *Server) getDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	discussion, revisions, err := s.contentService.Discussion(u.ID, discussionID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": revisions})
+}
+
+func (s *Server) updateDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	var input struct {
+		Title  *string `json:"title"`
+		Body   *string `json:"body"`
+		Reason string  `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion update", nil)
+		return
+	}
+	discussion, revisions, err := s.contentService.UpdateDiscussion(u.ID, discussionID, content.DiscussionUpdate{
+		Title: input.Title, Body: input.Body, Reason: input.Reason,
+	})
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": revisions})
+}
+
+func (s *Server) deleteDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := s.contentService.DeleteDiscussion(u.ID, discussionID, input.Reason); err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) restoreDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid restore request", nil)
+		return
+	}
+	discussion, revisions, err := s.contentService.RestoreDiscussion(u.ID, discussionID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": revisions})
+}
+
+func (s *Server) discussionRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	_, revisions, err := s.contentService.Discussion(u.ID, discussionID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+}
+
+func (s *Server) restoreDiscussionRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	revisionID, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision restore request", nil)
+		return
+	}
+	discussion, revisions, err := s.contentService.RestoreDiscussionRevision(u.ID, discussionID, revisionID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": revisions})
+}
+
+func (s *Server) lockDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	var input struct {
+		Locked bool   `json:"locked"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid lock request", nil)
+		return
+	}
+	discussion, err := s.contentService.SetDiscussionLock(u.ID, discussionID, input.Locked, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion})
+}
+
+func (s *Server) pinDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	var input struct {
+		Pinned bool   `json:"pinned"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid pin request", nil)
+		return
+	}
+	discussion, err := s.contentService.SetDiscussionPin(u.ID, discussionID, input.Pinned, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion})
+}
+
+func (s *Server) moderateDiscussion(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	var input struct {
+		State  string `json:"state"`
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid moderation request", nil)
+		return
+	}
+	discussion, err := s.contentService.ModerateDiscussion(u.ID, discussionID, content.ModerationState(input.State), input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion})
+}
+
+func (s *Server) listFloors(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	page, err := s.contentService.ListFloors(u.ID, id, contentListQuery(r))
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) createFloor(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	var input struct {
+		ParentID uuid.UUID `json:"parentId"`
+		Body     string    `json:"body"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor request", nil)
+		return
+	}
+	view, err := s.contentService.CreateFloor(u.ID, id, input.ParentID, input.Body)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, view)
+}
+
+func (s *Server) updateFloor(w http.ResponseWriter, r *http.Request) {
+	s.updateReply(w, r, func(actor, id uuid.UUID, body, reason string) (any, error) {
+		return s.contentService.UpdateFloor(actor, id, body, reason)
+	})
+}
+
+func (s *Server) deleteFloor(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	floorID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := s.contentService.DeleteFloor(u.ID, floorID, input.Reason); err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) restoreFloor(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	floorID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid restore request", nil)
+		return
+	}
+	view, err := s.contentService.RestoreFloor(u.ID, floorID, input.Reason)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+func (s *Server) floorRevisions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	floorID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	revisions, err := s.contentService.FloorRevisions(u.ID, floorID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+}
+
+func (s *Server) restoreFloorRevision(w http.ResponseWriter, r *http.Request) {
+	s.restoreReplyRevision(w, r, func(actor, id, revisionID uuid.UUID, reason string) (any, error) {
+		return s.contentService.RestoreFloorRevision(actor, id, revisionID, reason)
+	})
+}

@@ -1,6 +1,6 @@
 # HsOJ Backend
 
-第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、用户资料/安全设置、主(本地)题库、题目版本与测试点版本、权限授予、提交记录、实时 SSE 评测结果和 WebSocket 事件通道；统一团队域（UUID 加入、黑名单、角色等级）、按位权限覆盖（域内/全局 allow/deny）、比赛引擎（fully_open/CSP/NOI/ACM 封榜榜单、赛时私有题目临时提权）也已落地；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)，域与权限模型见 [`docs/domain-authorization.md`](./docs/domain-authorization.md)。
+第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、用户资料/安全设置、主(本地)题库、题目版本与测试点版本、权限授予、提交记录、实时 SSE 评测结果和 WebSocket 事件通道；统一团队域（UUID 加入、黑名单、角色等级）、按位权限覆盖（域内/全局 allow/deny）、比赛引擎（fully_open/CSP/NOI/ACM 封榜榜单、赛时私有题目临时提权）、贴吧式讨论区与 Markdown 博客（共享评论/跟帖组件、楼层搜索排序、隐藏下架审核、全域/团队/个人三级可见性）也已落地；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)，域与权限模型见 [`docs/domain-authorization.md`](./docs/domain-authorization.md)。
 
 ## 初始化
 

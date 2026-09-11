@@ -550,6 +550,25 @@ func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) b
 	return s.Authorize(actor, domainID, permission).Allowed
 }
 
+// AllowedByDefault evaluates a personal-scope action (publishing a personal
+// blog, commenting on a public resource).  Unlike Authorized it fails open
+// only at the final layer: hard gates (inactive account, blacklist) and any
+// explicit deny override still block, and domain members still need the role
+// bit — but an ordinary active user with no matching rule is allowed.  This
+// is what separates the personal tier from the domain tier: team-domain
+// actions require membership (Authorized), global-domain personal actions
+// default-allow (AllowedByDefault).
+func (s *Service) AllowedByDefault(actor, domainID uuid.UUID, permission Permission) bool {
+	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
+		return false
+	}
+	decision := s.Authorize(actor, domainID, permission)
+	if decision.Allowed {
+		return true
+	}
+	return decision.Reason == "no_matching_rule"
+}
+
 // IsDomainAdmin reports whether actor holds at least the admin rank inside
 // the domain (platform admins outrank every team hierarchy).
 func (s *Service) IsDomainAdmin(domainID, actor uuid.UUID) bool {

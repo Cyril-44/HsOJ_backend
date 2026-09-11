@@ -1,0 +1,621 @@
+// Package content implements blogs (content.posts) and their tieba-style
+// comment component, plus discussion threads (community.discussions) whose
+// floor posts reuse the same comment core.  Permission tiers mirror the
+// domain model: global-domain personal actions default-allow for active
+// users, team-domain actions require the domain role bitmap, private
+// resources stay author-only, and moderation requires the domain moderator
+// bit.  Persistence counterpart: content.* and community.* in db/schema.sql.
+package content
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"hsoj/internal/domain"
+)
+
+var (
+	ErrInvalidInput = errors.New("invalid content input")
+	ErrNotFound     = errors.New("content resource not found")
+	ErrForbidden    = errors.New("permission denied")
+	ErrSlugExists   = errors.New("slug already exists")
+	ErrLocked       = errors.New("discussion is locked")
+)
+
+// Permissions is the domain evaluation surface; *domain.Service satisfies it.
+type Permissions interface {
+	Authorized(actor, domainID uuid.UUID, permission domain.Permission) bool
+	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
+}
+
+// Names resolves display names for list rendering; *auth.Service satisfies it.
+type Names interface {
+	DisplayName(id uuid.UUID) string
+}
+
+type Visibility string
+
+const (
+	VisibilityPublic  Visibility = "public"  // visible site-wide
+	VisibilityDomain  Visibility = "domain"  // visible inside the owning domain
+	VisibilityPrivate Visibility = "private" // author only
+)
+
+type ModerationState string
+
+const (
+	ModerationPublished ModerationState = "published"
+	ModerationHidden    ModerationState = "hidden"
+	ModerationRemoved   ModerationState = "removed"
+)
+
+// RevisionState mirrors audit.revision_state.
+type RevisionState string
+
+const (
+	StateActive     RevisionState = "active"
+	StateSuperseded RevisionState = "superseded"
+	StateRetracted  RevisionState = "retracted"
+)
+
+const (
+	maxTitleLength   = 200
+	maxBodyLength    = 65536
+	defaultPageSize  = 20
+	maxPageSize      = 100
+	globalDomainHint = "global"
+)
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,127}$`)
+
+// ---------------------------------------------------------------------------
+// Shared list plumbing (opaque cursors, sort orders)
+
+// ListQuery is the shared search/sort contract for blogs, comments and
+// discussion floors.  Q performs a case-insensitive substring match over
+// markdown bodies (and titles for blogs).
+type ListQuery struct {
+	Q        string
+	AuthorID uuid.UUID
+	ParentID *uuid.UUID
+	Sort     string // floor | createdAt | updatedAt | title
+	Order    string // asc | desc (desc default)
+	Limit    int
+	Cursor   string
+}
+
+type Page struct {
+	Items      any    `json:"items"`
+	NextCursor string `json:"nextCursor"`
+}
+
+func parseCursor(raw string) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	decoded, err := base64.URLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, ErrInvalidInput
+	}
+	offset, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "o:"))
+	if err != nil || offset < 0 {
+		return 0, ErrInvalidInput
+	}
+	return offset, nil
+}
+
+func encodeCursor(offset int) string {
+	if offset < 0 {
+		return ""
+	}
+	return base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", offset)))
+}
+
+func normalizeListQuery(query ListQuery) (ListQuery, int, error) {
+	query.Q = strings.TrimSpace(query.Q)
+	if len(query.Q) > 256 {
+		return query, 0, ErrInvalidInput
+	}
+	if query.Sort == "" {
+		query.Sort = "createdAt"
+	}
+	if query.Order == "" {
+		query.Order = "desc"
+	}
+	if query.Order != "asc" && query.Order != "desc" {
+		return query, 0, ErrInvalidInput
+	}
+	offset, err := parseCursor(query.Cursor)
+	if err != nil {
+		return query, 0, err
+	}
+	if query.Limit <= 0 {
+		query.Limit = defaultPageSize
+	}
+	if query.Limit > maxPageSize {
+		query.Limit = maxPageSize
+	}
+	return query, offset, nil
+}
+
+func validTitle(title string) bool {
+	title = strings.TrimSpace(title)
+	return title != "" && len(title) <= maxTitleLength
+}
+
+func validBody(body string) bool {
+	body = strings.TrimSpace(body)
+	return body != "" && len(body) <= maxBodyLength
+}
+
+func validVisibility(v Visibility) bool {
+	return v == VisibilityPublic || v == VisibilityDomain || v == VisibilityPrivate
+}
+
+func validModerationState(state ModerationState) bool {
+	return state == ModerationPublished || state == ModerationHidden || state == ModerationRemoved
+}
+
+func validReason(reason string) bool {
+	reason = strings.TrimSpace(reason)
+	return reason != "" && len(reason) <= 2048
+}
+
+func optionalReason(reason string) bool { return len(strings.TrimSpace(reason)) <= 2048 }
+
+// ---------------------------------------------------------------------------
+// Blogs
+
+type Post struct {
+	ID                uuid.UUID       `json:"id"`
+	DomainID          uuid.UUID       `json:"domainId"`
+	AuthorID          uuid.UUID       `json:"authorId"`
+	Slug              string          `json:"slug"`
+	Title             string          `json:"title"`
+	Body              string          `json:"body"`
+	Visibility        Visibility      `json:"visibility"`
+	ModerationState   ModerationState `json:"moderationState"`
+	CurrentRevisionID uuid.UUID       `json:"currentRevisionId"`
+	RevisionNo        int             `json:"revisionNo"`
+	CommentCount      int             `json:"commentCount"`
+	DeletedAt         *time.Time      `json:"deletedAt,omitempty"`
+	CreatedAt         time.Time       `json:"createdAt"`
+	UpdatedAt         time.Time       `json:"updatedAt"`
+}
+
+type PostSummary struct {
+	Post
+	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
+	Body              string `json:"-"`
+}
+
+type PostRevision struct {
+	ID         uuid.UUID     `json:"id"`
+	RevisionNo int           `json:"revisionNo"`
+	Title      string        `json:"title"`
+	Body       string        `json:"body"`
+	Visibility Visibility    `json:"visibility"`
+	State      RevisionState `json:"state"`
+	ChangedBy  uuid.UUID     `json:"changedBy"`
+	Reason     string        `json:"reason,omitempty"`
+	CreatedAt  time.Time     `json:"createdAt"`
+}
+
+type storedPost struct {
+	Post
+	revisions []PostRevision
+}
+
+type PostInput struct {
+	DomainID   uuid.UUID
+	Slug       string
+	Title      string
+	Body       string
+	Visibility Visibility
+}
+
+// Service stores blogs, blog comments and discussion threads with their
+// floors in memory, mirroring the SQL model.  All exported methods are safe
+// for concurrent use.
+type Service struct {
+	mu          sync.RWMutex
+	permissions Permissions
+	names       Names
+
+	posts      map[uuid.UUID]*storedPost
+	postBySlug map[string]uuid.UUID
+
+	// replyStore is the reusable comment component: blog comments and
+	// discussion floors each own one instance.
+	commentStore replyStore
+	floorStore   replyStore
+
+	discussions map[uuid.UUID]*storedDiscussion
+}
+
+func NewService(permissions Permissions, names Names) *Service {
+	return &Service{
+		permissions:  permissions,
+		names:        names,
+		posts:        map[uuid.UUID]*storedPost{},
+		postBySlug:   map[string]uuid.UUID{},
+		commentStore: newReplyStore(domain.PermBlogModerate),
+		floorStore:   newReplyStore(domain.PermDiscussionModerate),
+		discussions:  map[uuid.UUID]*storedDiscussion{},
+	}
+}
+
+type PostUpdate struct {
+	Title      *string
+	Body       *string
+	Visibility *Visibility
+	Reason     string
+}
+
+type PostQuery struct {
+	ListQuery
+	DomainID   *uuid.UUID
+	Visibility *Visibility
+}
+
+func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevision, error) {
+	input.Slug = strings.ToLower(strings.TrimSpace(input.Slug))
+	input.Title = strings.TrimSpace(input.Title)
+	if input.Visibility == "" {
+		input.Visibility = VisibilityPublic
+	}
+	if actor == uuid.Nil || !slugPattern.MatchString(input.Slug) || !validTitle(input.Title) ||
+		!validBody(input.Body) || !validVisibility(input.Visibility) {
+		return Post{}, nil, ErrInvalidInput
+	}
+	if input.DomainID == uuid.Nil {
+		input.DomainID = domain.GlobalDomainID
+	}
+	// Tier gate: personal blogs in the global domain default-allow for active
+	// users (explicit deny overrides still block); team-domain blogs require
+	// the blog.create role bit.
+	if input.DomainID == domain.GlobalDomainID {
+		if !s.permissions.AllowedByDefault(actor, input.DomainID, domain.PermBlogCreate) {
+			return Post{}, nil, ErrForbidden
+		}
+	} else if !s.permissions.Authorized(actor, input.DomainID, domain.PermBlogCreate) {
+		return Post{}, nil, ErrForbidden
+	}
+	now := time.Now().UTC()
+	revision := PostRevision{
+		ID: uuid.New(), RevisionNo: 1, Title: input.Title, Body: input.Body,
+		Visibility: input.Visibility, State: StateActive, ChangedBy: actor,
+		Reason: "create", CreatedAt: now,
+	}
+	stored := &storedPost{
+		Post: Post{
+			ID: uuid.New(), DomainID: input.DomainID, AuthorID: actor, Slug: input.Slug,
+			Title: input.Title, Body: input.Body, Visibility: input.Visibility,
+			ModerationState: ModerationPublished, CurrentRevisionID: revision.ID,
+			RevisionNo: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		revisions: []PostRevision{revision},
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, taken := s.postBySlug[input.Slug]; taken {
+		return Post{}, nil, ErrSlugExists
+	}
+	s.posts[stored.ID] = stored
+	s.postBySlug[input.Slug] = stored.ID
+	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+}
+
+func (s *Service) Post(actor uuid.UUID, slug string) (Post, []PostRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, nil, err
+	}
+	if !s.canReadPostLocked(actor, stored) {
+		return Post{}, nil, ErrNotFound
+	}
+	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+}
+
+func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (Post, []PostRevision, error) {
+	if !optionalReason(update.Reason) {
+		return Post{}, nil, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, nil, err
+	}
+	if actor != stored.AuthorID {
+		return Post{}, nil, ErrForbidden
+	}
+	if stored.DeletedAt != nil {
+		return Post{}, nil, ErrNotFound
+	}
+	next := stored.revisions[len(stored.revisions)-1]
+	if update.Title != nil {
+		next.Title = strings.TrimSpace(*update.Title)
+	}
+	if update.Body != nil {
+		next.Body = *update.Body
+	}
+	if update.Visibility != nil {
+		next.Visibility = *update.Visibility
+	}
+	if !validTitle(next.Title) || !validBody(next.Body) || !validVisibility(next.Visibility) {
+		return Post{}, nil, ErrInvalidInput
+	}
+	now := time.Now().UTC()
+	revision := PostRevision{
+		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: next.Title,
+		Body: next.Body, Visibility: next.Visibility, State: StateActive,
+		ChangedBy: actor, Reason: strings.TrimSpace(update.Reason), CreatedAt: now,
+	}
+	stored.revisions[len(stored.revisions)-1].State = StateSuperseded
+	stored.revisions = append(stored.revisions, revision)
+	stored.Title, stored.Body, stored.Visibility = revision.Title, revision.Body, revision.Visibility
+	stored.CurrentRevisionID = revision.ID
+	stored.RevisionNo = revision.RevisionNo
+	stored.UpdatedAt = now
+	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+}
+
+// DeletePost retracts the blog (logical delete); privileged write requiring a
+// non-empty reason.  The author or a domain moderator may retract.
+func (s *Service) DeletePost(actor uuid.UUID, slug, reason string) error {
+	if !validReason(reason) {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return err
+	}
+	if !s.canManagePostLocked(actor, stored) {
+		return ErrForbidden
+	}
+	if stored.DeletedAt != nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	stored.DeletedAt = &now
+	stored.UpdatedAt = now
+	stored.revisions[len(stored.revisions)-1].State = StateRetracted
+	return nil
+}
+
+// RestorePost un-retracts a blog by creating a new active revision.
+func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []PostRevision, error) {
+	if !validReason(reason) {
+		return Post{}, nil, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, nil, err
+	}
+	if !s.canManagePostLocked(actor, stored) {
+		return Post{}, nil, ErrForbidden
+	}
+	if stored.DeletedAt == nil {
+		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	}
+	now := time.Now().UTC()
+	last := stored.revisions[len(stored.revisions)-1]
+	revision := PostRevision{
+		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: last.Title,
+		Body: last.Body, Visibility: last.Visibility, State: StateActive,
+		ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
+	}
+	stored.revisions = append(stored.revisions, revision)
+	stored.DeletedAt = nil
+	stored.CurrentRevisionID = revision.ID
+	stored.RevisionNo = revision.RevisionNo
+	stored.UpdatedAt = now
+	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+}
+
+// RestorePostRevision creates a new revision copied from a historical one.
+func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (Post, []PostRevision, error) {
+	if !validReason(reason) {
+		return Post{}, nil, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, nil, err
+	}
+	if actor != stored.AuthorID {
+		return Post{}, nil, ErrForbidden
+	}
+	for _, historical := range stored.revisions {
+		if historical.ID != revisionID {
+			continue
+		}
+		now := time.Now().UTC()
+		revision := PostRevision{
+			ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: historical.Title,
+			Body: historical.Body, Visibility: historical.Visibility, State: StateActive,
+			ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
+		}
+		stored.revisions[len(stored.revisions)-1].State = StateSuperseded
+		stored.revisions = append(stored.revisions, revision)
+		stored.Title, stored.Body, stored.Visibility = revision.Title, revision.Body, revision.Visibility
+		stored.CurrentRevisionID = revision.ID
+		stored.RevisionNo = revision.RevisionNo
+		stored.DeletedAt = nil
+		stored.UpdatedAt = now
+		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	}
+	return Post{}, nil, ErrNotFound
+}
+
+// ModeratePost lets domain moderators (blog.moderate) force a blog into
+// hidden/removed/published; the moderation tier overrides author visibility
+// choices but never edits content.
+func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationState, reason string) (Post, error) {
+	if !validReason(reason) || !validModerationState(state) {
+		return Post{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, err
+	}
+	if !s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate) {
+		return Post{}, ErrForbidden
+	}
+	now := time.Now().UTC()
+	stored.ModerationState = state
+	stored.UpdatedAt = now
+	return stored.Post, nil
+}
+
+type PostListItem struct {
+	Post
+	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
+}
+
+func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
+	normalized, offset, err := normalizeListQuery(query.ListQuery)
+	if err != nil {
+		return Page{}, err
+	}
+	query.ListQuery = normalized
+	if query.Sort != "createdAt" && query.Sort != "updatedAt" && query.Sort != "title" {
+		return Page{}, ErrInvalidInput
+	}
+	s.mu.RLock()
+	items := make([]storedPost, 0, len(s.posts))
+	for _, stored := range s.posts {
+		if !s.postListableLocked(actor, stored, query) {
+			continue
+		}
+		items = append(items, *stored)
+	}
+	s.mu.RUnlock()
+	sort.Slice(items, func(i, j int) bool {
+		cmp := comparePosts(items[i], items[j], query.Sort)
+		if query.Order == "desc" {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+	out := make([]PostListItem, 0, query.Limit)
+	end := offset + query.Limit
+	for index := offset; index < len(items) && index < end; index++ {
+		item := PostListItem{Post: items[index].Post}
+		item.Body = ""
+		item.AuthorDisplayName = s.names.DisplayName(item.AuthorID)
+		out = append(out, item)
+	}
+	next := ""
+	if end < len(items) {
+		next = encodeCursor(end)
+	}
+	return Page{Items: out, NextCursor: next}, nil
+}
+
+// comparePosts returns -1 when a sorts before b in ascending order; ties
+// break deterministically on ID.
+func comparePosts(a, b storedPost, key string) int {
+	switch key {
+	case "title":
+		if c := strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)); c != 0 {
+			return c
+		}
+	case "updatedAt":
+		if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
+			return c
+		}
+	default:
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+	}
+	return strings.Compare(a.ID.String(), b.ID.String())
+}
+
+func (s *Service) postListableLocked(actor uuid.UUID, stored *storedPost, query PostQuery) bool {
+	if stored.DeletedAt != nil {
+		return false
+	}
+	// Authors always see their own blogs (any moderation state); everyone
+	// else only sees published ones within their tier.
+	if actor != stored.AuthorID && stored.ModerationState != ModerationPublished {
+		return false
+	}
+	if !s.canReadPostLocked(actor, stored) {
+		return false
+	}
+	if query.DomainID != nil && *query.DomainID != stored.DomainID {
+		return false
+	}
+	if query.AuthorID != uuid.Nil && query.AuthorID != stored.AuthorID {
+		return false
+	}
+	if query.Visibility != nil && *query.Visibility != stored.Visibility {
+		return false
+	}
+	if needle := strings.ToLower(query.Q); needle != "" {
+		if !strings.Contains(strings.ToLower(stored.Title), needle) &&
+			!strings.Contains(strings.ToLower(stored.Body), needle) {
+			return false
+		}
+	}
+	return true
+}
+
+// canReadPostLocked enforces the three visibility tiers: public (site-wide),
+// domain (role bitmap in the owning domain), private (author only).
+func (s *Service) canReadPostLocked(actor uuid.UUID, stored *storedPost) bool {
+	if actor == stored.AuthorID {
+		return true
+	}
+	// Retracted blogs stay visible to their author and moderators only.
+	if stored.DeletedAt != nil {
+		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+	}
+	if stored.ModerationState != ModerationPublished {
+		// Hidden/removed blogs stay visible to moderators only.
+		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+	}
+	switch stored.Visibility {
+	case VisibilityPublic:
+		return true
+	case VisibilityDomain:
+		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogView)
+	default:
+		return false
+	}
+}
+
+func (s *Service) canManagePostLocked(actor uuid.UUID, stored *storedPost) bool {
+	if actor == stored.AuthorID {
+		return true
+	}
+	return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+}
+
+func (s *Service) postBySlugLocked(slug string) (*storedPost, error) {
+	id, ok := s.postBySlug[strings.ToLower(strings.TrimSpace(slug))]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return s.posts[id], nil
+}

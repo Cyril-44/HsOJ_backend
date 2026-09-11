@@ -1209,6 +1209,607 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "101": {description: WebSocket upgrade}
+  /posts:
+    get:
+      summary: List visible blogs with markdown search, sort and cursor paging
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Case-insensitive substring match over markdown titles and bodies}
+        - {name: sort, in: query, schema: {type: string, enum: [createdAt, updatedAt, title], default: createdAt}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {name: domainId, in: query, schema: {type: string}, description: Filter by owning domain; `0` is the global root domain}
+        - {name: authorId, in: query, schema: {type: string, format: uuid}}
+        - {name: visibility, in: query, schema: {type: string, enum: [public, domain, private]}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Blog summaries without markdown bodies
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostListEnvelope'}
+    post:
+      summary: Publish a blog (markdown)
+      description: |
+        Tier gates: personal blogs in the global domain default-allow for
+        active users (site-wide deny overrides still block); blogs inside a
+        team domain require the blog.create role bit. Visibility is public
+        (site-wide), domain (domain members) or private (author only).
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PostCreateRequest'}
+      responses:
+        "201":
+          description: Blog created with revision 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Permission denied by tier rules, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /posts/{slug}:
+    parameters:
+      - {name: slug, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Read one blog with its visible revision history
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Blog detail and revisions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+        "404": {description: Blog not found or invisible to the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    patch:
+      summary: Edit the blog by creating a new immutable revision (author only)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PostUpdateRequest'}
+      responses:
+        "200":
+          description: Updated blog
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+        "403": {description: Only the author may edit, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    delete:
+      summary: Retract the blog (logical delete, privileged reason)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Retracted}
+  /posts/{slug}/restore:
+    post:
+      summary: Restore a retracted blog as a new active revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored blog
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+  /posts/{slug}/revisions:
+    get:
+      summary: Immutable blog revision history
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Revisions ordered by revisionNo
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostRevisionListEnvelope'}
+  /posts/{slug}/revisions/{revisionId}/restore:
+    post:
+      summary: Roll the blog forward to a historical revision (history is never rewritten)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: New revision copied from the historical one
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+  /posts/{slug}/moderate:
+    post:
+      summary: Force a blog into hidden/removed/published (domain moderators only)
+      description: |
+        Requires blog.moderate in the owning domain (or platform admin).
+        Moderation overrides author visibility choices but never edits
+        content; every call requires a non-empty reason and is audited.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ModerationRequest'}
+      responses:
+        "200":
+          description: Moderated blog
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostEnvelope'}
+        "403": {description: Moderator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /posts/{slug}/comments:
+    parameters:
+      - {name: slug, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Search and sort blog comments (markdown, tieba floors)
+      description: |
+        Flat sequential floors by default (sort=floor, order=asc). `q` is a
+        case-insensitive substring match over markdown bodies; `parentId`
+        narrows the listing to one reply branch; `authorId` filters by
+        author; cursor pagination is opaque.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 256}}
+        - {name: sort, in: query, schema: {type: string, enum: [floor, createdAt], default: createdAt}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {name: authorId, in: query, schema: {type: string, format: uuid}}
+        - {name: parentId, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Active comments in the requested order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyListEnvelope'}
+        "403": {description: Blog not readable in the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    post:
+      summary: Post a comment floor (blog.comment tier)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyCreateRequest'}
+      responses:
+        "201":
+          description: Comment floor created with sequential floor number
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+        "403": {description: Comment permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /comments/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    patch:
+      summary: Edit a comment by creating a new revision (author only)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyUpdateRequest'}
+      responses:
+        "200":
+          description: Updated comment
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+    delete:
+      summary: Retract a comment (author or moderator, reason required)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Retracted}
+  /comments/{id}/restore:
+    post:
+      summary: Restore a retracted comment
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored comment
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+  /comments/{id}/revisions:
+    get:
+      summary: Immutable comment revision history (author or moderators)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Revisions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyRevisionListEnvelope'}
+        "403": {description: Revision history is author/moderator-only, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /comments/{id}/revisions/{revisionId}/restore:
+    post:
+      summary: Roll a comment forward to a historical revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored comment
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+  /discussions:
+    get:
+      summary: List discussion threads with search, sort, pin-floating and cursor paging
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Substring match over titles and OP markdown bodies}
+        - {name: sort, in: query, schema: {type: string, enum: [createdAt, updatedAt, floorCount], default: createdAt}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {name: domainId, in: query, schema: {type: string}, description: Owning domain; `0` is the global root domain}
+        - {name: authorId, in: query, schema: {type: string, format: uuid}}
+        - {name: pinned, in: query, schema: {type: boolean}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Threads; pinned threads float to the top regardless of sort key
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionListEnvelope'}
+    post:
+      summary: Open a tieba-style thread (OP floor)
+      description: |
+        Tier gates mirror blogs: global-domain threads default-allow
+        (discussion.create), team-domain threads require the role bit.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DiscussionCreateRequest'}
+      responses:
+        "201":
+          description: Thread created with OP revision 1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
+        "403": {description: Permission denied by tier rules, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /discussions/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read a thread (OP) with its revision history
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Thread detail and revisions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
+        "404": {description: Thread not found or hidden from the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    patch:
+      summary: Edit the OP by creating a new revision (author only)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DiscussionUpdateRequest'}
+      responses:
+        "200":
+          description: Updated thread
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
+    delete:
+      summary: Retract a thread (author or moderator, reason required)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Retracted}
+  /discussions/{id}/restore:
+    post:
+      summary: Restore a retracted thread as a new revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored thread
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
+  /discussions/{id}/revisions:
+    get:
+      summary: Immutable OP revision history
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Revisions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionRevisionListEnvelope'}
+  /discussions/{id}/revisions/{revisionId}/restore:
+    post:
+      summary: Roll the OP forward to a historical revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored thread
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
+  /discussions/{id}/lock:
+    post:
+      summary: Lock or unlock replies (moderators only)
+      description: Locked threads stay readable and existing floors editable, but reject new floors with 409 discussion_locked.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DiscussionLockRequest'}
+      responses:
+        "200":
+          description: Thread with the new lock state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionEnvelope'}
+        "403": {description: discussion.moderate required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /discussions/{id}/pin:
+    post:
+      summary: Pin or unpin a thread (moderators only); pinned threads float to the list top
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DiscussionPinRequest'}
+      responses:
+        "200":
+          description: Thread with the new pin state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionEnvelope'}
+  /discussions/{id}/moderate:
+    post:
+      summary: Force a thread into hidden/removed/published (moderators only)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ModerationRequest'}
+      responses:
+        "200":
+          description: Moderated thread
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscussionEnvelope'}
+  /discussions/{id}/posts:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Search and sort thread floors (markdown, tieba mode)
+      description: |
+        Same search/sort contract as blog comments: q substring over markdown
+        bodies, sort=floor|createdAt, order, authorId, parentId branch filter,
+        opaque cursor paging. Floors number sequentially from 1.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 256}}
+        - {name: sort, in: query, schema: {type: string, enum: [floor, createdAt], default: createdAt}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {name: authorId, in: query, schema: {type: string, format: uuid}}
+        - {name: parentId, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Active floors in the requested order
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyListEnvelope'}
+        "403": {description: Thread not readable in the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    post:
+      summary: Post a floor reply (discussion.reply tier)
+      description: Locked threads reject new floors with 409 discussion_locked.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyCreateRequest'}
+      responses:
+        "201":
+          description: Floor created with the next sequential number
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+        "409": {description: discussion_locked, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /discussion-posts/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    patch:
+      summary: Edit a floor by creating a new revision (author only)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyUpdateRequest'}
+      responses:
+        "200":
+          description: Updated floor
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+    delete:
+      summary: Retract a floor (author or moderator, reason required)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Retracted}
+  /discussion-posts/{id}/restore:
+    post:
+      summary: Restore a retracted floor
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored floor
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+  /discussion-posts/{id}/revisions:
+    get:
+      summary: Immutable floor revision history (author or moderators)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Revisions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyRevisionListEnvelope'}
+  /discussion-posts/{id}/revisions/{revisionId}/restore:
+    post:
+      summary: Roll a floor forward to a historical revision
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: Restored floor
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyEnvelope'}
 components:
   parameters:
     IdempotencyKey:
@@ -2256,3 +2857,339 @@ components:
         data: {$ref: '#/components/schemas/Scoreboard'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ContentRevisionState:
+      type: string
+      enum: [active, superseded, retracted]
+    PostVisibility:
+      type: string
+      enum: [public, domain, private]
+      description: public = site-wide, domain = owning-domain members, private = author only.
+    ModerationState:
+      type: string
+      enum: [published, hidden, removed]
+    Post:
+      type: object
+      required: [id, domainId, authorId, slug, title, body, visibility, moderationState, revisionNo, commentCount, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        domainId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        slug: {type: string}
+        title: {type: string}
+        body: {type: string, description: Markdown}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
+        moderationState: {$ref: '#/components/schemas/ModerationState'}
+        currentRevisionId: {type: string, format: uuid}
+        revisionNo: {type: integer}
+        commentCount: {type: integer}
+        deletedAt: {type: string, format: date-time, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    PostListItem:
+      type: object
+      required: [id, domainId, authorId, slug, title, visibility, moderationState, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        domainId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+        slug: {type: string}
+        title: {type: string}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
+        moderationState: {$ref: '#/components/schemas/ModerationState'}
+        commentCount: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    PostRevision:
+      type: object
+      required: [id, revisionNo, title, body, visibility, state, changedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer}
+        title: {type: string}
+        body: {type: string}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
+        state: {$ref: '#/components/schemas/ContentRevisionState'}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    PostEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [post]
+          properties:
+            post: {$ref: '#/components/schemas/Post'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    PostDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [post, revisions]
+          properties:
+            post: {$ref: '#/components/schemas/Post'}
+            revisions:
+              type: array
+              items: {$ref: '#/components/schemas/PostRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    PostList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/PostListItem'}
+        nextCursor: {type: string}
+    PostListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/PostList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    PostRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/PostRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    PostCreateRequest:
+      type: object
+      required: [slug, title, body]
+      additionalProperties: false
+      properties:
+        domainId: {type: string, format: uuid, description: Defaults to the global root domain}
+        slug: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{1,127}$'}
+        title: {type: string, minLength: 1, maxLength: 200}
+        body: {type: string, minLength: 1, maxLength: 65536, description: Markdown}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
+    PostUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title: {type: string, minLength: 1, maxLength: 200}
+        body: {type: string, minLength: 1, maxLength: 65536}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
+        reason: {type: string, maxLength: 2048}
+    ModerationRequest:
+      type: object
+      required: [state, reason]
+      additionalProperties: false
+      properties:
+        state: {$ref: '#/components/schemas/ModerationState'}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    Reply:
+      type: object
+      required: [id, floor, authorId, body, revisionNo, state, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        parentId: {type: string, format: uuid, description: Floor being replied to (贴吧回复某楼)}
+        floor: {type: integer, minimum: 1}
+        authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+        body: {type: string, description: Markdown}
+        revisionNo: {type: integer}
+        state: {$ref: '#/components/schemas/ContentRevisionState'}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        deletedAt: {type: string, format: date-time, nullable: true}
+    ReplyEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Reply'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ReplyList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Reply'}
+        nextCursor: {type: string}
+    ReplyListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ReplyList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ReplyRevision:
+      type: object
+      required: [id, revisionNo, body, state, changedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer}
+        body: {type: string}
+        state: {$ref: '#/components/schemas/ContentRevisionState'}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    ReplyRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/ReplyRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ReplyCreateRequest:
+      type: object
+      required: [body]
+      additionalProperties: false
+      properties:
+        parentId: {type: string, format: uuid}
+        body: {type: string, minLength: 1, maxLength: 65536, description: Markdown}
+    ReplyUpdateRequest:
+      type: object
+      required: [body]
+      additionalProperties: false
+      properties:
+        body: {type: string, minLength: 1, maxLength: 65536}
+        reason: {type: string, maxLength: 2048}
+    Discussion:
+      type: object
+      required: [id, domainId, authorId, title, body, isLocked, isPinned, moderationState, revisionNo, floorCount, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        domainId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        title: {type: string}
+        body: {type: string, description: Markdown OP}
+        isLocked: {type: boolean}
+        isPinned: {type: boolean}
+        moderationState: {$ref: '#/components/schemas/ModerationState'}
+        currentRevisionId: {type: string, format: uuid}
+        revisionNo: {type: integer}
+        floorCount: {type: integer}
+        deletedAt: {type: string, format: date-time, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    DiscussionListItem:
+      type: object
+      required: [id, domainId, authorId, title, isLocked, isPinned, moderationState, floorCount, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        domainId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+        title: {type: string}
+        isLocked: {type: boolean}
+        isPinned: {type: boolean}
+        moderationState: {$ref: '#/components/schemas/ModerationState'}
+        floorCount: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    DiscussionRevision:
+      type: object
+      required: [id, revisionNo, title, body, state, changedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer}
+        title: {type: string}
+        body: {type: string}
+        state: {$ref: '#/components/schemas/ContentRevisionState'}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    DiscussionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [discussion]
+          properties:
+            discussion: {$ref: '#/components/schemas/Discussion'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DiscussionDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [discussion, revisions]
+          properties:
+            discussion: {$ref: '#/components/schemas/Discussion'}
+            revisions:
+              type: array
+              items: {$ref: '#/components/schemas/DiscussionRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DiscussionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/DiscussionListItem'}
+        nextCursor: {type: string}
+    DiscussionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/DiscussionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DiscussionRevisionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/DiscussionRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DiscussionCreateRequest:
+      type: object
+      required: [title, body]
+      additionalProperties: false
+      properties:
+        domainId: {type: string, format: uuid, description: Defaults to the global root domain}
+        title: {type: string, minLength: 1, maxLength: 200}
+        body: {type: string, minLength: 1, maxLength: 65536, description: Markdown OP}
+    DiscussionUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title: {type: string, minLength: 1, maxLength: 200}
+        body: {type: string, minLength: 1, maxLength: 65536}
+        reason: {type: string, maxLength: 2048}
+    DiscussionLockRequest:
+      type: object
+      required: [locked, reason]
+      additionalProperties: false
+      properties:
+        locked: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    DiscussionPinRequest:
+      type: object
+      required: [pinned, reason]
+      additionalProperties: false
+      properties:
+        pinned: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
