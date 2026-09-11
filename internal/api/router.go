@@ -49,6 +49,7 @@ func New(cfg config.Config) *Server {
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
 	problemService := problem.NewService(authService)
 	domainService := domain.NewService(authService)
+	problemService.SetDomainPermissions(domainService)
 	contentService := content.NewService(domainService, authService)
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
@@ -140,6 +141,7 @@ func (s *Server) Router() http.Handler {
 					r.Post("/problems/{slug}/restore", s.restoreProblem)
 					r.Post("/problems/{slug}/revisions/{revisionId}/restore", s.restoreProblemRevision)
 					r.Post("/problems/{slug}/publish", s.publishProblemRevision)
+					r.Post("/problems/{slug}/expose", s.exposeProblem)
 					r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/publish", s.publishTestdataRevision)
 					r.Post("/problems/{slug}/grants", s.createProblemGrant)
 					r.Patch("/problems/{slug}/grants/{grantId}", s.updateProblemGrant)
@@ -681,7 +683,13 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if x.Visibility == "" {
-		x.Visibility = problem.VisibilityPrivate
+		// Spec defaults: global-domain personal problems stay private;
+		// team-domain problems default to team-visible.
+		if x.DomainID != uuid.Nil && x.DomainID != domain.GlobalDomainID {
+			x.Visibility = problem.VisibilityPublic
+		} else {
+			x.Visibility = problem.VisibilityPrivate
+		}
 	}
 	if x.TimeLimitMS == 0 {
 		x.TimeLimitMS = 1000
@@ -817,6 +825,24 @@ func (s *Server) publishProblemRevision(w http.ResponseWriter, r *http.Request) 
 	}
 	httpx.Write(w, r, http.StatusOK, published)
 }
+func (s *Server) exposeProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Exposed bool   `json:"exposed"`
+		Reason  string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid expose request", nil)
+		return
+	}
+	updated, err := s.problemService.SetGlobalExposure(u.ID, chi.URLParam(r, "slug"), input.Exposed, input.Reason)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
+}
+
 func (s *Server) problemLocales(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	items, err := s.problemService.Locales(u.ID, chi.URLParam(r, "slug"))
@@ -1206,6 +1232,27 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	teamID := uuid.Nil
 	if input.TeamID != nil {
 		teamID = *input.TeamID
+	}
+	// Domain tier gate for plain submissions: the submitter must be able to
+	// read the problem (checked implicitly below via the same Problem call
+	// the judge performs) and hold submission.create in the problem's domain
+	// (personal tier default-allows in the root domain; deny overrides and
+	// blacklists still block).  Contest submissions use the dedicated
+	// /contests/{id}/submit gate instead.
+	problemDetail, problemErr := s.problemService.Problem(u.ID, strings.ToLower(strings.TrimSpace(input.ProblemSlug)))
+	if problemErr == nil {
+		domainID := problemDetail.DomainID
+		if domainID == uuid.Nil {
+			domainID = domain.GlobalDomainID
+		}
+		allowed := s.domainService.AllowedByDefault(u.ID, domainID, domain.PermSubmissionCreate)
+		if domainID != domain.GlobalDomainID {
+			allowed = s.domainService.Authorized(u.ID, domainID, domain.PermSubmissionCreate)
+		}
+		if !allowed {
+			httpx.Fail(w, r, http.StatusForbidden, "forbidden", "submission permission denied in this domain", nil)
+			return
+		}
 	}
 	var publisher judge.JobPublisher
 	if s.redis != nil {

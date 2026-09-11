@@ -295,9 +295,11 @@ filtered and toggled in one click):
 
 * Problems created inside a team domain: domain-visible by default
   (`visibility='public'` inside the domain); global exposure requires
-  `is_globally_exposed=true`, set by an administrator.  Problems created by an
-  individual in the root domain default to `private` (owner-only, editable by
-  the owner).
+  `is_globally_exposed=true`, set by a platform administrator through
+  `POST /problems/{slug}/expose`.  Problems created by an individual in the
+  root domain default to `private` (owner-only, editable by the owner).
+  Plain submissions are tier-gated on `submission.create` in the problem's
+  domain; contest submissions use the dedicated contest gate instead.
 * Blogs (`content.posts.visibility`): `public` (site-wide), `domain`
   (domain members) or `private` (author only).  `moderation_state`
   (`published|hidden|removed`) is administrator-controlled and overrides user

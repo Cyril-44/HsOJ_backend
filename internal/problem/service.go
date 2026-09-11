@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/internal/domain"
 )
 
 var (
@@ -104,6 +105,8 @@ type Revision struct {
 type Problem struct {
 	ID                uuid.UUID  `json:"id"`
 	BankID            uuid.UUID  `json:"bankId"`
+	DomainID          uuid.UUID  `json:"domainId"`
+	IsGloballyExposed bool       `json:"isGloballyExposed"`
 	Slug              string     `json:"slug"`
 	OwnerID           uuid.UUID  `json:"ownerId"`
 	CurrentRevisionID uuid.UUID  `json:"currentRevisionId"`
@@ -134,6 +137,7 @@ type IntegrityIssue struct {
 type ProblemInput struct {
 	Slug          string         `json:"slug"`
 	BankID        *uuid.UUID     `json:"bankId,omitempty"`
+	DomainID      uuid.UUID      `json:"domainId,omitempty"`
 	Locale        string         `json:"locale"`
 	Title         string         `json:"title"`
 	Statement     string         `json:"statement,omitempty"`
@@ -286,6 +290,14 @@ type IdentityDirectory interface {
 	TeamIDsForUser(id uuid.UUID) []uuid.UUID
 }
 
+// DomainPermissions is the domain evaluation surface used for the
+// global/team/personal visibility tiers; *domain.Service satisfies it.  When
+// unset (unit fixtures) problems fall back to the legacy visibility rules.
+type DomainPermissions interface {
+	Authorized(actor, domainID uuid.UUID, permission domain.Permission) bool
+	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
+}
+
 type Service struct {
 	mu sync.RWMutex
 
@@ -299,6 +311,7 @@ type Service struct {
 	testdata        map[uuid.UUID]TestDataRevision
 	problemTestData map[uuid.UUID][]uuid.UUID
 	identities      IdentityDirectory
+	domains         DomainPermissions
 }
 
 func NewService(identities ...IdentityDirectory) *Service {
@@ -324,6 +337,14 @@ func NewService(identities ...IdentityDirectory) *Service {
 		testdata: map[uuid.UUID]TestDataRevision{}, problemTestData: map[uuid.UUID][]uuid.UUID{},
 		identities: identity,
 	}
+}
+
+// SetDomainPermissions wires the domain evaluator; the api composition root
+// calls it once after constructing the domain service.
+func (s *Service) SetDomainPermissions(permissions DomainPermissions) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.domains = permissions
 }
 
 func (s *Service) Banks() []Bank {
@@ -442,6 +463,31 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if _, exists := s.problemsBySlug[input.Slug]; exists {
 		return ProblemDetail{}, ErrSlugExists
 	}
+	if input.DomainID == uuid.Nil {
+		// Personal problems default to the global root domain; the domain
+		// evaluator then distinguishes the personal tier (default-allow,
+		// private visibility) from team domains (problem.create bit,
+		// domain-visible default).
+		input.DomainID = domain.GlobalDomainID
+	}
+	if s.domains != nil {
+		if input.DomainID == domain.GlobalDomainID {
+			if !s.domains.AllowedByDefault(actor, input.DomainID, domain.PermProblemCreate) {
+				return ProblemDetail{}, ErrUnauthorized
+			}
+		} else if !s.domains.Authorized(actor, input.DomainID, domain.PermProblemCreate) {
+			return ProblemDetail{}, ErrUnauthorized
+		}
+	}
+	if input.Visibility == "" {
+		// Spec defaults: team-created problems are team-visible; personal
+		// problems in the global domain stay owner-only until published.
+		if input.DomainID != domain.GlobalDomainID {
+			input.Visibility = VisibilityPublic
+		} else {
+			input.Visibility = VisibilityPrivate
+		}
+	}
 	bankID := s.primaryBankIDLocked()
 	if input.BankID != nil && *input.BankID != uuid.Nil {
 		bankID = *input.BankID
@@ -461,7 +507,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	}
 	now := time.Now().UTC()
 	p := &storedProblem{Problem: Problem{
-		ID: uuid.New(), BankID: bank.ID, Slug: input.Slug, OwnerID: actor,
+		ID: uuid.New(), BankID: bank.ID, DomainID: input.DomainID, Slug: input.Slug, OwnerID: actor,
 		CreatedAt: now, UpdatedAt: now,
 	}}
 	revision := Revision{
@@ -1269,8 +1315,39 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 }
 
 func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
-	return p.Current().Visibility == VisibilityPublic || p.Current().Visibility == VisibilityUnlisted ||
-		s.canLocked(actor, p, PermissionView)
+	if p.Current().Visibility == VisibilityPublic || p.Current().Visibility == VisibilityUnlisted {
+		// Global promotion overrides domain ownership; otherwise public means
+		// "public inside the owning domain": team problems stay readable by
+		// domain members holding problem.view, root-domain problems by
+		// everyone.  Without an evaluator (unit fixtures) the legacy rule
+		// keeps public readable by all.
+		if p.IsGloballyExposed || s.domains == nil || p.DomainID == domain.GlobalDomainID {
+			return true
+		}
+		return s.domains.Authorized(actor, p.DomainID, domain.PermProblemView)
+	}
+	return s.canLocked(actor, p, PermissionView)
+}
+
+// SetGlobalExposure promotes (or demotes) a domain problem to site-wide
+// visibility.  Platform administrators only — this is the "管理员可提升为
+// 全域公开" tier transition, recorded with a mandatory reason.
+func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, reason string) (ProblemDetail, error) {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.identities == nil || !s.identities.IsAdmin(actor) {
+		return ProblemDetail{}, ErrUnauthorized
+	}
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil {
+		return ProblemDetail{}, ErrNotFound
+	}
+	p.IsGloballyExposed = exposed
+	p.UpdatedAt = time.Now().UTC()
+	return s.detailLocked(p), nil
 }
 
 func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permission) bool {

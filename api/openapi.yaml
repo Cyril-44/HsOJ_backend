@@ -740,6 +740,39 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+  /problems/{slug}/expose:
+    post:
+      summary: Promote or demote a domain problem to site-wide visibility
+      description: |
+        Platform administrators only. `exposed=true` lifts a team-domain
+        problem past the domain wall (the 全域公开 tier transition);
+        `exposed=false` restores the domain boundary. Requires a non-empty
+        reason; the flag outranks domain visibility but never changes the
+        revision content.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [exposed, reason]
+              additionalProperties: false
+              properties:
+                exposed: {type: boolean}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200":
+          description: Problem with the updated exposure flag
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /problems/{slug}/locales:
     parameters:
       - name: slug
@@ -2167,10 +2200,12 @@ components:
         state: {$ref: '#/components/schemas/RevisionState'}
     Problem:
       type: object
-      required: [id, bankId, slug, ownerId, currentRevisionId, createdAt, updatedAt]
+      required: [id, bankId, domainId, slug, ownerId, currentRevisionId, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
         bankId: {type: string, format: uuid}
+        domainId: {type: string, format: uuid, description: Owning domain; the zero UUID is the global root domain}
+        isGloballyExposed: {type: boolean, description: Set by platform admins to lift a domain problem to site-wide visibility}
         slug: {type: string}
         ownerId: {type: string, format: uuid}
         currentRevisionId: {type: string, format: uuid}
@@ -2240,6 +2275,7 @@ components:
       properties:
         slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
         bankId: {type: string, format: uuid}
+        domainId: {type: string, format: uuid, description: Owning domain; defaults to the global root domain. Team domains require problem.create}
         locale: {type: string, enum: [zh-CN, en-US]}
         title: {type: string, minLength: 1, maxLength: 255}
         statement: {type: string}
