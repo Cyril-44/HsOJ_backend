@@ -12,8 +12,16 @@ Use this prompt when asking a separate evaluator/judge-backend agent to finish
 - Redis stream: `JUDGE_JOBS_STREAM`（默认 `oj:judge:jobs`）。
 - Consumer group: `JUDGE_GROUP`（默认 `judge-workers`）。
 - Consumer name: `JUDGE_CONSUMER`。
-- 消息是 `judge.job` envelope，payload 是 `internal/judge.Job`。
+- XADD 字段：`schema_version=2`、`message_type=judge.job`、`payload`。payload 就是
+  `internal/judge.Job` 对象本身的 JSON——绝不允许再包一层信封（严格解析
+  DisallowUnknownFields，未知字段直接进死信）。
+- 权威 schema：`api/judge-protocol.schema.json`。关键字段：`submission_id` 与
+  `revision_no` 必须与 `transfer.root_path`（`/tmp/problem/<submission_id>/<revision_no>`）
+  完全一致；`language` 仅限 go/cpp/c/python（内部 `python3`→`python`、`cpp17`→`cpp`）；
+  `limits.memory_bytes` 单位是字节（题面 KB × 1024）；`tests[].checker` 缺省为逐字节
+  精确比对，`{"kind":"token"}` 忽略空白。
 - 当前协议 `schema_version` 为 `2`；必须同时更新 API 与 Worker，不兼容 v1 的旧 Stream 残留。
+- 畸形消息进死信流 `oj:judge:dead`（保留原始 payload 与原因）。
 - 只有成功把 `judge.job_result` 写入 `JUDGE_RESULTS_STREAM`（默认 `oj:judge:results`）之后才能 ACK 输入消息。
 - 校验失败、无法恢复的沙箱错误也要发布终态 `system_error` 结果，避免 API 永久等待；对确认 malformed 的消息可进入死信/告警路径，不得无限重试。
 
@@ -61,8 +69,11 @@ Use this prompt when asking a separate evaluator/judge-backend agent to finish
 
 发布到 `JUDGE_RESULTS_STREAM`：
 
-- envelope message type: `judge.job_result`。
-- payload: `internal/judge.JobResult`。
+- envelope message type: `judge.job_result`；payload 即 `judge.JobResult` 对象本身。
+- 结果字段以已部署 worker 为准：case 级只带 `verdict`（无 `status`，API 落库时按 verdict 推导）、
+  内存字段为 `peak_memory_kb`（`memory_kb` 为兼容别名），可附 `output_bytes`/`message`；
+  顶层可附 `problem_id`/`started_at`/`finished_at`/`sandbox`/`message`。API 侧宽容解码，worker
+  新增字段不会被拒绝。
 - `job_id`、`run_id`、`attempt` 必须与输入完全一致。
 - `case_count == len(case_results)`。
 - `case_results[i].case_no == i+1`。

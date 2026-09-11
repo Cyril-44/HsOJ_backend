@@ -13,6 +13,10 @@ judge:
   group: judge-workers
   consumer: worker-1
   reclaim_after: 2m
+  # Offline development only: let the bundled stub worker consume the jobs
+  # stream. Leave false whenever a real external judge fleet shares the
+  # consumer group — both workers would otherwise compete for messages.
+  stub_consumer: false
 
 minio:
   endpoint: 127.0.0.1:9000

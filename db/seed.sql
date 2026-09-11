@@ -24,7 +24,8 @@ INSERT INTO auth.recaptcha_policies (route_prefix, captcha_version, action, min_
  ('/admin', 'v2_checkbox', 'admin', NULL),
  ('/domains', 'v2_checkbox', 'domain_admin', NULL),
  ('/contests', 'v3_score', 'contest_submission', 0.50),
- ('/teams/join', 'v3_score', 'team_join', 0.50)
+ ('/teams/join', 'v3_score', 'team_join', 0.50),
+ ('/teams', 'v3_score', 'team_write', 0.50)
 ON CONFLICT (route_prefix) DO UPDATE SET captcha_version = EXCLUDED.captcha_version,
  action = EXCLUDED.action, min_score = EXCLUDED.min_score;
 

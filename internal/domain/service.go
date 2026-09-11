@@ -341,6 +341,79 @@ func (s *Service) PublicTeams() []Domain {
 	return out
 }
 
+// TeamsForUser returns every team domain the user belongs to, oldest first.
+func (s *Service) TeamsForUser(userID uuid.UUID) []Domain {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Domain, 0)
+	for domainID, members := range s.members {
+		if _, member := members[userID]; !member {
+			continue
+		}
+		if d, ok := s.domains[domainID]; ok && d.Kind == KindTeam {
+			out = append(out, *d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// ListDomains returns the domains visible to the caller: the root domain,
+// every public team, and the caller's private teams (including unlisted
+// membership).
+func (s *Service) ListDomains(actor uuid.UUID) []Domain {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := map[uuid.UUID]struct{}{GlobalDomainID: {}}
+	out := []Domain{*s.domains[GlobalDomainID]}
+	for _, d := range s.domains {
+		if d.Kind != KindTeam {
+			continue
+		}
+		if _, member := s.members[d.ID][actor]; !d.IsPublic && !member && !s.identities.IsAdmin(actor) {
+			continue
+		}
+		if _, duplicate := seen[d.ID]; duplicate {
+			continue
+		}
+		seen[d.ID] = struct{}{}
+		out = append(out, *d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// IsPlatformAdmin exposes the site-administrator check used by the expose
+// endpoints (problems/posts/contests global promotion).
+func (s *Service) IsPlatformAdmin(actor uuid.UUID) bool {
+	return s.identities.IsAdmin(actor)
+}
+
+// DomainProfile returns one domain's public profile.  Private teams are
+// visible to members and platform admins only.
+func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[domainID]
+	if !ok {
+		if domainID != GlobalDomainID && s.identities.IsActiveUser(domainID) {
+			// Implicit personal domain: addressable, kind-free profile.
+			return Domain{
+				ID: domainID, Kind: KindTeam, Name: s.identities.DisplayName(domainID) + "'s space",
+				OwnerID: domainID, IsPublic: false, JoinType: JoinClosed,
+				CreatedAt: time.Now().UTC(),
+			}, nil
+		}
+		return Domain{}, ErrNotFound
+	}
+	if d.Kind == KindTeam && !d.IsPublic {
+		if _, member := s.members[d.ID][actor]; !member && !s.identities.IsAdmin(actor) {
+			return Domain{}, ErrForbidden
+		}
+	}
+	return *d, nil
+}
+
 func (s *Service) RoleIn(domainID, userID uuid.UUID) (Role, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -502,10 +575,37 @@ func (s *Service) SetJoinType(domainID uuid.UUID, joinType JoinType) error {
 // ---------------------------------------------------------------------------
 // Permission evaluator
 
+// personalOwnerPermissions is the owner bitmap of an implicit personal
+// domain: everything except discussion.create — personal domains never host
+// tieba threads (product rule: 讨论仅存在于根域与团队域).
+var personalOwnerPermissions = PermProblemView | PermProblemCreate | PermProblemEdit | PermProblemManage |
+	PermContestView | PermContestCreate | PermContestParticipate |
+	PermDiscussionView | PermDiscussionReply | PermDiscussionModerate |
+	PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
+	PermSubmissionCreate
+
+// creationPermissions are the bits that mint new domain content; inside
+// someone's personal domain they are reserved for the owner alone.
+var creationPermissions = PermProblemCreate | PermContestCreate | PermBlogCreate |
+	PermDiscussionCreate | PermDomainManage
+
+// IsPersonalDomain reports whether domainID addresses the implicit personal
+// domain of a user (convention: personal domain UUID == user UUID; no row
+// exists in domain.domains).
+func (s *Service) IsPersonalDomain(domainID uuid.UUID) bool {
+	if domainID == uuid.Nil || domainID == GlobalDomainID {
+		return false
+	}
+	s.mu.RLock()
+	_, exists := s.domains[domainID]
+	s.mu.RUnlock()
+	return !exists && s.identities.IsActiveUser(domainID)
+}
+
 // Authorize evaluates one permission for actor inside domainID.  Precedence
 // (first layer that decides wins; deny beats allow inside a layer):
-// hard gates -> domain override -> global override -> domain role ->
-// global baseline -> fail closed.
+// hard gates -> personal-domain rules -> domain override -> global override
+// -> domain role -> global baseline -> fail closed.
 func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) Decision {
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return deny("account_inactive")
@@ -513,6 +613,9 @@ func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) De
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if _, exists := s.domains[domainID]; !exists {
+		if domainID != GlobalDomainID && s.identities.IsActiveUser(domainID) {
+			return s.personalDomainLocked(actor, domainID, permission)
+		}
 		return deny("domain_not_found")
 	}
 	if _, banned := s.blacklists[domainID][actor]; banned { // hard gate
@@ -548,6 +651,27 @@ func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) De
 
 func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) bool {
 	return s.Authorize(actor, domainID, permission).Allowed
+}
+
+// personalDomainLocked decides inside the implicit personal domain of user
+// domainID.  The owner holds every content permission except discussion.create
+// (personal domains never host discussions); other users get consumer-tier
+// access (read, comment, reply, submit) mirroring the root domain, but no
+// creation bits.  Requires s.mu to be held.
+func (s *Service) personalDomainLocked(actor, domainID uuid.UUID, permission Permission) Decision {
+	if actor == domainID {
+		if permission == PermDiscussionCreate {
+			return deny("personal_domain_forbids_discussions")
+		}
+		if personalOwnerPermissions&permission != 0 || s.identities.IsAdmin(actor) {
+			return allow("personal_domain_owner")
+		}
+		return deny("personal_domain_owner_missing")
+	}
+	if creationPermissions&permission != 0 {
+		return deny("personal_domain_creator_only")
+	}
+	return allow("personal_domain_public")
 }
 
 // AllowedByDefault evaluates a personal-scope action (publishing a personal

@@ -38,6 +38,7 @@ key、JWT secret 或 reCAPTCHA secret 写入其中；生产环境应通过 Secre
 | `HTTP_ADDR` | `:8080` | API 完整监听地址；设置后优先于 `HTTP_PORT` |
 | `JUDGE_PORT` | `9090` | Judge Worker 健康/运维端口，不是业务 API |
 | `JUDGE_ADDR` | `:9090` | Worker 完整监听地址；设置后优先于 `JUDGE_PORT` |
+| `JUDGE_STUB_CONSUMER` | `false` | 是否让内置桩 worker 消费任务流。同一消费组内两个 worker 会互相抢单，因此默认关闭；仅在没有外部评测机的离线开发环境显式设为 `true` |
 
 ### 数据库、缓存和对象存储
 
@@ -58,7 +59,10 @@ HTTP_PORT=8080 go run ./cmd/api
 JUDGE_PORT=9090 go run ./cmd/judge-worker
 ```
 
-API 通过 `oj:judge:jobs` 投递版本化 `judge.job`。当前早期传输 adapter 使用
+API 通过 `oj:judge:jobs` 投递版本化 `judge.job`（协议 v2：XADD 字段
+`schema_version`/`message_type`，payload 即 Job 对象本身，权威 schema 见
+[`api/judge-protocol.schema.json`](./api/judge-protocol.schema.json)；畸形消息由
+worker 写入 `oj:judge:dead`）。当前早期传输 adapter 使用
 `/tmp/problem/<submissionId>/<revisionNo>/` 下的只读临时目录，对象携带相对路径、
 UUID、sha256 和大小；Worker 从 `judge-workers` 消费，结果写入
 `oj:judge:results`，成功发布结果后才 ACK。Worker 不连接 PostgreSQL，不接受用户
@@ -79,7 +83,9 @@ redis-cli XGROUP CREATE oj:judge:results backend-results '$' MKSTREAM
 
 ```bash
 HTTP_PORT=8080 HTTP_ADDR=0.0.0.0:8080 go run ./cmd/api
-JUDGE_PORT=9090 JUDGE_ADDR=0.0.0.0:9090 go run ./cmd/judge-worker
+# 已部署外部评测机（共享 judge-workers 消费组）时保持默认（桩消费者关闭，
+# worker 仅提供 healthz）；纯离线开发才打开桩消费者：
+JUDGE_PORT=9090 JUDGE_ADDR=0.0.0.0:9090 JUDGE_STUB_CONSUMER=true go run ./cmd/judge-worker
 ```
 
 检查两个端口：

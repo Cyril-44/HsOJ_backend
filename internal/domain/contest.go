@@ -1,13 +1,39 @@
 package domain
 
 import (
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+// Cursor helpers for contest listings (same opaque scheme as content lists).
+func parseListCursor(raw string) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	decoded, err := base64.URLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, ErrInvalidInput
+	}
+	offset, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "o:"))
+	if err != nil || offset < 0 {
+		return 0, ErrInvalidInput
+	}
+	return offset, nil
+}
+
+func encodeListCursor(offset int) string {
+	if offset < 0 {
+		return ""
+	}
+	return base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", offset)))
+}
 
 var (
 	ErrContestNotFound   = errors.New("contest not found")
@@ -91,6 +117,7 @@ type Contest struct {
 	Problems                 []ContestProblem     `json:"problems"`
 	CreatedBy                uuid.UUID            `json:"createdBy"`
 	CreatedAt                time.Time            `json:"createdAt"`
+	DeletedAt                *time.Time           `json:"deletedAt,omitempty"`
 }
 
 // Running reports whether now is inside the contest window [starts, ends).
@@ -152,20 +179,29 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 	if err != nil {
 		return Contest{}, err
 	}
+	// Tier gate runs before the write lock: root-domain personal contests
+	// default-allow, personal domains follow the Authorize personal branch,
+	// team domains need the role bitmap.  Authorize takes its own read lock.
+	if !s.identities.IsAdmin(actor) {
+		if input.DomainID == GlobalDomainID {
+			if !s.AllowedByDefault(actor, input.DomainID, PermContestCreate) {
+				return Contest{}, ErrForbidden
+			}
+		} else if !s.Authorized(actor, input.DomainID, PermContestCreate) {
+			return Contest{}, ErrForbidden
+		}
+	}
+	// Personal domains are implicit (no row in domain.domains); resolve that
+	// before taking the write lock so IsPersonalDomain's read lock is safe.
+	personal := s.IsPersonalDomain(input.DomainID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.domains[input.DomainID]; !exists {
+	if _, exists := s.domains[input.DomainID]; !exists && !personal {
 		return Contest{}, ErrNotFound
 	}
 	if created.Slug != "" {
 		if _, taken := s.bySlug[created.Slug]; taken {
 			return Contest{}, ErrInvalidInput
-		}
-	}
-	if !s.identities.IsAdmin(actor) {
-		role, isMember := s.members[input.DomainID][actor]
-		if !isMember || roleBaselines[role]&PermContestCreate == 0 {
-			return Contest{}, ErrForbidden
 		}
 	}
 	s.contests[created.ID] = &created
@@ -254,6 +290,23 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	}, nil
 }
 
+// CanViewContest reports whether actor may see the contest at all: global
+// contests are open, domain contests go to members, registered participants,
+// the creator, and platform admins.
+func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
+	if c.Visibility == VisibilityGlobal || c.DeletedAt != nil && false {
+		return c.Visibility == VisibilityGlobal
+	}
+	if s.identities.IsAdmin(actor) || c.CreatedBy == actor {
+		return true
+	}
+	if _, member := s.RoleIn(c.DomainID, actor); member {
+		return true
+	}
+	_, registered := s.ParticipantRole(c.ID, actor)
+	return registered
+}
+
 func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -262,6 +315,217 @@ func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
 		return Contest{}, false
 	}
 	return *c, true
+}
+
+// ContestUpdate mutates the contest rules snapshot; only contest managers,
+// domain admins and platform admins may apply it.
+type ContestUpdate struct {
+	Name                     *string
+	StartsAt                 *time.Time
+	EndsAt                   *time.Time
+	FreezeMinutes            *int
+	PenaltyMinutes           *int
+	MaxSubmissionsPerProblem *int
+	Reason                   string
+}
+
+func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate) (Contest, error) {
+	if strings.TrimSpace(update.Reason) == "" || len(update.Reason) > 2048 {
+		return Contest{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok || c.DeletedAt != nil {
+		return Contest{}, ErrContestNotFound
+	}
+	if !s.isContestManagerLocked(c, actor) {
+		return Contest{}, ErrForbidden
+	}
+	if update.Name != nil {
+		name := strings.TrimSpace(*update.Name)
+		if name == "" || len(name) > 128 {
+			return Contest{}, ErrInvalidInput
+		}
+		c.Name = name
+	}
+	if update.StartsAt != nil {
+		c.StartsAt = *update.StartsAt
+	}
+	if update.EndsAt != nil {
+		c.EndsAt = *update.EndsAt
+	}
+	if !c.EndsAt.After(c.StartsAt) {
+		return Contest{}, ErrInvalidInput
+	}
+	if update.FreezeMinutes != nil {
+		if *update.FreezeMinutes < 0 {
+			return Contest{}, ErrInvalidInput
+		}
+		c.FreezeMinutes = *update.FreezeMinutes
+	}
+	if update.PenaltyMinutes != nil {
+		if *update.PenaltyMinutes < 0 {
+			return Contest{}, ErrInvalidInput
+		}
+		c.PenaltyMinutes = *update.PenaltyMinutes
+	}
+	if update.MaxSubmissionsPerProblem != nil {
+		if *update.MaxSubmissionsPerProblem < 0 {
+			return Contest{}, ErrInvalidInput
+		}
+		c.MaxSubmissionsPerProblem = *update.MaxSubmissionsPerProblem
+	}
+	return *c, nil
+}
+
+// DeleteContest retracts a contest logically; managers/domain admins only.
+func (s *Service) DeleteContest(actor, contestID uuid.UUID, reason string) error {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return ErrContestNotFound
+	}
+	if !s.isContestManagerLocked(c, actor) {
+		return ErrForbidden
+	}
+	if c.DeletedAt == nil {
+		now := time.Now().UTC()
+		c.DeletedAt = &now
+	}
+	return nil
+}
+
+// ExposeContest flips a contest between domain visibility and site-wide
+// visibility; platform administrators only (the 全域暴露 tier transition).
+func (s *Service) ExposeContest(actor, contestID uuid.UUID, exposed bool, reason string) (Contest, error) {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return Contest{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.contests[contestID]
+	if !ok || c.DeletedAt != nil {
+		return Contest{}, ErrContestNotFound
+	}
+	if !s.identities.IsAdmin(actor) {
+		return Contest{}, ErrForbidden
+	}
+	if exposed {
+		c.Visibility = VisibilityGlobal
+	} else {
+		c.Visibility = VisibilityDomain
+	}
+	return *c, nil
+}
+
+func (s *Service) isContestManagerLocked(c *Contest, actor uuid.UUID) bool {
+	if s.identities.IsAdmin(actor) {
+		return true
+	}
+	if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantManager {
+		return true
+	}
+	domainRole, inDomain := s.members[c.DomainID][actor]
+	return inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin)
+}
+
+// ContestListQuery is the contest listing contract (q, sort, order, limit,
+// cursor).
+type ContestListQuery struct {
+	Q      string
+	Sort   string // createdAt | startsAt | updatedAt
+	Order  string // asc | desc
+	Limit  int
+	Cursor string
+}
+
+// ContestPage is one cursor page of contests.
+type ContestPage struct {
+	Items      []Contest `json:"items"`
+	NextCursor string    `json:"nextCursor"`
+}
+
+// ListContests returns contests visible to the caller: global-visibility
+// contests plus domain contests where the caller is a member (or the
+// creator), sorted with cursor paging.
+func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFilter *uuid.UUID) (ContestPage, error) {
+	if query.Sort == "" {
+		query.Sort = "createdAt"
+	}
+	if query.Order == "" {
+		query.Order = "desc"
+	}
+	if query.Order != "asc" && query.Order != "desc" {
+		return ContestPage{}, ErrInvalidInput
+	}
+	if query.Sort != "createdAt" && query.Sort != "startsAt" {
+		return ContestPage{}, ErrInvalidInput
+	}
+	if len(query.Q) > 256 {
+		return ContestPage{}, ErrInvalidInput
+	}
+	offset, err := parseListCursor(query.Cursor)
+	if err != nil {
+		return ContestPage{}, err
+	}
+	if query.Limit <= 0 {
+		query.Limit = 20
+	}
+	if query.Limit > 100 {
+		query.Limit = 100
+	}
+	needle := strings.ToLower(query.Q)
+	s.mu.RLock()
+	items := make([]Contest, 0, 8)
+	for _, c := range s.contests {
+		if c.DeletedAt != nil {
+			continue
+		}
+		if domainFilter != nil && *domainFilter != c.DomainID {
+			continue
+		}
+		if c.Visibility != VisibilityGlobal {
+			if !s.identities.IsAdmin(actor) {
+				if _, member := s.members[c.DomainID][actor]; !member && c.CreatedBy != actor {
+					continue
+				}
+			}
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(c.Name), needle) {
+			continue
+		}
+		items = append(items, *c)
+	}
+	s.mu.RUnlock()
+	sort.Slice(items, func(i, j int) bool {
+		var aTime, bTime time.Time
+		if query.Sort == "startsAt" {
+			aTime, bTime = items[i].StartsAt, items[j].StartsAt
+		} else {
+			aTime, bTime = items[i].CreatedAt, items[j].CreatedAt
+		}
+		if !aTime.Equal(bTime) {
+			if query.Order == "desc" {
+				return aTime.After(bTime)
+			}
+			return aTime.Before(bTime)
+		}
+		return items[i].ID.String() < items[j].ID.String()
+	})
+	end := offset + query.Limit
+	if end > len(items) {
+		end = len(items)
+	}
+	next := ""
+	if end < len(items) {
+		next = encodeListCursor(end)
+	}
+	return ContestPage{Items: items[offset:end], NextCursor: next}, nil
 }
 
 // ContestProblemByLabel resolves a contest problem label (A, B, C, ...) to

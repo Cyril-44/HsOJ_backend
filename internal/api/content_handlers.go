@@ -94,18 +94,23 @@ func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		DomainID   uuid.UUID `json:"domainId"`
-		Slug       string    `json:"slug"`
-		Title      string    `json:"title"`
-		Body       string    `json:"body"`
-		Visibility string    `json:"visibility"`
+		DomainID   string `json:"domainId"`
+		Slug       string `json:"slug"`
+		Title      string `json:"title"`
+		Body       string `json:"body"`
+		Visibility string `json:"visibility"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid blog request", nil)
 		return
 	}
+	domainID, err := parseDomainID(input.DomainID)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
+		return
+	}
 	post, revisions, err := s.contentService.CreatePost(u.ID, content.PostInput{
-		DomainID: input.DomainID, Slug: input.Slug, Title: input.Title,
+		DomainID: domainID, Slug: input.Slug, Title: input.Title,
 		Body: input.Body, Visibility: content.Visibility(input.Visibility),
 	})
 	if err != nil {
@@ -416,16 +421,21 @@ func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createDiscussion(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		DomainID uuid.UUID `json:"domainId"`
-		Title    string    `json:"title"`
-		Body     string    `json:"body"`
+		DomainID string `json:"domainId"`
+		Title    string `json:"title"`
+		Body     string `json:"body"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion request", nil)
 		return
 	}
+	domainID, err := parseDomainID(input.DomainID)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
+		return
+	}
 	discussion, revisions, err := s.contentService.CreateDiscussion(u.ID, content.DiscussionInput{
-		DomainID: input.DomainID, Title: input.Title, Body: input.Body,
+		DomainID: domainID, Title: input.Title, Body: input.Body,
 	})
 	if err != nil {
 		s.writeContentError(w, r, err)

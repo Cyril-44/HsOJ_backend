@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,7 +207,8 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 }
 
 func TestTempTransferSecurityAndChecksum(t *testing.T) {
-	root := filepath.Join("/tmp/problem", uuid.NewString(), "security")
+	submissionID := "67b67d18-0000-4000-8000-000000000001"
+	root := filepath.Join("/tmp/problem", submissionID, "1")
 	if err := os.MkdirAll(filepath.Join(root, "source"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -215,9 +218,9 @@ func TestTempTransferSecurityAndChecksum(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "source", "main"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	job := Job{Transfer: &TransferConfig{Kind: "temp_directory", RootPath: root}}
-	ref := ObjectRef{
-		UUID: uuid.NewString(), TransferKind: "temp_file", Path: "source/main",
+	job := Job{SubmissionID: submissionID, RevisionNo: 1, Transfer: &TransferConfig{Kind: "temp_directory", RootPath: root}}
+	ref := AssetRef{
+		TransferKind: "temp_file", Path: "source/main",
 		SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content)),
 	}
 	path, err := job.ResolveTempObject(ref)
@@ -226,12 +229,77 @@ func TestTempTransferSecurityAndChecksum(t *testing.T) {
 	}
 	escape := ref
 	escape.Path = "../escape"
-	if err := escape.ValidateOptional("object"); err == nil {
+	if err := escape.Validate("object"); err == nil {
 		t.Fatal("escaping temporary path accepted")
 	}
-	badRoot := job
-	badRoot.Transfer = &TransferConfig{Kind: "temp_directory", RootPath: "/tmp/outside"}
-	if err := badRoot.Transfer.Validate(); err == nil {
+	// The worker strongly validates root_path against submission/revision.
+	if err := (TransferConfig{Kind: "temp_directory", RootPath: "/tmp/outside"}).Validate(submissionID, 1); err == nil {
 		t.Fatal("outside temporary root accepted")
+	}
+	if err := (TransferConfig{Kind: "temp_directory", RootPath: "/tmp/problem/" + submissionID + "/2"}).Validate(submissionID, 1); err == nil {
+		t.Fatal("root_path revision mismatch accepted")
+	}
+}
+
+func TestBuildTempJobMatchesProtocolV2(t *testing.T) {
+	_, _, _, _, caseIDs := newJudgeFixture(t)
+	stored := &StoredSubmission{
+		Submission: Submission{ID: uuid.New(), ProblemID: uuid.New(), Language: "python3"},
+		revisions:  []SubmissionRevision{{ID: uuid.New(), JobID: uuid.New(), RevisionNo: 1}},
+	}
+	defer os.RemoveAll(filepath.Join(TempRootPrefix, stored.ID.String()))
+	revision := stored.currentRevision()
+	job, _, err := buildTempJob(stored,
+		problem.Revision{TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144},
+		problem.TestDataRevision{Groups: []problem.Group{{Cases: []problem.Case{{
+			ID: uuid.MustParse(caseIDs[0]), Type: "traditional",
+			Input:          problem.Asset{Text: "1"},
+			ExpectedOutput: problem.Asset{Text: "2\n"},
+		}}}}},
+		revision, "print(2)")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Identity linkage: submission/revision/problem ids + root_path mirror.
+	if job.SubmissionID != stored.ID.String() || job.RevisionNo != 1 || job.Attempt != 1 {
+		t.Fatalf("identity linkage: %+v", job)
+	}
+	if job.ProblemID != stored.ProblemID.String() {
+		t.Fatalf("problem_id mismatch: %q", job.ProblemID)
+	}
+	if job.Transfer == nil || job.Transfer.RootPath != TempRootPrefix+"/"+job.SubmissionID+"/1" {
+		t.Fatalf("root_path must mirror submission/revision: %+v", job.Transfer)
+	}
+	// Internal python3 maps onto the worker table; KB limits become bytes.
+	if job.Language != "python" {
+		t.Fatalf("language mapping: %q", job.Language)
+	}
+	if job.Limits.MemoryBytes != 262144*1024 {
+		t.Fatalf("memory unit conversion: %d", job.Limits.MemoryBytes)
+	}
+	// Uniform token checker + v2 field names survive strict parsing.
+	payload, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict := json.NewDecoder(strings.NewReader(string(payload)))
+	strict.DisallowUnknownFields()
+	var roundTrip Job
+	if err := strict.Decode(&roundTrip); err != nil {
+		t.Fatalf("built job fails strict v2 parsing: %v", err)
+	}
+	if roundTrip.Tests[0].Checker == nil || roundTrip.Tests[0].Checker.Kind != "token" {
+		t.Fatal("expected uniform token checker on scored cases")
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := raw["source"].(map[string]any)["uuid"]; exists {
+		t.Fatal("v2 source must not carry uuid")
+	}
+	if roundTrip.Tests[0].CaseID == "" {
+		t.Fatal("v2 case_id missing")
 	}
 }

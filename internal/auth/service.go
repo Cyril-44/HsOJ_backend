@@ -35,6 +35,9 @@ type User struct {
 	PreferredLocale string    `json:"preferredLocale"`
 	Role            string    `json:"role"`
 	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
+	// PersonalDomainID addresses the user's implicit personal domain; by
+	// convention it equals the user's own UUID (frontend: useDomain).
+	PersonalDomainID uuid.UUID `json:"personalDomainId"`
 }
 type Team struct {
 	ID        uuid.UUID `json:"id"`
@@ -128,7 +131,8 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	if name == "" || len(name) > 128 {
 		return User{}, "", ErrInvalidProfile
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", DefaultCodeOpen: false}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", DefaultCodeOpen: false, PersonalDomainID: uuid.New()}
+	u.PersonalDomainID = u.ID
 	p := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
 		ID: uuid.New(), RevisionNo: 1, Profile: p, ChangedBy: u.ID, Reason: "register",

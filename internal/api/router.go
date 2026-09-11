@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -56,7 +57,7 @@ func New(cfg config.Config) *Server {
 	// problems while the contest runs.
 	judgeService := judge.NewService(contestProblemStore{
 		ProblemStore: problemService, system: problemService, domains: domainService,
-	}, authService)
+	}, domainIdentities{accounts: authService, domains: domainService})
 	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
 	return &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
@@ -100,14 +101,18 @@ func (s *Server) Router() http.Handler {
 				r.Patch("/auth/email", s.changeEmail)
 				r.Patch("/auth/password", s.changePassword)
 			})
-			r.Get("/teams", s.teams)
-			r.Get("/teams/{teamId}/members", s.teamMembers)
+			r.Get("/teams", s.listTeams)
+			r.Get("/teams/{teamId}/members", s.domainTeamMembers)
+			r.Get("/domains", s.listDomains)
+			r.Get("/domains/{domainId}", s.domainProfile)
+			r.Get("/domains/{domainId}/me", s.domainMe)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Post("/teams", s.createTeam)
+				r.Use(s.requireRecaptcha("team_write", true))
+				r.Post("/teams", s.createTeamDomain)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
-					r.Post("/teams/{teamId}/members", s.addTeamMember)
+					r.Post("/teams/{teamId}/members", s.addDomainTeamMember)
 				})
 			})
 			r.Get("/problems", s.problems)
@@ -166,6 +171,19 @@ func (s *Server) Router() http.Handler {
 				})
 			})
 			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
+			r.Get("/contests", s.listContests)
+			r.Get("/contests/{contestId}", s.getContest)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("contest_submission", true))
+				r.Post("/contests", s.createContest)
+				r.Patch("/contests/{contestId}", s.updateContest)
+				r.Post("/contests/{contestId}/expose", s.exposeContest)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/contests/{contestId}", s.deleteContest)
+				})
+			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("team_join", true))
@@ -200,6 +218,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/posts", s.createPost)
 				r.Patch("/posts/{slug}", s.updatePost)
 				r.Post("/posts/{slug}/moderate", s.moderatePost)
+				r.Post("/posts/{slug}/expose", s.exposePost)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Delete("/posts/{slug}", s.deletePost)
@@ -607,85 +626,30 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": s.auth.Refresh(u), "passwordChanged": true})
 }
 
-func (s *Server) teams(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.auth.TeamsForUser(u.ID)})
-}
-
-func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input struct {
-		Name string `json:"name"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team", nil)
-		return
-	}
-	team, err := s.auth.CreateTeam(u.ID, input.Name)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team", nil)
-		return
-	}
-	httpx.Write(w, r, http.StatusCreated, team)
-}
-
-func (s *Server) teamMembers(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
-		return
-	}
-	members, err := s.auth.TeamMembers(u.ID, teamID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "team membership is required", nil)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": members})
-}
-
-func (s *Server) addTeamMember(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
-		return
-	}
-	var input struct {
-		UserID uuid.UUID `json:"userId"`
-		Reason string    `json:"reason"`
-	}
-	if decode(r, &input) != nil || input.UserID == uuid.Nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "userId is required", nil)
-		return
-	}
-	if err := s.auth.AddTeamMemberAs(u.ID, teamID, input.UserID); err != nil {
-		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "only team owners or admins may add members", nil)
-		return
-	}
-	members, err := s.auth.TeamMembers(u.ID, teamID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "team membership update succeeded but could not be read", nil)
-		return
-	}
-	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": members})
-}
-
 func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.ListProblems(u.ID), "nextCursor": nil})
 }
 func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	var x problem.ProblemInput
+	var x struct {
+		problem.ProblemInput
+		DomainID string `json:"domainId"`
+	}
 	if decode(r, &x) != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid problem", nil)
 		return
 	}
+	domainID, err := parseDomainID(x.DomainID)
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid domainId", nil)
+		return
+	}
+	x.ProblemInput.DomainID = domainID
 	if x.Visibility == "" {
 		// Spec defaults: global-domain personal problems stay private;
 		// team-domain problems default to team-visible.
-		if x.DomainID != uuid.Nil && x.DomainID != domain.GlobalDomainID {
+		if x.ProblemInput.DomainID != uuid.Nil && x.ProblemInput.DomainID != domain.GlobalDomainID {
 			x.Visibility = problem.VisibilityPublic
 		} else {
 			x.Visibility = problem.VisibilityPrivate
@@ -697,7 +661,7 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 	if x.MemoryLimitKB == 0 {
 		x.MemoryLimitKB = 262144
 	}
-	created, err := s.problemService.CreateProblem(u.ID, x)
+	created, err := s.problemService.CreateProblem(u.ID, x.ProblemInput)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1319,13 +1283,25 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 }
 
 func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
-	return judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", func(_ context.Context, envelope judge.Envelope) error {
-		if err := s.judgeService.ApplyResultEnvelope(envelope); err != nil {
-			if errors.Is(err, judge.ErrSubmissionNotFound) {
-				return nil
-			}
-			return err
-		}
+	return judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult)
+}
+
+// handleJudgeResult applies one judge result.  Unknown submissions and
+// semantically invalid results are logged and skipped (ACK + continue) — a
+// single bad worker message must never stop the consumer; only genuine
+// persistence failures propagate and halt the loop for operators.
+func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) error {
+	err := s.judgeService.ApplyResult(result)
+	switch {
+	case err == nil:
 		return nil
-	})
+	case errors.Is(err, judge.ErrSubmissionNotFound):
+		return nil
+	case errors.Is(err, judge.ErrInvalidSubmission):
+		slog.Error("judge result rejected as invalid; skipping",
+			"jobId", result.JobID, "runId", result.RunID, "attempt", result.Attempt)
+		return nil
+	default:
+		return err
+	}
 }

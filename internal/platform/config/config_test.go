@@ -57,3 +57,24 @@ func TestLoadPortAndAddressOverrides(t *testing.T) {
 		t.Fatalf("unexpected Worker override: port=%d addr=%q", cfg.JudgePort, cfg.JudgeAddr)
 	}
 }
+
+// TestJudgeStubConsumerDefaultsOff guards deployment safety: the bundled
+// stub worker must never compete with an external judge fleet for the shared
+// consumer group unless explicitly enabled.
+func TestJudgeStubConsumerDefaultsOff(t *testing.T) {
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.JudgeStubConsumer {
+		t.Fatal("stub consumer must default to false")
+	}
+	t.Setenv("JUDGE_STUB_CONSUMER", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.JudgeStubConsumer {
+		t.Fatal("JUDGE_STUB_CONSUMER=true must enable the stub loop")
+	}
+}

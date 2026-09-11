@@ -38,7 +38,13 @@ func main() {
 			stop()
 		}
 	}()
-	if e := w.Run(ctx, client); e != nil && e != context.Canceled {
+	if !cfg.JudgeStubConsumer {
+		// The external judge fleet owns the jobs stream; running the stub
+		// consume loop here would steal messages out of its consumer group.
+		slog.Info("stub consumer disabled; external judge fleet owns the jobs stream",
+			"stream", cfg.JudgeJobsStream, "group", cfg.JudgeGroup)
+		<-ctx.Done()
+	} else if e := w.Run(ctx, client); e != nil && e != context.Canceled {
 		slog.Error("worker stopped", "error", e)
 		os.Exit(1)
 	}

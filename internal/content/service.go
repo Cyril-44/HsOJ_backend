@@ -34,6 +34,7 @@ var (
 type Permissions interface {
 	Authorized(actor, domainID uuid.UUID, permission domain.Permission) bool
 	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
+	IsPlatformAdmin(actor uuid.UUID) bool
 }
 
 // Names resolves display names for list rendering; *auth.Service satisfies it.
@@ -183,6 +184,7 @@ type Post struct {
 	Body              string          `json:"body"`
 	Visibility        Visibility      `json:"visibility"`
 	ModerationState   ModerationState `json:"moderationState"`
+	IsGloballyExposed bool            `json:"isGloballyExposed"`
 	CurrentRevisionID uuid.UUID       `json:"currentRevisionId"`
 	RevisionNo        int             `json:"revisionNo"`
 	CommentCount      int             `json:"commentCount"`
@@ -486,6 +488,26 @@ func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationSta
 	return stored.Post, nil
 }
 
+// SetPostExposure lifts a domain/personal blog to site-wide visibility (or
+// restores the domain wall); platform administrators only, reason required.
+func (s *Service) SetPostExposure(actor uuid.UUID, slug string, exposed bool, reason string) (Post, error) {
+	if !validReason(reason) {
+		return Post{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, err
+	}
+	if !s.permissions.IsPlatformAdmin(actor) {
+		return Post{}, ErrForbidden
+	}
+	stored.IsGloballyExposed = exposed
+	stored.UpdatedAt = time.Now().UTC()
+	return stored.Post, nil
+}
+
 type PostListItem struct {
 	Post
 	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
@@ -599,6 +621,9 @@ func (s *Service) canReadPostLocked(actor uuid.UUID, stored *storedPost) bool {
 	case VisibilityPublic:
 		return true
 	case VisibilityDomain:
+		if stored.IsGloballyExposed {
+			return true
+		}
 		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogView)
 	default:
 		return false

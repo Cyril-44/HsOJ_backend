@@ -15,14 +15,19 @@ type Config struct {
 	JudgeAddr                                                      string
 	JudgeJobsStream, JudgeResultsStream, JudgeGroup, JudgeConsumer string
 	JudgeReclaimAfter                                              time.Duration
-	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey                  string
-	MinIOUseSSL                                                    bool
-	JWTAccessSecret, JWTRefreshSecret                              string
-	AccessTokenTTL, RefreshTokenTTL                                time.Duration
-	WebSocketAllowedOrigins                                        []string
-	RecaptchaEnabled                                               bool
-	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL       string
-	RecaptchaV3MinScore                                            float64
+	// JudgeStubConsumer enables the bundled stub worker's consume loop.
+	// It defaults to false: two worker implementations must never compete
+	// inside one consumer group, so the stub only runs when a deployment
+	// explicitly opts in (offline development without an external judge).
+	JudgeStubConsumer                                        bool
+	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey            string
+	MinIOUseSSL                                              bool
+	JWTAccessSecret, JWTRefreshSecret                        string
+	AccessTokenTTL, RefreshTokenTTL                          time.Duration
+	WebSocketAllowedOrigins                                  []string
+	RecaptchaEnabled                                         bool
+	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL string
+	RecaptchaV3MinScore                                      float64
 }
 
 // Load applies defaults, optional YAML configuration, then environment
@@ -47,7 +52,8 @@ func defaults() Config {
 		HTTPPort: 8080, JudgePort: 9090, RedisURL: "localhost:6379",
 		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
 		JudgeGroup: "judge-workers", JudgeConsumer: "worker-1", JudgeReclaimAfter: 2 * time.Minute,
-		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
+		JudgeStubConsumer: false,
+		JWTAccessSecret:   "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
 		WebSocketAllowedOrigins: []string{"http://localhost:5173"},
 		RecaptchaVerifyURL:      "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
@@ -69,6 +75,7 @@ type fileConfig struct {
 		Consumer      string `yaml:"consumer"`
 		Port          int    `yaml:"port"`
 		ReclaimAfter  string `yaml:"reclaim_after"`
+		StubConsumer  bool   `yaml:"stub_consumer"`
 	} `yaml:"judge"`
 	MinIO struct {
 		Endpoint  string `yaml:"endpoint"`
@@ -135,6 +142,7 @@ func applyFile(cfg *Config, path string) error {
 	}
 	if f.Judge.Consumer != "" {
 		cfg.JudgeConsumer = f.Judge.Consumer
+		cfg.JudgeStubConsumer = f.Judge.StubConsumer
 	}
 	if f.Judge.ReclaimAfter != "" {
 		if d, e := time.ParseDuration(f.Judge.ReclaimAfter); e != nil {
@@ -202,6 +210,7 @@ func applyEnv(cfg *Config) {
 	cfg.JudgeGroup = env("JUDGE_GROUP", cfg.JudgeGroup)
 	cfg.JudgeConsumer = env("JUDGE_CONSUMER", cfg.JudgeConsumer)
 	cfg.JudgeReclaimAfter = envDuration("JUDGE_RECLAIM_AFTER", cfg.JudgeReclaimAfter)
+	cfg.JudgeStubConsumer = envBool("JUDGE_STUB_CONSUMER", cfg.JudgeStubConsumer)
 	cfg.MinIOEndpoint = env("MINIO_ENDPOINT", cfg.MinIOEndpoint)
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
 	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)

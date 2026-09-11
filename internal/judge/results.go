@@ -2,18 +2,38 @@ package judge
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-type ResultHandler func(context.Context, Envelope) error
+// DefaultDeadStream is the shared dead-letter stream for malformed judge
+// messages (jobs and results alike); raw payloads are preserved for triage.
+const DefaultDeadStream = "oj:judge:dead"
 
-// ConsumeResults ACKs only after the API has durably handled a result message.
-// Persistence and authorization remain API responsibilities; this package only
-// owns the Redis delivery contract.
+type ResultHandler func(context.Context, JobResult) error
+
+type deadLetterWriter func(ctx context.Context, reason error, payload string)
+
+func redisDeadLetter(client *redis.Client, sourceStream string) deadLetterWriter {
+	return func(ctx context.Context, reason error, payload string) {
+		values := map[string]any{
+			"source_stream": sourceStream, "reason": reason.Error(), "payload": payload,
+		}
+		if _, err := client.XAdd(ctx, &redis.XAddArgs{Stream: DefaultDeadStream, Values: values}).Result(); err != nil {
+			slog.Error("judge dead-letter write failed", "error", err)
+		}
+	}
+}
+
+// ConsumeResults ACKs only after the API has durably handled a result
+// message.  Persistence and authorization remain API responsibilities; this
+// package only owns the Redis delivery contract.  Payload is the JobResult
+// object itself (protocol v2 - no nested envelope).  A malformed result is
+// dead-lettered and skipped so one bad message can never stop the consumer;
+// only a handler (persistence) failure stops the loop for operator action.
 func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, consumer string, handler ResultHandler) error {
 	if client == nil || handler == nil {
 		return fmt.Errorf("redis client and result handler are required")
@@ -21,6 +41,7 @@ func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, co
 	if err := ensureGroup(ctx, client, stream, group); err != nil {
 		return err
 	}
+	deadLetter := redisDeadLetter(client, stream)
 	for {
 		items, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{
 			Group: group, Consumer: consumer, Streams: []string{stream, ">"}, Count: 10, Block: time.Second,
@@ -36,15 +57,19 @@ func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, co
 		}
 		for _, batch := range items {
 			for _, message := range batch.Messages {
-				raw, ok := message.Values["payload"].(string)
-				if !ok {
-					return fmt.Errorf("result message %s has no payload", message.ID)
+				result, err := DecodeResult(message.Values)
+				if err != nil {
+					// Dead-letter the raw payload, ACK, keep consuming.
+					payload, _ := message.Values["payload"].(string)
+					slog.Error("judge result decode failed; dead-lettering",
+						"messageId", message.ID, "error", err)
+					deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, err), payload)
+					if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
+						return err
+					}
+					continue
 				}
-				var envelope Envelope
-				if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
-					return fmt.Errorf("decode result %s: %w", message.ID, err)
-				}
-				if err := handler(ctx, envelope); err != nil {
+				if err := handler(ctx, result); err != nil {
 					return err
 				}
 				if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {

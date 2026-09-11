@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -191,5 +192,47 @@ func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string,
 	}
 	if _, err := s.problemService.PublishRevision(ownerID, slug, created.CurrentRevision.ID, "publish team fixture"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestHandleJudgeResultSkipsInvalidResults guards the "judge result consumer
+// stopped: invalid submission" incident: semantically invalid results must be
+// logged and skipped, never stop the consumer.
+func TestHandleJudgeResultSkipsInvalidResults(t *testing.T) {
+	s := contentTestServer(t)
+	ownerID, _ := registerContentUser(t, s, "bad-result-owner@hsoj.local")
+	testdata := contestProblemFixture(t, s, ownerID.String(), "bad-result-task", problem.VisibilityPublic)
+	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{
+		Actor: ownerID, ProblemSlug: "bad-result-task", Language: "python3",
+		SourceText: "print(2)",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseResults := []judge.CaseResult{{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+		CaseID: testdata.Groups[0].Cases[0].ID.String(), CaseNo: 1,
+		Status: "done", Verdict: "Accepted", Score: 100, Sandbox: "isolate",
+	}}
+	valid := judge.JobResult{
+		JobID: view.CurrentRevision.JobID.String(), SubmissionID: view.ID.String(), RevisionNo: 1,
+		RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "accepted", Score: 100,
+		CaseCount: 1, CaseResults: caseResults,
+	}
+	if err := s.handleJudgeResult(context.Background(), valid); err != nil {
+		t.Fatalf("valid result must apply: %v", err)
+	}
+	// The incident shape: a PascalCase verdict fails result validation; the
+	// handler must swallow it (ACK + continue), not stop the consumer.
+	invalid := valid
+	invalid.Verdict = "SystemError"
+	if err := s.handleJudgeResult(context.Background(), invalid); err != nil {
+		t.Fatalf("invalid result must be skipped, not stop the consumer: %v", err)
+	}
+	unknown := valid
+	unknown.JobID = uuid.New().String()
+	unknown.RunID = uuid.New().String()
+	if err := s.handleJudgeResult(context.Background(), unknown); err != nil {
+		t.Fatalf("unknown submission must be skipped: %v", err)
 	}
 }

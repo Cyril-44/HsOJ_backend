@@ -2,7 +2,6 @@ package judge
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os/exec"
 	"sync"
@@ -13,12 +12,15 @@ import (
 
 type Worker struct {
 	Stream, ResultStream, Group, Consumer string
-	ReclaimAfter                          time.Duration
-	seen                                  sync.Map
+	// DeadStream receives malformed messages (reason + raw payload) so the
+	// jobs stream can still be ACKed without losing the evidence.
+	DeadStream   string
+	ReclaimAfter time.Duration
+	seen         sync.Map
 }
 
 func New(stream, resultStream, group, consumer string) *Worker {
-	return &Worker{Stream: stream, ResultStream: resultStream, Group: group, Consumer: consumer, ReclaimAfter: 2 * time.Minute}
+	return &Worker{Stream: stream, ResultStream: resultStream, Group: group, Consumer: consumer, DeadStream: DefaultDeadStream, ReclaimAfter: 2 * time.Minute}
 }
 
 func (w *Worker) Run(ctx context.Context, client *redis.Client) error {
@@ -83,7 +85,10 @@ func (w *Worker) reclaim(ctx context.Context, client *redis.Client) ([]redis.XMe
 func (w *Worker) processMessage(ctx context.Context, client *redis.Client, message redis.XMessage) error {
 	job, err := DecodeJob(message.Values)
 	if err != nil {
-		return fmt.Errorf("message %s: %w", message.ID, err)
+		// Malformed jobs go to the dead-letter stream (payload kept verbatim)
+		// and are ACKed so the queue keeps draining.
+		w.deadLetter(ctx, client, message, err)
+		return nil
 	}
 	key := job.IdempotencyKey()
 	if _, loaded := w.seen.LoadOrStore(key, struct{}{}); loaded {
@@ -94,18 +99,26 @@ func (w *Worker) processMessage(ctx context.Context, client *redis.Client, messa
 		w.seen.Delete(key)
 		return err
 	}
-	envelope, err := EncodeEnvelope("judge.job_result", result)
-	if err != nil {
-		w.seen.Delete(key)
-		return err
-	}
-	if _, err = client.XAdd(ctx, &redis.XAddArgs{Stream: w.ResultStream, Values: map[string]any{
-		"schema_version": SchemaVersion, "message_type": "judge.job_result", "payload": envelope,
-	}}).Result(); err != nil {
+	if _, err = PublishResult(ctx, client, w.ResultStream, result); err != nil {
 		w.seen.Delete(key)
 		return err
 	}
 	return nil
+}
+
+func (w *Worker) deadLetter(ctx context.Context, client *redis.Client, message redis.XMessage, reason error) {
+	if w.DeadStream == "" || client == nil {
+		return
+	}
+	payload, _ := message.Values["payload"].(string)
+	values := map[string]any{
+		"source_stream": w.Stream, "message_id": message.ID,
+		"reason": reason.Error(), "payload": payload,
+	}
+	if _, err := client.XAdd(ctx, &redis.XAddArgs{Stream: w.DeadStream, Values: values}).Result(); err != nil {
+		slog.Error("judge dead-letter write failed", "messageId", message.ID, "error", err)
+	}
+	slog.Warn("judge job dead-lettered", "messageId", message.ID, "reason", reason)
 }
 
 func (w *Worker) Process(ctx context.Context, job Job) (JobResult, error) {
@@ -118,18 +131,21 @@ func (w *Worker) Process(ctx context.Context, job Job) (JobResult, error) {
 		return JobResult{}, ctx.Err()
 	default:
 	}
-	result := JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "system_error", CaseCount: len(job.TestCases), Compiler: job.Compiler, Isolate: job.Isolate}
+	result := JobResult{
+		JobID: job.JobID, SubmissionID: job.SubmissionID, RevisionNo: job.RevisionNo,
+		RunID: job.RunID, Attempt: job.Attempt, Verdict: "system_error", CaseCount: len(job.Tests),
+	}
 	// The execution adapter is intentionally isolated here: every future compile/run
 	// command must be invoked through isolate and never receive user shell commands.
-	for i, tc := range job.TestCases {
+	for i, test := range job.Tests {
 		select {
 		case <-ctx.Done():
 			return JobResult{}, ctx.Err()
 		default:
 		}
 		result.CaseResults = append(result.CaseResults, CaseResult{
-			JobID: job.JobID, RunID: job.RunID, CaseID: tc.UUID, CaseNo: tc.CaseNo, CPUId: i % job.Policy.MaxParallelCases,
-			Status: "system_error", Verdict: "SystemError", Sandbox: "isolate-pending",
+			JobID: job.JobID, RunID: job.RunID, CaseID: test.CaseID, CaseNo: i + 1, CPUId: i,
+			Verdict: "system_error", Sandbox: "isolate-pending",
 		})
 	}
 	return result, nil

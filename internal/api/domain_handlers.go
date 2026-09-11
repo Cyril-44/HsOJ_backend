@@ -163,9 +163,14 @@ func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
 		} `json:"updates"`
 		Reason string `json:"reason"`
 	}
-	if decode(r, &input) != nil || input.Scope == "" {
+	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch permission request", nil)
 		return
+	}
+	// Sparse payloads are valid: only userId is required per entry and the
+	// allow/deny/clear lists are all optional; scope defaults to "domain".
+	if input.Scope == "" {
+		input.Scope = "domain"
 	}
 	updates := make([]domain.BatchPermissionUpdate, 0, len(input.Updates))
 	for _, item := range input.Updates {
@@ -258,4 +263,19 @@ func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, board)
+}
+
+// domainIdentities adapts the judge IdentityStore to the unified domain
+// model: a team subject may be a legacy workspace team or a team domain.
+type domainIdentities struct {
+	accounts interface {
+		IsAdmin(id uuid.UUID) bool
+		IsTeamMember(teamID, userID uuid.UUID) bool
+	}
+	domains *domain.Service
+}
+
+func (i domainIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
+func (i domainIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
+	return i.accounts.IsTeamMember(teamID, userID) || i.domains.IsMember(teamID, userID)
 }

@@ -249,7 +249,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		return SubmissionView{}, err
 	}
 	revision.RunID = job.RunID
-	revision.ExpectedCaseIDs = testCaseIDs(job.TestCases)
+	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
 	stored.revisions = []SubmissionRevision{revision}
 	stored.transfer = transfer
 	if publish != nil {
@@ -386,7 +386,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		return SubmissionView{}, err
 	}
 	revision.RunID = job.RunID
-	revision.ExpectedCaseIDs = testCaseIDs(job.TestCases)
+	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
 	if publish != nil {
 		if err = publish(ctx, job); err != nil {
 			s.mu.Unlock()
@@ -455,8 +455,9 @@ func (s *Service) ApplyResult(result JobResult) error {
 	return nil
 }
 
-func (s *Service) ApplyResultEnvelope(envelope Envelope) error {
-	result, err := DecodeResult(envelope)
+// ApplyResultMessage applies one decoded result XADD message.
+func (s *Service) ApplyResultMessage(values map[string]any) error {
+	result, err := DecodeResult(values)
 	if err != nil {
 		return err
 	}
@@ -570,7 +571,7 @@ func (stored *StoredSubmission) currentRevision() SubmissionRevision {
 }
 
 func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source string) (Job, Transfer, error) {
-	root := filepath.Join("/tmp/problem", stored.ID.String(), fmt.Sprint(revision.RevisionNo))
+	root := filepath.Join(TempRootPrefix, stored.ID.String(), fmt.Sprint(revision.RevisionNo))
 	if err := ensureTempRoot(root); err != nil {
 		return Job{}, Transfer{}, err
 	}
@@ -578,49 +579,55 @@ func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, te
 		Kind: "temp_directory", RootPath: root,
 		Config: map[string]any{"owner": "api", "cleanup": "after_result_and_retention"},
 	}
-	sourceName := "source.txt"
-	sourceRef, err := writeTempObject(root, sourceName, uuid.New(), source)
+	// The worker only knows go/cpp/c/python; map the internal slugs.
+	language, ok := WireLanguage(stored.Language)
+	if !ok {
+		return Job{}, Transfer{}, ErrInvalidSubmission
+	}
+	sourceRef, err := writeTempObject(root, "source.txt", source)
 	if err != nil {
 		return Job{}, transfer, err
 	}
 	job := Job{
-		SchemaVersion: SchemaVersion, MessageType: "judge.job", JobID: revision.JobID.String(),
-		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemType: problemRevision.TypeCode,
-		Language: stored.Language, Source: sourceRef,
-		Policy: ExecutionPolicy{
-			TimeLimitMS: int64(problemRevision.TimeLimitMS), WallTimeLimitMS: int64(problemRevision.TimeLimitMS * 2),
-			MemoryLimitKB: int64(problemRevision.MemoryLimitKB), OutputLimitBytes: 64 * 1024 * 1024,
-			MaxProcesses: 64, MaxParallelCases: 1, NetworkDisabled: true,
+		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(), RevisionNo: revision.RevisionNo,
+		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
+		ProblemType: problemRevision.TypeCode, Language: language, Source: sourceRef,
+		Limits: Limits{
+			CPUMs: int64(problemRevision.TimeLimitMS), WallMs: int64(problemRevision.TimeLimitMS * 2),
+			// Protocol v2 memory limit is bytes; problem limits are KB.
+			MemoryBytes: int64(problemRevision.MemoryLimitKB) * 1024, OutputBytes: 64 * 1024 * 1024,
+			Processes: 64,
 		},
-		Transfer: &TransferConfig{Kind: transfer.Kind, RootPath: root, Config: transfer.Config},
+		Transfer: &TransferConfig{Kind: TransferKindTempDir, RootPath: root},
 	}
-	caseNo := 0
 	for _, group := range testdata.Groups {
 		for _, testCase := range group.Cases {
-			caseNo++
-			remoteCase := TestCase{UUID: testCase.ID.String(), CaseNo: caseNo, CaseType: testCase.Type}
+			remoteCase := Test{CaseID: testCase.ID.String()}
 			if testCase.Input.Text != "" || testCase.Input.FileID != uuid.Nil {
 				if testCase.Input.FileID != uuid.Nil && testCase.Input.Text == "" {
 					return Job{}, transfer, ErrInvalidSubmission
 				}
-				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "input.txt"), uuid.New(), testCase.Input.Text)
+				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "input.txt"), testCase.Input.Text)
 				if err != nil {
 					return Job{}, transfer, err
 				}
-				remoteCase.Input = ref
+				remoteCase.Input = &ref
 			}
 			if testCase.ExpectedOutput.Text != "" || testCase.ExpectedOutput.FileID != uuid.Nil {
 				if testCase.ExpectedOutput.FileID != uuid.Nil && testCase.ExpectedOutput.Text == "" {
 					return Job{}, transfer, ErrInvalidSubmission
 				}
-				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "expected.txt"), uuid.New(), testCase.ExpectedOutput.Text)
+				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "expected.txt"), testCase.ExpectedOutput.Text)
 				if err != nil {
 					return Job{}, transfer, err
 				}
-				remoteCase.Expected = ref
+				remoteCase.ExpectedOutput = &ref
+				// Uniform token checker: fixtures may legally differ in
+				// trailing whitespace, which byte-exact comparison would
+				// turn into wrong answers.
+				remoteCase.Checker = TokenChecker()
 			}
-			remoteCase.Interactive = testCase.Type == "interactive"
-			job.TestCases = append(job.TestCases, remoteCase)
+			job.Tests = append(job.Tests, remoteCase)
 		}
 	}
 	if err := job.Validate(); err != nil {
@@ -629,28 +636,28 @@ func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, te
 	return job, transfer, nil
 }
 
-func writeTempObject(root, relative string, id uuid.UUID, content string) (ObjectRef, error) {
+func writeTempObject(root, relative, content string) (AssetRef, error) {
 	if err := validateTempRelativePath(relative); err != nil {
-		return ObjectRef{}, err
+		return AssetRef{}, err
 	}
 	path := filepath.Join(root, relative)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return ObjectRef{}, err
+		return AssetRef{}, err
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return ObjectRef{}, err
+		return AssetRef{}, err
 	}
 	if _, err := file.WriteString(content); err != nil {
 		_ = file.Close()
-		return ObjectRef{}, err
+		return AssetRef{}, err
 	}
 	if err := file.Close(); err != nil {
-		return ObjectRef{}, err
+		return AssetRef{}, err
 	}
 	sum := sha256.Sum256([]byte(content))
-	return ObjectRef{
-		UUID: id.String(), TransferKind: "temp_file", Path: relative,
+	return AssetRef{
+		TransferKind: TransferKindTempFile, Path: relative,
 		SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content)),
 	}, nil
 }
@@ -737,11 +744,23 @@ func caseRecordsFromResult(results []CaseResult) []CaseRecord {
 	}
 	out := make([]CaseRecord, 0, len(results))
 	for _, result := range results {
+		status := result.Status
+		if status == "" {
+			status = string(statusFromVerdict(result.Verdict))
+		}
+		memory := result.MemoryKB
+		if memory == 0 {
+			memory = result.PeakMemoryKB
+		}
+		message := result.CheckerMessage
+		if message == "" {
+			message = result.Message
+		}
 		out = append(out, CaseRecord{
-			CaseID: result.CaseID, CaseNo: result.CaseNo, Status: result.Status,
+			CaseID: result.CaseID, CaseNo: result.CaseNo, Status: status,
 			Verdict: normalizeVerdict(result.Verdict), Score: result.Score,
-			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.MemoryKB,
-			ExitCode: result.ExitCode, CheckerMessage: result.CheckerMessage, Sandbox: result.Sandbox,
+			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: memory,
+			ExitCode: result.ExitCode, CheckerMessage: message, Sandbox: result.Sandbox,
 		})
 	}
 	return out
@@ -763,14 +782,18 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 		return false
 	}
 	for i, item := range result.CaseResults {
+		// The deployed worker reports verdict per case and omits status
+		// entirely; status is optional and derived from the verdict when
+		// persisted.  Memory may arrive as peak_memory_kb (canonical) or
+		// memory_kb (legacy alias) — both must be sane.
 		if item.JobID != result.JobID || item.RunID != result.RunID ||
 			item.CaseNo != i+1 || item.CaseID != expectedCaseIDs[i] ||
-			item.Status == "" || !validVerdict(item.Verdict) ||
+			!validVerdict(item.Verdict) ||
 			item.Score < 0 || item.Score > 100 || item.TimeMS < 0 ||
-			item.WallTimeMS < 0 || item.MemoryKB < 0 {
+			item.WallTimeMS < 0 || item.MemoryKB < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 {
 			return false
 		}
-		if len(item.CheckerMessage) > 4096 || len(item.Sandbox) > 128 {
+		if len(item.CheckerMessage) > 4096 || len(item.Message) > 4096 || len(item.Sandbox) > 128 {
 			return false
 		}
 	}
@@ -787,10 +810,10 @@ func validVerdict(verdict string) bool {
 	}
 }
 
-func testCaseIDs(cases []TestCase) []string {
-	ids := make([]string, len(cases))
-	for i := range cases {
-		ids[i] = cases[i].UUID
+func testCaseIDs(tests []Test) []string {
+	ids := make([]string, len(tests))
+	for i := range tests {
+		ids[i] = tests[i].CaseID
 	}
 	return ids
 }

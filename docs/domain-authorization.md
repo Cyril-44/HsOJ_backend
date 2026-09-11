@@ -20,7 +20,14 @@ inventory rows are promoted alongside their handlers.
   `/teams/{uuid}` or `POST /teams/join-by-uuid`).
 * The global site is the root domain `domain.domains(kind='global')` with the
   fixed id `00000000-0000-0000-0000-000000000000` (the UUID analogue of
-  `domain_id = 0`; the API also accepts the literal `0` in path parameters).
+  `domain_id = 0`; the API accepts the literal `0` in path parameters and in
+  body `domainId` fields, normalizing it to the zero UUID).
+* Personal domains are implicit: by convention a user's personal domain UUID
+  equals the user's UUID (surfaced as `personalDomainId` on `GET /auth/me`).
+  The owner may create problems, blogs and contests there but never
+  discussions; other users get consumer-tier access (read/comment/submit)
+  and no creation bits.  Body `domainId` fields accept omitted / `"0"` /
+  zero UUID for the root domain and any user UUID for that personal domain.
 * Problems, contests, discussions and blogs all carry a NOT NULL `domain_id`
   defaulting to the root domain.
 * Root-domain owner = site administrator.  The binding in

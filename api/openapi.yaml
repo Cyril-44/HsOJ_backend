@@ -348,16 +348,24 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
   /teams:
     get:
+      summary: List team domains visible to the caller (membership + public)
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Teams visible to the caller
+          description: Team domains
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TeamListEnvelope'}
+              schema: {$ref: '#/components/schemas/DomainListEnvelope'}
     post:
-      summary: Create a team and make the caller its owner
-      security: [{bearerAuth: []}]
+      summary: Create a team domain; the caller becomes its owner
+      description: |
+        Creates a unified kind='team' domain (the legacy workspace-team
+        registry is no longer the HTTP target). The team UUID doubles as the
+        private-team access handle. Owner/super_admin/admin/member role
+        defaults carry the content-creation bits (problem.create,
+        contest.create, discussion.create, blog.create) inside the team.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /teams, action: team_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -366,10 +374,10 @@ paths:
             schema: {$ref: '#/components/schemas/TeamCreateRequest'}
       responses:
         "201":
-          description: Team created
+          description: Team domain created
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TeamEnvelope'}
+              schema: {$ref: '#/components/schemas/DomainEnvelope'}
         "400": {description: Invalid team, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /teams/{teamId}/members:
     parameters:
@@ -378,17 +386,20 @@ paths:
         required: true
         schema: {type: string, format: uuid}
     get:
+      summary: List team-domain members with their roles
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Team member IDs
+          description: Members with roles
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TeamMemberListEnvelope'}
+              schema: {$ref: '#/components/schemas/DomainMemberListEnvelope'}
         "403": {description: Not a team member, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
-      summary: Add a user to a team
-      security: [{bearerAuth: []}]
+      summary: Add or role-assign a member (rank-checked invitation)
+      description: Admins and above may invite members; promotions to Admin+ require SuperAdmin (see the hierarchy rules in docs/domain-authorization.md).
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /teams, action: team_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -397,11 +408,52 @@ paths:
             schema: {$ref: '#/components/schemas/TeamMemberAddRequest'}
       responses:
         "201":
-          description: Updated team members
+          description: Member added
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TeamMemberListEnvelope'}
-        "403": {description: Only owners or admins may add members, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              schema:
+                type: object
+                properties:
+                  userId: {type: string, format: uuid}
+                  role: {type: string, enum: [member, admin, super_admin, owner]}
+        "403": {description: Rank insufficient, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /domains:
+    get:
+      summary: List domains visible to the caller (root, public teams, own private teams)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Visible domains
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainListEnvelope'}
+  /domains/{domainId}:
+    get:
+      summary: Domain profile (root, team, or the implicit personal domain)
+      description: Personal domains are addressed by the user UUID and return a synthesized profile.
+      security: [{bearerAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/DomainId'
+      responses:
+        "200":
+          description: Domain profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainEnvelope'}
+        "403": {description: Private team visible to members only, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Domain not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /domains/{domainId}/me:
+    get:
+      summary: Caller's standing in one domain (role plus override bitmaps)
+      security: [{bearerAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/DomainId'
+      responses:
+        "200":
+          description: Role and effective overrides
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainMeEnvelope'}
   /teams/join-by-uuid:
     post:
       summary: Join a team (including a private team) by its UUID handle
@@ -473,6 +525,112 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
         "404": {description: Domain not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /contests:
+    get:
+      summary: List contests visible to the caller
+      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. Supports q/sort/order/limit/cursor and an optional domainId filter (`0` or zero UUID = root domain).
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 256}}
+        - {name: sort, in: query, schema: {type: string, enum: [createdAt, startsAt], default: createdAt}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {name: domainId, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Contests page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestListEnvelope'}
+    post:
+      summary: Create a contest in a domain
+      description: |
+        Tier gate: root-domain personal contests default-allow for active
+        users; personal domains (domainId == the caller's UUID) allow the
+        owner; team domains require contest.create in the role bitmap.
+        Format defaults (score basis, scoreboard visibility, freeze) follow
+        docs/domain-authorization.md. The creator becomes the contest
+        manager.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestCreateRequest'}
+      responses:
+        "201":
+          description: Contest created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestEnvelope'}
+        "400": {description: Invalid rules, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: contest.create denied in this domain, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /contests/{contestId}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Contest detail behind the visibility gate
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Contest rules
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestEnvelope'}
+        "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    patch:
+      summary: Update contest rules (managers, domain admins)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestUpdateRequest'}
+      responses:
+        "200":
+          description: Updated contest
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestEnvelope'}
+        "403": {description: Manager permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+    delete:
+      summary: Retract a contest (managers, domain admins; reason required)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Retracted}
+  /contests/{contestId}/expose:
+    post:
+      summary: Promote or demote a contest between domain and site-wide visibility
+      description: Platform administrators only; exposed=true sets visibility=global, false restores the domain wall.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters:
+        - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExposeRequest'}
+      responses:
+        "200":
+          description: Contest with the new visibility
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /contests/{contestId}/submit:
     post:
       summary: Submit code to a contest problem and create submission revision 1
@@ -1402,6 +1560,30 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/PostEnvelope'}
         "403": {description: Moderator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /posts/{slug}/expose:
+    post:
+      summary: Promote or demote a blog to site-wide visibility
+      description: |
+        Platform administrators only. exposed=true lifts a domain/personal
+        blog past the domain wall into the all-site list; false restores the
+        boundary. Reason required; the moderation state is untouched.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExposeRequest'}
+      responses:
+        "200":
+          description: Blog with the updated exposure flag
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PostEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /posts/{slug}/comments:
     parameters:
       - {name: slug, in: path, required: true, schema: {type: string}}
@@ -1909,6 +2091,7 @@ components:
           enum: [zh-CN, en-US]
         role: {type: string, enum: [user, moderator, admin]}
         defaultCodeOpen: {type: boolean, description: Default open-source choice for new submissions}
+        personalDomainId: {type: string, format: uuid, description: Addresses the user's implicit personal domain; by convention equals the user's own UUID}
     UserEnvelope:
       type: object
       required: [data, meta]
@@ -2660,6 +2843,10 @@ components:
       additionalProperties: false
       properties:
         name: {type: string, minLength: 1, maxLength: 128}
+        slug: {type: string}
+        description: {type: string, maxLength: 2048}
+        isPublic: {type: boolean, default: true}
+        joinType: {type: string, enum: [open, invite, closed], default: open}
     TeamEnvelope:
       type: object
       required: [data, meta]
@@ -2783,7 +2970,7 @@ components:
           type: string
           enum: [domain, global]
           default: domain
-          description: Whether the overrides apply inside this domain only or site-wide.
+          description: Optional; defaults to domain. Whether the overrides apply inside this domain only or site-wide.
         updates:
           type: array
           minItems: 1
@@ -2915,6 +3102,7 @@ components:
         body: {type: string, description: Markdown}
         visibility: {$ref: '#/components/schemas/PostVisibility'}
         moderationState: {$ref: '#/components/schemas/ModerationState'}
+        isGloballyExposed: {type: boolean, description: Set by platform admins to lift the blog into the all-site list}
         currentRevisionId: {type: string, format: uuid}
         revisionNo: {type: integer}
         commentCount: {type: integer}
@@ -3205,7 +3393,7 @@ components:
       required: [title, body]
       additionalProperties: false
       properties:
-        domainId: {type: string, format: uuid, description: Defaults to the global root domain}
+        domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain (normalized to the zero UUID); a user UUID = that user's personal domain (discussions forbidden); a team UUID = team domain"}
         title: {type: string, minLength: 1, maxLength: 200}
         body: {type: string, minLength: 1, maxLength: 65536, description: Markdown OP}
     DiscussionUpdateRequest:
@@ -3228,4 +3416,183 @@ components:
       additionalProperties: false
       properties:
         pinned: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    DomainProfile:
+      type: object
+      required: [id, kind, name, isPublic, joinType]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [global, team]}
+        slug: {type: string}
+        name: {type: string}
+        description: {type: string}
+        ownerId: {type: string, format: uuid, nullable: true}
+        isPublic: {type: boolean}
+        joinType: {type: string, enum: [open, invite, closed]}
+        createdAt: {type: string, format: date-time}
+    DomainEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/DomainProfile'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DomainListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/DomainProfile'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DomainMemberListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items:
+                type: object
+                required: [userId, role]
+                properties:
+                  userId: {type: string, format: uuid}
+                  role: {type: string, enum: [member, admin, super_admin, owner]}
+                  displayName: {type: string}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DomainMe:
+      type: object
+      required: [domainId, isMember, allowPermissions, denyPermissions, globalAllowPermissions, globalDenyPermissions]
+      properties:
+        domainId: {type: string, format: uuid}
+        isMember: {type: boolean}
+        role: {type: string, nullable: true, enum: [member, admin, super_admin, owner]}
+        allowPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+        denyPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+        globalAllowPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+        globalDenyPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionCode'}
+    DomainMeEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/DomainMe'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ExposeRequest:
+      type: object
+      required: [exposed, reason]
+      additionalProperties: false
+      properties:
+        exposed: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    ContestRules:
+      type: object
+      required: [id, domainId, name, startsAt, endsAt, format, visibility, participation, scoreBasis, scoreboardVisibility, ownScoreVisible, penaltyMinutes, problems, createdBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        domainId: {type: string, format: uuid}
+        name: {type: string}
+        slug: {type: string}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        format: {$ref: '#/components/schemas/ContestFormat'}
+        visibility: {type: string, enum: [domain, global]}
+        participation: {type: string, enum: [open, domain_members, invite]}
+        scoreBasis: {type: string, enum: [best, last]}
+        scoreboardVisibility: {type: string, enum: [live, hidden, frozen]}
+        ownScoreVisible: {type: boolean}
+        freezeMinutes: {type: integer}
+        scoreboardUnfrozenAt: {type: string, format: date-time, nullable: true}
+        penaltyMinutes: {type: integer}
+        maxSubmissionsPerProblem: {type: integer}
+        problems:
+          type: array
+          items:
+            type: object
+            required: [label, problemSlug, points]
+            properties:
+              label: {type: string}
+              problemSlug: {type: string}
+              points: {type: number}
+              maxSubmissions: {type: integer}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        deletedAt: {type: string, format: date-time, nullable: true}
+    ContestEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ContestRules'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/ContestRules'}
+            nextCursor: {type: string}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestCreateRequest:
+      type: object
+      required: [name, startsAt, endsAt, format, problems]
+      additionalProperties: false
+      properties:
+        domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain; a user UUID = that user's personal domain; a team UUID = team domain"}
+        name: {type: string, minLength: 1, maxLength: 128}
+        slug: {type: string}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        format: {$ref: '#/components/schemas/ContestFormat'}
+        visibility: {type: string, enum: [domain, global]}
+        participation: {type: string, enum: [open, domain_members, invite]}
+        freezeMinutes: {type: integer, minimum: 0}
+        penaltyMinutes: {type: integer, minimum: 0}
+        maxSubmissionsPerProblem: {type: integer, minimum: 1, description: Required for noi format}
+        problems:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [label, problemSlug]
+            additionalProperties: false
+            properties:
+              label: {type: string, minLength: 1, maxLength: 8}
+              problemSlug: {type: string}
+              points: {type: number}
+              maxSubmissions: {type: integer, minimum: 1}
+    ContestUpdateRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        freezeMinutes: {type: integer, minimum: 0}
+        penaltyMinutes: {type: integer, minimum: 0}
+        maxSubmissionsPerProblem: {type: integer, minimum: 0}
         reason: {type: string, minLength: 1, maxLength: 2048}
