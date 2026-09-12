@@ -2,8 +2,10 @@ package judge
 
 import (
 	"crypto/sha256"
+
 	"encoding/hex"
 	"encoding/json"
+	"github.com/google/uuid"
 	"strings"
 	"testing"
 )
@@ -266,7 +268,8 @@ func TestResultFromDeployedWorkerApplies(t *testing.T) {
 	if !validJobResult(result, []string{"6a094026-07f7-495a-b7bd-702c2455d0da"}) {
 		t.Fatal("deployed-worker case shape (no status, peak_memory_kb) must validate")
 	}
-	records := caseRecordsFromResult(result.CaseResults)
+	service := &Service{}
+	records := service.caseRecordsFromResultLocked(uuid.Nil, nil, result.CaseResults)
 	if len(records) != 1 || records[0].Status != "done" || records[0].MemoryKB != 9736 {
 		t.Fatalf("status/memory aliasing broken: %+v", records[0])
 	}

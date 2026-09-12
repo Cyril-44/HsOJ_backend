@@ -9,6 +9,8 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
+	"log/slog"
+	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -50,20 +52,237 @@ func (s *Server) createTeamDomain(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
+	scope := r.URL.Query().Get("scope")
+	if scope == "" {
+		scope = "all"
+	}
+	if scope != "all" && scope != "joined" && scope != "owned" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be all, joined or owned", nil)
+		return
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(query) > 128 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "q must be at most 128 characters", nil)
+		return
+	}
+	needle := strings.ToLower(query)
+	memberTeams := s.domainService.TeamsForUser(u.ID)
+	memberOf := make(map[uuid.UUID]domain.Role, len(memberTeams))
 	seen := map[uuid.UUID]struct{}{}
 	items := make([]domain.Domain, 0)
-	for _, team := range s.domainService.TeamsForUser(u.ID) {
-		seen[team.ID] = struct{}{}
-		items = append(items, team)
-	}
-	for _, team := range s.domainService.PublicTeams() {
+	add := func(team domain.Domain, role domain.Role, isMember bool) {
 		if _, duplicate := seen[team.ID]; duplicate {
-			continue
+			return
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(team.Name), needle) {
+			return
+		}
+		switch scope {
+		case "joined":
+			if !isMember {
+				return
+			}
+		case "owned":
+			if !isMember || role != domain.RoleOwner {
+				return
+			}
 		}
 		seen[team.ID] = struct{}{}
-		items = append(items, team)
+		items = append(items, s.domainService.TeamView(team, u.ID))
+	}
+	for _, team := range memberTeams {
+		role, _ := s.domainService.RoleIn(team.ID, u.ID)
+		memberOf[team.ID] = role
+		add(team, role, true)
+	}
+	if scope == "all" {
+		for _, team := range s.domainService.PublicTeams() {
+			add(team, memberOf[team.ID], false)
+		}
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+
+// patchTeam updates the team profile (owner/super_admin) or join policy
+// (admins and above).
+func (s *Server) patchTeam(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	var input struct {
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
+		IconURL     *string `json:"iconUrl"`
+		IsPublic    *bool   `json:"isPublic"`
+		JoinType    *string `json:"joinType"`
+		Reason      string  `json:"reason"`
+	}
+	if decode(r, &input) != nil || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team update", nil)
+		return
+	}
+	update := domain.TeamUpdate{
+		Name: input.Name, Description: input.Description,
+		IconURL: input.IconURL, IsPublic: input.IsPublic,
+	}
+	if input.JoinType != nil {
+		joinType := domain.JoinType(*input.JoinType)
+		update.JoinType = &joinType
+	}
+	team, err := s.domainService.UpdateTeam(u.ID, teamID, update)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, team)
+}
+
+// removeTeamMember removes a member; alsoBlacklist writes the permanent
+// join blacklist in the same action.
+func (s *Server) removeTeamMember(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	userID, err := uuid.Parse(chi.URLParam(r, "userId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid user id", nil)
+		return
+	}
+	var input struct {
+		Reason        string `json:"reason"`
+		AlsoBlacklist bool   `json:"alsoBlacklist"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := s.domainService.RemoveMember(u.ID, teamID, userID, input.Reason, input.AlsoBlacklist); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	slog.Info("team member removed", "teamId", teamID, "userId", userID,
+		"actor", u.ID, "alsoBlacklist", input.AlsoBlacklist)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"removed": true})
+}
+
+// listBlacklist returns the team blacklist for admins and above.
+func (s *Server) listBlacklist(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	entries, err := s.domainService.Blacklists(u.ID, teamID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	type entryView struct {
+		UserID      string    `json:"userId"`
+		DisplayName string    `json:"displayName,omitempty"`
+		Reason      string    `json:"reason"`
+		CreatedBy   string    `json:"createdBy"`
+		CreatedAt   time.Time `json:"createdAt"`
+	}
+	items := make([]entryView, 0, len(entries))
+	for _, entry := range entries {
+		items = append(items, entryView{
+			UserID: entry.UserID.String(), DisplayName: s.auth.DisplayName(entry.UserID),
+			Reason: entry.Reason, CreatedBy: entry.AddedBy.String(), CreatedAt: entry.CreatedAt,
+		})
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+
+// addBlacklist permanently bans a user from joining and clears pending
+// join requests.
+func (s *Server) addBlacklist(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	var input struct {
+		UserID uuid.UUID `json:"userId"`
+		Reason string    `json:"reason"`
+	}
+	if decode(r, &input) != nil || input.UserID == uuid.Nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "userId and reason are required", nil)
+		return
+	}
+	if err := s.domainService.Blacklist(teamID, u.ID, input.UserID, input.Reason); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	slog.Info("team blacklist added", "teamId", teamID, "userId", input.UserID, "actor", u.ID)
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"blacklisted": true})
+}
+
+// removeBlacklist lifts a permanent join ban.
+func (s *Server) removeBlacklist(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	teamID, err := uuid.Parse(chi.URLParam(r, "teamId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
+		return
+	}
+	userID, err := uuid.Parse(chi.URLParam(r, "userId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid user id", nil)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
+		return
+	}
+	if err := s.domainService.Unblacklist(u.ID, teamID, userID, input.Reason); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	slog.Info("team blacklist removed", "teamId", teamID, "userId", userID, "actor", u.ID)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"blacklisted": false})
+}
+
+// contestRegister registers or withdraws (withdrawn=true) the caller.
+func (s *Server) contestRegister(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
+		return
+	}
+	var input struct {
+		Withdrawn bool   `json:"withdrawn"`
+		Reason    string `json:"reason"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "a non-empty reason is required", nil)
+		return
+	}
+	if input.Withdrawn {
+		if err := s.domainService.Withdraw(u.ID, contestID, input.Reason); err != nil {
+			s.writeDomainError(w, r, err)
+			return
+		}
+		httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: false})
+		return
+	}
+	if err := s.domainService.Register(u.ID, contestID, ""); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: true})
 }
 
 func (s *Server) domainTeamMembers(w http.ResponseWriter, r *http.Request) {
@@ -126,17 +345,54 @@ func (s *Server) listDomains(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) domainProfile(w http.ResponseWriter, r *http.Request) {
+	// Public homepage profiles: the root domain and public teams are
+	// readable without authentication (anonymous viewers get isMember=false).
+	u := s.optionalViewerID(r)
+	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
+		return
+	}
+	profile, err := s.domainService.DomainProfile(u, domainID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, profile)
+}
+
+// patchDomainProfile updates the domain homepage markdown intro (and, for
+// team/personal domains, the icon).  Tier rules live in the service:
+// root = platform admin + description-only; team = owner/super_admin;
+// personal = the owner user.
+func (s *Server) patchDomainProfile(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
 		return
 	}
-	profile, err := s.domainService.DomainProfile(u.ID, domainID)
+	var input struct {
+		Description *string `json:"description"`
+		IconURL     *string `json:"iconUrl"`
+		Reason      string  `json:"reason"`
+	}
+	if decode(r, &input) != nil || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain profile request", nil)
+		return
+	}
+	if input.Description == nil && input.IconURL == nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "description or iconUrl is required", nil)
+		return
+	}
+	profile, err := s.domainService.UpdateDomainProfile(u.ID, domainID, domain.DomainProfileInput{
+		Description: input.Description, IconURL: input.IconURL, Reason: input.Reason,
+	})
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	slog.Info("domain profile updated", "domainId", domainID, "actor", u.ID)
 	httpx.Write(w, r, http.StatusOK, profile)
 }
 

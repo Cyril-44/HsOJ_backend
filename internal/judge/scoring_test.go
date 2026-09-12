@@ -1,0 +1,402 @@
+package judge
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"hsoj/internal/problem"
+)
+
+// scoredFixture builds a service + problem whose testdata has the given
+// groups, submits once, and returns (service, owner, view, grouped case ids).
+func scoredFixture(t *testing.T, problemType string, groups []problem.GroupInput, typeConfig ...map[string]any) (*Service, uuid.UUID, SubmissionView, [][]string) {
+	t.Helper()
+	service, _, owner, _, _ := newJudgeFixture(t)
+	slug := "scored-" + strings.ToLower(strings.ReplaceAll(uuid.NewString()[:8], "-", "a"))
+	var config map[string]any
+	if len(typeConfig) > 0 {
+		config = typeConfig[0]
+	}
+	created, err := scoredProblems(t, service, owner, slug, problemType, groups, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.Create(context.Background(), SubmissionInput{
+		Actor: owner, ProblemSlug: slug, Language: "python3",
+		SourceText: "print(2)", IdempotencyKey: "scored-" + uuid.NewString(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, owner, view, created
+}
+
+func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, problemType string, groups []problem.GroupInput, typeConfig map[string]any) ([][]string, error) {
+	t.Helper()
+	store := service.problems.(interface {
+		CreateProblem(uuid.UUID, problem.ProblemInput) (problem.ProblemDetail, error)
+		PublishRevision(uuid.UUID, string, uuid.UUID, string) (problem.ProblemDetail, error)
+		CreateTestData(uuid.UUID, string, problem.TestDataInput) (problem.TestDataRevision, error)
+		PublishTestData(uuid.UUID, string, string, string) (problem.TestDataRevision, error)
+	})
+	created, err := store.CreateProblem(owner, problem.ProblemInput{
+		Slug: slug, Locale: "en-US", Title: "Scored " + slug, TypeCode: problemType,
+		TypeConfig: typeConfig, Visibility: problem.VisibilityPublic,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		return nil, err
+	}
+	published, err := store.PublishRevision(owner, slug, created.CurrentRevision.ID, "publish")
+	if err != nil {
+		return nil, err
+	}
+	testdata, err := store.CreateTestData(owner, slug, problem.TestDataInput{
+		ProblemRevisionID: &published.CurrentRevision.ID, Groups: groups,
+	})
+	if err != nil {
+		return nil, err
+	}
+	publishedTestdata, err := store.PublishTestData(owner, slug, testdata.ID.String(), "publish")
+	if err != nil {
+		return nil, err
+	}
+	var caseIDs [][]string
+	for _, group := range publishedTestdata.Groups {
+		var ids []string
+		for _, testCase := range group.Cases {
+			ids = append(ids, testCase.ID.String())
+		}
+		caseIDs = append(caseIDs, ids)
+	}
+	return caseIDs, nil
+}
+
+func evenGroup(name string, cases int, scoringType string) problem.GroupInput {
+	return typedGroup(name, cases, scoringType, "traditional")
+}
+
+func typedGroup(name string, cases int, scoringType, caseType string) problem.GroupInput {
+	input := problem.GroupInput{Name: name, ScoringType: scoringType}
+	for i := 0; i < cases; i++ {
+		caseInput := problem.CaseInput{Type: caseType}
+		switch caseType {
+		case "traditional":
+			caseInput.Input = problem.Asset{Text: "1"}
+			caseInput.ExpectedOutput = problem.Asset{Text: "2\n"}
+		case "output_only":
+			caseInput.ExpectedOutput = problem.Asset{Text: "42\n"}
+		}
+		input.Cases = append(input.Cases, caseInput)
+	}
+	return input
+}
+
+// Acceptance 2: a 10-case, 100-point problem — AC exactly one case → that
+// case scores 10 points; subtaskResults aggregates (sum and group_min).
+func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("all", 10, "")})
+	all := caseIDs[0]
+
+	// AC case #3 only; every other case wrong.
+	caseResults := make([]CaseResult, 0, len(all))
+	for i, caseID := range all {
+		verdict, percent := "wrong_answer", 0.0
+		if i == 2 {
+			verdict, percent = "accepted", 100
+		}
+		caseResults = append(caseResults, CaseResult{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+			CaseID: caseID, CaseNo: i + 1, Status: "done", Verdict: verdict, Score: percent,
+			TimeMS: 5, MemoryKB: 1024, Sandbox: "isolate",
+		})
+	}
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "wrong_answer", Score: 10, CaseCount: len(all),
+		CaseResults: caseResults, TotalTimeMS: 50, PeakMemoryKB: 1024,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.View(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := result.CurrentRevision
+	if revision.MaxScore == nil || *revision.MaxScore != 100 {
+		t.Fatalf("revision maxScore: %v", revision.MaxScore)
+	}
+	if len(revision.CaseResults) != 10 {
+		t.Fatalf("case count: %d", len(revision.CaseResults))
+	}
+	ac := revision.CaseResults[2]
+	if ac.VerdictCode != "accepted" || ac.Score != 10 || ac.MaxScore == nil || *ac.MaxScore != 10 {
+		t.Fatalf("AC case must earn 10 points: %+v", ac)
+	}
+	if ac.GroupName != "all" || ac.GroupOrdinal != 0 && ac.GroupOrdinal != 1 {
+		t.Fatalf("group annotation missing: %+v", ac)
+	}
+	if revision.CaseResults[0].Score != 0 || revision.CaseResults[0].VerdictCode != "wrong_answer" {
+		t.Fatalf("failed case shape: %+v", revision.CaseResults[0])
+	}
+	if len(revision.SubtaskResults) != 1 {
+		t.Fatalf("subtask count: %d", len(revision.SubtaskResults))
+	}
+	subtask := revision.SubtaskResults[0]
+	if subtask.Name != "all" || subtask.MaxScore != 100 || subtask.Score != 10 || subtask.VerdictCode != "wrong_answer" {
+		t.Fatalf("sum aggregation: %+v", subtask)
+	}
+
+	// Two groups (5+5) with group_min on the second: one accepted case in
+	// each group gives group A 20 (sum) and group B 0 (group_min).
+	service2, _, view2, groups := scoredFixture(t, "traditional", []problem.GroupInput{
+		evenGroup("alpha", 5, "sum"), evenGroup("beta", 5, "group_min"),
+	})
+	var results []CaseResult
+	caseNo := 0
+	for _, ids := range groups {
+		for _, caseID := range ids {
+			caseNo++
+			verdict, percent := "wrong_answer", 0.0
+			if caseNo == 1 || caseNo == 6 { // first case of each group
+				verdict, percent = "accepted", 100
+			}
+			results = append(results, CaseResult{
+				JobID: view2.CurrentRevision.JobID.String(), RunID: view2.CurrentRevision.RunID,
+				CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: verdict, Score: percent,
+				TimeMS: 1, MemoryKB: 512, Sandbox: "isolate",
+			})
+		}
+	}
+	if err := service2.ApplyResult(JobResult{
+		JobID: view2.CurrentRevision.JobID.String(), RunID: view2.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "wrong_answer", Score: 20, CaseCount: len(results), CaseResults: results,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result2, err := service2.View(view2.UserID, view2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result2.CurrentRevision.SubtaskResults) != 2 {
+		t.Fatalf("two subtasks expected: %+v", result2.CurrentRevision.SubtaskResults)
+	}
+	alpha, beta := result2.CurrentRevision.SubtaskResults[0], result2.CurrentRevision.SubtaskResults[1]
+	if alpha.Score != 10 || alpha.MaxScore != 50 || alpha.VerdictCode != "wrong_answer" {
+		t.Fatalf("alpha sum aggregation (one AC case of five = 10 points): %+v", alpha)
+	}
+	if beta.Score != 0 || beta.MaxScore != 50 {
+		t.Fatalf("beta group_min aggregation: %+v", beta)
+	}
+}
+
+// Acceptance 1 + 3: artifacts per problem type with previews and download.
+func TestCaseArtifactsByProblemType(t *testing.T) {
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	caseID := caseIDs[0][0]
+	longOutput := strings.Repeat("x", 3000)
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
+		CaseResults: []CaseResult{{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+			CaseID: caseID, CaseNo: 1, Status: "done", Verdict: "wrong_answer",
+			Output: longOutput, Stderr: "boom", Message: "output differs",
+			TimeMS: 3, MemoryKB: 512, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.View(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts := result.CurrentRevision.CaseResults[0].Artifacts
+	if artifacts == nil || artifacts.Input == nil || artifacts.Answer == nil ||
+		artifacts.Stderr == nil || artifacts.CheckerOutput == nil || artifacts.Output == nil {
+		t.Fatalf("traditional artifacts incomplete: %+v", artifacts)
+	}
+	if artifacts.Output.Preview != longOutput[:1024] || !artifacts.Output.Truncated || artifacts.Output.Bytes != 3000 {
+		t.Fatalf("output preview/truncation: %+v", artifacts.Output)
+	}
+	if artifacts.Stderr.Preview != "boom" || artifacts.Stderr.Truncated {
+		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
+	}
+	if artifacts.Input.FileID == uuid.Nil || artifacts.Answer.Preview != "2\n" {
+		t.Fatalf("snapshot-backed artifacts: %+v %+v", artifacts.Input, artifacts.Answer)
+	}
+	// Full content downloads through the visibility-checked store.
+	content, err := service.ArtifactDownload(view.UserID, artifacts.Output.FileID)
+	if err != nil || content != longOutput {
+		t.Fatalf("artifact download: %q %v", content[:32], err)
+	}
+	stranger := uuid.New()
+	if _, err := service.ArtifactDownload(stranger, artifacts.Output.FileID); err == nil {
+		t.Fatal("closed-source artifact must not leak to strangers")
+	}
+
+	// Interactive: feed + output + stderr + checkerOutput, no input/answer.
+	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.GroupInput{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"kind": "stdio"}})
+	if err := interactiveService.ApplyResult(JobResult{
+		JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "accepted", Score: 100, CaseCount: 1,
+		CaseResults: []CaseResult{{
+			JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID,
+			CaseID: icaseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted",
+			Feed: "> 3 4", Output: "< 7", Stderr: "", Message: "ok",
+			TimeMS: 2, MemoryKB: 256, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	iresult, _ := interactiveService.View(iview.UserID, iview.ID)
+	iartifacts := iresult.CurrentRevision.CaseResults[0].Artifacts
+	if iartifacts.Feed == nil || iartifacts.Feed.Preview != "> 3 4" || iartifacts.Output == nil ||
+		iartifacts.Input != nil || iartifacts.Answer != nil {
+		t.Fatalf("interactive artifacts: %+v", iartifacts)
+	}
+
+	// Output-only: answer + output + checkerOutput, nothing else.
+	ooService, _, ooview, oocaseIDs := scoredFixture(t, "output_only", []problem.GroupInput{typedGroup("g", 1, "", "output_only")})
+	if err := ooService.ApplyResult(JobResult{
+		JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "accepted", Score: 100, CaseCount: 1,
+		CaseResults: []CaseResult{{
+			JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID,
+			CaseID: oocaseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted",
+			Output: "42\n", Message: "matched",
+			TimeMS: 0, MemoryKB: 0, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
+	ooartifacts := ooresult.CurrentRevision.CaseResults[0].Artifacts
+	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "42\n" || ooartifacts.Output == nil ||
+		ooartifacts.Input != nil || ooartifacts.Stderr != nil {
+		t.Fatalf("output-only artifacts: %+v", ooartifacts)
+	}
+}
+
+// Acceptance 4 + compile output + verdict normalisation.
+func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	// Simulate a pre-contract revision: strip the snapshot and apply a
+	// legacy worker report; the legacy shape must survive verbatim.
+	service.mu.Lock()
+	stored := service.items[view.ID]
+	for i := range stored.revisions {
+		stored.revisions[i].scoreMeta = nil
+	}
+	service.mu.Unlock()
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "time_limit", Score: 0, CaseCount: 1,
+		CaseResults: []CaseResult{{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+			CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "time_limit",
+			TimeMS: 1001, MemoryKB: 512, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.View(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := result.CurrentRevision
+	if revision.VerdictCode != "time_limit_exceeded" {
+		t.Fatalf("legacy verdict normalisation: %q", revision.VerdictCode)
+	}
+	if revision.CaseResults[0].VerdictCode != "time_limit_exceeded" {
+		t.Fatalf("case verdict normalisation: %q", revision.CaseResults[0].VerdictCode)
+	}
+	if revision.MaxScore != nil || revision.SubtaskResults != nil || revision.CaseResults[0].Artifacts != nil {
+		t.Fatal("legacy revisions must keep the legacy shape (all new fields optional)")
+	}
+	if revision.CaseResults[0].Score != 0 || revision.CaseResults[0].MaxScore != nil {
+		t.Fatalf("legacy case keeps percentage semantics: %+v", revision.CaseResults[0])
+	}
+
+	// Compile errors persist the compile log artifact; the deployed worker
+	// reports it via the dedicated top-level compile_error field (dump shape).
+	compileService, _, cview, compileCases := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	if err := compileService.ApplyResult(JobResult{
+		JobID: cview.CurrentRevision.JobID.String(), RunID: cview.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "compile_error", Score: 0, CaseCount: 1,
+		CompileError: "main.c: In function 'int main()':\nmain.c:1:1: error: expected ';' before 'return'",
+		CaseResults: []CaseResult{{
+			JobID: cview.CurrentRevision.JobID.String(), RunID: cview.CurrentRevision.RunID,
+			CaseID: compileCases[0][0], CaseNo: 1, Verdict: "compile_error", Message: "truncated case-level echo",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cresult, _ := compileService.View(cview.UserID, cview.ID)
+	compile := cresult.CurrentRevision.CompileOutput
+	if compile == nil || !strings.Contains(compile.Preview, "error: expected ';'") || compile.FileID == uuid.Nil {
+		t.Fatalf("compile output artifact must prefer the compile_error log: %+v", compile)
+	}
+	if cresult.CurrentRevision.VerdictCode != "compile_error" {
+		t.Fatalf("compile verdict code: %q", cresult.CurrentRevision.VerdictCode)
+	}
+}
+
+// Acceptance 5: SSE snapshots and /result share one shape.
+func TestSSEAndResultShareShape(t *testing.T) {
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 2, "")})
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "accepted", Score: 100, CaseCount: 2,
+		CaseResults: []CaseResult{
+			{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted", Score: 100,
+				TimeMS: 1, MemoryKB: 256, Sandbox: "isolate"},
+			{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				CaseID: caseIDs[0][1], CaseNo: 2, Status: "done", Verdict: "accepted", Score: 100,
+				TimeMS: 1, MemoryKB: 256, Sandbox: "isolate"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// /result and the SSE snapshot both route through View; assert the
+	// result side carries the full contract shape and that a live event
+	// (when buffered) carries the identical shape.
+	viaResult, err := service.Result(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := viaResult.CurrentRevision
+	if revision.VerdictCode != "accepted" || revision.MaxScore == nil || *revision.MaxScore != 100 ||
+		len(revision.SubtaskResults) != 1 || revision.SubtaskResults[0].Score != 100 ||
+		revision.CaseResults[0].Artifacts == nil || revision.CaseResults[0].Score != 50 {
+		t.Fatalf("result contract shape: %+v", revision)
+	}
+	events, cancel, err := service.Subscribe(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	// A fresh result broadcast re-enters through the same View path.
+	if err := service.ApplyResult(JobResult{
+		JobID: revision.JobID.String(), RunID: revision.RunID, Attempt: 1,
+		Verdict: "accepted", Score: 100, CaseCount: 2,
+		CaseResults: []CaseResult{
+			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted", Score: 100, TimeMS: 1, MemoryKB: 8},
+			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][1], CaseNo: 2, Status: "done", Verdict: "accepted", Score: 100, TimeMS: 1, MemoryKB: 8},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		if event.Data.CurrentRevision.CaseResults[0].Artifacts == nil ||
+			event.Data.CurrentRevision.MaxScore == nil {
+			t.Fatal("SSE broadcast is not isomorphic to /result")
+		}
+	default:
+		t.Fatal("expected the SSE broadcast to carry the updated view")
+	}
+}

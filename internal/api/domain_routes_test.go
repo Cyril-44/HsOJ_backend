@@ -275,7 +275,8 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+peerToken)
 	record := httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "contest_registration_required") {
+	// Non-open formats reject unregistered submissions with a 409 conflict.
+	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "not_registered") {
 		t.Fatalf("unregistered submit: %d %s", record.Code, record.Body.String())
 	}
 

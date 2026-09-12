@@ -349,7 +349,14 @@ paths:
   /teams:
     get:
       summary: List team domains visible to the caller (membership + public)
+      description: |
+        Scope filters: `all` (default) returns every visible team;
+        `joined` only teams the caller belongs to; `owned` only teams the
+        caller owns. `q` is a case-insensitive substring over names.
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: scope, in: query, schema: {type: string, enum: [all, joined, owned], default: all}}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}}
       responses:
         "200":
           description: Team domains
@@ -430,8 +437,15 @@ paths:
   /domains/{domainId}:
     get:
       summary: Domain profile (root, team, or the implicit personal domain)
-      description: Personal domains are addressed by the user UUID and return a synthesized profile.
-      security: [{bearerAuth: []}]
+      description: |
+        Readable without authentication for the root domain and public
+        teams (anonymous viewers see isMember/isOwner=false). Private teams
+        need membership; personal domains are visible to their owner only.
+        Personal domains are addressed by the user UUID and carry the
+        persisted description/icon overrides.
+      security:
+        - {}
+        - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/DomainId'
       responses:
@@ -454,6 +468,145 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DomainMeEnvelope'}
+  /domains/{domainId}/profile:
+    patch:
+      summary: Update a domain homepage markdown intro (and team icon)
+      description: |
+        The domain `description` is the homepage markdown intro block,
+        stored verbatim (the frontend renders Markdown -> KaTeX ->
+        DOMPurify client-side).  Permission by domain kind: team domains —
+        owner/super_admin; personal domains — the owner user; the root
+        domain (`0`) — platform administrators only, and description-only
+        there (an iconUrl targeting the root domain is rejected with 400).
+        At least one of description/iconUrl is required; every change is
+        audited.  Response carries the updated DomainProfile including the
+        viewer flags.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v2_checkbox, policy: /domains, action: domain_admin}
+      parameters:
+        - $ref: '#/components/parameters/DomainId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DomainProfileUpdateRequest'}
+      responses:
+        "200":
+          description: Updated domain profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainEnvelope'}
+        "403": {description: Domain-admin permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/{teamId}:
+    patch:
+      summary: Update the team profile (name, signature, icon, join policy)
+      description: Owner and super_admins may update; admins and above may
+        toggle join policy. Every change is audited.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamProfileUpdateRequest'}
+      responses:
+        "200":
+          description: Updated team profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DomainEnvelope'}
+        "403": {description: Owner or super_admin required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/{teamId}/members/{userId}:
+    delete:
+      summary: Remove a member from a team domain (rank-checked)
+      description: Admins and above may remove members below their rank; the
+        owner cannot be removed. Optionally moves the user to the blacklist.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamMemberRemoveRequest'}
+      responses:
+        "200": {description: Member removed}
+        "403": {description: Rank insufficient or target is the owner, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/{teamId}/blacklist:
+    parameters:
+      - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: List blacklisted users (admins and above)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Blacklist entries
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlacklistListEnvelope'}
+    post:
+      summary: Blacklist a user (admins and above, reason required)
+      description: Blacklisted users are permanently rejected from joining
+        (and from pending join requests) regardless of join policy.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TeamBlacklistRequest'}
+      responses:
+        "201": {description: User blacklisted}
+        "403": {description: Rank insufficient, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /teams/{teamId}/blacklist/{userId}:
+    delete:
+      summary: Remove a user from the blacklist (give a second chance)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200": {description: Removed from blacklist}
+  /contests/{contestId}/register:
+    post:
+      summary: Register for (or withdraw from) a contest
+      description: |
+        Required before submitting unless the contest's participation is
+        `open` (open contests may auto-register on first submission).
+        `domain_members` contests register any current domain member;
+        `invite` contests require the contest manager or a domain admin.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestRegisterRequest'}
+      responses:
+        "200":
+          description: Registration state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registered]
+                properties:
+                  registered: {type: boolean}
+        "403": {description: Participation policy denied the registration, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Registration closed or already in the requested state, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /teams/join-by-uuid:
     post:
       summary: Join a team (including a private team) by its UUID handle
@@ -1274,6 +1427,12 @@ paths:
         "200": {description: Caller workspaces}
   /files/{id}/download-url:
     get:
+      summary: Resolve a persisted artifact to a short-lived content URL
+      description: |
+        Visibility follows the owning submission (submitter, their team,
+        open-source records, problem managers, platform admins); forbidden
+        and unknown ids both yield 403/404 without leaking existence.
+        The returned URL is served by GET /files/{id}/raw.
       security: [{bearerAuth: []}]
       parameters:
         - name: id
@@ -1281,7 +1440,34 @@ paths:
           required: true
           schema: {type: string, format: uuid}
       responses:
-        "200": {description: Short-lived download URL}
+        "200":
+          description: Download pointer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fileId, url, expiresIn]
+                properties:
+                  fileId: {type: string, format: uuid}
+                  url: {type: string, description: 'Content URL served by /files/{id}/raw'}
+                  expiresIn: {type: integer}
+        "403": {description: Artifact not visible to the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /files/{id}/raw:
+    get:
+      summary: Stream the full artifact content behind the same visibility rule
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Full artifact content (text/plain)
+          content:
+            text/plain:
+              schema: {type: string}
+        "403": {description: Artifact not visible to the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /submissions:
     get:
       security: [{bearerAuth: []}]
@@ -2525,6 +2711,7 @@ components:
       required: [name]
       additionalProperties: false
       properties:
+        scoringType: {type: string, enum: [sum, group_min], default: sum, description: Subtask aggregation over case scores.}
         name: {type: string, minLength: 1, maxLength: 128}
         ordinal: {type: integer, minimum: 0}
         scoreWeight: {type: number, exclusiveMinimum: 0}
@@ -2682,6 +2869,42 @@ components:
     SubmissionStatus:
       type: string
       enum: [queued, running, done, failed]
+    SubmissionVerdict:
+      type: string
+      description: |
+        Judge verdict. The web UI maps these to icon + colour badges; free-text
+        verdicts from older workers are normalised client-side.
+      enum:
+        [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded,
+         output_limit_exceeded, runtime_error, compile_error, system_error,
+         skipped, pending]
+    SubmissionArtifact:
+      type: object
+      description: |
+        Persisted case artifact: `preview` carries the first 1 KiB of the
+        content (truncated); `fileId` references the persisted full copy and
+        is downloadable via `GET /files/{id}/download-url`.
+      required: [truncated]
+      properties:
+        preview: {type: string, description: First 1 KiB of the artifact text.}
+        truncated: {type: boolean}
+        bytes: {type: integer, format: int64}
+        fileId: {type: string, format: uuid}
+    SubmissionArtifacts:
+      type: object
+      description: |
+        Per-case artifacts, present per problem type:
+        traditional — input / output / answer / stderr / checkerOutput;
+        interactive — feed (interactor→contestant) / output / stderr /
+        checkerOutput; output_only — answer (final answer) / output
+        (contestant answer) / checkerOutput.
+      properties:
+        input: {$ref: '#/components/schemas/SubmissionArtifact'}
+        feed: {$ref: '#/components/schemas/SubmissionArtifact'}
+        output: {$ref: '#/components/schemas/SubmissionArtifact'}
+        answer: {$ref: '#/components/schemas/SubmissionArtifact'}
+        stderr: {$ref: '#/components/schemas/SubmissionArtifact'}
+        checkerOutput: {$ref: '#/components/schemas/SubmissionArtifact'}
     CodePermission:
       type: string
       enum: [open, owner, team, admin, denied]
@@ -2694,13 +2917,19 @@ components:
         caseNo: {type: integer, minimum: 1}
         status: {type: string}
         verdict: {type: string}
+        verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number}
+        maxScore: {type: number, description: Full score of this case from the linked testdata weights (group scoreWeight x case weight share of the 100-point total).}
+        groupName: {type: string, description: Subtask (test group) name for grouping and subtask scores.}
+        groupOrdinal: {type: integer}
         timeMs: {type: integer, format: int64}
         wallTimeMs: {type: integer, format: int64}
         memoryKb: {type: integer, format: int64}
         exitCode: {type: integer}
+        signal: {type: integer}
         checkerMessage: {type: string}
         sandbox: {type: string}
+        artifacts: {$ref: '#/components/schemas/SubmissionArtifacts'}
     SubmissionRevision:
       type: object
       required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, verdict, score, totalTimeMs, peakMemoryKb, cases, createdAt]
@@ -2718,7 +2947,28 @@ components:
         reason: {type: string, maxLength: 2048}
         status: {$ref: '#/components/schemas/SubmissionStatus'}
         verdict: {type: string}
+        verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number, minimum: 0, maximum: 100}
+        maxScore: {type: number, description: Full score of the submission per the problem's testdata weights (100 unless configured otherwise).}
+        subtaskResults:
+          type: array
+          description: |
+            Subtask (test-group) score aggregation computed server-side from
+            the group scoring type (sum adds every case; group_min takes the
+            minimum, i.e. all-or-nothing for binary case scores).  case score
+            and maxScore are in points of the submission's full score.  The
+            aggregation is pinned to the testdata revision the submission was
+            judged under; later testdata edits never rewrite history.
+          items:
+            type: object
+            required: [name, score, maxScore]
+            properties:
+              name: {type: string}
+              ordinal: {type: integer}
+              score: {type: number}
+              maxScore: {type: number}
+              verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
+        compileOutput: {$ref: '#/components/schemas/SubmissionArtifact'}
         totalTimeMs: {type: integer, format: int64, minimum: 0}
         peakMemoryKb: {type: integer, format: int64, minimum: 0}
         cases:
@@ -2844,7 +3094,7 @@ components:
       properties:
         name: {type: string, minLength: 1, maxLength: 128}
         slug: {type: string}
-        description: {type: string, maxLength: 2048}
+        description: {type: string, maxLength: 16384}
         isPublic: {type: boolean, default: true}
         joinType: {type: string, enum: [open, invite, closed], default: open}
     TeamEnvelope:
@@ -2874,6 +3124,7 @@ components:
       additionalProperties: false
       properties:
         userId: {type: string, format: uuid}
+        role: {type: string, enum: [member, admin, super_admin], description: Assign a role together with the invite (designed; promotions to admin+ are rank-checked).}
         reason: {type: string, minLength: 1, maxLength: 2048}
     TeamMemberList:
       type: object
@@ -3425,11 +3676,15 @@ components:
         kind: {type: string, enum: [global, team]}
         slug: {type: string}
         name: {type: string}
-        description: {type: string}
+        description: {type: string, maxLength: 16384, description: Homepage markdown intro block (rendered by the web UI).}
+        iconUrl: {type: string, maxLength: 2048, description: Team avatar; empty means auto-generated initials.}
         ownerId: {type: string, format: uuid, nullable: true}
         isPublic: {type: boolean}
         joinType: {type: string, enum: [open, invite, closed]}
         createdAt: {type: string, format: date-time}
+        memberCount: {type: integer, description: Filled in team listings.}
+        isMember: {type: boolean, description: Whether the caller belongs to this team.}
+        isOwner: {type: boolean, description: Whether the caller owns this team.}
     DomainEnvelope:
       type: object
       required: [data, meta]
@@ -3501,6 +3756,66 @@ components:
       additionalProperties: false
       properties:
         exposed: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    DomainProfileUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        description: {type: string, maxLength: 16384, description: Homepage markdown intro block.}
+        iconUrl: {type: string, maxLength: 2048}
+        reason: {type: string, maxLength: 2048}
+    TeamProfileUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        description: {type: string, maxLength: 16384, description: Homepage markdown intro block.}
+        iconUrl: {type: string, maxLength: 2048}
+        isPublic: {type: boolean}
+        joinType: {type: string, enum: [open, invite, closed]}
+        reason: {type: string, maxLength: 2048}
+    TeamMemberRemoveRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 2048}
+        alsoBlacklist: {type: boolean, default: false, description: Move the removed user to the blacklist at the same time.}
+    TeamBlacklistRequest:
+      type: object
+      required: [userId, reason]
+      additionalProperties: false
+      properties:
+        userId: {type: string, format: uuid}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    BlacklistEntry:
+      type: object
+      required: [userId, createdBy, createdAt]
+      properties:
+        userId: {type: string, format: uuid}
+        displayName: {type: string}
+        reason: {type: string}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+    BlacklistListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/BlacklistEntry'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestRegisterRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        withdrawn: {type: boolean, default: false, description: true = withdraw an existing registration.}
         reason: {type: string, minLength: 1, maxLength: 2048}
     ContestRules:
       type: object

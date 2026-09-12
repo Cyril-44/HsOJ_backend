@@ -108,13 +108,21 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err er
 	case errors.Is(err, domain.ErrJoinClosed):
 		httpx.Fail(w, r, http.StatusForbidden, "join_closed", "team does not accept joins", nil)
 	case errors.Is(err, domain.ErrNotRegistered):
-		httpx.Fail(w, r, http.StatusForbidden, "contest_registration_required", "contest registration is required", nil)
+		httpx.Fail(w, r, http.StatusConflict, "not_registered", "contest registration is required", nil)
+	case errors.Is(err, domain.ErrAlreadyRegistered):
+		httpx.Fail(w, r, http.StatusConflict, "already_registered", "already registered for this contest", nil)
+	case errors.Is(err, domain.ErrOwnerTransferOnly):
+		httpx.Fail(w, r, http.StatusForbidden, "owner_immovable", "the team owner cannot be removed; transfer ownership first", nil)
+	case errors.Is(err, domain.ErrPromotionRequiresSuperAdmin):
+		httpx.Fail(w, r, http.StatusForbidden, "promotion_requires_super_admin", "promoting to admin requires a super admin or owner", nil)
 	case errors.Is(err, domain.ErrContestNotRunning):
 		httpx.Fail(w, r, http.StatusForbidden, "contest_not_running", "contest is not running", nil)
 	case errors.Is(err, domain.ErrSubmissionLimit):
 		httpx.Fail(w, r, http.StatusForbidden, "submission_limit_exceeded", "contest submission limit reached", nil)
 	case errors.Is(err, domain.ErrScoreboardHidden):
 		httpx.Fail(w, r, http.StatusForbidden, "scoreboard_hidden", "scoreboard is hidden until the contest ends", nil)
+	case errors.Is(err, domain.ErrRankInsufficient):
+		httpx.Fail(w, r, http.StatusForbidden, "rank_insufficient", "actor rank is insufficient for this member", nil)
 	case errors.Is(err, domain.ErrForbidden):
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
 	default:

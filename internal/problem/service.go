@@ -181,11 +181,15 @@ type Case struct {
 }
 
 type Group struct {
-	ID                uuid.UUID      `json:"id"`
-	TestdataID        uuid.UUID      `json:"testdataRevisionId"`
-	Name              string         `json:"name"`
-	Ordinal           int            `json:"ordinal"`
-	ScoreWeight       float64        `json:"scoreWeight"`
+	ID          uuid.UUID `json:"id"`
+	TestdataID  uuid.UUID `json:"testdataRevisionId"`
+	Name        string    `json:"name"`
+	Ordinal     int       `json:"ordinal"`
+	ScoreWeight float64   `json:"scoreWeight"`
+	// ScoringType aggregates case scores into the subtask score: sum adds
+	// every case, group_min takes the minimum (all-or-nothing for binary
+	// per-case scores).  Empty defaults to sum.
+	ScoringType       string         `json:"scoringType,omitempty"`
 	DependencyGroupID uuid.UUID      `json:"dependencyGroupId,omitempty"`
 	CheckerConfig     map[string]any `json:"checkerConfig,omitempty"`
 	Cases             []Case         `json:"cases"`
@@ -217,6 +221,7 @@ type GroupInput struct {
 	Name                string         `json:"name"`
 	Ordinal             *int           `json:"ordinal,omitempty"`
 	ScoreWeight         *float64       `json:"scoreWeight,omitempty"`
+	ScoringType         string         `json:"scoringType,omitempty"`
 	DependencyGroupName string         `json:"dependencyGroupName,omitempty"`
 	CheckerConfig       map[string]any `json:"checkerConfig,omitempty"`
 	Cases               []CaseInput    `json:"cases,omitempty"`
@@ -1178,6 +1183,14 @@ func (s *Service) createTestDataLocked(actor uuid.UUID, p *storedProblem, proble
 		if input.ScoreWeight != nil {
 			group.ScoreWeight = *input.ScoreWeight
 		}
+		switch strings.TrimSpace(input.ScoringType) {
+		case "":
+			group.ScoringType = "sum"
+		case "sum", "group_min":
+			group.ScoringType = strings.TrimSpace(input.ScoringType)
+		default:
+			return TestDataRevision{}, ErrInvalidInput
+		}
 		if group.Ordinal < 0 || group.ScoreWeight <= 0 {
 			return TestDataRevision{}, ErrInvalidInput
 		}
@@ -1494,8 +1507,10 @@ func groupInputsFromGroups(in []Group) []GroupInput {
 	for i, group := range in {
 		ordinal := group.Ordinal
 		weight := group.ScoreWeight
+		scoringType := group.ScoringType
 		out[i] = GroupInput{
 			Name: group.Name, Ordinal: &ordinal, ScoreWeight: &weight,
+			ScoringType:   scoringType,
 			CheckerConfig: cloneMap(group.CheckerConfig),
 		}
 		for _, c := range group.Cases {

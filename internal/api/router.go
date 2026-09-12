@@ -85,6 +85,9 @@ func (s *Server) Router() http.Handler {
 			r.Post("/auth/refresh", s.refresh)
 		})
 		r.Get("/users/{id}/profile", s.publicProfile)
+		// Domain homepage profiles are publicly readable (root + public
+		// teams); the service enforces visibility for private teams.
+		r.Get("/domains/{domainId}", s.domainProfile)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
 		r.Group(func(r chi.Router) {
@@ -103,16 +106,20 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Get("/teams", s.listTeams)
 			r.Get("/teams/{teamId}/members", s.domainTeamMembers)
+			r.Get("/teams/{teamId}/blacklist", s.listBlacklist)
 			r.Get("/domains", s.listDomains)
-			r.Get("/domains/{domainId}", s.domainProfile)
 			r.Get("/domains/{domainId}/me", s.domainMe)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("team_write", true))
 				r.Post("/teams", s.createTeamDomain)
+				r.Patch("/teams/{teamId}", s.patchTeam)
+				r.Post("/teams/{teamId}/blacklist", s.addBlacklist)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/teams/{teamId}/members", s.addDomainTeamMember)
+					r.Delete("/teams/{teamId}/members/{userId}", s.removeTeamMember)
+					r.Delete("/teams/{teamId}/blacklist/{userId}", s.removeBlacklist)
 				})
 			})
 			r.Get("/problems", s.problems)
@@ -156,6 +163,7 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Get("/workspaces", s.workspaces)
 			r.Get("/files/{id}/download-url", s.downloadURL)
+			r.Get("/files/{id}/raw", s.artifactRaw)
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -177,6 +185,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests", s.createContest)
+				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
 				r.Post("/contests/{contestId}/expose", s.exposeContest)
 				r.Group(func(r chi.Router) {
@@ -193,6 +202,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("domain_admin", false))
 				r.Post("/domains/{domainId}/admin/users/batch-permissions", s.batchPermissions)
+				r.Patch("/domains/{domainId}/profile", s.patchDomainProfile)
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -1077,7 +1087,40 @@ func (s *Server) workspaces(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]any{"items": []any{map[string]any{"type": "personal", "ownerId": u.ID}}})
 }
 func (s *Server) downloadURL(w http.ResponseWriter, r *http.Request) {
-	httpx.Write(w, r, 200, map[string]any{"fileId": chi.URLParam(r, "id"), "url": "", "expiresIn": 0})
+	u, _ := s.auth.ContextUser(r.Context())
+	fileID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
+		return
+	}
+	// Visibility mirrors the owning submission (submitter/team/open-source/
+	// manager/admin); unresolvable or forbidden ids are indistinguishable.
+	if _, err := s.judgeService.ArtifactDownload(u.ID, fileID); err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"fileId": fileID, "url": "/files/" + fileID.String() + "/raw", "expiresIn": 300,
+	})
+}
+
+// artifactRaw streams the full artifact content behind the same visibility
+// check as download-url (the URL download-url hands out points here).
+func (s *Server) artifactRaw(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	fileID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
+		return
+	}
+	content, err := s.judgeService.ArtifactDownload(u.ID, fileID)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Request-ID", httpx.RequestID(r))
+	_, _ = w.Write([]byte(content))
 }
 func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())

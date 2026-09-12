@@ -38,6 +38,7 @@ func encodeListCursor(offset int) string {
 var (
 	ErrContestNotFound   = errors.New("contest not found")
 	ErrNotRegistered     = errors.New("contest registration required")
+	ErrAlreadyRegistered = errors.New("already registered for this contest")
 	ErrContestNotRunning = errors.New("contest is not running")
 	ErrSubmissionLimit   = errors.New("contest submission limit reached")
 	ErrScoreboardHidden  = errors.New("scoreboard is hidden by contest policy")
@@ -550,6 +551,11 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 // Register records a contest participant, enforcing the participation
 // policy: open accepts anyone, domain_members requires domain membership
 // with contest.participate, invite requires a valid token.
+// RegisterRecord is the register-endpoint outcome.
+type RegisterRecord struct {
+	Registered bool `json:"registered"`
+}
+
 func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error {
 	if !s.identities.IsActiveUser(actor) {
 		return ErrForbidden
@@ -560,6 +566,9 @@ func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error
 	if !ok {
 		return ErrContestNotFound
 	}
+	if _, exists := s.participants[contestID][actor]; exists {
+		return ErrAlreadyRegistered
+	}
 	switch c.Participation {
 	case ParticipationOpen:
 	case ParticipationDomainMembers:
@@ -568,20 +577,51 @@ func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error
 			return ErrForbidden
 		}
 	case ParticipationInvite:
+		// Invite-only contests admit contest managers, domain admins and
+		// platform admins (plus holders of a valid invite token).
 		token := strings.TrimSpace(inviteToken)
-		if _, valid := s.invites[contestID][token]; !valid && token != "" {
+		if _, valid := s.invites[contestID][token]; token != "" && !valid {
 			return ErrForbidden
 		}
-		if token == "" && !s.identities.IsAdmin(actor) {
+		if token == "" && !s.inviteAllowedLocked(c, actor) {
 			return ErrForbidden
 		}
 	}
 	if s.participants[contestID] == nil {
 		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
 	}
-	if _, exists := s.participants[contestID][actor]; !exists {
-		s.participants[contestID][actor] = ParticipantContestant
+	s.participants[contestID][actor] = ParticipantContestant
+	return nil
+}
+
+// inviteAllowedLocked expects s.mu to be held: contest manager, domain
+// admin or platform admin.
+func (s *Service) inviteAllowedLocked(c *Contest, actor uuid.UUID) bool {
+	if s.identities.IsAdmin(actor) {
+		return true
 	}
+	if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantManager {
+		return true
+	}
+	domainRole, inDomain := s.members[c.DomainID][actor]
+	return inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin)
+}
+
+// Withdraw cancels the caller's registration; submitting afterwards requires
+// re-registering (open formats auto-register on first submit).
+func (s *Service) Withdraw(actor, contestID uuid.UUID, reason string) error {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.contests[contestID]; !ok {
+		return ErrContestNotFound
+	}
+	if _, exists := s.participants[contestID][actor]; !exists {
+		return ErrNotRegistered
+	}
+	delete(s.participants[contestID], actor)
 	return nil
 }
 
@@ -614,6 +654,15 @@ func (s *Service) ParticipantRole(contestID, userID uuid.UUID) (ParticipantRole,
 	return role, ok
 }
 
+// autoRegisterLocked expects s.mu to be held.
+func (s *Service) autoRegisterLocked(contestID, actor uuid.UUID) error {
+	if s.participants[contestID] == nil {
+		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
+	}
+	s.participants[contestID][actor] = ParticipantContestant
+	return nil
+}
+
 // ResolveSubmitTarget validates a contest submission and returns the linked
 // problem.  This is the temporary-privilege gate: registered participants
 // may read and submit the contest's problems — including private ones —
@@ -623,14 +672,24 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return ContestProblem{}, Contest{}, ErrForbidden
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Write lock: open formats auto-register the submitter below, and map
+	// mutation under a read lock would race.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	c, ok := s.contests[contestID]
 	if !ok {
 		return ContestProblem{}, Contest{}, ErrContestNotFound
 	}
-	if role, registered := s.participants[contestID][actor]; !registered || role == ParticipantObserver {
-		return ContestProblem{}, Contest{}, ErrNotRegistered
+	role, registered := s.participants[contestID][actor]
+	if !registered || role == ParticipantObserver {
+		// Open formats admit anyone: register on first submit.  Other
+		// formats stay a registration conflict (409 not_registered).
+		if c.Participation != ParticipationOpen || role == ParticipantObserver {
+			return ContestProblem{}, Contest{}, ErrNotRegistered
+		}
+		if err := s.autoRegisterLocked(contestID, actor); err != nil {
+			return ContestProblem{}, Contest{}, err
+		}
 	}
 	if !c.Running(now) {
 		return ContestProblem{}, Contest{}, ErrContestNotRunning

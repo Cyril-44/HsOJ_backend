@@ -155,6 +155,7 @@
         "peak_memory_kb": { "type": "integer", "minimum": 0 },
         "problem_id": { "$ref": "#/definitions/safe_id" },
         "message": { "type": "string" },
+        "compile_error": { "type": "string", "description": "Full compiler log on compile_error verdicts; the API persists it as the revision's compileOutput artifact (case-level messages are the fallback)." },
         "sandbox": { "type": "string" },
         "started_at": { "type": "string", "format": "date-time" },
         "finished_at": { "type": "string", "format": "date-time" },

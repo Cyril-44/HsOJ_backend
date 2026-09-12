@@ -78,27 +78,37 @@ type SubmissionRevision struct {
 	Reason             string           `json:"reason,omitempty"`
 	Status             SubmissionStatus `json:"status"`
 	Verdict            string           `json:"verdict"`
+	VerdictCode        string           `json:"verdictCode,omitempty"`
 	Score              float64          `json:"score"`
+	MaxScore           *float64         `json:"maxScore,omitempty"`
+	SubtaskResults     []SubtaskResult  `json:"subtaskResults,omitempty"`
+	CompileOutput      *Artifact        `json:"compileOutput,omitempty"`
 	TotalTimeMS        int64            `json:"totalTimeMs"`
 	PeakMemoryKB       int64            `json:"peakMemoryKb"`
 	CaseResults        []CaseRecord     `json:"cases"`
 	ExpectedCaseIDs    []string         `json:"-"`
+	scoreMeta          *scoreSnapshot   `json:"-"`
 	CreatedAt          time.Time        `json:"createdAt"`
 	FinishedAt         *time.Time       `json:"finishedAt,omitempty"`
 }
 
 type CaseRecord struct {
-	CaseID         string  `json:"caseId"`
-	CaseNo         int     `json:"caseNo"`
-	Status         string  `json:"status"`
-	Verdict        string  `json:"verdict"`
-	Score          float64 `json:"score"`
-	TimeMS         int64   `json:"timeMs"`
-	WallTimeMS     int64   `json:"wallTimeMs"`
-	MemoryKB       int64   `json:"memoryKb"`
-	ExitCode       int     `json:"exitCode"`
-	CheckerMessage string  `json:"checkerMessage,omitempty"`
-	Sandbox        string  `json:"sandbox,omitempty"`
+	CaseID         string     `json:"caseId"`
+	CaseNo         int        `json:"caseNo"`
+	Status         string     `json:"status"`
+	Verdict        string     `json:"verdict"`
+	VerdictCode    string     `json:"verdictCode,omitempty"`
+	Score          float64    `json:"score"`
+	MaxScore       *float64   `json:"maxScore,omitempty"`
+	GroupName      string     `json:"groupName,omitempty"`
+	GroupOrdinal   int        `json:"groupOrdinal,omitempty"`
+	TimeMS         int64      `json:"timeMs"`
+	WallTimeMS     int64      `json:"wallTimeMs"`
+	MemoryKB       int64      `json:"memoryKb"`
+	ExitCode       int        `json:"exitCode"`
+	CheckerMessage string     `json:"checkerMessage,omitempty"`
+	Sandbox        string     `json:"sandbox,omitempty"`
+	Artifacts      *Artifacts `json:"artifacts,omitempty"`
 }
 
 type Submission struct {
@@ -153,6 +163,7 @@ type Service struct {
 	identities  IdentityStore
 	items       map[uuid.UUID]*StoredSubmission
 	byJob       map[uuid.UUID]uuid.UUID
+	artifacts   map[uuid.UUID]storedArtifact
 	subscribers map[uuid.UUID]map[int64]subscriber
 	idempotency map[string]idempotencyRecord
 	nextSubID   int64
@@ -162,6 +173,7 @@ func NewService(problems ProblemStore, identities IdentityStore) *Service {
 	return &Service{
 		problems: problems, identities: identities,
 		items: map[uuid.UUID]*StoredSubmission{}, byJob: map[uuid.UUID]uuid.UUID{},
+		artifacts:   map[uuid.UUID]storedArtifact{},
 		subscribers: map[uuid.UUID]map[int64]subscriber{},
 		idempotency: map[string]idempotencyRecord{},
 	}
@@ -250,6 +262,8 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	revision.RunID = job.RunID
 	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
+	revision.scoreMeta = buildScoreSnapshot(detail.CurrentRevision.TypeCode, testdata)
+	revision.VerdictCode = VerdictCode(revision.Verdict)
 	stored.revisions = []SubmissionRevision{revision}
 	stored.transfer = transfer
 	if publish != nil {
@@ -379,6 +393,9 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrInvalidSubmission
 	}
+	// A rejudge snapshots the scoring model afresh: historical revisions
+	// keep the weights they were judged under.
+	rejudgeSnapshot := buildScoreSnapshot(problemRevision.TypeCode, testdata)
 	job, transfer, err := buildTempJob(stored, problemRevision, testdata, revision, stored.source)
 	if err != nil {
 		s.mu.Unlock()
@@ -387,6 +404,8 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	}
 	revision.RunID = job.RunID
 	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
+	revision.scoreMeta = rejudgeSnapshot
+	revision.VerdictCode = VerdictCode(revision.Verdict)
 	if publish != nil {
 		if err = publish(ctx, job); err != nil {
 			s.mu.Unlock()
@@ -406,6 +425,29 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	}
 	s.publish(id, LiveEvent{Type: "submission.rejudge_queued", Data: view})
 	return view, nil
+}
+
+// ArtifactDownload resolves a persisted artifact for an authorized viewer.
+// Visibility follows the submission rules: the submitter, their team, open
+// records, problem managers and platform admins.
+func (s *Service) ArtifactDownload(actor, fileID uuid.UUID) (string, error) {
+	s.mu.RLock()
+	artifact, ok := s.artifacts[fileID]
+	if !ok {
+		s.mu.RUnlock()
+		return "", ErrSubmissionNotFound
+	}
+	stored, ok := s.items[artifact.SubmissionID]
+	if !ok {
+		s.mu.RUnlock()
+		return "", ErrSubmissionNotFound
+	}
+	allowed := s.canViewSubmission(actor, stored)
+	s.mu.RUnlock()
+	if !allowed {
+		return "", ErrSubmissionForbidden
+	}
+	return artifact.Content, nil
 }
 
 func (s *Service) ApplyResult(result JobResult) error {
@@ -433,10 +475,37 @@ func (s *Service) ApplyResult(result JobResult) error {
 		now := time.Now().UTC()
 		stored.revisions[i].Status = statusFromVerdict(result.Verdict)
 		stored.revisions[i].Verdict = normalizeVerdict(result.Verdict)
+		stored.revisions[i].VerdictCode = VerdictCode(result.Verdict)
 		stored.revisions[i].Score = result.Score
 		stored.revisions[i].TotalTimeMS = result.TotalTimeMS
 		stored.revisions[i].PeakMemoryKB = result.PeakMemoryKB
-		stored.revisions[i].CaseResults = caseRecordsFromResult(result.CaseResults)
+		stored.revisions[i].CaseResults = s.caseRecordsFromResultLocked(stored.ID, stored.revisions[i].scoreMeta, result.CaseResults)
+		if snapshot := stored.revisions[i].scoreMeta; snapshot != nil {
+			total := snapshot.TotalMax
+			stored.revisions[i].MaxScore = &total
+			casePoints := map[string]float64{}
+			caseVerdicts := map[string]string{}
+			for _, record := range stored.revisions[i].CaseResults {
+				casePoints[record.CaseID] = record.Score
+				caseVerdicts[record.CaseID] = record.VerdictCode
+			}
+			stored.revisions[i].SubtaskResults = aggregateSubtasks(snapshot, casePoints, caseVerdicts)
+		}
+		if stored.revisions[i].VerdictCode == "compile_error" {
+			// Preference order: the worker's dedicated compile_error log,
+			// then its generic message, then the case-level report.
+			compileLog := result.CompileError
+			if compileLog == "" {
+				compileLog = result.Message
+			}
+			if compileLog == "" && len(result.CaseResults) > 0 {
+				compileLog = result.CaseResults[0].CheckerMessage
+				if compileLog == "" {
+					compileLog = result.CaseResults[0].Message
+				}
+			}
+			stored.revisions[i].CompileOutput = s.storeArtifactLocked(stored.ID, compileLog)
+		}
 		stored.revisions[i].FinishedAt = &now
 		stored.UpdatedAt = now
 		transferRoot = filepath.Join("/tmp/problem", stored.ID.String(), fmt.Sprint(stored.revisions[i].RevisionNo))
@@ -738,7 +807,14 @@ func normalizeVerdict(verdict string) string {
 	return strings.ToLower(strings.TrimSpace(verdict))
 }
 
-func caseRecordsFromResult(results []CaseResult) []CaseRecord {
+// caseRecordsFromResultLocked converts the worker report into stored case
+// records under the service lock.  Worker case scores are percentages; with
+// a scoring snapshot they are converted into points of the case's share of
+// the full score, annotated with the subtask group and materialized
+// artifacts (per problem type).  Snapshots predate the contract for older
+// revisions — there the legacy shape (percentage scores, no artifacts) is
+// kept verbatim.
+func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *scoreSnapshot, results []CaseResult) []CaseRecord {
 	if results == nil {
 		return nil
 	}
@@ -756,12 +832,24 @@ func caseRecordsFromResult(results []CaseResult) []CaseRecord {
 		if message == "" {
 			message = result.Message
 		}
-		out = append(out, CaseRecord{
+		record := CaseRecord{
 			CaseID: result.CaseID, CaseNo: result.CaseNo, Status: status,
-			Verdict: normalizeVerdict(result.Verdict), Score: result.Score,
+			Verdict: normalizeVerdict(result.Verdict), VerdictCode: VerdictCode(result.Verdict),
+			Score:  result.Score,
 			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: memory,
 			ExitCode: result.ExitCode, CheckerMessage: message, Sandbox: result.Sandbox,
-		})
+		}
+		if snapshot != nil {
+			if meta, ok := snapshot.Cases[result.CaseID]; ok {
+				points := meta.MaxScore * result.Score / 100
+				record.Score = points
+				record.MaxScore = &meta.MaxScore
+				record.GroupName = meta.GroupName
+				record.GroupOrdinal = meta.GroupOrdinal
+			}
+			record.Artifacts = s.materializeArtifactsLocked(submissionID, snapshot, result)
+		}
+		out = append(out, record)
 	}
 	return out
 }

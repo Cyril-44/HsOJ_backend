@@ -7,6 +7,7 @@ package domain
 
 import (
 	"errors"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -158,10 +159,17 @@ type Domain struct {
 	Slug        string    `json:"slug,omitempty"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
+	IconURL     string    `json:"iconUrl,omitempty"`
 	OwnerID     uuid.UUID `json:"ownerId,omitempty"`
 	IsPublic    bool      `json:"isPublic"`
 	JoinType    JoinType  `json:"joinType"`
 	CreatedAt   time.Time `json:"createdAt"`
+
+	// Viewer-computed fields, filled by TeamView on read; explicit false is
+	// meaningful for the frontend filters, so they never use omitempty.
+	MemberCount int  `json:"memberCount"`
+	IsMember    bool `json:"isMember"`
+	IsOwner     bool `json:"isOwner"`
 }
 
 type Override struct {
@@ -197,6 +205,16 @@ type Decision struct {
 func allow(reason string) Decision { return Decision{Allowed: true, Reason: reason} }
 func deny(reason string) Decision  { return Decision{Allowed: false, Reason: reason} }
 
+// MaxDomainDescription bounds the domain homepage markdown intro block.
+const MaxDomainDescription = 16384
+
+// personalProfile stores implicit personal-domain homepage overrides
+// (description/icon) — personal domains have no row in domain.domains.
+type personalProfile struct {
+	Description string
+	IconURL     string
+}
+
 type Service struct {
 	mu         sync.RWMutex
 	identities IdentitySource
@@ -207,8 +225,9 @@ type Service struct {
 	invites      map[uuid.UUID]map[string]struct{}
 	joinRequests map[uuid.UUID]map[uuid.UUID]*JoinRequest
 
-	globalOverrides map[uuid.UUID]Override
-	domainOverrides map[uuid.UUID]map[uuid.UUID]Override
+	globalOverrides  map[uuid.UUID]Override
+	domainOverrides  map[uuid.UUID]map[uuid.UUID]Override
+	personalProfiles map[uuid.UUID]personalProfile
 
 	contests     map[uuid.UUID]*Contest
 	bySlug       map[string]uuid.UUID
@@ -219,17 +238,18 @@ type Service struct {
 
 func NewService(identities IdentitySource) *Service {
 	s := &Service{
-		identities:      identities,
-		domains:         map[uuid.UUID]*Domain{},
-		members:         map[uuid.UUID]map[uuid.UUID]Role{},
-		blacklists:      map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
-		invites:         map[uuid.UUID]map[string]struct{}{},
-		joinRequests:    map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
-		globalOverrides: map[uuid.UUID]Override{},
-		domainOverrides: map[uuid.UUID]map[uuid.UUID]Override{},
-		contests:        map[uuid.UUID]*Contest{},
-		bySlug:          map[string]uuid.UUID{},
-		participants:    map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
+		identities:       identities,
+		domains:          map[uuid.UUID]*Domain{},
+		members:          map[uuid.UUID]map[uuid.UUID]Role{},
+		blacklists:       map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
+		invites:          map[uuid.UUID]map[string]struct{}{},
+		joinRequests:     map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
+		globalOverrides:  map[uuid.UUID]Override{},
+		domainOverrides:  map[uuid.UUID]map[uuid.UUID]Override{},
+		personalProfiles: map[uuid.UUID]personalProfile{},
+		contests:         map[uuid.UUID]*Contest{},
+		bySlug:           map[string]uuid.UUID{},
+		participants:     map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
 	}
 	// The root domain is structural, mirrors the seeded row in db/seed.sql,
 	// and can never be created or deleted through the API.
@@ -269,6 +289,9 @@ func (s *Service) CreateTeam(actor uuid.UUID, input TeamInput) (Domain, error) {
 	}
 	if !s.identities.IsActiveUser(actor) {
 		return Domain{}, ErrForbidden
+	}
+	if len(strings.TrimSpace(input.Description)) > MaxDomainDescription {
+		return Domain{}, ErrInvalidInput
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -358,6 +381,196 @@ func (s *Service) TeamsForUser(userID uuid.UUID) []Domain {
 	return out
 }
 
+// TeamUpdate mutates a team profile.  Profile fields (name, description,
+// iconUrl, isPublic) require owner/super_admin; the join policy additionally
+// admits admins and above.
+type TeamUpdate struct {
+	Name        *string
+	Description *string
+	IconURL     *string
+	IsPublic    *bool
+	JoinType    *JoinType
+}
+
+func (s *Service) UpdateTeam(actor, teamID uuid.UUID, update TeamUpdate) (Domain, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.domains[teamID]
+	if !ok || d.Kind != KindTeam {
+		return Domain{}, ErrNotFound
+	}
+	role, isMember := s.members[teamID][actor]
+	platformAdmin := s.identities.IsAdmin(actor)
+	if !platformAdmin {
+		rank := RoleRank(role)
+		profileAllowed := isMember && (rank >= RoleRank(RoleSuperAdmin) || actor == d.OwnerID)
+		policyAllowed := isMember && rank >= RoleRank(RoleAdmin)
+		if !profileAllowed && !policyAllowed {
+			return Domain{}, ErrForbidden
+		}
+		if !profileAllowed && (update.Name != nil || update.Description != nil ||
+			update.IconURL != nil || update.IsPublic != nil) {
+			return Domain{}, ErrForbidden
+		}
+		if !policyAllowed && update.JoinType != nil {
+			return Domain{}, ErrForbidden
+		}
+	}
+	if update.Name != nil {
+		name := strings.TrimSpace(*update.Name)
+		if name == "" || len(name) > 128 {
+			return Domain{}, ErrInvalidInput
+		}
+		d.Name = name
+	}
+	if update.Description != nil {
+		description := strings.TrimSpace(*update.Description)
+		if len(description) > MaxDomainDescription {
+			return Domain{}, ErrInvalidInput
+		}
+		d.Description = description
+	}
+	if update.IconURL != nil {
+		icon := strings.TrimSpace(*update.IconURL)
+		if !validIconURL(icon) {
+			return Domain{}, ErrInvalidInput
+		}
+		d.IconURL = icon
+	}
+	if update.IsPublic != nil {
+		d.IsPublic = *update.IsPublic
+	}
+	if update.JoinType != nil {
+		if *update.JoinType != JoinOpen && *update.JoinType != JoinInvite && *update.JoinType != JoinClosed {
+			return Domain{}, ErrInvalidInput
+		}
+		if d.Kind == KindGlobal && *update.JoinType != JoinClosed {
+			return Domain{}, ErrInvalidInput
+		}
+		d.JoinType = *update.JoinType
+	}
+	return s.teamViewLocked(*d, actor), nil
+}
+
+// validIconURL: empty (frontend initial placeholder) or an HTTP(S) URL.
+func validIconURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 2048 {
+		return false
+	}
+	parsed, err := url.ParseRequestURI(raw)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+
+// TeamView returns the team profile with viewer-computed fields filled.
+func (s *Service) TeamView(team Domain, actor uuid.UUID) Domain {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.teamViewLocked(team, actor)
+}
+
+// teamViewLocked expects s.mu to be held.
+func (s *Service) teamViewLocked(team Domain, actor uuid.UUID) Domain {
+	team.MemberCount = len(s.members[team.ID])
+	role, isMember := s.members[team.ID][actor]
+	team.IsMember = isMember
+	team.IsOwner = isMember && role == RoleOwner
+	return team
+}
+
+// RemoveMember removes a member strictly below the actor's rank.  The owner
+// can only leave via ownership transfer, never be removed.  alsoBlacklist
+// simultaneously writes the permanent join blacklist and clears pending
+// join requests.
+func (s *Service) RemoveMember(actor, teamID, userID uuid.UUID, reason string, alsoBlacklist bool) error {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.domains[teamID]
+	if !ok || d.Kind != KindTeam {
+		return ErrNotFound
+	}
+	actorRole, actorIsMember := s.members[teamID][actor]
+	if !s.identities.IsAdmin(actor) {
+		if !actorIsMember || RoleRank(actorRole) < RoleRank(RoleAdmin) {
+			return ErrForbidden
+		}
+		targetRole, isMember := s.members[teamID][userID]
+		if !isMember {
+			return ErrInvalidInput
+		}
+		if targetRole == RoleOwner {
+			return ErrOwnerTransferOnly
+		}
+		if RoleRank(actorRole) <= RoleRank(targetRole) {
+			return ErrRankInsufficient
+		}
+	}
+	delete(s.members[teamID], userID)
+	delete(s.joinRequests[teamID], userID)
+	if alsoBlacklist {
+		if s.blacklists[teamID] == nil {
+			s.blacklists[teamID] = map[uuid.UUID]BlacklistEntry{}
+		}
+		s.blacklists[teamID][userID] = BlacklistEntry{
+			DomainID: teamID, UserID: userID, Reason: strings.TrimSpace(reason),
+			AddedBy: actor, CreatedAt: time.Now().UTC(),
+		}
+	}
+	return nil
+}
+
+// Blacklists lists the team blacklist (admins and above).
+func (s *Service) Blacklists(actor, teamID uuid.UUID) ([]BlacklistEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.domains[teamID]
+	if !ok || d.Kind != KindTeam {
+		return nil, ErrNotFound
+	}
+	if !s.identities.IsAdmin(actor) {
+		role, isMember := s.members[teamID][actor]
+		if !isMember || RoleRank(role) < RoleRank(RoleAdmin) {
+			return nil, ErrForbidden
+		}
+	}
+	out := make([]BlacklistEntry, 0, len(s.blacklists[teamID]))
+	for _, entry := range s.blacklists[teamID] {
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+// Unblacklist removes a user from the permanent join blacklist; the user may
+// join again afterwards.
+func (s *Service) Unblacklist(actor, teamID, userID uuid.UUID, reason string) error {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.domains[teamID]
+	if !ok || d.Kind != KindTeam {
+		return ErrNotFound
+	}
+	role, isMember := s.members[teamID][actor]
+	if !s.identities.IsAdmin(actor) {
+		if !isMember || RoleRank(role) < RoleRank(RoleAdmin) {
+			return ErrForbidden
+		}
+	}
+	if _, banned := s.blacklists[teamID][userID]; !banned {
+		return ErrNotFound
+	}
+	delete(s.blacklists[teamID], userID)
+	return nil
+}
+
 // ListDomains returns the domains visible to the caller: the root domain,
 // every public team, and the caller's private teams (including unlisted
 // membership).
@@ -391,18 +604,113 @@ func (s *Service) IsPlatformAdmin(actor uuid.UUID) bool {
 
 // DomainProfile returns one domain's public profile.  Private teams are
 // visible to members and platform admins only.
+// DomainProfileInput updates the domain homepage intro block (markdown,
+// stored verbatim — the frontend renders Markdown/KaTeX/DOMPurify) and,
+// outside the root domain, the icon.
+type DomainProfileInput struct {
+	Description *string
+	IconURL     *string
+	Reason      string
+}
+
+// UpdateDomainProfile applies tier-scoped homepage updates: team domains
+// need owner/super_admin (platform admins bypass); personal domains are
+// writable by their owner only; the root domain is description-only and
+// restricted to platform administrators.
+func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainProfileInput) (Domain, error) {
+	if !s.identities.IsActiveUser(actor) || len(input.Reason) > 2048 {
+		return Domain{}, ErrForbidden
+	}
+	description := ""
+	if input.Description != nil {
+		description = *input.Description
+		if len(description) > MaxDomainDescription {
+			return Domain{}, ErrInvalidInput
+		}
+	}
+	icon := ""
+	if input.IconURL != nil {
+		icon = strings.TrimSpace(*input.IconURL)
+		if !validIconURL(icon) {
+			return Domain{}, ErrInvalidInput
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if domainID == GlobalDomainID {
+		if !s.identities.IsAdmin(actor) {
+			return Domain{}, ErrForbidden
+		}
+		if input.IconURL != nil {
+			return Domain{}, ErrInvalidInput // root domain has no configurable icon
+		}
+		root := s.domains[GlobalDomainID]
+		if input.Description != nil {
+			root.Description = description
+		}
+		s.domains[GlobalDomainID] = root
+		return s.teamViewLocked(*root, actor), nil
+	}
+	if d, ok := s.domains[domainID]; ok && d.Kind == KindTeam {
+		role, isMember := s.members[domainID][actor]
+		if !s.identities.IsAdmin(actor) {
+			rank := RoleRank(role)
+			allowed := isMember && (rank >= RoleRank(RoleSuperAdmin) || actor == d.OwnerID)
+			if !allowed {
+				return Domain{}, ErrForbidden
+			}
+		}
+		if input.Description != nil {
+			d.Description = description
+		}
+		if input.IconURL != nil {
+			d.IconURL = icon
+		}
+		s.domains[domainID] = d
+		return s.teamViewLocked(*d, actor), nil
+	}
+	if s.identities.IsActiveUser(domainID) {
+		// Implicit personal domain: writable by its owner only.
+		if actor != domainID {
+			return Domain{}, ErrForbidden
+		}
+		profile := s.personalProfiles[domainID]
+		if input.Description != nil {
+			profile.Description = description
+		}
+		if input.IconURL != nil {
+			profile.IconURL = icon
+		}
+		s.personalProfiles[domainID] = profile
+		return s.personalViewLocked(domainID, actor), nil
+	}
+	return Domain{}, ErrNotFound
+}
+
+// personalViewLocked expects s.mu to be held.
+func (s *Service) personalViewLocked(domainID, actor uuid.UUID) Domain {
+	profile := s.personalProfiles[domainID]
+	return Domain{
+		ID: domainID, Kind: KindTeam, Name: s.identities.DisplayName(domainID) + "'s space",
+		Description: profile.Description, IconURL: profile.IconURL,
+		OwnerID: domainID, IsPublic: false, JoinType: JoinClosed,
+		IsOwner: actor == domainID, CreatedAt: time.Now().UTC(),
+	}
+}
+
+// DomainProfile returns one domain's homepage profile with viewer-computed
+// fields.  The root domain and public teams are readable anonymously;
+// private teams need membership and personal domains are owner-only.
 func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.domains[domainID]
 	if !ok {
 		if domainID != GlobalDomainID && s.identities.IsActiveUser(domainID) {
-			// Implicit personal domain: addressable, kind-free profile.
-			return Domain{
-				ID: domainID, Kind: KindTeam, Name: s.identities.DisplayName(domainID) + "'s space",
-				OwnerID: domainID, IsPublic: false, JoinType: JoinClosed,
-				CreatedAt: time.Now().UTC(),
-			}, nil
+			if actor != domainID && !s.identities.IsAdmin(actor) {
+				return Domain{}, ErrForbidden
+			}
+			return s.personalViewLocked(domainID, actor), nil
 		}
 		return Domain{}, ErrNotFound
 	}
@@ -411,7 +719,7 @@ func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
 			return Domain{}, ErrForbidden
 		}
 	}
-	return *d, nil
+	return s.teamViewLocked(*d, actor), nil
 }
 
 func (s *Service) RoleIn(domainID, userID uuid.UUID) (Role, bool) {

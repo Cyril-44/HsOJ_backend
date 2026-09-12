@@ -126,6 +126,7 @@ type CaseResult struct {
 	Stderr         string  `json:"stderr,omitempty"`
 	CheckerMessage string  `json:"checker_message,omitempty"`
 	Message        string  `json:"message,omitempty"`
+	Feed           string  `json:"feed,omitempty"`
 	Sandbox        string  `json:"sandbox,omitempty"`
 }
 
@@ -144,6 +145,7 @@ type JobResult struct {
 	Compiler     string       `json:"compiler_version,omitempty"`
 	Isolate      string       `json:"isolate_version,omitempty"`
 	Message      string       `json:"message,omitempty"`
+	CompileError string       `json:"compile_error,omitempty"`
 	Sandbox      string       `json:"sandbox,omitempty"`
 	StartedAt    *time.Time   `json:"started_at,omitempty"`
 	FinishedAt   *time.Time   `json:"finished_at,omitempty"`

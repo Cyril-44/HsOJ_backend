@@ -236,3 +236,110 @@ func TestHandleJudgeResultSkipsInvalidResults(t *testing.T) {
 		t.Fatalf("unknown submission must be skipped: %v", err)
 	}
 }
+
+// Acceptance 1 (HTTP level): artifacts carry preview + fileId and the full
+// content round-trips through /files/{id}/download-url + /files/{id}/raw
+// under the submission visibility rules.
+func TestArtifactDownloadEndpoints(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "artifact-owner@hsoj.local")
+	_, strangerToken := fixUser(t, s, "artifact-stranger@hsoj.local")
+	testdata := contestProblemFixture(t, s, ownerID.String(), "artifact-task", problem.VisibilityPublic)
+
+	record := doJSON(t, s, http.MethodPost, "/submissions", ownerToken,
+		`{"problemSlug":"artifact-task","language":"python3","source":"print(2)"}`)
+	if record.Code != http.StatusAccepted {
+		t.Fatalf("submit: %d %s", record.Code, record.Body.String())
+	}
+	var created struct {
+		Data struct {
+			ID              string `json:"id"`
+			CurrentRevision struct {
+				JobID string `json:"jobId"`
+				RunID string `json:"runId"`
+				Cases []struct {
+					CaseID    string   `json:"caseId"`
+					Verdict   string   `json:"verdictCode"`
+					Score     float64  `json:"score"`
+					MaxScore  *float64 `json:"maxScore"`
+					Artifacts *struct {
+						Input  *struct{ FileID string } `json:"input"`
+						Output *struct {
+							Preview   string `json:"preview"`
+							Truncated bool   `json:"truncated"`
+							FileID    string `json:"fileId"`
+						} `json:"output"`
+					} `json:"artifacts"`
+				} `json:"cases"`
+			} `json:"currentRevision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	caseID := testdata.Groups[0].Cases[0].ID.String()
+	if err := s.judgeService.ApplyResult(judge.JobResult{
+		JobID: created.Data.CurrentRevision.JobID, RunID: created.Data.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
+		CaseResults: []judge.CaseResult{{
+			JobID: created.Data.CurrentRevision.JobID, RunID: created.Data.CurrentRevision.RunID,
+			CaseID: caseID, CaseNo: 1, Status: "done", Verdict: "wrong_answer",
+			Output: "3", Stderr: "note", Message: "differs", MemoryKB: 512, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// /result returns the revision itself as data (no currentRevision nest).
+	var resultResponse struct {
+		Data struct {
+			Cases []struct {
+				Verdict   string   `json:"verdictCode"`
+				MaxScore  *float64 `json:"maxScore"`
+				Artifacts *struct {
+					Output *struct {
+						Preview   string `json:"preview"`
+						Truncated bool   `json:"truncated"`
+						FileID    string `json:"fileId"`
+					} `json:"output"`
+				} `json:"artifacts"`
+			} `json:"cases"`
+		} `json:"data"`
+	}
+	record = doJSON(t, s, http.MethodGet, "/submissions/"+created.Data.ID+"/result", ownerToken, "")
+	if record.Code != http.StatusOK {
+		t.Fatalf("result: %d %s", record.Code, record.Body.String())
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &resultResponse); err != nil {
+		t.Fatal(err)
+	}
+	cases := resultResponse.Data.Cases
+	if len(cases) != 1 || cases[0].Artifacts == nil || cases[0].Artifacts.Output == nil {
+		t.Fatalf("artifacts missing from /result: %s", record.Body.String())
+	}
+	output := cases[0].Artifacts.Output
+	if output.Preview != "3" || output.Truncated || output.FileID == "" {
+		t.Fatalf("output artifact: %+v", output)
+	}
+	if cases[0].Verdict != "wrong_answer" || cases[0].MaxScore == nil || *cases[0].MaxScore != 100 {
+		t.Fatalf("case scoring fields: %+v", cases[0])
+	}
+
+	// download-url hands out a retrievable URL for the submitter only.
+	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/download-url", ownerToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+output.FileID+"/raw") {
+		t.Fatalf("download-url: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/raw", ownerToken, "")
+	if record.Code != http.StatusOK || record.Body.String() != "3" {
+		t.Fatalf("raw content: %d %q", record.Code, record.Body.String())
+	}
+	// Closed-source submission: strangers get 403 on both endpoints.
+	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/download-url", strangerToken, "")
+	if record.Code != http.StatusForbidden {
+		t.Fatalf("stranger download-url: %d", record.Code)
+	}
+	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/raw", strangerToken, "")
+	if record.Code != http.StatusForbidden {
+		t.Fatalf("stranger raw: %d", record.Code)
+	}
+}
