@@ -438,6 +438,18 @@ func (s *Server) listContests(w http.ResponseWriter, r *http.Request) {
 	if id, ok := optionalDomainID(r, "domainId"); ok {
 		domainFilter = &id
 	}
+	for name, target := range map[string]*uuid.UUID{"ownerId": &query.OwnerID, "participantId": &query.ParticipantID} {
+		raw := r.URL.Query().Get(name)
+		if raw == "" {
+			continue
+		}
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid "+name, nil)
+			return
+		}
+		*target = parsed
+	}
 	page, err := s.domainService.ListContests(u.ID, query, domainFilter)
 	if err != nil {
 		s.writeDomainError(w, r, err)

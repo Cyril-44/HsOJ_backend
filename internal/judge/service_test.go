@@ -23,6 +23,12 @@ func newJudgeFixture(t *testing.T) (*Service, *auth.Service, uuid.UUID, uuid.UUI
 	t.Helper()
 	identities := auth.New("access", "refresh", time.Minute, time.Hour)
 	problems := problem.NewService()
+	// Bootstrap sink: the first registered user becomes the site admin, so
+	// fixtures register a sacrificial user first to keep the real actors on
+	// ordinary roles.
+	if _, _, err := identities.Register("judge-bootstrap@example.com", "password1234", "Bootstrap"); err != nil {
+		t.Fatal(err)
+	}
 	owner, _, err := identities.Register("judge-owner@example.com", "password1234", "Owner")
 	if err != nil {
 		t.Fatal(err)

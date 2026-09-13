@@ -164,6 +164,7 @@ type Service struct {
 	items       map[uuid.UUID]*StoredSubmission
 	byJob       map[uuid.UUID]uuid.UUID
 	artifacts   map[uuid.UUID]storedArtifact
+	objects     ObjectStore
 	subscribers map[uuid.UUID]map[int64]subscriber
 	idempotency map[string]idempotencyRecord
 	nextSubID   int64
@@ -430,10 +431,26 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 // ArtifactDownload resolves a persisted artifact for an authorized viewer.
 // Visibility follows the submission rules: the submitter, their team, open
 // records, problem managers and platform admins.
+// ObjectStore is the slice of *storage.Service the judge needs.
+type ObjectStore interface {
+	Put(ctx context.Context, content, contentType string) (string, int64, error)
+	Get(ctx context.Context, fileID string) (string, error)
+}
+
+// SetObjectStore attaches the MinIO-backed storage service.
+func (s *Service) SetObjectStore(objects ObjectStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects = objects
+}
+
 func (s *Service) ArtifactDownload(actor, fileID uuid.UUID) (string, error) {
+	// The judge-side registry is the visibility anchor for every artifact:
+	// object-store-backed ids are registered here too (with empty content),
+	// so downloads always require the owning submission's visibility rules.
 	s.mu.RLock()
-	artifact, ok := s.artifacts[fileID]
-	if !ok {
+	artifact, registryHit := s.artifacts[fileID]
+	if !registryHit {
 		s.mu.RUnlock()
 		return "", ErrSubmissionNotFound
 	}
@@ -447,7 +464,17 @@ func (s *Service) ArtifactDownload(actor, fileID uuid.UUID) (string, error) {
 	if !allowed {
 		return "", ErrSubmissionForbidden
 	}
-	return artifact.Content, nil
+	if artifact.Content != "" {
+		return artifact.Content, nil
+	}
+	if s.objects != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if content, err := s.objects.Get(ctx, fileID.String()); err == nil {
+			return content, nil
+		}
+	}
+	return "", ErrSubmissionNotFound
 }
 
 func (s *Service) ApplyResult(result JobResult) error {

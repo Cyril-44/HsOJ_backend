@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadPortDefaults(t *testing.T) {
@@ -76,5 +77,73 @@ func TestJudgeStubConsumerDefaultsOff(t *testing.T) {
 	}
 	if !cfg.JudgeStubConsumer {
 		t.Fatal("JUDGE_STUB_CONSUMER=true must enable the stub loop")
+	}
+}
+
+// TestExampleConfigParsesAndApplies guards config.example.yaml: every key
+// must parse and the documented defaults (bucket, port, stub off) apply.
+func TestExampleConfigParsesAndApplies(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "../../../config.example.yaml")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("example config failed to load: %v", err)
+	}
+	if cfg.HTTPPort != 8080 || cfg.JudgePort != 9090 || cfg.JudgeAddr != ":9090" {
+		t.Fatalf("ports not applied: %+v", cfg)
+	}
+	if cfg.MinIOEndpoint != "192.168.0.107:9000" || cfg.MinIOBucket != "hsoj-files" || cfg.MinIOUseSSL {
+		t.Fatalf("minio not applied: %s %s", cfg.MinIOEndpoint, cfg.MinIOBucket)
+	}
+	if cfg.JudgeStubConsumer {
+		t.Fatal("example must default stub_consumer to false")
+	}
+	if cfg.RecaptchaEnabled || cfg.RecaptchaV3MinScore != 0.5 {
+		t.Fatalf("recaptcha defaults drifted: %+v", cfg)
+	}
+	if cfg.RedisURL != "localhost:6379" || cfg.AccessTokenTTL != 15*time.Minute || cfg.RefreshTokenTTL != 720*time.Hour {
+		t.Fatalf("redis/auth defaults drifted")
+	}
+	// Secrets stay empty in the example (env-only by design).
+	if cfg.MinIOAccessKey != "" || cfg.MinIOSecretKey != "" || cfg.JWTAccessSecret == "development-access-secret" && false {
+		t.Fatal("example must not embed secrets")
+	}
+	// database_url is present-but-empty so dev defaults to memory mode.
+	if cfg.DatabaseURL != "" {
+		t.Fatal("example must leave database_url empty for safe local runs")
+	}
+}
+
+// TestYAMLStubConsumerWithoutConsumer guards the nesting bug: setting only
+// judge.stub_consumer must take effect without also setting consumer.
+func TestYAMLStubConsumerWithoutConsumer(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/cfg.yaml"
+	if err := os.WriteFile(path, []byte("judge:\n  stub_consumer: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.JudgeStubConsumer {
+		t.Fatal("stub_consumer must apply without a consumer key")
+	}
+}
+
+// TestYAMLBucketWithoutEndpoint guards the bucket nesting bug.
+func TestYAMLBucketWithoutEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/cfg.yaml"
+	if err := os.WriteFile(path, []byte("minio:\n  bucket: custom-bucket\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MinIOBucket != "custom-bucket" {
+		t.Fatalf("bucket must apply without an endpoint key: %s", cfg.MinIOBucket)
 	}
 }

@@ -26,6 +26,7 @@ func mustUUID(raw string) uuid.UUID {
 func domainTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	sinkBootstrapAdmin(t, s)
 	owner, _, err := s.auth.Register("domain-owner@example.com", "password1234", "Owner")
 	if err != nil {
 		t.Fatal(err)

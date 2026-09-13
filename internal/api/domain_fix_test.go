@@ -17,7 +17,19 @@ import (
 
 func fixServer(t *testing.T) *Server {
 	t.Helper()
-	return New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	sinkBootstrapAdmin(t, s)
+	return s
+}
+
+// sinkBootstrapAdmin absorbs the first-user-is-admin bootstrap so test
+// actors keep their intended ordinary roles.
+func sinkBootstrapAdmin(t *testing.T, s *Server) {
+	t.Helper()
+	email := "bootstrap-" + uuid.NewString()[:8] + "@hsoj.local"
+	if _, _, err := s.auth.Register(email, "password1234", "Bootstrap"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func fixUser(t *testing.T, s *Server, email string) (uuid.UUID, string) {

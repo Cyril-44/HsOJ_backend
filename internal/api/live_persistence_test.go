@@ -1,0 +1,99 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"hsoj/internal/platform/config"
+	"hsoj/internal/store"
+)
+
+// TestLivePersistence runs only when LIVE_DATABASE_URL is set: full
+// PostgreSQL checkpoint + MinIO object store round-trip across a restart.
+func TestLivePersistence(t *testing.T) {
+	databaseURL := os.Getenv("LIVE_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("LIVE_DATABASE_URL not set")
+	}
+	cfg := config.Config{
+		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
+		JWTAccessSecret: "a", JWTRefreshSecret: "r",
+		DatabaseURL:   databaseURL,
+		MinIOEndpoint: os.Getenv("LIVE_MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("LIVE_MINIO_ACCESS"),
+		MinIOSecretKey: os.Getenv("LIVE_MINIO_SECRET"), MinIOBucket: "hsoj-files",
+	}
+	if st, err := store.Open(databaseURL); err == nil {
+		if _, err := st.DB.Exec("DELETE FROM store.service_state"); err != nil {
+			t.Fatalf("reset state: %v", err)
+		}
+	}
+	first := New(cfg)
+	email := "live-" + time.Now().Format("150405.000000000") + "@hsoj.local"
+	request := httptest.NewRequest(http.MethodPost, "/auth/register",
+		strings.NewReader(`{"email":"`+email+`","password":"password1234","displayName":"Live"}`))
+	record := httptest.NewRecorder()
+	first.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", record.Code, record.Body.String())
+	}
+	// Restart: a fresh server over the same database + MinIO.
+	restarted := New(cfg)
+	request = httptest.NewRequest(http.MethodPost, "/auth/login",
+		strings.NewReader(`{"email":"`+email+`","password":"password1234"}`))
+	record = httptest.NewRecorder()
+	restarted.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusOK {
+		t.Fatalf("login after restart: %d %s", record.Code, record.Body.String())
+	}
+	if !strings.Contains(record.Body.String(), `"role":"admin"`) {
+		t.Fatalf("first-user admin role did not survive the restart: %s", record.Body.String())
+	}
+}
+
+// TestLiveDriveUpload exercises a real MinIO upload/download through the
+// drive API (gated like TestLivePersistence).
+func TestLiveDriveUpload(t *testing.T) {
+	databaseURL := os.Getenv("LIVE_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("LIVE_DATABASE_URL not set")
+	}
+	if os.Getenv("LIVE_MINIO_ENDPOINT") == "" {
+		t.Skip("LIVE_MINIO_ENDPOINT not set")
+	}
+	cfg := config.Config{
+		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
+		JWTAccessSecret: "a", JWTRefreshSecret: "r",
+		DatabaseURL:   databaseURL,
+		MinIOEndpoint: os.Getenv("LIVE_MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("LIVE_MINIO_ACCESS"),
+		MinIOSecretKey: os.Getenv("LIVE_MINIO_SECRET"), MinIOBucket: "hsoj-files",
+	}
+	s := New(cfg)
+	sinkBootstrapAdmin(t, s)
+	_, token := fixUser(t, s, "live-drive-"+time.Now().Format("150405")+"@hsoj.local")
+	record := doJSON(t, s, http.MethodPost, "/drives/me/nodes", token,
+		`{"name":"live.md","contentType":"text/markdown","content":"# stored in MinIO"}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("drive upload: %d %s", record.Code, record.Body.String())
+	}
+	var node struct {
+		Data struct {
+			ID     string `json:"id"`
+			FileID string `json:"fileId"`
+		} `json:"data"`
+	}
+	if err := jsonUnmarshalHelper(record.Body.String(), &node); err != nil {
+		t.Fatal(err)
+	}
+	// Presigned download from MinIO and the raw content path both work.
+	record = doJSON(t, s, http.MethodGet, "/drives/me/files/"+node.Data.FileID+"/download-url", token, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "X-Amz") {
+		t.Fatalf("presigned url expected from MinIO: %d %s", record.Code, record.Body.String())
+	}
+}
+
+func jsonUnmarshalHelper(raw string, v any) error { return json.Unmarshal([]byte(raw), v) }

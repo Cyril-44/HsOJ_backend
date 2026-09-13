@@ -34,6 +34,7 @@ type User struct {
 	DisplayName     string    `json:"displayName"`
 	PreferredLocale string    `json:"preferredLocale"`
 	Role            string    `json:"role"`
+	IsActive        bool      `json:"isActive"`
 	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
 	// PersonalDomainID addresses the user's implicit personal domain; by
 	// convention it equals the user's own UUID (frontend: useDomain).
@@ -131,7 +132,13 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	if name == "" || len(name) > 128 {
 		return User{}, "", ErrInvalidProfile
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", DefaultCodeOpen: false, PersonalDomainID: uuid.New()}
+	role := "user"
+	if len(s.users) == 0 {
+		// Bootstrap: the first registered user owns the site (admin) so a
+		// fresh deployment is operable without manual SQL.
+		role = "admin"
+	}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, IsActive: true}
 	u.PersonalDomainID = u.ID
 	p := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
@@ -227,10 +234,63 @@ func (s *Service) UserByID(id uuid.UUID) (User, bool) {
 	}
 	return User{}, false
 }
+
+// AdminUser is one directory row for the admin console.
+type AdminUser struct {
+	ID        uuid.UUID `json:"id"`
+	Email     string    `json:"email"`
+	Username  string    `json:"displayName"`
+	Role      string    `json:"role"`
+	IsActive  bool      `json:"isActive"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// ListAdminUsers returns the user directory (optionally filtered).
+func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	needle := strings.ToLower(strings.TrimSpace(query))
+	out := make([]AdminUser, 0, len(s.users))
+	for _, x := range s.users {
+		if needle != "" && !strings.Contains(strings.ToLower(x.user.Email), needle) &&
+			!strings.Contains(strings.ToLower(x.user.DisplayName), needle) {
+			continue
+		}
+		if role != "" && x.user.Role != role {
+			continue
+		}
+		if active != nil && x.user.IsActive != *active {
+			continue
+		}
+		out = append(out, AdminUser{
+			ID: x.user.ID, Email: x.user.Email, Username: x.user.DisplayName,
+			Role: x.user.Role, IsActive: x.user.IsActive, CreatedAt: x.profile.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// SetActive suspends or re-activates an account.  Suspending revokes all
+// refresh sessions immediately.
+func (s *Service) SetActive(id uuid.UUID, active bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil {
+		return ErrUnauthorized
+	}
+	x.user.IsActive = active
+	if !active {
+		s.revokeRefreshLocked(id)
+	}
+	return nil
+}
+
 func (s *Service) SetRole(id uuid.UUID, role string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if role != "user" && role != "admin" {
+	if role != "user" && role != "moderator" && role != "admin" {
 		return ErrInvalidProfile
 	}
 	x := s.accountByIDLocked(id)
@@ -570,4 +630,44 @@ type userKey struct{}
 
 func WithUser(ctx context.Context, u User) context.Context {
 	return context.WithValue(ctx, userKey{}, u)
+}
+
+// UserRows returns the user directory with password hashes for the durable
+// relational sync (auth.users rows back foreign keys across the schema).
+func (s *Service) UserRows() []struct {
+	ID              uuid.UUID
+	Email           string
+	DisplayName     string
+	PreferredLocale string
+	Role            string
+	IsActive        bool
+	DefaultCodeOpen bool
+	PasswordHash    string
+} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]struct {
+		ID              uuid.UUID
+		Email           string
+		DisplayName     string
+		PreferredLocale string
+		Role            string
+		IsActive        bool
+		DefaultCodeOpen bool
+		PasswordHash    string
+	}, 0, len(s.users))
+	for _, x := range s.users {
+		out = append(out, struct {
+			ID              uuid.UUID
+			Email           string
+			DisplayName     string
+			PreferredLocale string
+			Role            string
+			IsActive        bool
+			DefaultCodeOpen bool
+			PasswordHash    string
+		}{x.user.ID, x.user.Email, x.user.DisplayName, x.user.PreferredLocale,
+			x.user.Role, x.user.IsActive, x.user.DefaultCodeOpen, string(x.hash)})
+	}
+	return out
 }

@@ -1,7 +1,9 @@
 package judge
 
 import (
+	"context"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"hsoj/internal/problem"
@@ -175,17 +177,33 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *A
 	if content == "" {
 		return nil
 	}
-	fileID := uuid.New()
-	if s.artifacts == nil {
-		s.artifacts = map[uuid.UUID]storedArtifact{}
-	}
-	s.artifacts[fileID] = storedArtifact{Content: content, SubmissionID: submissionID}
 	preview := content
 	truncated := false
 	if len(preview) > artifactPreviewLimit {
 		preview = preview[:artifactPreviewLimit]
 		truncated = true
 	}
+	// MinIO-backed path: bytes to the object store, only the uuid kept.
+	if s.objects != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if id, size, err := s.objects.Put(ctx, content, "text/plain; charset=utf-8"); err == nil {
+			if parsed, parseErr := uuid.Parse(id); parseErr == nil {
+				if s.artifacts == nil {
+					s.artifacts = map[uuid.UUID]storedArtifact{}
+				}
+				// Empty content: the bytes live in the object store; the
+				// registry row only anchors download visibility.
+				s.artifacts[parsed] = storedArtifact{SubmissionID: submissionID}
+				return &Artifact{Preview: preview, Truncated: truncated, Bytes: size, FileID: parsed}
+			}
+		}
+	}
+	fileID := uuid.New()
+	if s.artifacts == nil {
+		s.artifacts = map[uuid.UUID]storedArtifact{}
+	}
+	s.artifacts[fileID] = storedArtifact{Content: content, SubmissionID: submissionID}
 	return &Artifact{
 		Preview: preview, Truncated: truncated,
 		Bytes: int64(len(content)), FileID: fileID,

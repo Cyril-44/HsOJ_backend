@@ -1,6 +1,9 @@
 # HsOJ Backend
 
-第一版采用模块化单体 API 加独立 Judge Worker。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、用户资料/安全设置、主(本地)题库、题目版本与测试点版本、权限授予、提交记录、实时 SSE 评测结果和 WebSocket 事件通道；统一团队域（UUID 加入、黑名单、角色等级）、按位权限覆盖（域内/全局 allow/deny）、比赛引擎（fully_open/CSP/NOI/ACM 封榜榜单、赛时私有题目临时提权）、贴吧式讨论区与 Markdown 博客（共享评论/跟帖组件、楼层搜索排序、隐藏下架审核、全域/团队/个人三级可见性）也已落地；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)，域与权限模型见 [`docs/domain-authorization.md`](./docs/domain-authorization.md)。
+第一版采用模块化单体 API 加独立 Judge Worker。数据持久化：PostgreSQL
+（`DATABASE_URL`，服务状态 JSONB checkpoint + 文件登记表）+ MinIO 对象存储
+（`MINIO_*`，bucket `hsoj-files`；数据库只存文件 uuid，便于整体回滚）；无
+DB/MinIO 时自动降级为内存模式。首个注册用户自动成为网站管理员。当前应用层已提供健康检查、注册/登录、访问令牌、中英文 i18n、用户资料/安全设置、主(本地)题库、题目版本与测试点版本、权限授予、提交记录、实时 SSE 评测结果和 WebSocket 事件通道；统一团队域（UUID 加入、黑名单、角色等级）、按位权限覆盖（域内/全局 allow/deny）、比赛引擎（fully_open/CSP/NOI/ACM 封榜榜单、赛时私有题目临时提权）、贴吧式讨论区与 Markdown 博客（共享评论/跟帖组件、楼层搜索排序、隐藏下架审核、全域/团队/个人三级可见性）也已落地；持久化数据库模型见 [`db/schema.sql`](./db/schema.sql)。完整 API 边界、reCAPTCHA 策略、权限与版本/撤回语义见 [`docs/structure.md`](./docs/structure.md)，域与权限模型见 [`docs/domain-authorization.md`](./docs/domain-authorization.md)。
 
 ## 初始化
 
@@ -20,10 +23,12 @@ go build -o bin/judge-worker ./cmd/judge-worker
 
 ### 配置文件与优先级
 
-可将 [`config.example.yaml`](./config.example.yaml) 复制为本地的
-`config.yaml`；启动时会自动读取它。也可用 `CONFIG_FILE=/path/config.yaml`
-指定路径。优先级为 **内置默认值 < YAML < 环境变量**，因此 Docker、systemd、
-Kubernetes Secret 注入的环境变量始终覆盖文件配置。
+可将 [`config.example.yaml`](./config.example.yaml)（**含全部配置项及中文注释**）
+复制为本地的 `config.yaml`；启动时会自动读取它。也可用
+`CONFIG_FILE=/path/config.yaml` 指定路径。优先级为 **内置默认值 < YAML <
+环境变量**，因此 Docker、systemd、Kubernetes Secret 注入的环境变量始终
+覆盖文件配置。密钥类字段（数据库密码、MinIO/JWT/reCAPTCHA secret）在示例
+中留空，建议仅经环境变量注入。
 
 `config.yaml` 已被 Git 忽略。不要将 `DATABASE_URL`、MinIO access/secret
 key、JWT secret 或 reCAPTCHA secret 写入其中；生产环境应通过 Secret 管理系统
@@ -43,7 +48,7 @@ key、JWT secret 或 reCAPTCHA secret 写入其中；生产环境应通过 Secre
 ### 数据库、缓存和对象存储
 
 `DATABASE_URL`、`REDIS_URL`、`MINIO_ENDPOINT`、`MINIO_ACCESS_KEY`、
-`MINIO_SECRET_KEY`、`MINIO_USE_SSL`。
+`MINIO_SECRET_KEY`、`MINIO_USE_SSL`、`MINIO_BUCKET`（默认 `hsoj-files`）。
 
 ### 鉴权和通信
 
@@ -56,7 +61,7 @@ key、JWT secret 或 reCAPTCHA secret 写入其中；生产环境应通过 Secre
 
 ```bash
 HTTP_PORT=8080 go run ./cmd/api
-JUDGE_PORT=9090 go run ./cmd/judge-worker
+# JUDGE_PORT=9090 go run ./cmd/judge-worker
 ```
 
 API 通过 `oj:judge:jobs` 投递版本化 `judge.job`（协议 v2：XADD 字段

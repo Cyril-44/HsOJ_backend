@@ -1,32 +1,74 @@
-# Copy to config.yaml for local/self-hosted non-secret settings. Do not commit
-# config.yaml. Environment variables always override this file and are the
-# preferred source for passwords, JWT keys and provider secrets.
-app_env: development
-http_port: 8080
+# HsOJ 后端完整配置样例 —— 复制为 config.yaml 后按需修改。
+# 优先级：内置默认值 < 本文件 < 环境变量（同名大写，如 DATABASE_URL）。
+# 密钥类字段（数据库密码、MinIO secret、JWT secret、reCAPTCHA secret）
+# 建议留空并用环境变量/Secret 注入；config.yaml 已被 Git 忽略。
+# 未配置 DATABASE_URL / MinIO 时自动降级为内存模式（重启丢数据）。
+
+# ---------------------------------------------------------------------------
+# 应用与网络
+# ---------------------------------------------------------------------------
+app_env: development            # development | production（production 时 refresh cookie 加 Secure）
+# http_addr: 0.0.0.0:8080       # 完整监听地址；设置后优先于 http_port
+http_port: 8080                 # API 对外端口
+
+# WebSocket 允许的前端来源（CORS）；生产环境写实际前端域名
 websocket_allowed_origins:
   - http://localhost:5173
 
+# ---------------------------------------------------------------------------
+# 持久化（PostgreSQL + MinIO）——生产必配
+# ---------------------------------------------------------------------------
+# PostgreSQL 连接串；留空 = 内存模式（所有数据重启即丢）
+# database_url: postgres://hsoj:密码@127.0.0.1:5432/hsoj
+database_url: ""
+
+# MinIO 对象存储（测试数据文件 / 评测工件 / 云盘字节都存这里，
+# 数据库只存文件 uuid）；留空 access_key = 文件走内存降级
+minio:
+  endpoint: 192.168.0.107:9000
+  bucket: hsoj-files
+  use_ssl: false
+  # access_key / secret_key 建议用环境变量 MINIO_ACCESS_KEY / MINIO_SECRET_KEY
+  access_key: ""
+  secret_key: ""
+
+# ---------------------------------------------------------------------------
+# Redis（评测任务队列；同时是 API 与 Worker 的消息总线）
+# ---------------------------------------------------------------------------
+redis_url: localhost:6379
+
+# ---------------------------------------------------------------------------
+# 鉴权（JWT）
+# ---------------------------------------------------------------------------
+auth:
+  # 生产必须改为长随机串；建议环境变量 JWT_ACCESS_SECRET / JWT_REFRESH_SECRET
+  jwt_access_secret: ""
+  jwt_refresh_secret: ""
+  access_token_ttl: 15m         # 访问令牌有效期
+  refresh_token_ttl: 720h       # 刷新令牌有效期（默认 30 天）
+
+# ---------------------------------------------------------------------------
+# 评测（judge-worker 与 API 共用的流/组约定）
+# ---------------------------------------------------------------------------
 judge:
+  addr: :9090                   # Worker 健康/运维端口（不要暴露公网）
   port: 9090
-  jobs_stream: oj:judge:jobs
-  results_stream: oj:judge:results
-  group: judge-workers
-  consumer: worker-1
-  reclaim_after: 2m
-  # Offline development only: let the bundled stub worker consume the jobs
-  # stream. Leave false whenever a real external judge fleet shares the
-  # consumer group — both workers would otherwise compete for messages.
+  jobs_stream: oj:judge:jobs    # API → 评测机 任务流
+  results_stream: oj:judge:results  # 评测机 → API 结果流
+  group: judge-workers          # 消费组；与外部评测机保持一致
+  consumer: worker-1            # 消费者名
+  reclaim_after: 2m             # 认领超时回收窗口
+  # 离线开发专用：让内置桩 worker 消费任务流。有外部评测机务必保持 false
+  # （同组两个 worker 会互相抢单）。环境变量 JUDGE_STUB_CONSUMER=true
   stub_consumer: false
 
-minio:
-  endpoint: 127.0.0.1:9000
-  use_ssl: false
-  # Set MINIO_ACCESS_KEY and MINIO_SECRET_KEY in the environment.
-
+# ---------------------------------------------------------------------------
+# reCAPTCHA（策略按路由前缀继承：/auth /admin = v2 checkbox；
+# 提交/发布/团队写操作 = v3；详见 docs/structure.md）
+# ---------------------------------------------------------------------------
 recaptcha:
   enabled: false
+  site_key: ""                  # 前端站点钥匙（可写此处）
+  secret_key: ""                # 校验密钥；建议环境变量 RECAPTCHA_SECRET_KEY
   verify_url: https://www.google.com/recaptcha/api/siteverify
-  v3_min_score: 0.5
-  # Set RECAPTCHA_SITE_KEY and RECAPTCHA_SECRET_KEY in the environment.
-
-# Set DATABASE_URL, JWT_ACCESS_SECRET and JWT_REFRESH_SECRET in the environment.
+  v3_min_score: 0.5             # v3 最低分数阈值（0~1）

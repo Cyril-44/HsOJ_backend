@@ -22,6 +22,145 @@ paths:
     get:
       responses:
         "200": {description: Service health}
+  /admin/users:
+    get:
+      summary: List the user directory (platform administrators)
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v2_checkbox, policy: /admin, action: admin}
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Email/display-name substring}
+        - {name: role, in: query, schema: {type: string, enum: [user, moderator, admin]}}
+        - {name: active, in: query, schema: {type: boolean}}
+      responses:
+        "200":
+          description: User directory
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUserListEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/users/{userId}:
+    patch:
+      summary: Change one user's role or suspend/activate their account
+      description: |
+        Exactly one of role/isActive per call with a mandatory reason.
+        Administrators cannot modify their own account here. Suspending
+        revokes all refresh sessions immediately.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v2_checkbox, policy: /admin, action: admin}
+      parameters:
+        - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AdminUserPatchRequest'}
+      responses:
+        "200":
+          description: Updated directory row
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminUserEnvelope'}
+        "400": {description: Exactly one field required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator required or self-modification, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /drives/me:
+    get:
+      summary: The caller's personal cloud drive (auto-provisioned)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Drive profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DriveEnvelope'}
+  /drives/me/nodes:
+    get:
+      summary: List drive files (soft-deleted ones carry deletedAt for history)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Drive nodes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DriveNodeListEnvelope'}
+    post:
+      summary: Upload a file (or a new version when nodeId is given)
+      description: Content is UTF-8 text in JSON; bytes land in MinIO (bucket hsoj-files) and only the file uuid is stored in the database.
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DriveUploadRequest'}
+      responses:
+        "201":
+          description: Created node or version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DriveNodeEnvelope'}
+  /drives/me/nodes/{nodeId}:
+    delete:
+      summary: Soft-delete a drive file (history is kept)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevisionReason'}
+      responses:
+        "200": {description: Deleted}
+  /drives/me/nodes/{nodeId}/versions:
+    get:
+      summary: Immutable version history of a drive file
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Versions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DriveVersionListEnvelope'}
+  /drives/me/nodes/{nodeId}/versions/{versionNo}/restore:
+    post:
+      summary: Roll the file forward to a historical version (new version, history untouched)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: versionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+      responses:
+        "200":
+          description: New restored version
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DriveNodeEnvelope'}
+  /drives/me/files/{fileId}/download-url:
+    get:
+      summary: Presigned MinIO download pointer (ownership-checked)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Download pointer (url + expiresIn; inline preview in fallback mode)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fileId: {type: string, format: uuid}
+                  url: {type: string}
+                  expiresIn: {type: integer}
+                  preview: {type: string}
+        "403": {description: File not owned by the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /auth/register:
     post:
       parameters:
@@ -688,6 +827,8 @@ paths:
         - {name: sort, in: query, schema: {type: string, enum: [createdAt, startsAt], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
         - {name: domainId, in: query, schema: {type: string}}
+        - {name: ownerId, in: query, schema: {type: string, format: uuid}, description: Created by this user ("my contests").}
+        - {name: participantId, in: query, schema: {type: string, format: uuid}, description: Contests this user registered for, still subject to caller visibility ("participating"). Invalid values return 400 rather than being ignored.}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -904,7 +1045,17 @@ paths:
               schema: {$ref: '#/components/schemas/ProblemTypeListEnvelope'}
   /problems:
     get:
+      summary: List visible problems with domain/owner filters
+      description: |
+        `domainId` scopes the listing to problems whose home domain is that
+        domain (`0`/zero UUID = root-domain problems plus domain problems
+        mirrored site-wide via expose); `ownerId` filters by creator. Both
+        stack with the caller's visibility rules; without filters the
+        behaviour is unchanged (all visible).
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}
+        - {name: ownerId, in: query, schema: {type: string, format: uuid}}
       responses:
         "200":
           description: Visible problem summaries
@@ -3911,3 +4062,120 @@ components:
         penaltyMinutes: {type: integer, minimum: 0}
         maxSubmissionsPerProblem: {type: integer, minimum: 0}
         reason: {type: string, minLength: 1, maxLength: 2048}
+
+    AdminUser:
+      type: object
+      required: [id, email, displayName, role, isActive, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string, format: email}
+        displayName: {type: string}
+        role: {type: string, enum: [user, moderator, admin]}
+        isActive: {type: boolean}
+        createdAt: {type: string, format: date-time}
+    AdminUserEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/AdminUser'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    AdminUserListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/AdminUser'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    AdminUserPatchRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        role: {type: string, enum: [user, moderator, admin], description: Provide exactly one of role/isActive}
+        isActive: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    Drive:
+      type: object
+      required: [id, ownerId, name]
+      properties:
+        id: {type: string, format: uuid}
+        ownerId: {type: string, format: uuid}
+        name: {type: string}
+        createdAt: {type: string, format: date-time}
+    DriveEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/Drive'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveNode:
+      type: object
+      required: [id, driveId, name, fileId, version, size]
+      properties:
+        id: {type: string, format: uuid}
+        driveId: {type: string, format: uuid}
+        name: {type: string}
+        fileId: {type: string, format: uuid, description: MinIO object uuid (database stores only this id)}
+        version: {type: integer}
+        size: {type: integer, format: int64}
+        deletedAt: {type: string, format: date-time, nullable: true}
+        updatedAt: {type: string, format: date-time}
+    DriveNodeEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/DriveNode'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveNodeListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/DriveNode'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveUploadRequest:
+      type: object
+      required: [name, content]
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        contentType: {type: string, default: application/octet-stream}
+        content: {type: string, description: UTF-8 text content stored in MinIO}
+        nodeId: {type: string, format: uuid, description: Given, uploads a new version of that node instead}
+    DriveVersion:
+      type: object
+      required: [versionNo, fileId, size, createdAt]
+      properties:
+        versionNo: {type: integer}
+        fileId: {type: string, format: uuid}
+        size: {type: integer, format: int64}
+        checksum: {type: string}
+        createdAt: {type: string, format: date-time}
+    DriveVersionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/DriveVersion'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}

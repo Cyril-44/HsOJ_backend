@@ -17,7 +17,9 @@ import (
 
 func contentTestServer(t *testing.T) *Server {
 	t.Helper()
-	return New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	sinkBootstrapAdmin(t, s)
+	return s
 }
 
 func registerContentUser(t *testing.T, s *Server, email string) (uuid.UUID, string) {

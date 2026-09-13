@@ -436,13 +436,17 @@ func (s *Service) isContestManagerLocked(c *Contest, actor uuid.UUID) bool {
 }
 
 // ContestListQuery is the contest listing contract (q, sort, order, limit,
-// cursor).
+// cursor, owner/participant filters).
 type ContestListQuery struct {
 	Q      string
 	Sort   string // createdAt | startsAt | updatedAt
 	Order  string // asc | desc
 	Limit  int
 	Cursor string
+	// OwnerID filters by createdBy ("my contests"); ParticipantID lists
+	// contests this user registered for, still subject to caller visibility.
+	OwnerID       uuid.UUID
+	ParticipantID uuid.UUID
 }
 
 // ContestPage is one cursor page of contests.
@@ -489,6 +493,14 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 		}
 		if domainFilter != nil && *domainFilter != c.DomainID {
 			continue
+		}
+		if query.OwnerID != uuid.Nil && c.CreatedBy != query.OwnerID {
+			continue
+		}
+		if query.ParticipantID != uuid.Nil {
+			if _, registered := s.participants[c.ID][query.ParticipantID]; !registered {
+				continue
+			}
 		}
 		if c.Visibility != VisibilityGlobal {
 			if !s.identities.IsAdmin(actor) {

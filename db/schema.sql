@@ -15,6 +15,7 @@ CREATE SCHEMA IF NOT EXISTS chat;
 CREATE SCHEMA IF NOT EXISTS audit;
 CREATE SCHEMA IF NOT EXISTS iam;
 CREATE SCHEMA IF NOT EXISTS clipboard;
+CREATE SCHEMA IF NOT EXISTS store;
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
@@ -943,3 +944,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_comment_floor ON content.comments(post_id, 
 CREATE INDEX IF NOT EXISTS idx_comments_post_time ON content.comments(post_id, created_at);
 ALTER TABLE community.discussion_posts ADD COLUMN IF NOT EXISTS floor_no integer NOT NULL DEFAULT 0 CHECK (floor_no >= 0);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_discussion_post_floor ON community.discussion_posts(discussion_id, floor_no) WHERE floor_no > 0;
+
+-- Durable service state.  Each API service checkpoints its full aggregate
+-- state as one JSONB document after every mutating request; startup loads
+-- the checkpoints back.  Files/blobs live in MinIO (bucket hsoj-files) with
+-- only their uuids referenced here, so restoring a checkpoint snapshot plus
+-- the object store rolls the whole platform back coherently.
+CREATE TABLE IF NOT EXISTS store.service_state (
+ service text PRIMARY KEY,
+ data jsonb NOT NULL,
+ revision bigint NOT NULL DEFAULT 1,
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS owner_id uuid REFERENCES auth.users(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_drives_owner ON storage.drives(owner_id);
+-- File registry rows are soft-deleted (deleted_at) so drive history and
+-- artifact audit survive deletion.
+ALTER TABLE storage.files ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE storage.files ADD COLUMN IF NOT EXISTS checksum_sha256 text;
+-- Registry rows (judge artifacts, testdata assets) are drive-less.
+ALTER TABLE storage.files ALTER COLUMN drive_id DROP NOT NULL;

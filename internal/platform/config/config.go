@@ -19,15 +19,15 @@ type Config struct {
 	// It defaults to false: two worker implementations must never compete
 	// inside one consumer group, so the stub only runs when a deployment
 	// explicitly opts in (offline development without an external judge).
-	JudgeStubConsumer                                        bool
-	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey            string
-	MinIOUseSSL                                              bool
-	JWTAccessSecret, JWTRefreshSecret                        string
-	AccessTokenTTL, RefreshTokenTTL                          time.Duration
-	WebSocketAllowedOrigins                                  []string
-	RecaptchaEnabled                                         bool
-	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL string
-	RecaptchaV3MinScore                                      float64
+	JudgeStubConsumer                                          bool
+	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey, MinIOBucket string
+	MinIOUseSSL                                                bool
+	JWTAccessSecret, JWTRefreshSecret                          string
+	AccessTokenTTL, RefreshTokenTTL                            time.Duration
+	WebSocketAllowedOrigins                                    []string
+	RecaptchaEnabled                                           bool
+	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL   string
+	RecaptchaV3MinScore                                        float64
 }
 
 // Load applies defaults, optional YAML configuration, then environment
@@ -57,6 +57,7 @@ func defaults() Config {
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
 		WebSocketAllowedOrigins: []string{"http://localhost:5173"},
 		RecaptchaVerifyURL:      "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
+		MinIOBucket: "hsoj-files",
 	}
 }
 
@@ -81,6 +82,7 @@ type fileConfig struct {
 		Endpoint  string `yaml:"endpoint"`
 		AccessKey string `yaml:"access_key"`
 		SecretKey string `yaml:"secret_key"`
+		Bucket    string `yaml:"bucket"`
 		UseSSL    bool   `yaml:"use_ssl"`
 	} `yaml:"minio"`
 	Auth struct {
@@ -142,7 +144,9 @@ func applyFile(cfg *Config, path string) error {
 	}
 	if f.Judge.Consumer != "" {
 		cfg.JudgeConsumer = f.Judge.Consumer
-		cfg.JudgeStubConsumer = f.Judge.StubConsumer
+	}
+	if f.Judge.StubConsumer {
+		cfg.JudgeStubConsumer = true
 	}
 	if f.Judge.ReclaimAfter != "" {
 		if d, e := time.ParseDuration(f.Judge.ReclaimAfter); e != nil {
@@ -153,6 +157,9 @@ func applyFile(cfg *Config, path string) error {
 	}
 	if f.MinIO.Endpoint != "" {
 		cfg.MinIOEndpoint = f.MinIO.Endpoint
+	}
+	if f.MinIO.Bucket != "" {
+		cfg.MinIOBucket = f.MinIO.Bucket
 	}
 	if f.MinIO.AccessKey != "" {
 		cfg.MinIOAccessKey = f.MinIO.AccessKey
@@ -212,6 +219,7 @@ func applyEnv(cfg *Config) {
 	cfg.JudgeReclaimAfter = envDuration("JUDGE_RECLAIM_AFTER", cfg.JudgeReclaimAfter)
 	cfg.JudgeStubConsumer = envBool("JUDGE_STUB_CONSUMER", cfg.JudgeStubConsumer)
 	cfg.MinIOEndpoint = env("MINIO_ENDPOINT", cfg.MinIOEndpoint)
+	cfg.MinIOBucket = env("MINIO_BUCKET", cfg.MinIOBucket)
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
 	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)
 	cfg.MinIOUseSSL = envBool("MINIO_USE_SSL", cfg.MinIOUseSSL)

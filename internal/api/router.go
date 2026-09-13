@@ -9,9 +9,11 @@ import (
 	"io"
 	"log/slog"
 
+	"database/sql"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+
 	"hsoj/internal/auth"
 	"hsoj/internal/content"
 	"hsoj/internal/domain"
@@ -20,6 +22,8 @@ import (
 	"hsoj/internal/platform/httpx"
 	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
+	"hsoj/internal/storage"
+	"hsoj/internal/store"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,11 +39,38 @@ type Server struct {
 	judgeService   *judge.Service
 	domainService  *domain.Service
 	contentService *content.Service
+	storageService *storage.Service
 	hub            *ws.Hub
 	redis          *redis.Client
 	idempotency    *idempotencyCache
 	captchaMu      sync.Mutex
 	captchaFailed  map[string][]time.Time
+
+	// stateStore is the durable PostgreSQL checkpoint store (nil in tests /
+	// offline mode).  services implement ExportState/ImportState.
+	stateStore *store.Store
+}
+
+// objectStoreAdapter bridges *storage.Service to the judge ObjectStore
+// interface (Put returns the FileRecord identity/size).
+type objectStoreAdapter struct{ service *storage.Service }
+
+func (a objectStoreAdapter) Put(ctx context.Context, content, contentType string) (string, int64, error) {
+	record, err := a.service.Put(ctx, content, contentType)
+	if err != nil {
+		return "", 0, err
+	}
+	return record.ID, record.Size, nil
+}
+
+func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, error) {
+	return a.service.Get(ctx, fileID)
+}
+
+// stateful services checkpoint through this interface.
+type statefulService interface {
+	ExportState() any
+	ImportState(any) error
 }
 
 func New(cfg config.Config) *Server {
@@ -52,6 +83,39 @@ func New(cfg config.Config) *Server {
 	domainService := domain.NewService(authService)
 	problemService.SetDomainPermissions(domainService)
 	contentService := content.NewService(domainService, authService)
+
+	// Durable persistence: PostgreSQL checkpoints (store.service_state) and
+	// the MinIO object store (files registry).  Both are optional — tests
+	// and offline runs stay purely in-memory.
+	var stateStore *store.Store
+	if cfg.DatabaseURL != "" {
+		if opened, err := store.Open(cfg.DatabaseURL); err == nil {
+			stateStore = opened
+		} else {
+			slog.Error("durable store disabled", "error", err)
+		}
+	}
+	var storageService *storage.Service
+	{
+		var db *sql.DB
+		if stateStore != nil {
+			db = stateStore.DB
+		}
+		if service, err := storage.New(cfg.MinIOEndpoint, cfg.MinIOAccessKey, cfg.MinIOSecretKey, cfg.MinIOBucket, cfg.MinIOUseSSL, db); err == nil {
+			storageService = service
+		} else {
+			slog.Error("object storage disabled", "error", err)
+			storageService, _ = storage.New("", "", "", "", false, nil)
+		}
+	}
+	if stateStore != nil {
+		slog.Warn("PERSISTENCE: durable — PostgreSQL checkpoints enabled; data survives restarts")
+		restoreAll(stateStore, "auth", authService)
+		restoreAll(stateStore, "domain", domainService)
+		restoreAll(stateStore, "problem", problemService)
+	} else {
+		slog.Warn("PERSISTENCE: MEMORY-ONLY — restarts lose ALL data; set DATABASE_URL (and MINIO_*) to persist")
+	}
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
 	// problems while the contest runs.
@@ -59,17 +123,91 @@ func New(cfg config.Config) *Server {
 		ProblemStore: problemService, system: problemService, domains: domainService,
 	}, domainIdentities{accounts: authService, domains: domainService})
 	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
+	if storageService != nil {
+		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
+		if stateStore != nil {
+			storageService.BeforeDriveInsert(func(ctx context.Context) {
+				s := &Server{auth: authService, stateStore: stateStore}
+				s.syncAuthUsers(ctx)
+			})
+		}
+	}
+	if stateStore != nil {
+		restoreAll(stateStore, "judge", judgeService)
+		restoreAll(stateStore, "content", contentService)
+	}
 	return &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
 		judgeService:   judgeService,
 		domainService:  domainService,
 		contentService: contentService,
+		storageService: storageService,
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
+		stateStore: stateStore,
 	}
 }
+func restoreAll(stateStore *store.Store, name string, service statefulService) {
+	found, err := stateStore.LoadStateInto(context.Background(), name, service)
+	if err != nil {
+		slog.Error("state restore failed", "service", name, "error", err)
+		return
+	}
+	if found {
+		slog.Info("state restored", "service", name)
+	}
+}
+
+// checkpoint persists every service state after a successful mutating
+// request.  Failures are logged but never fail the request: durability is
+// best-effort per request, monotonic per service document.
+func (s *Server) checkpoint(r *http.Request) {
+	if s.stateStore == nil || (r.Method != http.MethodPost && r.Method != http.MethodPatch &&
+		r.Method != http.MethodPut && r.Method != http.MethodDelete) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.syncAuthUsers(ctx)
+	for name, service := range map[string]statefulService{
+		"auth": s.auth, "domain": s.domainService, "problem": s.problemService,
+		"judge": s.judgeService, "content": s.contentService,
+	} {
+		if err := s.stateStore.SaveState(ctx, name, service.ExportState()); err != nil {
+			slog.Error("state checkpoint failed", "service", name, "error", err)
+			return
+		}
+	}
+}
+
+// syncAuthUsers mirrors the in-memory directory into real auth.users rows
+// so relational foreign keys (drive owners, grants) hold.
+func (s *Server) syncAuthUsers(ctx context.Context) {
+	rows := s.auth.UserRows()
+	out := make([]store.AuthUserRow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, store.AuthUserRow{
+			ID: row.ID.String(), Email: row.Email, DisplayName: row.DisplayName,
+			PreferredLocale: row.PreferredLocale, Role: row.Role, IsActive: row.IsActive,
+			DefaultCodeOpen: row.DefaultCodeOpen, PasswordHash: row.PasswordHash,
+		})
+	}
+	if err := s.stateStore.SyncAuthUsers(ctx, out); err != nil {
+		slog.Error("auth users sync failed", "error", err)
+	}
+}
+
+// withCheckpoint persists service state after every mutating request.
+func (s *Server) withCheckpoint(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		s.checkpoint(r)
+	})
+}
+
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
+	r.Use(s.withCheckpoint)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
@@ -164,6 +302,23 @@ func (s *Server) Router() http.Handler {
 			r.Get("/workspaces", s.workspaces)
 			r.Get("/files/{id}/download-url", s.downloadURL)
 			r.Get("/files/{id}/raw", s.artifactRaw)
+			// Cloud drive (MinIO-backed, per-user, versioned).
+			r.Get("/drives/me", s.driveMe)
+			r.Get("/drives/me/nodes", s.driveNodes)
+			r.Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
+			r.Get("/drives/me/nodes/{nodeId}/versions", s.driveVersions)
+			r.Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
+			r.Get("/drives/me/files/{fileId}/download-url", s.driveDownload)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Post("/drives/me/nodes", s.driveUpload)
+			})
+			// Admin user management (platform admins; /admin v2 policy).
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/users", s.adminListUsers)
+				r.Patch("/admin/users/{userId}", s.adminPatchUser)
+			})
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -638,7 +793,24 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.ListProblems(u.ID), "nextCursor": nil})
+	var filter problem.ListFilter
+	if raw := r.URL.Query().Get("domainId"); raw != "" {
+		domainID, err := parseDomainID(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
+			return
+		}
+		filter.DomainID = &domainID
+	}
+	if raw := r.URL.Query().Get("ownerId"); raw != "" {
+		ownerID, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid ownerId", nil)
+			return
+		}
+		filter.OwnerID = ownerID
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.ListProblems(u.ID, filter), "nextCursor": nil})
 }
 func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())

@@ -442,12 +442,41 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 	return issues
 }
 
-func (s *Service) ListProblems(actor uuid.UUID) []ProblemSummary {
+// ListFilter scopes problem listings.  DomainFilter follows the domain
+// mirroring semantics: the zero UUID (root) lists root-domain problems plus
+// other domains' globally exposed mirrors; a team or personal UUID lists
+// only that domain's home-owned problems (exposure never moves ownership).
+type ListFilter struct {
+	DomainID *uuid.UUID
+	OwnerID  uuid.UUID
+}
+
+func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
+	var f ListFilter
+	if len(filter) != 0 {
+		f = filter[0]
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]ProblemSummary, 0, len(s.problems))
 	for _, p := range s.problems {
-		if p.DeletedAt == nil && (p.Current().Visibility == VisibilityPublic || s.canLocked(actor, p, PermissionView)) {
+		if p.DeletedAt != nil {
+			continue
+		}
+		if f.DomainID != nil && !problemInDomainScope(p, *f.DomainID) {
+			continue
+		}
+		if f.OwnerID != uuid.Nil && p.OwnerID != f.OwnerID {
+			continue
+		}
+		// Same visibility predicate as the detail endpoint (canReadLocked:
+		// public-in-domain obeys the domain wall, exposure bypasses it);
+		// unlisted stays link-only and never appears in listings.
+		visible := s.canReadLocked(actor, p)
+		if p.Current().Visibility == VisibilityUnlisted {
+			visible = s.canLocked(actor, p, PermissionView)
+		}
+		if visible {
 			out = append(out, s.summaryLocked(p))
 		}
 	}
@@ -1325,6 +1354,16 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 	p.CurrentRevisionID = revision.ID
 	p.UpdatedAt = revision.CreatedAt
 	return s.detailLocked(p), nil
+}
+
+// problemInDomainScope: root scope (zero UUID) covers home-owned root
+// problems (legacy zero DomainID included) and other domains' globally
+// exposed mirrors; any other scope is exact home-domain ownership.
+func problemInDomainScope(p *storedProblem, domainID uuid.UUID) bool {
+	if domainID == uuid.Nil {
+		return p.DomainID == uuid.Nil || p.IsGloballyExposed
+	}
+	return p.DomainID == domainID
 }
 
 func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
