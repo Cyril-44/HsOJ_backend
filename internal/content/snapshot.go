@@ -31,6 +31,7 @@ type contentSnapshot struct {
 	Floors      []commentState      `json:"floors"`
 	FloorOrder  map[string][]string `json:"floorOrder"`
 	FloorCounts map[string]int      `json:"floorCounts"`
+	Operations  []Operation         `json:"operations"`
 }
 
 func (s *Service) ExportState() any {
@@ -83,6 +84,7 @@ func (s *Service) ExportState() any {
 	for targetID, count := range s.floorStore.counts {
 		snapshot.FloorCounts[targetID.String()] = count
 	}
+	snapshot.Operations = append([]Operation(nil), s.operations...)
 	return snapshot
 }
 
@@ -141,5 +143,6 @@ func (s *Service) ImportState(payload any) error {
 		stored := &storedDiscussion{Discussion: state.Discussion, revisions: state.Revisions}
 		s.discussions[stored.ID] = stored
 	}
+	s.operations = append([]Operation(nil), raw.Operations...)
 	return nil
 }

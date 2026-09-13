@@ -686,6 +686,64 @@ func (s *Server) createFloor(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusCreated, view)
 }
 
+// postOperations returns the immutable audit trail of one blog.
+func (s *Server) postOperations(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	operations, err := s.contentService.PostOperations(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": operations})
+}
+
+// discussionOperations returns the immutable audit trail of one thread.
+func (s *Server) discussionOperations(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	discussionID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	operations, err := s.contentService.DiscussionOperations(u.ID, discussionID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": operations})
+}
+
+// commentOperations / floorOperations return per-reply audit trails.
+func (s *Server) commentOperations(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	replyID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	operations, err := s.contentService.CommentOperations(u.ID, replyID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": operations})
+}
+
+func (s *Server) floorOperations(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	replyID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor id", nil)
+		return
+	}
+	operations, err := s.contentService.FloorOperations(u.ID, replyID)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": operations})
+}
+
 func (s *Server) updateFloor(w http.ResponseWriter, r *http.Request) {
 	s.updateReply(w, r, func(actor, id uuid.UUID, body, reason string) (any, error) {
 		return s.contentService.UpdateFloor(actor, id, body, reason)

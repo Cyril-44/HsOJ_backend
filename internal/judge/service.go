@@ -3,12 +3,14 @@ package judge
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +120,7 @@ type Submission struct {
 	ContestID         uuid.UUID `json:"contestId,omitempty"`
 	ProblemID         uuid.UUID `json:"problemId"`
 	ProblemSlug       string    `json:"problemSlug"`
+	ProblemTitle      string    `json:"problemTitle,omitempty"`
 	Language          string    `json:"language"`
 	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
 	CreatedAt         time.Time `json:"createdAt"`
@@ -159,15 +162,17 @@ type idempotencyRecord struct {
 type Service struct {
 	mu sync.RWMutex
 
-	problems    ProblemStore
-	identities  IdentityStore
-	items       map[uuid.UUID]*StoredSubmission
-	byJob       map[uuid.UUID]uuid.UUID
-	artifacts   map[uuid.UUID]storedArtifact
-	objects     ObjectStore
-	subscribers map[uuid.UUID]map[int64]subscriber
-	idempotency map[string]idempotencyRecord
-	nextSubID   int64
+	problems          ProblemStore
+	identities        IdentityStore
+	items             map[uuid.UUID]*StoredSubmission
+	byJob             map[uuid.UUID]uuid.UUID
+	artifacts         map[uuid.UUID]storedArtifact
+	objects           ObjectStore
+	contestVisibility ContestVisibilitySource
+	teamAccess        TeamAccessSource
+	subscribers       map[uuid.UUID]map[int64]subscriber
+	idempotency       map[string]idempotencyRecord
+	nextSubID         int64
 }
 
 func NewService(problems ProblemStore, identities IdentityStore) *Service {
@@ -251,8 +256,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	stored := &StoredSubmission{
 		Submission: Submission{
 			ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
-			ProblemSlug: detail.Slug, Language: input.Language, CurrentRevisionID: revision.ID,
-			CreatedAt: now, UpdatedAt: now,
+			ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language,
+			CurrentRevisionID: revision.ID,
+			CreatedAt:         now, UpdatedAt: now,
 		},
 		source: input.SourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
 	}
@@ -293,23 +299,149 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 }
 
 func (s *Service) List(actor uuid.UUID) []SubmissionView {
+	items, _, _ := s.ListPage(actor, SubmissionQuery{})
+	return items
+}
+
+// SubmissionQuery filters the submission listing.  Scope "mine"/"" keeps the
+// historical behaviour (everything visible to the caller); "public" is the
+// plaza: submissions on publicly visible root-domain problems plus contest
+// submissions whose contest is globally visible with a live scoreboard and
+// public own scores.
+type SubmissionQuery struct {
+	Scope       string // "" | mine | public
+	ProblemSlug string
+	ContestID   uuid.UUID
+	TeamID      uuid.UUID
+	Limit       int
+	Cursor      string
+}
+
+// ContestVisibilitySource tells the judge service which contests feed the
+// public plaza; *domain.Service implements it.
+type ContestVisibilitySource interface {
+	ContestPubliclyVisible(contestID uuid.UUID) bool
+}
+
+// TeamAccessSource authorizes scope=team listings (team members, team
+// admins and above, platform admins); *domain.Service implements it.
+type TeamAccessSource interface {
+	MayViewTeamSubmissions(teamID, actor uuid.UUID) bool
+}
+
+func (s *Service) SetContestVisibilitySource(source ContestVisibilitySource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.contestVisibility = source
+}
+
+func (s *Service) SetTeamAccessSource(source TeamAccessSource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teamAccess = source
+}
+
+// ListPage returns one cursor page of visible submissions plus the next
+// cursor ("" when exhausted).  Without a Limit the full list is returned
+// and the cursor stays empty (compatibility with the unfiltered contract).
+// scope=team additionally requires teamId and team-view authorization.
+func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if query.Scope == "team" {
+		if query.TeamID == uuid.Nil {
+			return nil, "", ErrInvalidSubmission
+		}
+		if s.teamAccess == nil || !s.teamAccess.MayViewTeamSubmissions(query.TeamID, actor) {
+			return nil, "", ErrSubmissionForbidden
+		}
+	}
 	items := make([]StoredSubmission, 0, len(s.items))
 	for _, item := range s.items {
 		items = append(items, *item)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
-	out := make([]SubmissionView, 0, len(items))
+
+	offset := 0
+	if query.Cursor != "" {
+		decoded, err := base64.URLEncoding.DecodeString(query.Cursor)
+		if err != nil {
+			return nil, "", ErrInvalidSubmission
+		}
+		parsed, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "o:"))
+		if err != nil || parsed < 0 {
+			return nil, "", ErrInvalidSubmission
+		}
+		offset = parsed
+	}
+	out := make([]SubmissionView, 0)
+	next := ""
 	for i := range items {
+		if offset > 0 {
+			offset--
+			continue
+		}
+		if !s.matchesQueryLocked(actor, &items[i], query) {
+			continue
+		}
 		if view, err := s.viewLocked(actor, &items[i]); err == nil {
 			// Lists report whether source is readable but do not dump up to 1 MiB
 			// of source for every open submission.
 			view.Source = nil
 			out = append(out, view)
+			if query.Limit > 0 && len(out) >= query.Limit && i+1 < len(items) {
+				next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", i+1)))
+				break
+			}
 		}
 	}
-	return out
+	return out, next, nil
+}
+
+// matchesQueryLocked applies the listing filters before the regular
+// per-viewer visibility check (which always runs in viewLocked).
+func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
+	if query.ProblemSlug != "" && stored.ProblemSlug != strings.ToLower(strings.TrimSpace(query.ProblemSlug)) {
+		return false
+	}
+	if query.ContestID != uuid.Nil && stored.ContestID != query.ContestID {
+		return false
+	}
+	// Outside scope=team, teamId means "team-subject submissions"; the
+	// team scope below defines its own richer semantics.
+	if query.TeamID != uuid.Nil && query.Scope != "team" && stored.TeamID != query.TeamID {
+		return false
+	}
+	if query.Scope == "team" {
+		// The team's complete in-team stream: team-subject submissions
+		// plus personal-subject submissions authored by team members.
+		// Other teams' records (even the caller's other teams) never leak.
+		if stored.TeamID == query.TeamID {
+			return true
+		}
+		return stored.TeamID == uuid.Nil && s.identities != nil &&
+			s.identities.IsTeamMember(query.TeamID, stored.UserID)
+	}
+	if query.Scope != "public" {
+		return true
+	}
+	// Public plaza.  Contest submissions: only globally visible contests
+	// with live scoreboards and public own scores.
+	if stored.ContestID != uuid.Nil {
+		return s.contestVisibility != nil && s.contestVisibility.ContestPubliclyVisible(stored.ContestID)
+	}
+	// Practice submissions: only publicly visible root-domain problems.
+	// Problem() runs the caller's own visibility, so private problems drop
+	// out here for everyone except their audience — which the plaza must
+	// not leak either, hence the explicit public-visibility requirement.
+	detail, err := s.problems.Problem(actor, stored.ProblemSlug)
+	if err != nil {
+		return false
+	}
+	if detail.DomainID != uuid.Nil {
+		return false // team/personal-domain problem (zero UUID = root)
+	}
+	return detail.CurrentRevision.Visibility == problem.VisibilityPublic
 }
 
 // ContestSubmission is the scoreboard feed record for one contest-linked
@@ -664,6 +796,16 @@ func (stored *StoredSubmission) currentRevision() SubmissionRevision {
 		return stored.revisions[len(stored.revisions)-1]
 	}
 	return SubmissionRevision{}
+}
+
+// problemTitle picks the primary-locale title for list rendering.
+func problemTitle(detail problem.ProblemDetail) string {
+	for _, locale := range detail.CurrentRevision.Locales {
+		if locale.Title != "" {
+			return locale.Title
+		}
+	}
+	return ""
 }
 
 func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source string) (Job, Transfer, error) {

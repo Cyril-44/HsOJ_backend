@@ -161,6 +161,59 @@ paths:
                   expiresIn: {type: integer}
                   preview: {type: string}
         "403": {description: File not owned by the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /posts/{slug}/operations:
+    get:
+      summary: Immutable operation audit trail of one blog
+      description: |
+        Every mutation writes exactly one row: create, update (revision
+        created), retract, restore, revision_restore, moderate (state +
+        reason), expose.  Visibility follows the blog itself; the trail is
+        append-only and never user-deletable.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Operations oldest-first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContentOperationListEnvelope'}
+  /discussions/{id}/operations:
+    get:
+      summary: Immutable operation audit trail of one thread (incl. lock/pin/moderate)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Operations oldest-first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContentOperationListEnvelope'}
+  /comments/{id}/operations:
+    get:
+      summary: Operation audit trail of one blog comment (author/moderators)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Operations oldest-first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContentOperationListEnvelope'}
+  /discussion-posts/{id}/operations:
+    get:
+      summary: Operation audit trail of one floor (author/moderators)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Operations oldest-first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContentOperationListEnvelope'}
   /auth/register:
     post:
       parameters:
@@ -1621,7 +1674,39 @@ paths:
         "403": {description: Artifact not visible to the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /submissions:
     get:
+      summary: List submissions (own history, public plaza, or per problem/contest/team)
+      description: |
+        Filters. `scope=mine` (default, also when no parameters are given)
+        keeps today's behaviour — every submission visible to the caller.
+        `scope=team&teamId={uuid}` returns the team's complete in-team
+        stream: team-subject submissions plus personal-subject submissions
+        authored by team members (requires teamId; team members, team
+        admins+ and platform admins only — others get 403; other teams'
+        records never appear, including the caller's other teams).
+        `scope=public` returns the public plaza: practice submissions on
+        publicly visible root-domain problems plus contest submissions whose
+        contest is globally visible with scoreboardVisibility=live AND
+        ownScoreVisible=true (fully_open qualifies; csp/noi hide scores,
+        frozen acm boards seal the feed); team/personal-domain problem
+        practice submissions are excluded. Plaza eligibility is
+        problem-domain based; the regular per-viewer visibility rules
+        (open-source policy, ownership, admin) still apply on top.
+        `problemSlug` scopes to one problem (problem submission history
+        page); `contestId` to one contest; `teamId` alone to a team subject.
+        `scope=team` (designed; requires `teamId`, team members/domain
+        admins only) returns the team's full in-team feed: team members'
+        personal submissions plus team-subject submissions — restricted to
+        this team and to content the caller may view.
+        Filters compose; limit/cursor paginate (cursor opaque). Invalid
+        values return 400 rather than being ignored.
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: scope, in: query, schema: {type: string, enum: [mine, public, team], default: mine}}
+        - {name: problemSlug, in: query, schema: {type: string}}
+        - {name: contestId, in: query, schema: {type: string, format: uuid}}
+        - {name: teamId, in: query, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
       responses:
         "200":
           description: Authorized submission history; closed records are filtered
@@ -3136,6 +3221,7 @@ components:
         teamId: {type: string, format: uuid, nullable: true}
         problemId: {type: string, format: uuid}
         problemSlug: {type: string}
+        problemTitle: {type: string, description: Primary-locale title captured at submission time}
         language: {type: string}
         currentRevisionId: {type: string, format: uuid}
         createdAt: {type: string, format: date-time}
@@ -4177,5 +4263,35 @@ components:
             items:
               type: array
               items: {$ref: '#/components/schemas/DriveVersion'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+
+    ContentOperation:
+      type: object
+      required: [id, entityType, entityId, action, actorId, occurredAt]
+      properties:
+        id: {type: string, format: uuid}
+        entityType: {type: string, enum: [post, comment, discussion, discussion_post]}
+        entityId: {type: string, format: uuid}
+        slug: {type: string, description: Human handle for blogs}
+        action: {type: string, enum: [create, update, retract, restore, revision_restore, moderate, expose, lock, unlock, pin, unpin]}
+        actorId: {type: string, format: uuid}
+        reason: {type: string}
+        detail:
+          type: object
+          additionalProperties: true
+          description: 'e.g. {state: hidden} for moderation, {exposed: true}, {revisionNo: 3}'
+        occurredAt: {type: string, format: date-time}
+    ContentOperationListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/ContentOperation'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}

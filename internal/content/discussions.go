@@ -103,6 +103,9 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.discussions[stored.ID] = stored
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionCreate, actor, "create", map[string]any{
+		"domainId": stored.DomainID,
+	})
 	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
@@ -151,6 +154,9 @@ func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update Discuss
 	stored.CurrentRevisionID = revision.ID
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionUpdate, actor, revision.Reason, map[string]any{
+		"revisionNo": revision.RevisionNo,
+	})
 	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
@@ -174,6 +180,7 @@ func (s *Service) DeleteDiscussion(actor, discussionID uuid.UUID, reason string)
 	stored.DeletedAt = &now
 	stored.UpdatedAt = now
 	stored.revisions[len(stored.revisions)-1].State = StateRetracted
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionRetract, actor, reason, nil)
 	return nil
 }
 
@@ -205,6 +212,9 @@ func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string
 	stored.CurrentRevisionID = revision.ID
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionRestore, actor, reason, map[string]any{
+		"revisionNo": revision.RevisionNo,
+	})
 	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
@@ -238,6 +248,9 @@ func (s *Service) RestoreDiscussionRevision(actor, discussionID, revisionID uuid
 		stored.RevisionNo = revision.RevisionNo
 		stored.DeletedAt = nil
 		stored.UpdatedAt = now
+		s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionRevisionRestore, actor, reason, map[string]any{
+			"fromRevisionNo": historical.RevisionNo, "toRevisionNo": revision.RevisionNo,
+		})
 		return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 	}
 	return Discussion{}, nil, ErrNotFound
@@ -261,6 +274,11 @@ func (s *Service) SetDiscussionLock(actor, discussionID uuid.UUID, locked bool, 
 	now := time.Now().UTC()
 	stored.IsLocked = locked
 	stored.UpdatedAt = now
+	action := ActionLock
+	if !locked {
+		action = ActionUnlock
+	}
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", action, actor, reason, nil)
 	return stored.Discussion, nil
 }
 
@@ -280,6 +298,11 @@ func (s *Service) SetDiscussionPin(actor, discussionID uuid.UUID, pinned bool, r
 	now := time.Now().UTC()
 	stored.IsPinned = pinned
 	stored.UpdatedAt = now
+	action := ActionPin
+	if !pinned {
+		action = ActionUnpin
+	}
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", action, actor, reason, nil)
 	return stored.Discussion, nil
 }
 
@@ -299,6 +322,9 @@ func (s *Service) ModerateDiscussion(actor, discussionID uuid.UUID, state Modera
 	now := time.Now().UTC()
 	stored.ModerationState = state
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionModerate, actor, reason, map[string]any{
+		"state": state,
+	})
 	return stored.Discussion, nil
 }
 

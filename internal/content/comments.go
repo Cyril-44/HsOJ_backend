@@ -53,16 +53,18 @@ type storedReply struct {
 // floors).  Floors are assigned atomically per target; moderatePermission is
 // the domain bit that lets moderators police this universe.
 type replyStore struct {
-	items     map[uuid.UUID]*storedReply
-	order     map[uuid.UUID][]uuid.UUID
-	nextFloor map[uuid.UUID]int
-	counts    map[uuid.UUID]int // active replies per target
+	entityType string // comment | discussion_post (audit trail key)
+	items      map[uuid.UUID]*storedReply
+	order      map[uuid.UUID][]uuid.UUID
+	nextFloor  map[uuid.UUID]int
+	counts     map[uuid.UUID]int // active replies per target
 
 	moderatePermission domain.Permission
 }
 
-func newReplyStore(moderatePermission domain.Permission) replyStore {
+func newReplyStore(moderatePermission domain.Permission, entityType string) replyStore {
 	return replyStore{
+		entityType:         entityType,
 		items:              map[uuid.UUID]*storedReply{},
 		order:              map[uuid.UUID][]uuid.UUID{},
 		nextFloor:          map[uuid.UUID]int{},
@@ -102,6 +104,9 @@ func (s *Service) createReply(store *replyStore, actor, domainID, targetID, pare
 	store.items[stored.ID] = stored
 	store.order[targetID] = append(store.order[targetID], stored.ID)
 	store.counts[targetID]++
+	s.recordOperationLocked(store.entityType, stored.ID, "", ActionCreate, actor, "create", map[string]any{
+		"floor": stored.Floor, "domainId": domainID,
+	})
 	return stored.view(s.names), nil
 }
 
@@ -128,6 +133,9 @@ func (s *Service) updateReply(store *replyStore, actor, replyID uuid.UUID, body,
 	stored.Body = body
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
+	s.recordOperationLocked(store.entityType, replyID, "", ActionUpdate, actor, reason, map[string]any{
+		"revisionNo": revision.RevisionNo,
+	})
 	return stored.view(s.names), nil
 }
 
@@ -154,6 +162,7 @@ func (s *Service) retractReply(store *replyStore, actor, replyID uuid.UUID, reas
 	stored.State = StateRetracted
 	stored.UpdatedAt = now
 	store.counts[stored.TargetOf()]--
+	s.recordOperationLocked(store.entityType, replyID, "", ActionRetract, actor, reason, nil)
 	return nil
 }
 
@@ -178,6 +187,7 @@ func (s *Service) restoreReply(store *replyStore, actor, replyID uuid.UUID, reas
 	stored.State = StateActive
 	stored.UpdatedAt = now
 	store.counts[stored.TargetOf()]++
+	s.recordOperationLocked(store.entityType, replyID, "", ActionRestore, actor, reason, nil)
 	return stored.view(s.names), nil
 }
 
@@ -227,6 +237,9 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 		stored.State = StateActive
 		stored.DeletedAt = nil
 		stored.UpdatedAt = now
+		s.recordOperationLocked(store.entityType, replyID, "", ActionRevisionRestore, actor, reason, map[string]any{
+			"fromRevisionNo": historical.RevisionNo, "toRevisionNo": revision.RevisionNo,
+		})
 		return stored.view(s.names), nil
 	}
 	return ReplyView{}, ErrNotFound

@@ -231,6 +231,7 @@ type Service struct {
 	mu          sync.RWMutex
 	permissions Permissions
 	names       Names
+	operations  []Operation
 
 	posts      map[uuid.UUID]*storedPost
 	postBySlug map[string]uuid.UUID
@@ -249,8 +250,8 @@ func NewService(permissions Permissions, names Names) *Service {
 		names:        names,
 		posts:        map[uuid.UUID]*storedPost{},
 		postBySlug:   map[string]uuid.UUID{},
-		commentStore: newReplyStore(domain.PermBlogModerate),
-		floorStore:   newReplyStore(domain.PermDiscussionModerate),
+		commentStore: newReplyStore(domain.PermBlogModerate, EntityComment),
+		floorStore:   newReplyStore(domain.PermDiscussionModerate, EntityDiscussionPost),
 		discussions:  map[uuid.UUID]*storedDiscussion{},
 	}
 }
@@ -313,6 +314,9 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 	}
 	s.posts[stored.ID] = stored
 	s.postBySlug[input.Slug] = stored.ID
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionCreate, actor, "create", map[string]any{
+		"visibility": stored.Visibility, "domainId": stored.DomainID,
+	})
 	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 }
 
@@ -370,6 +374,9 @@ func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (P
 	stored.CurrentRevisionID = revision.ID
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionUpdate, actor, revision.Reason, map[string]any{
+		"revisionNo": revision.RevisionNo,
+	})
 	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 }
 
@@ -395,6 +402,7 @@ func (s *Service) DeletePost(actor uuid.UUID, slug, reason string) error {
 	stored.DeletedAt = &now
 	stored.UpdatedAt = now
 	stored.revisions[len(stored.revisions)-1].State = StateRetracted
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionRetract, actor, reason, nil)
 	return nil
 }
 
@@ -427,6 +435,9 @@ func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []Pos
 	stored.CurrentRevisionID = revision.ID
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionRestore, actor, reason, map[string]any{
+		"revisionNo": revision.RevisionNo,
+	})
 	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 }
 
@@ -461,6 +472,9 @@ func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID u
 		stored.RevisionNo = revision.RevisionNo
 		stored.DeletedAt = nil
 		stored.UpdatedAt = now
+		s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionRevisionRestore, actor, reason, map[string]any{
+			"fromRevisionNo": historical.RevisionNo, "toRevisionNo": revision.RevisionNo,
+		})
 		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 	}
 	return Post{}, nil, ErrNotFound
@@ -485,6 +499,9 @@ func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationSta
 	now := time.Now().UTC()
 	stored.ModerationState = state
 	stored.UpdatedAt = now
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionModerate, actor, reason, map[string]any{
+		"state": state,
+	})
 	return stored.Post, nil
 }
 
@@ -505,6 +522,9 @@ func (s *Service) SetPostExposure(actor uuid.UUID, slug string, exposed bool, re
 	}
 	stored.IsGloballyExposed = exposed
 	stored.UpdatedAt = time.Now().UTC()
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionExpose, actor, reason, map[string]any{
+		"exposed": exposed,
+	})
 	return stored.Post, nil
 }
 

@@ -291,6 +291,21 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	}, nil
 }
 
+// ContestPubliclyVisible reports whether a contest's submissions may appear
+// in the public submission plaza: a globally visible contest with a live
+// scoreboard and publicly readable own scores (fully_open qualifies; csp/noi
+// hide scores, frozen acm boards seal the feed).
+func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c, ok := s.contests[contestID]
+	if !ok {
+		return false
+	}
+	return c.Visibility == VisibilityGlobal &&
+		c.ScoreboardVisibility == ScoreboardLive && c.OwnScoreVisible
+}
+
 // CanViewContest reports whether actor may see the contest at all: global
 // contests are open, domain contests go to members, registered participants,
 // the creator, and platform admins.

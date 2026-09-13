@@ -1001,6 +1001,15 @@ func (s *Service) AllowedByDefault(actor, domainID uuid.UUID, permission Permiss
 	return decision.Reason == "no_matching_rule"
 }
 
+// MayViewTeamSubmissions authorizes scope=team listings: team members,
+// team admins and above, and platform admins.
+func (s *Service) MayViewTeamSubmissions(teamID, actor uuid.UUID) bool {
+	if s.identities.IsAdmin(actor) {
+		return true
+	}
+	return s.IsMember(teamID, actor) || s.IsDomainAdmin(teamID, actor)
+}
+
 // IsDomainAdmin reports whether actor holds at least the admin rank inside
 // the domain (platform admins outrank every team hierarchy).
 func (s *Service) IsDomainAdmin(domainID, actor uuid.UUID) bool {

@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +124,8 @@ func New(cfg config.Config) *Server {
 		ProblemStore: problemService, system: problemService, domains: domainService,
 	}, domainIdentities{accounts: authService, domains: domainService})
 	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
+	judgeService.SetContestVisibilitySource(domainService)
+	judgeService.SetTeamAccessSource(domainService)
 	if storageService != nil {
 		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
 		if stateStore != nil {
@@ -370,13 +373,17 @@ func (s *Server) Router() http.Handler {
 			r.Get("/posts", s.listPosts)
 			r.Get("/posts/{slug}", s.getPost)
 			r.Get("/posts/{slug}/revisions", s.postRevisions)
+			r.Get("/posts/{slug}/operations", s.postOperations)
 			r.Get("/posts/{slug}/comments", s.listPostComments)
 			r.Get("/comments/{id}/revisions", s.commentRevisions)
+			r.Get("/comments/{id}/operations", s.commentOperations)
 			r.Get("/discussions", s.listDiscussions)
 			r.Get("/discussions/{id}", s.getDiscussion)
 			r.Get("/discussions/{id}/revisions", s.discussionRevisions)
+			r.Get("/discussions/{id}/operations", s.discussionOperations)
 			r.Get("/discussions/{id}/posts", s.listFloors)
 			r.Get("/discussion-posts/{id}/revisions", s.floorRevisions)
+			r.Get("/discussion-posts/{id}/operations", s.floorOperations)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("content_publish", true))
@@ -1296,7 +1303,54 @@ func (s *Server) artifactRaw(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.judgeService.List(u.ID), "nextCursor": nil})
+	query := judge.SubmissionQuery{
+		Scope:       r.URL.Query().Get("scope"),
+		ProblemSlug: r.URL.Query().Get("problemSlug"),
+		Cursor:      r.URL.Query().Get("cursor"),
+	}
+	if query.Scope == "" {
+		query.Scope = "mine"
+	}
+	if query.Scope != "mine" && query.Scope != "public" && query.Scope != "team" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be mine, public or team", nil)
+		return
+	}
+	for name, target := range map[string]*uuid.UUID{"contestId": &query.ContestID, "teamId": &query.TeamID} {
+		raw := r.URL.Query().Get(name)
+		if raw == "" {
+			continue
+		}
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid "+name, nil)
+			return
+		}
+		*target = parsed
+	}
+	if query.Scope == "team" && query.TeamID == uuid.Nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "teamId is required with scope=team", nil)
+		return
+	}
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 100 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "limit must be 1..100", nil)
+			return
+		}
+		query.Limit = limit
+	}
+	items, next, err := s.judgeService.ListPage(u.ID, query)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	response := map[string]any{"items": items}
+	if next != "" {
+		response["nextCursor"] = next
+	} else {
+		response["nextCursor"] = nil
+	}
+	httpx.Write(w, r, http.StatusOK, response)
 }
 
 func (s *Server) submission(w http.ResponseWriter, r *http.Request) {
