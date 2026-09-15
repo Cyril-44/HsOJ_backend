@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -27,6 +28,9 @@ type Config struct {
 	WebSocketAllowedOrigins                                    []string
 	RecaptchaEnabled                                           bool
 	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL   string
+	RecaptchaV2SiteKey, RecaptchaV2SecretKey                   string
+	RecaptchaV3SiteKey, RecaptchaV3SecretKey                   string
+	RecaptchaProxy                                             string
 	RecaptchaV3MinScore                                        float64
 }
 
@@ -41,8 +45,11 @@ func Load() (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
-	if cfg.RecaptchaEnabled && cfg.RecaptchaSecretKey == "" {
-		return Config{}, fmt.Errorf("RECAPTCHA_SECRET_KEY is required when reCAPTCHA is enabled")
+	if cfg.RecaptchaEnabled && (cfg.RecaptchaSecret(false) == "" || cfg.RecaptchaSecret(true) == "") {
+		return Config{}, fmt.Errorf("RECAPTCHA_V2_SECRET_KEY and RECAPTCHA_V3_SECRET_KEY are required when reCAPTCHA is enabled")
+	}
+	if _, err := cfg.RecaptchaProxyURL(); err != nil {
+		return Config{}, err
 	}
 	return cfg, nil
 }
@@ -92,11 +99,16 @@ type fileConfig struct {
 		RefreshTokenTTL  string `yaml:"refresh_token_ttl"`
 	} `yaml:"auth"`
 	Recaptcha struct {
-		Enabled    bool    `yaml:"enabled"`
-		SiteKey    string  `yaml:"site_key"`
-		SecretKey  string  `yaml:"secret_key"`
-		VerifyURL  string  `yaml:"verify_url"`
-		V3MinScore float64 `yaml:"v3_min_score"`
+		Enabled     bool    `yaml:"enabled"`
+		V2SiteKey   string  `yaml:"v2_site_key"`
+		V2SecretKey string  `yaml:"v2_secret_key"`
+		V3SiteKey   string  `yaml:"v3_site_key"`
+		V3SecretKey string  `yaml:"v3_secret_key"`
+		Proxy       string  `yaml:"proxy"`
+		SiteKey     string  `yaml:"site_key"`
+		SecretKey   string  `yaml:"secret_key"`
+		VerifyURL   string  `yaml:"verify_url"`
+		V3MinScore  float64 `yaml:"v3_min_score"`
 	} `yaml:"recaptcha"`
 }
 
@@ -189,6 +201,11 @@ func applyFile(cfg *Config, path string) error {
 		}
 	}
 	cfg.RecaptchaEnabled = f.Recaptcha.Enabled
+	cfg.RecaptchaV2SiteKey = f.Recaptcha.V2SiteKey
+	cfg.RecaptchaV2SecretKey = f.Recaptcha.V2SecretKey
+	cfg.RecaptchaV3SiteKey = f.Recaptcha.V3SiteKey
+	cfg.RecaptchaV3SecretKey = f.Recaptcha.V3SecretKey
+	cfg.RecaptchaProxy = f.Recaptcha.Proxy
 	if f.Recaptcha.SiteKey != "" {
 		cfg.RecaptchaSiteKey = f.Recaptcha.SiteKey
 	}
@@ -229,6 +246,13 @@ func applyEnv(cfg *Config) {
 	cfg.RefreshTokenTTL = envDuration("REFRESH_TOKEN_TTL", cfg.RefreshTokenTTL)
 	if v := os.Getenv("WEBSOCKET_ALLOWED_ORIGINS"); v != "" {
 		cfg.WebSocketAllowedOrigins = split(v)
+	}
+	cfg.RecaptchaV2SiteKey = env("RECAPTCHA_V2_SITE_KEY", cfg.RecaptchaV2SiteKey)
+	cfg.RecaptchaV2SecretKey = env("RECAPTCHA_V2_SECRET_KEY", cfg.RecaptchaV2SecretKey)
+	cfg.RecaptchaV3SiteKey = env("RECAPTCHA_V3_SITE_KEY", cfg.RecaptchaV3SiteKey)
+	cfg.RecaptchaV3SecretKey = env("RECAPTCHA_V3_SECRET_KEY", cfg.RecaptchaV3SecretKey)
+	if proxy, ok := os.LookupEnv("RECAPTCHA_PROXY"); ok {
+		cfg.RecaptchaProxy = proxy
 	}
 	cfg.RecaptchaEnabled = envBool("RECAPTCHA_ENABLED", cfg.RecaptchaEnabled)
 	cfg.RecaptchaSiteKey = env("RECAPTCHA_SITE_KEY", cfg.RecaptchaSiteKey)
@@ -307,4 +331,34 @@ func splitComma(v string) []string {
 		}
 	}
 	return out
+}
+
+// RecaptchaSecret selects credentials by policy, with legacy single-key fallback.
+func (cfg Config) RecaptchaSecret(v3 bool) string {
+	key := cfg.RecaptchaV2SecretKey
+	if v3 {
+		key = cfg.RecaptchaV3SecretKey
+	}
+	if key == "" {
+		return cfg.RecaptchaSecretKey
+	}
+	return key
+}
+
+// RecaptchaProxyURL returns nil for direct connections. Errors omit the URL
+// because proxy credentials may be embedded in it.
+func (cfg Config) RecaptchaProxyURL() (*url.URL, error) {
+	if cfg.RecaptchaProxy == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(cfg.RecaptchaProxy)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("recaptcha.proxy must be an absolute proxy URL")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("recaptcha.proxy scheme must be http, https, socks5 or socks5h")
+	}
 }

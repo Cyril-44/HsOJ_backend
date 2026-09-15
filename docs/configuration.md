@@ -15,14 +15,26 @@ to commit; the real `config.yaml` is ignored by Git.
 | API | `app_env`, `http_port`, `http_addr`, CORS/WebSocket origins | `DATABASE_URL`, production JWT secrets |
 | Judge | `judge.port`, streams, consumer group and reclaim duration | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
-| reCAPTCHA | enabled flag, verification URL and v3 default score | `RECAPTCHA_SITE_KEY`, `RECAPTCHA_SECRET_KEY` |
+| reCAPTCHA | enabled flag, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY` |
 
-`RECAPTCHA_V3_MIN_SCORE` must be between 0 and 1. The value is the deployment
-default used when creating/seeding route policy; individual inherited route
-policies and their actions remain in `auth.recaptcha_policies` and can be
-managed through the administrator API. Enabling CAPTCHA without its secret must
-be treated as a startup validation error when the verification middleware is
-implemented; never fail open.
+reCAPTCHA v2 and v3 use separate `v2_site_key`/`v2_secret_key` and
+`v3_site_key`/`v3_secret_key` settings. Their environment overrides are
+`RECAPTCHA_V2_SITE_KEY`, `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SITE_KEY` and
+`RECAPTCHA_V3_SECRET_KEY`. Site keys are for frontend integration; verification
+selects the secret matching the route's v2/v3 policy. Both secrets are required
+at startup when CAPTCHA is enabled. Legacy `site_key`/`secret_key` and
+`RECAPTCHA_SITE_KEY`/`RECAPTCHA_SECRET_KEY` remain accepted; the legacy secret
+is only a fallback for a missing version-specific secret.
+
+`recaptcha.proxy` (`RECAPTCHA_PROXY`) applies only to verification requests and
+accepts HTTP, HTTPS, SOCKS5 and SOCKS5H proxy URLs. Empty means direct, ignoring
+system HTTP proxy variables; an explicitly empty `RECAPTCHA_PROXY` also clears
+the YAML proxy. Invalid proxy URLs stop startup, and proxy/request failures
+reject the protected request without retrying directly.
+
+`RECAPTCHA_V3_MIN_SCORE` must be between 0 and 1. The middleware uses this
+threshold with the expected route action for v3 verification. Route policy
+contracts are described in [`structure.md`](./structure.md).
 
 For MinIO, the API creates restricted presigned upload/download URLs only after
 authorization. The browser never receives MinIO long-lived credentials. Use a

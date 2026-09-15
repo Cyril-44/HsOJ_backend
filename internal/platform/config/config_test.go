@@ -147,3 +147,70 @@ func TestYAMLBucketWithoutEndpoint(t *testing.T) {
 		t.Fatalf("bucket must apply without an endpoint key: %s", cfg.MinIOBucket)
 	}
 }
+
+func TestRecaptchaSplitConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`recaptcha:
+  enabled: true
+  v2_site_key: v2-site
+  v2_secret_key: v2-secret
+  v3_site_key: v3-site
+  v3_secret_key: v3-secret
+  proxy: socks5h://localhost:1080
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	for _, key := range []string{"RECAPTCHA_ENABLED", "RECAPTCHA_V2_SITE_KEY", "RECAPTCHA_V3_SITE_KEY", "RECAPTCHA_V2_SECRET_KEY", "RECAPTCHA_V3_SECRET_KEY", "RECAPTCHA_SECRET_KEY"} {
+		t.Setenv(key, "")
+	}
+	// applyFile isolates YAML parsing from any inherited proxy environment.
+	cfg := defaults()
+	if err := applyFile(&cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RecaptchaV2SiteKey != "v2-site" || cfg.RecaptchaV3SiteKey != "v3-site" || cfg.RecaptchaSecret(false) != "v2-secret" || cfg.RecaptchaSecret(true) != "v3-secret" || cfg.RecaptchaProxy != "socks5h://localhost:1080" {
+		t.Fatal("split YAML settings not applied")
+	}
+	t.Setenv("RECAPTCHA_V2_SECRET_KEY", "env-v2")
+	t.Setenv("RECAPTCHA_V3_SECRET_KEY", "env-v3")
+	t.Setenv("RECAPTCHA_V2_SITE_KEY", "env-site-v2")
+	t.Setenv("RECAPTCHA_V3_SITE_KEY", "env-site-v3")
+	t.Setenv("RECAPTCHA_PROXY", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RecaptchaSecret(false) != "env-v2" || cfg.RecaptchaSecret(true) != "env-v3" || cfg.RecaptchaV2SiteKey != "env-site-v2" || cfg.RecaptchaV3SiteKey != "env-site-v3" || cfg.RecaptchaProxy != "" {
+		t.Fatal("environment overrides not applied")
+	}
+}
+
+func TestRecaptchaRequiresBothSecrets(t *testing.T) {
+	for _, keys := range []string{"", "  v2_secret_key: v2\n", "  v3_secret_key: v3\n"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("recaptcha:\n  enabled: true\n"+keys), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CONFIG_FILE", path)
+		for _, key := range []string{"RECAPTCHA_ENABLED", "RECAPTCHA_SECRET_KEY", "RECAPTCHA_V2_SECRET_KEY", "RECAPTCHA_V3_SECRET_KEY"} {
+			t.Setenv(key, "")
+		}
+		if _, err := Load(); err == nil {
+			t.Fatal("enabled reCAPTCHA must require both secrets")
+		}
+	}
+}
+
+func TestRecaptchaProxyURL(t *testing.T) {
+	for _, proxy := range []string{"", "http://localhost:8080", "https://localhost:8080", "socks5://localhost:1080", "socks5h://localhost:1080"} {
+		if _, err := (Config{RecaptchaProxy: proxy}).RecaptchaProxyURL(); err != nil {
+			t.Errorf("valid proxy rejected: %v", err)
+		}
+	}
+	for _, proxy := range []string{"localhost:1080", "socks5h://", "ftp://localhost", "://bad"} {
+		if _, err := (Config{RecaptchaProxy: proxy}).RecaptchaProxyURL(); err == nil {
+			t.Error("invalid proxy accepted")
+		}
+	}
+}

@@ -68,7 +68,10 @@ judge:
 # ---------------------------------------------------------------------------
 recaptcha:
   enabled: false
-  site_key: ""                  # 前端站点钥匙（可写此处）
-  secret_key: ""                # 校验密钥；建议环境变量 RECAPTCHA_SECRET_KEY
+  v2_site_key: ""               # v2 前端站点钥匙；RECAPTCHA_V2_SITE_KEY
+  v2_secret_key: ""             # v2 校验密钥；使用 RECAPTCHA_V2_SECRET_KEY 注入
+  v3_site_key: ""               # v3 前端站点钥匙；RECAPTCHA_V3_SITE_KEY
+  v3_secret_key: ""             # v3 校验密钥；使用 RECAPTCHA_V3_SECRET_KEY 注入
+  proxy: ""                     # 留空直连；RECAPTCHA_PROXY，可用 http/https/socks5/socks5h URL
   verify_url: https://www.google.com/recaptcha/api/siteverify
   v3_min_score: 0.5             # v3 最低分数阈值（0~1）

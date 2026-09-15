@@ -557,13 +557,22 @@ func (s *Server) requireAuthCaptcha(next http.Handler) http.Handler {
 }
 
 func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) http.Handler {
+	proxyURL, proxyErr := s.cfg.RecaptchaProxyURL()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// An empty proxy explicitly means direct, independent of HTTP(S)_PROXY.
+	transport.Proxy = nil
+	if proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	secret := s.cfg.RecaptchaSecret(v3)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !s.cfg.RecaptchaEnabled {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if s.cfg.RecaptchaSecretKey == "" {
+			if secret == "" || proxyErr != nil {
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
 				return
 			}
@@ -578,7 +587,7 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_required", "reCAPTCHA token is required", nil)
 				return
 			}
-			form := url.Values{"secret": {s.cfg.RecaptchaSecretKey}, "response": {token}}
+			form := url.Values{"secret": {secret}, "response": {token}}
 			if ip != "" {
 				form.Set("remoteip", ip)
 			}
@@ -588,7 +597,7 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 				return
 			}
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			response, err := client.Do(request)
 			if err != nil {
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
 				return
