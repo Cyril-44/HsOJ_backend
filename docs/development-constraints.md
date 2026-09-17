@@ -45,3 +45,9 @@ change.
     require problem management permission and a reason. Assets require login
     but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
     Test input/answer bytes must not leak through testcase JSON or result previews.
+
+11. Configured persistence dependencies must fail startup on initialization or
+    checkpoint restore errors. Never silently replace a configured PostgreSQL or
+    MinIO backend with memory storage; memory mode requires explicit omission of
+    the corresponding configuration. Startup logs must distinguish database
+    persistence from object storage availability.

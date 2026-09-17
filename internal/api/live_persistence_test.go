@@ -94,6 +94,19 @@ func TestLiveDriveUpload(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+node.Data.FileID+"/raw") {
 		t.Fatalf("authenticated backend URL expected: %d %s", record.Code, record.Body.String())
 	}
+	// Prove this is durable object storage: a new API instance must fetch bytes.
+	restarted, err := NewWithError(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = doJSON(t, restarted, http.MethodGet, "/files/"+node.Data.FileID+"/raw", token, "")
+	if record.Code != http.StatusOK || record.Body.String() != "# stored in MinIO" {
+		t.Fatalf("MinIO bytes after API restart: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, restarted, http.MethodGet, "/files/"+node.Data.FileID+"/raw", "", "")
+	if record.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous raw download: %d", record.Code)
+	}
 }
 
 func jsonUnmarshalHelper(raw string, v any) error { return json.Unmarshal([]byte(raw), v) }

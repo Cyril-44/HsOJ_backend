@@ -107,6 +107,9 @@ type Service struct {
 // New builds the storage service.  endpoint/access/secret may be empty for
 // an in-memory fallback; db may be nil likewise.
 func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB) (*Service, error) {
+	if (endpoint != "" || accessKey != "" || secretKey != "") && (endpoint == "" || accessKey == "" || secretKey == "") {
+		return nil, fmt.Errorf("MinIO requires MINIO_ENDPOINT, MINIO_ACCESS_KEY and MINIO_SECRET_KEY together; leave all three empty for memory-only file storage")
+	}
 	s := &Service{
 		bucket: bucket, db: db,
 		policies: map[string][]DownloadPolicy{}, files: map[string]*FileRecord{}, drives: map[string]*Drive{},
@@ -139,7 +142,7 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 	}
 	if db != nil {
 		if err := s.loadRegistry(context.Background()); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("load PostgreSQL file registry (verify schema matches db/schema.sql; rebuild pre-release development database with schema.sql and seed.sql): %w", err)
 		}
 	}
 	return s, nil

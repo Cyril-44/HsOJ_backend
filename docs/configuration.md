@@ -4,6 +4,12 @@ HsOJ loads configuration in this order: built-in defaults, optional YAML file,
 then environment variables.  It reads `config.yaml` from the process working
 directory when present; set `CONFIG_FILE` to use a different absolute path.
 An explicit unreadable or invalid `CONFIG_FILE` stops the process at startup.
+Configured PostgreSQL and MinIO dependencies must initialize successfully; connection,
+credentials, schema or checkpoint restore errors stop startup instead of silently
+switching to memory. For intentional memory mode, leave `database_url` empty and
+leave all three MinIO endpoint/access-key/secret-key settings empty. A configured
+MinIO endpoint requires both credentials. PostgreSQL persistence and MinIO file
+storage are logged separately.
 
 Start from [`config.example.yaml`](../config.example.yaml). The sample is safe
 to commit; the real `config.yaml` is ignored by Git.

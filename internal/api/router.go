@@ -89,7 +89,19 @@ type statefulService interface {
 	ImportState(any) error
 }
 
+// New is the convenience constructor for callers with known-good configuration.
+// Startup callers should use NewWithError to report dependency failures.
 func New(cfg config.Config) *Server {
+	server, err := NewWithError(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return server
+}
+
+// NewWithError only uses memory when a dependency is intentionally unconfigured.
+// Configured dependencies must initialize successfully before serving requests.
+func NewWithError(cfg config.Config) (server *Server, err error) {
 	var client *redis.Client
 	if cfg.RedisURL != "" {
 		client = redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
@@ -104,11 +116,21 @@ func New(cfg config.Config) *Server {
 	// the MinIO object store (files registry).  Both are optional — tests
 	// and offline runs stay purely in-memory.
 	var stateStore *store.Store
+	defer func() {
+		if server == nil {
+			if stateStore != nil {
+				_ = stateStore.DB.Close()
+			}
+			if client != nil {
+				_ = client.Close()
+			}
+		}
+	}()
 	if cfg.DatabaseURL != "" {
 		if opened, err := store.Open(cfg.DatabaseURL); err == nil {
 			stateStore = opened
 		} else {
-			slog.Error("durable store disabled", "error", err)
+			return nil, fmt.Errorf("initialize PostgreSQL: %w", err)
 		}
 	}
 	var storageService *storage.Service
@@ -120,8 +142,7 @@ func New(cfg config.Config) *Server {
 		if service, err := storage.New(cfg.MinIOEndpoint, cfg.MinIOAccessKey, cfg.MinIOSecretKey, cfg.MinIOBucket, cfg.MinIOUseSSL, db); err == nil {
 			storageService = service
 		} else {
-			slog.Error("object storage disabled", "error", err)
-			storageService, _ = storage.New("", "", "", "", false, nil)
+			return nil, fmt.Errorf("initialize file storage: %w", err)
 		}
 	}
 	problemService.SetTestAssetStore(func(actor uuid.UUID, slug string, asset problem.Asset) (problem.Asset, error) {
@@ -147,12 +168,18 @@ func New(cfg config.Config) *Server {
 		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
 	})
 	if stateStore != nil {
-		slog.Warn("PERSISTENCE: durable — PostgreSQL checkpoints enabled; data survives restarts")
-		restoreAll(stateStore, "auth", authService)
-		restoreAll(stateStore, "domain", domainService)
-		restoreAll(stateStore, "problem", problemService)
+		slog.Info("PostgreSQL checkpoints enabled")
+		if err := restoreAll(stateStore, "auth", authService); err != nil {
+			return nil, err
+		}
+		if err := restoreAll(stateStore, "domain", domainService); err != nil {
+			return nil, err
+		}
+		if err := restoreAll(stateStore, "problem", problemService); err != nil {
+			return nil, err
+		}
 	} else {
-		slog.Warn("PERSISTENCE: MEMORY-ONLY — restarts lose ALL data; set DATABASE_URL (and MINIO_*) to persist")
+		slog.Warn("PostgreSQL not configured; business state and file registry are memory-only")
 	}
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
@@ -173,8 +200,17 @@ func New(cfg config.Config) *Server {
 		}
 	}
 	if stateStore != nil {
-		restoreAll(stateStore, "judge", judgeService)
-		restoreAll(stateStore, "content", contentService)
+		if err := restoreAll(stateStore, "judge", judgeService); err != nil {
+			return nil, err
+		}
+		if err := restoreAll(stateStore, "content", contentService); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.MinIOEndpoint != "" {
+		slog.Info("MinIO file storage enabled", "bucket", cfg.MinIOBucket)
+	} else {
+		slog.Warn("MinIO not configured; file bytes are memory-only")
 	}
 	return &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
@@ -185,17 +221,17 @@ func New(cfg config.Config) *Server {
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 		stateStore: stateStore,
-	}
+	}, nil
 }
-func restoreAll(stateStore *store.Store, name string, service statefulService) {
+func restoreAll(stateStore *store.Store, name string, service statefulService) error {
 	found, err := stateStore.LoadStateInto(context.Background(), name, service)
 	if err != nil {
-		slog.Error("state restore failed", "service", name, "error", err)
-		return
+		return fmt.Errorf("restore PostgreSQL state %s: %w", name, err)
 	}
 	if found {
 		slog.Info("state restored", "service", name)
 	}
+	return nil
 }
 
 // checkpoint persists every service state after a successful mutating

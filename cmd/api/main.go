@@ -18,7 +18,11 @@ func main() {
 		slog.Error("load configuration", "error", err)
 		os.Exit(1)
 	}
-	srv := api.New(cfg)
+	srv, err := api.NewWithError(cfg)
+	if err != nil {
+		slog.Error("initialize API", "error", err)
+		os.Exit(1)
+	}
 	runContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
