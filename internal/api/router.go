@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 
 	"database/sql"
 	"github.com/go-chi/chi/v5"
@@ -145,6 +146,17 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 			return nil, fmt.Errorf("initialize file storage: %w", err)
 		}
 	}
+	problemService.SetStatementPDFValidator(func(id uuid.UUID) error {
+		record, err := storageService.Record(id.String())
+		if err != nil || record.Category != storage.Assets {
+			return problem.ErrInvalidInput
+		}
+		mediaType, _, err := mime.ParseMediaType(record.ContentType)
+		if err != nil || mediaType != "application/pdf" {
+			return problem.ErrInvalidInput
+		}
+		return nil
+	})
 	problemService.SetTestAssetStore(func(actor uuid.UUID, slug string, asset problem.Asset) (problem.Asset, error) {
 		if asset.FileID != uuid.Nil {
 			record, err := storageService.Record(asset.FileID.String())

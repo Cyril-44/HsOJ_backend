@@ -39,7 +39,7 @@ func (s *Service) ExportState() any {
 	}
 	for _, p := range s.problems {
 		snapshot.Problems = append(snapshot.Problems, problemState{
-			Problem: p.Problem, Revisions: append([]Revision(nil), p.revisions...),
+			Problem: p.Problem, Revisions: cloneRevisionHistory(p.revisions),
 			Current: p.CurrentRevisionID, Exposed: p.IsGloballyExposed,
 		})
 		if len(p.grants) > 0 {
@@ -96,7 +96,7 @@ func (s *Service) ImportState(payload any) error {
 	for _, state := range raw.Problems {
 		stored := &storedProblem{
 			Problem:   state.Problem,
-			revisions: state.Revisions,
+			revisions: cloneRevisionHistory(state.Revisions),
 			grants:    raw.Grants[state.Problem.ID.String()],
 		}
 		stored.CurrentRevisionID = state.Current
@@ -122,4 +122,12 @@ func (s *Service) ImportState(payload any) error {
 		}
 	}
 	return nil
+}
+
+func cloneRevisionHistory(in []Revision) []Revision {
+	out := make([]Revision, len(in))
+	for i, r := range in {
+		out[i] = cloneRevision(r)
+	}
+	return out
 }

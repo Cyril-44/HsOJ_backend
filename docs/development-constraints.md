@@ -51,3 +51,10 @@ change.
     MinIO backend with memory storage; memory mode requires explicit omission of
     the corresponding configuration. Startup logs must distinguish database
     persistence from object storage availability.
+
+12. Available statement languages have non-empty trimmed titles; blank-title
+    translations are omitted, with at least one language retained. Each language
+    independently uses standard, full-Markdown, PDF or ordered custom sections.
+    Section/sample content and order are revisioned and deeply copied. PDF
+    references must resolve to application/pdf assets. Statement samples are
+    presentation content, not judge testdata.

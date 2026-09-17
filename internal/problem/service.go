@@ -78,6 +78,12 @@ type TypeDefinition struct {
 }
 
 type LocalizedContent struct {
+	StatementMode string             `json:"statementMode,omitempty"`
+	PDFFileID     *uuid.UUID         `json:"pdfFileId,omitempty"`
+	Samples       []StatementSample  `json:"samples,omitempty"`
+	Constraints   string             `json:"constraints,omitempty"`
+	Sections      []StatementSection `json:"sections,omitempty"`
+
 	Locale     string `json:"locale"`
 	Title      string `json:"title"`
 	Statement  string `json:"statement,omitempty"`
@@ -135,20 +141,27 @@ type IntegrityIssue struct {
 }
 
 type ProblemInput struct {
-	Slug          string         `json:"slug"`
-	BankID        *uuid.UUID     `json:"bankId,omitempty"`
-	DomainID      uuid.UUID      `json:"domainId,omitempty"`
-	Locale        string         `json:"locale"`
-	Title         string         `json:"title"`
-	Statement     string         `json:"statement,omitempty"`
-	InputSpec     string         `json:"inputSpec,omitempty"`
-	OutputSpec    string         `json:"outputSpec,omitempty"`
-	TypeCode      string         `json:"typeCode"`
-	TypeConfig    map[string]any `json:"typeConfig,omitempty"`
-	Visibility    Visibility     `json:"visibility"`
-	TimeLimitMS   int            `json:"timeLimitMs"`
-	MemoryLimitKB int            `json:"memoryLimitKb"`
-	Reason        string         `json:"reason,omitempty"`
+	StatementMode string             `json:"statementMode,omitempty"`
+	PDFFileID     *uuid.UUID         `json:"pdfFileId,omitempty"`
+	Samples       []StatementSample  `json:"samples,omitempty"`
+	Constraints   string             `json:"constraints,omitempty"`
+	Sections      []StatementSection `json:"sections,omitempty"`
+
+	Locales       []LocalizedContent `json:"locales,omitempty"`
+	Slug          string             `json:"slug"`
+	BankID        *uuid.UUID         `json:"bankId,omitempty"`
+	DomainID      uuid.UUID          `json:"domainId,omitempty"`
+	Locale        string             `json:"locale"`
+	Title         string             `json:"title"`
+	Statement     string             `json:"statement,omitempty"`
+	InputSpec     string             `json:"inputSpec,omitempty"`
+	OutputSpec    string             `json:"outputSpec,omitempty"`
+	TypeCode      string             `json:"typeCode"`
+	TypeConfig    map[string]any     `json:"typeConfig,omitempty"`
+	Visibility    Visibility         `json:"visibility"`
+	TimeLimitMS   int                `json:"timeLimitMs"`
+	MemoryLimitKB int                `json:"memoryLimitKb"`
+	Reason        string             `json:"reason,omitempty"`
 }
 
 type ProblemUpdate struct {
@@ -313,8 +326,9 @@ func (s *Service) SetTestAssetStore(store TestAssetStore) {
 }
 
 type Service struct {
-	testAssetStore TestAssetStore
-	mu             sync.RWMutex
+	testAssetStore        TestAssetStore
+	statementPDFValidator func(uuid.UUID) error
+	mu                    sync.RWMutex
 
 	banks       map[uuid.UUID]Bank
 	banksBySlug map[string]uuid.UUID
@@ -546,8 +560,19 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if !validVisibility(input.Visibility) || !validLimits(input.TimeLimitMS, input.MemoryLimitKB) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	if !validLocale(input.Locale) || strings.TrimSpace(input.Title) == "" || !validRevisionReason(input.Reason) {
+	if !validRevisionReason(input.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
+	}
+	localized := input.Locales
+	if localized == nil {
+		localized = []LocalizedContent{{Locale: input.Locale, Title: input.Title, Statement: input.Statement, InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
+			StatementMode: input.StatementMode, PDFFileID: input.PDFFileID, Samples: input.Samples, Constraints: input.Constraints, Sections: input.Sections}}
+	} else if input.Locale != "" || input.Title != "" || input.Statement != "" || input.InputSpec != "" || input.OutputSpec != "" || input.StatementMode != "" || input.PDFFileID != nil || len(input.Samples) > 0 || input.Constraints != "" || len(input.Sections) > 0 {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	locales, err := s.normalizeLocales(localized)
+	if err != nil {
+		return ProblemDetail{}, err
 	}
 	now := time.Now().UTC()
 	p := &storedProblem{Problem: Problem{
@@ -558,10 +583,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
-		Locales: []LocalizedContent{{
-			Locale: input.Locale, Title: strings.TrimSpace(input.Title), Statement: input.Statement,
-			InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
-		}},
+		Locales:   locales,
 		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
 	}
 	p.revisions = append(p.revisions, revision)
@@ -640,10 +662,15 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 		next.Locales = cloneLocales(*update.Locales)
 	}
 	if !validVisibility(next.Visibility) || !s.validTypeLocked(next.TypeCode, next.TypeConfig) ||
-		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) || !validLocales(next.Locales) ||
+		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) ||
 		!validRevisionReason(update.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	locales, err := s.normalizeLocales(next.Locales)
+	if err != nil {
+		return ProblemDetail{}, err
+	}
+	next.Locales = locales
 	return s.commitRevisionLocked(p, next)
 }
 
@@ -1353,7 +1380,7 @@ func (p *storedProblem) revisionByID(id uuid.UUID) (Revision, bool) {
 }
 
 func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
-	return ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: p.Current()}
+	return ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
 }
 
 func (s *Service) detailLocked(p *storedProblem) ProblemDetail {
@@ -1511,23 +1538,6 @@ func validLocale(locale string) bool {
 	return locale == "zh-CN" || locale == "en-US"
 }
 
-func validLocales(locales []LocalizedContent) bool {
-	if len(locales) == 0 {
-		return false
-	}
-	seen := make(map[string]struct{}, len(locales))
-	for _, locale := range locales {
-		if !validLocale(locale.Locale) || strings.TrimSpace(locale.Title) == "" {
-			return false
-		}
-		if _, duplicate := seen[locale.Locale]; duplicate {
-			return false
-		}
-		seen[locale.Locale] = struct{}{}
-	}
-	return true
-}
-
 func validRevisionReason(reason string) bool {
 	return len(strings.TrimSpace(reason)) <= 2048
 }
@@ -1546,17 +1556,11 @@ func validPermission(permission Permission) bool {
 
 func validEffect(effect Effect) bool { return effect == EffectAllow || effect == EffectDeny }
 
-func cloneLocales(in []LocalizedContent) []LocalizedContent {
-	if in == nil {
-		return nil
-	}
-	out := make([]LocalizedContent, len(in))
-	copy(out, in)
-	return out
-}
-
 func cloneRevisionsDescending(in []Revision) []Revision {
-	out := append(make([]Revision, 0, len(in)), in...)
+	out := make([]Revision, len(in))
+	for i, revision := range in {
+		out[i] = cloneRevision(revision)
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].RevisionNo > out[j].RevisionNo })
 	return out
 }

@@ -1307,7 +1307,8 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/LocalizedContentListEnvelope'}
     post:
-      summary: Add or replace localized content in a new problem revision
+      summary: Add, replace or disable a language in a new problem revision
+      description: Blank title disables this language; at least one titled language must remain. Each language can use a different statement mode.
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1332,6 +1333,8 @@ paths:
         required: true
         schema: {type: string, enum: [zh-CN, en-US]}
     patch:
+      summary: Replace localized content or disable the language with an empty title
+      description: The body locale must equal the path locale; removing the last available language is rejected.
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -2863,16 +2866,82 @@ components:
         data: {$ref: '#/components/schemas/ProblemTypeList'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    StatementSample:
+      type: object
+      additionalProperties: false
+      required: [input, output]
+      properties:
+        input: {type: string, description: Plain text; may be empty; whitespace and line breaks are preserved.}
+        output: {type: string, description: Plain text; may be empty; whitespace and line breaks are preserved.}
+        explanation: {type: string, description: Optional Markdown explanation.}
+    StatementSection:
+      description: |
+        One ordered custom section. Exactly one content shape applies:
+        markdown uses markdown; pdf requires pdfFileId; sample requires sample.
+        Foreign content fields are rejected. Repeat sample sections for multiple samples.
+        Title is an optional display heading, not the language availability title.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {type: string, enum: [markdown]}
+            title: {type: string, maxLength: 255}
+            markdown: {type: string}
+        - type: object
+          additionalProperties: false
+          required: [type, pdfFileId]
+          properties:
+            type: {type: string, enum: [pdf]}
+            title: {type: string, maxLength: 255}
+            pdfFileId: {type: string, format: uuid, description: Existing application/pdf assets file.}
+        - type: object
+          additionalProperties: false
+          required: [type, sample]
+          properties:
+            type: {type: string, enum: [sample]}
+            title: {type: string, maxLength: 255}
+            sample: {$ref: '#/components/schemas/StatementSample'}
     LocalizedContent:
       type: object
+      description: |
+        A language is unavailable when title is empty or whitespace-only. Such entries
+        are omitted from the new revision; a blank-title locale upsert removes that
+        language from the current revision. At least one titled language must remain.
+        Titles are trimmed; sample input/output is never trimmed. Disabled language
+        body fields are ignored after JSON decoding. Available locale codes must be unique.
+        standard uses statement/inputSpec/outputSpec/samples/constraints in that order;
+        markdown uses statement as the complete Markdown document; pdf uses pdfFileId;
+        custom uses the ordered sections array. Content belonging to a different mode
+        is rejected rather than silently discarded. Blank Markdown draft text is allowed.
       required: [locale, title]
       additionalProperties: false
       properties:
         locale: {type: string, enum: [zh-CN, en-US]}
-        title: {type: string, minLength: 1, maxLength: 255}
-        statement: {type: string}
-        inputSpec: {type: string}
-        outputSpec: {type: string}
+        title: {type: string, maxLength: 255, description: Empty/whitespace disables this language.}
+        statement: {type: string, description: Standard statement body or the full document in markdown mode.}
+        inputSpec: {type: string, description: Standard-mode Markdown input specification.}
+        outputSpec: {type: string, description: Standard-mode Markdown output specification.}
+        statementMode:
+          type: string
+          enum: [standard, markdown, pdf, custom]
+          default: standard
+          description: Selected independently for each available language; omitted mode means standard.
+        pdfFileId:
+          type: string
+          format: uuid
+          description: Required only for pdf mode; existing non-deleted assets file with Content-Type application/pdf.
+        samples:
+          type: array
+          items: {$ref: '#/components/schemas/StatementSample'}
+          description: Ordered samples for standard mode; not judge testcases.
+        constraints:
+          type: string
+          description: Markdown constraints/conventions for standard mode.
+        sections:
+          type: array
+          items: {$ref: '#/components/schemas/StatementSection'}
+          description: Required non-empty list for custom mode; exact array order is the rendering order.
         reason: {type: string, maxLength: 2048, writeOnly: true}
     LocalizedContentList:
       type: object
@@ -2983,17 +3052,50 @@ components:
         error: {nullable: true}
     ProblemCreateRequest:
       type: object
-      required: [slug, locale, title, typeCode]
+      description: |
+        Supply either the single-language fields locale/title/body, or locales for
+        multilingual creation; do not mix them. Empty-title languages are omitted,
+        and at least one available language is required. Statement fields follow
+        LocalizedContent. Existing single-language payloads default to standard mode.
+      required: [slug, typeCode]
+      oneOf:
+        - required: [locale, title]
+        - required: [locales]
       additionalProperties: false
       properties:
         slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
         bankId: {type: string, format: uuid}
         domainId: {type: string, format: uuid, description: Owning domain; defaults to the global root domain. Team domains require problem.create}
         locale: {type: string, enum: [zh-CN, en-US]}
-        title: {type: string, minLength: 1, maxLength: 255}
+        title: {type: string, maxLength: 255}
         statement: {type: string}
         inputSpec: {type: string}
         outputSpec: {type: string}
+        statementMode:
+          type: string
+          enum: [standard, markdown, pdf, custom]
+          default: standard
+          description: Selected independently for each available language; omitted mode means standard.
+        pdfFileId:
+          type: string
+          format: uuid
+          description: Required only for pdf mode; existing non-deleted assets file with Content-Type application/pdf.
+        samples:
+          type: array
+          items: {$ref: '#/components/schemas/StatementSample'}
+          description: Ordered samples for standard mode; not judge testcases.
+        constraints:
+          type: string
+          description: Markdown constraints/conventions for standard mode.
+        sections:
+          type: array
+          items: {$ref: '#/components/schemas/StatementSection'}
+          description: Required non-empty list for custom mode; exact array order is the rendering order.
+        locales:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/LocalizedContent'}
+          description: Complete initial language list; mutually exclusive with top-level locale/title/body fields.
         typeCode: {type: string}
         typeConfig:
           type: object
@@ -3015,6 +3117,7 @@ components:
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         locales:
+          description: Replaces the current language list in a new revision; blank-title entries are omitted and at least one titled language must remain.
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}

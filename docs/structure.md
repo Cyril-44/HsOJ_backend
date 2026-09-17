@@ -202,3 +202,39 @@ subsequent requests; internal judging remains independent of this policy.
 The append-only history is persisted in `storage.testdata_download_policies`.
 
 Frontend integration instructions: [`frontend-file-storage-prompt.md`](./frontend-file-storage-prompt.md).
+
+## Localized problem statement modes
+
+Each revision's `locales` includes only translations with non-empty trimmed
+`title`. Blank-title entries in a full locale replacement are omitted; a
+blank-title locale upsert removes that translation from the new revision.
+At least one titled language must remain. Historical translations remain in
+older revisions and can be restored by creating another revision.
+
+Each language independently selects `statementMode`:
+
+- `standard` (default): Markdown `statement`, `inputSpec`, `outputSpec`, ordered
+  `samples` (plain-text input/output, optional Markdown explanation), and Markdown
+  `constraints`. Samples are display content, separate from judge testdata.
+- `markdown`: `statement` contains the entire Markdown document.
+- `pdf`: `pdfFileId` references a registered, non-deleted `assets` object with
+  Content-Type `application/pdf`. The PDF may contain multiple pages.
+- `custom`: `sections` is a non-empty ordered array of `markdown`, `pdf` or
+  `sample` sections, each optionally titled. The array is the only ordering
+  authority; arbitrary top/bottom insertions and reordering are supported.
+
+Creating a problem accepts either the existing single-language fields or a
+`locales` array, never both. The locale upsert and full problem patch APIs accept
+the same statement shapes. Body fields from another mode are rejected; draft
+Markdown bodies may be empty. PDF IDs are validated against the file registry,
+not arbitrary URLs. PDF reads follow the existing authenticated, CAPTCHA-exempt
+assets download contract. Samples preserve whitespace exactly.
+
+Statement content, nested samples, section ordering and PDF references are
+stored in the existing PostgreSQL problem JSONB checkpoint with immutable
+revisions. Snapshot and read responses deep-copy nested data so callers cannot
+mutate historical revisions. No relational schema change is required for these
+additional statement fields; generic component tables remain the future
+relational projection boundary.
+
+Frontend handoff: [`frontend-problem-statement-prompt.md`](./frontend-problem-statement-prompt.md).
