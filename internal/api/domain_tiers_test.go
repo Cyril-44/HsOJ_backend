@@ -296,6 +296,10 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 				Verdict   string   `json:"verdictCode"`
 				MaxScore  *float64 `json:"maxScore"`
 				Artifacts *struct {
+					Input *struct {
+						FileID  string `json:"fileId"`
+						Preview string `json:"preview"`
+					} `json:"input"`
 					Output *struct {
 						Preview   string `json:"preview"`
 						Truncated bool   `json:"truncated"`
@@ -315,6 +319,14 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	cases := resultResponse.Data.Cases
 	if len(cases) != 1 || cases[0].Artifacts == nil || cases[0].Artifacts.Output == nil {
 		t.Fatalf("artifacts missing from /result: %s", record.Body.String())
+	}
+	input := cases[0].Artifacts.Input
+	if input == nil || input.Preview != "" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
+		t.Fatal("test input lost its original file policy reference")
+	}
+	denied := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", ownerToken, "")
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("input policy bypass: %d", denied.Code)
 	}
 	output := cases[0].Artifacts.Output
 	if output.Preview != "3" || output.Truncated || output.FileID == "" {

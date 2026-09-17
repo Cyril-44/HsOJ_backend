@@ -89,10 +89,10 @@ func TestLiveDriveUpload(t *testing.T) {
 	if err := jsonUnmarshalHelper(record.Body.String(), &node); err != nil {
 		t.Fatal(err)
 	}
-	// Presigned download from MinIO and the raw content path both work.
+	// MinIO objects are served only through the authenticated backend.
 	record = doJSON(t, s, http.MethodGet, "/drives/me/files/"+node.Data.FileID+"/download-url", token, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "X-Amz") {
-		t.Fatalf("presigned url expected from MinIO: %d %s", record.Code, record.Body.String())
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+node.Data.FileID+"/raw") {
+		t.Fatalf("authenticated backend URL expected: %d %s", record.Code, record.Body.String())
 	}
 }
 

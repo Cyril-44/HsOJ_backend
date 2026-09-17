@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS storage.drives (
 CREATE TABLE IF NOT EXISTS storage.files (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE CASCADE,
  parent_id uuid REFERENCES storage.files(id) ON DELETE CASCADE, kind storage.file_kind NOT NULL DEFAULT 'file',
+ category text NOT NULL CHECK (category IN ('testdata','userdata','assets')),
+ owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, problem_slug text NOT NULL DEFAULT '',
  path text NOT NULL, object_key text NOT NULL, content_type text NOT NULL DEFAULT 'application/octet-stream',
  size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), checksum text, created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
@@ -135,6 +137,7 @@ CREATE TABLE IF NOT EXISTS storage.files (
 );
 CREATE TABLE IF NOT EXISTS storage.file_versions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE CASCADE,
+ registry_file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
  version_no integer NOT NULL CHECK (version_no > 0), object_key text NOT NULL, checksum text,
  size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (file_id, version_no)
@@ -143,7 +146,7 @@ CREATE TABLE IF NOT EXISTS storage.drive_nodes (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE CASCADE,
  file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE CASCADE,
  parent_node_id uuid REFERENCES storage.drive_nodes(id) ON DELETE CASCADE,
- name text NOT NULL, position integer NOT NULL DEFAULT 0 CHECK (position >= 0),
+ name text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), position integer NOT NULL DEFAULT 0 CHECK (position >= 0),
  UNIQUE (drive_id, parent_node_id, name), UNIQUE (drive_id, file_id)
 );
 CREATE TABLE IF NOT EXISTS storage.file_permissions (
@@ -964,3 +967,13 @@ ALTER TABLE storage.files ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE storage.files ADD COLUMN IF NOT EXISTS checksum_sha256 text;
 -- Registry rows (judge artifacts, testdata assets) are drive-less.
 ALTER TABLE storage.files ALTER COLUMN drive_id DROP NOT NULL;
+
+-- Download policy is append-only: the highest revision is effective; no row denies.
+CREATE TABLE IF NOT EXISTS storage.testdata_download_policies (
+ file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
+ revision_no integer NOT NULL CHECK (revision_no > 0),
+ allowed boolean NOT NULL, changed_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ reason text NOT NULL CHECK (length(trim(reason)) BETWEEN 1 AND 2048),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (file_id, revision_no)
+);

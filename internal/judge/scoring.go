@@ -88,6 +88,10 @@ type scoreCaseMeta struct {
 	GroupName    string
 	GroupOrdinal int
 	MaxScore     float64
+	InputBytes   int64
+	AnswerBytes  int64
+	InputFileID  uuid.UUID
+	AnswerFileID uuid.UUID
 	InputText    string
 	AnswerText   string
 }
@@ -162,8 +166,20 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 				GroupOrdinal: group.Ordinal,
 				MaxScore:     submissionFullScore * share,
 				InputText:    testCase.Input.Text,
+				InputFileID:  testCase.Input.FileID,
+				AnswerFileID: testCase.ExpectedOutput.FileID,
+				InputBytes:   int64(len(testCase.Input.Text)),
+				AnswerBytes:  int64(len(testCase.ExpectedOutput.Text)),
 				AnswerText:   testCase.ExpectedOutput.Text,
 			}
+			meta := snapshot.Cases[caseID]
+			if meta.InputFileID != uuid.Nil {
+				meta.InputText = ""
+			}
+			if meta.AnswerFileID != uuid.Nil {
+				meta.AnswerText = ""
+			}
+			snapshot.Cases[caseID] = meta
 			groupMeta.CaseIDs = append(groupMeta.CaseIDs, caseID)
 			groupMeta.MaxScore += submissionFullScore * share
 		}
@@ -173,7 +189,7 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 }
 
 // storeArtifact persists one artifact copy and returns its wire form.
-func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *Artifact {
+func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string, testdata ...bool) *Artifact {
 	if content == "" {
 		return nil
 	}
@@ -183,11 +199,15 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *A
 		preview = preview[:artifactPreviewLimit]
 		truncated = true
 	}
+	if len(testdata) > 0 && testdata[0] {
+		preview = ""
+		truncated = true
+	}
 	// MinIO-backed path: bytes to the object store, only the uuid kept.
 	if s.objects != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if id, size, err := s.objects.Put(ctx, content, "text/plain; charset=utf-8"); err == nil {
+		if id, size, err := s.objects.Put(ctx, s.items[submissionID].UserID, s.items[submissionID].ProblemSlug, len(testdata) > 0 && testdata[0], content, "text/plain; charset=utf-8"); err == nil {
 			if parsed, parseErr := uuid.Parse(id); parseErr == nil {
 				if s.artifacts == nil {
 					s.artifacts = map[uuid.UUID]storedArtifact{}
@@ -218,10 +238,19 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		return nil
 	}
 	artifacts := &Artifacts{}
-	put := func(target **Artifact, content string) {
-		if stored := s.storeArtifactLocked(submissionID, content); stored != nil {
+	put := func(target **Artifact, content string, testdata ...bool) {
+		if stored := s.storeArtifactLocked(submissionID, content, testdata...); stored != nil {
 			*target = stored
 		}
+	}
+	// Test input/answer references keep their original download policy. Never
+	// include their bytes in result previews, which bypass file authentication.
+	putTestData := func(target **Artifact, id uuid.UUID, content string, size int64) {
+		if id != uuid.Nil {
+			*target = &Artifact{FileID: id, Bytes: size, Truncated: true}
+			return
+		}
+		put(target, content, true)
 	}
 	checkerMessage := caseReport.CheckerMessage
 	if checkerMessage == "" {
@@ -234,14 +263,14 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		put(&artifacts.Stderr, caseReport.Stderr)
 		put(&artifacts.CheckerOutput, checkerMessage)
 	case "output_only":
-		put(&artifacts.Answer, snapshot.Cases[caseReport.CaseID].AnswerText)
+		putTestData(&artifacts.Answer, snapshot.Cases[caseReport.CaseID].AnswerFileID, snapshot.Cases[caseReport.CaseID].AnswerText, snapshot.Cases[caseReport.CaseID].AnswerBytes)
 		put(&artifacts.Output, caseReport.Output)
 		put(&artifacts.CheckerOutput, checkerMessage)
 	default: // traditional
 		meta := snapshot.Cases[caseReport.CaseID]
-		put(&artifacts.Input, meta.InputText)
+		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText, meta.InputBytes)
 		put(&artifacts.Output, caseReport.Output)
-		put(&artifacts.Answer, meta.AnswerText)
+		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText, meta.AnswerBytes)
 		put(&artifacts.Stderr, caseReport.Stderr)
 		put(&artifacts.CheckerOutput, checkerMessage)
 	}

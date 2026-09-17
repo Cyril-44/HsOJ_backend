@@ -140,11 +140,14 @@ func TestCloudDriveLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(record.Body.Bytes()), &restored); err != nil || restored.Data.FileID == "" {
 		t.Fatalf("restore response: %s (%v)", record.Body.String(), err)
 	}
-	// The restored content round-trips through the drive download pointer
-	// (inline preview in fallback mode; presigned URL with MinIO attached).
+	// The download pointer contains no bytes or bearer capability.
 	record = doJSON(t, s, http.MethodGet, "/drives/me/files/"+restored.Data.FileID+"/download-url", token, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "# v1") {
-		t.Fatalf("restored content via drive pointer: %d %s", record.Code, record.Body.String())
+	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), "preview") {
+		t.Fatalf("download pointer: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/files/"+restored.Data.FileID+"/raw", token, "")
+	if record.Code != http.StatusOK || record.Body.String() != "# v1" {
+		t.Fatalf("restored bytes: %d %s", record.Code, record.Body.String())
 	}
 
 	// Soft delete keeps history; the node disappears from the active list.

@@ -211,6 +211,10 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
+	testdata, err = s.resolveTestData(ctx, input.ProblemSlug, testdata)
+	if err != nil {
+		return SubmissionView{}, err
+	}
 	isOpen := input.DefaultOpen
 	if input.OpenSource != nil {
 		isOpen = *input.OpenSource
@@ -512,6 +516,11 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrInvalidSubmission
 	}
+	testdata, err = s.resolveTestData(ctx, stored.ProblemSlug, testdata)
+	if err != nil {
+		s.mu.Unlock()
+		return SubmissionView{}, err
+	}
 	jobID := uuid.New()
 	now := time.Now().UTC()
 	revision := SubmissionRevision{
@@ -560,13 +569,12 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	return view, nil
 }
 
-// ArtifactDownload resolves a persisted artifact for an authorized viewer.
-// Visibility follows the submission rules: the submitter, their team, open
-// records, problem managers and platform admins.
-// ObjectStore is the slice of *storage.Service the judge needs.
+// ObjectStore is the private storage adapter used by the judge. Public file
+// downloads use the storage category policy at the API boundary.
 type ObjectStore interface {
-	Put(ctx context.Context, content, contentType string) (string, int64, error)
+	Put(ctx context.Context, owner uuid.UUID, problemSlug string, testdata bool, content, contentType string) (string, int64, error)
 	Get(ctx context.Context, fileID string) (string, error)
+	GetTestData(ctx context.Context, slug, fileID string) (string, error)
 }
 
 // SetObjectStore attaches the MinIO-backed storage service.
@@ -576,6 +584,8 @@ func (s *Service) SetObjectStore(objects ObjectStore) {
 	s.objects = objects
 }
 
+// ArtifactDownload is an internal legacy artifact reader. It is not used by
+// HTTP download routes, which require storage ownership and download policies.
 func (s *Service) ArtifactDownload(actor, fileID uuid.UUID) (string, error) {
 	// The judge-side registry is the visibility anchor for every artifact:
 	// object-store-backed ids are registered here too (with empty content),
@@ -1103,4 +1113,30 @@ func (s *Service) publish(id uuid.UUID, event LiveEvent) {
 		default:
 		}
 	}
+}
+
+// resolveTestData hydrates a private copy only for the internal judge adapter.
+// Public download policy never grants or restricts worker material access.
+func (s *Service) resolveTestData(ctx context.Context, slug string, revision problem.TestDataRevision) (problem.TestDataRevision, error) {
+	revision.Groups = append([]problem.Group(nil), revision.Groups...)
+	for gi := range revision.Groups {
+		g := &revision.Groups[gi]
+		g.Cases = append([]problem.Case(nil), g.Cases...)
+		for ci := range g.Cases {
+			for _, asset := range []*problem.Asset{&g.Cases[ci].Input, &g.Cases[ci].ExpectedOutput} {
+				if asset.FileID == uuid.Nil {
+					continue
+				}
+				if s.objects == nil {
+					return problem.TestDataRevision{}, ErrInvalidSubmission
+				}
+				content, err := s.objects.GetTestData(ctx, slug, asset.FileID.String())
+				if err != nil {
+					return problem.TestDataRevision{}, ErrJudgeUnavailable
+				}
+				asset.Text = content
+			}
+		}
+	}
+	return revision, nil
 }

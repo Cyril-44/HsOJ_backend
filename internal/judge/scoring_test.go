@@ -224,7 +224,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	if artifacts.Stderr.Preview != "boom" || artifacts.Stderr.Truncated {
 		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
 	}
-	if artifacts.Input.FileID == uuid.Nil || artifacts.Answer.Preview != "2\n" {
+	if artifacts.Input.FileID == uuid.Nil || artifacts.Answer.Preview != "" || artifacts.Input.Preview != "" {
 		t.Fatalf("snapshot-backed artifacts: %+v %+v", artifacts.Input, artifacts.Answer)
 	}
 	// Full content downloads through the visibility-checked store.
@@ -274,7 +274,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
 	ooartifacts := ooresult.CurrentRevision.CaseResults[0].Artifacts
-	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "42\n" || ooartifacts.Output == nil ||
+	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "" || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
 		ooartifacts.Input != nil || ooartifacts.Stderr != nil {
 		t.Fatalf("output-only artifacts: %+v", ooartifacts)
 	}

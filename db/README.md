@@ -64,3 +64,19 @@ grouped admin UI); `iam.user_permissions` is the global scope and
 `iam.domain_user_permissions` the per-domain scope. Evaluation precedence and
 the administrative rank rules are specified in
 [`docs/domain-authorization.md`](../docs/domain-authorization.md).
+
+## File registry and download policy
+
+`storage.files` records immutable `category/<uuid>` object keys, category,
+owner ID and associated problem slug. `storage.drive_nodes` points to the current
+registry file, while `storage.file_versions.registry_file_id` preserves each
+historical object. Testdata download permission defaults to denied; append-only
+`storage.testdata_download_policies` revisions retain the effective flag, actor,
+reason and timestamp. Internal judge reads are independent of that public flag.
+
+These changes require rebuilding the pre-release development database from
+`schema.sql` and `seed.sql`; old `files/<uuid>/v1` objects are not moved by startup.
+Use an isolated database for testing. `TestLiveStorageCategoriesAndRestart` reads
+`LIVE_DATABASE_URL` and optionally `LIVE_MINIO_ENDPOINT`, `LIVE_MINIO_ACCESS` and
+`LIVE_MINIO_SECRET`. Without a MinIO endpoint it exercises the actual MinIO client
+against an S3 HTTP fixture while still using PostgreSQL for restart verification.

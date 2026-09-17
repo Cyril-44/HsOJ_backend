@@ -25,6 +25,14 @@ import (
 
 const DefaultBucket = "hsoj-files"
 
+type Category string
+
+const (
+	TestData Category = "testdata"
+	UserData Category = "userdata"
+	Assets   Category = "assets"
+)
+
 var (
 	ErrNotFound  = errors.New("file not found")
 	ErrForbidden = errors.New("permission denied")
@@ -34,6 +42,9 @@ var (
 // FileRecord is the registry entry for one stored object version.
 type FileRecord struct {
 	ID          string    `json:"id"`
+	Category    Category  `json:"category"`
+	OwnerID     uuid.UUID `json:"ownerId"`
+	ProblemSlug string    `json:"problemSlug,omitempty"`
 	ObjectKey   string    `json:"objectKey"`
 	ContentType string    `json:"contentType"`
 	Checksum    string    `json:"checksum"`
@@ -89,7 +100,8 @@ type Service struct {
 	nodes       map[string]*DriveNode // nodeID -> node
 	byDrive     map[string][]string   // driveID -> nodeIDs (insertion order)
 	ownerDrives map[string]string     // ownerID -> driveID
-	versions    map[string][]Version  // fileID -> versions
+	policies    map[string][]DownloadPolicy
+	versions    map[string][]Version // fileID -> versions
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for
@@ -97,7 +109,7 @@ type Service struct {
 func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB) (*Service, error) {
 	s := &Service{
 		bucket: bucket, db: db,
-		files: map[string]*FileRecord{}, drives: map[string]*Drive{},
+		policies: map[string][]DownloadPolicy{}, files: map[string]*FileRecord{}, drives: map[string]*Drive{},
 		nodes: map[string]*DriveNode{}, byDrive: map[string][]string{},
 		ownerDrives: map[string]string{}, versions: map[string][]Version{},
 		durableFallback: db == nil,
@@ -143,6 +155,7 @@ func (s *Service) loadRegistry(ctx context.Context) error {
 		s.files[row.ID] = &FileRecord{
 			ID: row.ID, ObjectKey: row.ObjectKey, ContentType: row.ContentType,
 			Checksum: row.Checksum.String, Size: row.Size, Deleted: row.Deleted,
+			Category: Category(row.Category), OwnerID: row.OwnerID, ProblemSlug: row.ProblemSlug, CreatedAt: row.CreatedAt,
 		}
 	}
 	// Drive tree (only rows this deployment owns).
@@ -165,40 +178,48 @@ func (s *Service) loadRegistry(ctx context.Context) error {
 		return err
 	}
 	nodeRows, err := s.db.QueryContext(ctx, `
-		SELECT f.id::text, f.drive_id::text, f.path, COALESCE(f.object_key,''), f.size_bytes,
-		       COALESCE(f.checksum_sha256,''), f.deleted_at, f.updated_at
-		FROM storage.files f JOIN storage.drives d ON d.id = f.drive_id
-		WHERE d.owner_id IS NOT NULL`)
+ SELECT n.id::text,n.drive_id::text,n.name,n.file_id::text,f.size_bytes,f.deleted_at,n.updated_at,
+ (SELECT max(version_no) FROM storage.file_versions v WHERE v.file_id=n.id)
+ FROM storage.drive_nodes n JOIN storage.files f ON f.id=n.file_id`)
 	if err != nil {
 		return err
 	}
 	defer nodeRows.Close()
 	for nodeRows.Next() {
-		var node DriveNode
-		var fileID, checksum string
-		if err := nodeRows.Scan(&node.ID, &node.DriveID, &node.Name, &fileID, &node.Size, &checksum, &node.DeletedAt, &node.UpdatedAt); err != nil {
+		var n DriveNode
+		if err := nodeRows.Scan(&n.ID, &n.DriveID, &n.Name, &n.FileID, &n.Size, &n.DeletedAt, &n.UpdatedAt, &n.Version); err != nil {
 			return err
 		}
-		node.FileID = fileID
-		s.nodes[node.ID] = &node
-		s.byDrive[node.DriveID] = append(s.byDrive[node.DriveID], node.ID)
-		s.versions[node.ID] = append(s.versions[node.ID], Version{
-			VersionNo: 1, FileID: fileID, Size: node.Size, Checksum: checksum,
-			CreatedAt: node.UpdatedAt,
-		})
+		s.nodes[n.ID] = &n
+		s.byDrive[n.DriveID] = append(s.byDrive[n.DriveID], n.ID)
 	}
-	return nodeRows.Err()
-}
-
-func (s *Service) objectKey(fileID string, version int) string {
-	return fmt.Sprintf("files/%s/v%d", fileID, version)
+	if err := nodeRows.Err(); err != nil {
+		return err
+	}
+	rowsV, err := s.db.QueryContext(ctx, `SELECT file_id::text,version_no,registry_file_id::text,size_bytes,checksum,created_at FROM storage.file_versions ORDER BY version_no`)
+	if err != nil {
+		return err
+	}
+	defer rowsV.Close()
+	for rowsV.Next() {
+		var id string
+		var v Version
+		if err := rowsV.Scan(&id, &v.VersionNo, &v.FileID, &v.Size, &v.Checksum, &v.CreatedAt); err != nil {
+			return err
+		}
+		s.versions[id] = append(s.versions[id], v)
+	}
+	if err := rowsV.Err(); err != nil {
+		return err
+	}
+	return s.loadPolicies(ctx)
 }
 
 // Put stores content and returns the registry record.  With MinIO attached
 // the bytes go to the object store; otherwise they ride in the record
 // (fallback mode only).
-func (s *Service) Put(ctx context.Context, content, contentType string) (*FileRecord, error) {
-	if content == "" {
+func (s *Service) Put(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, content, contentType string) (*FileRecord, error) {
+	if content == "" || (category != TestData && category != UserData && category != Assets) || ownerID == uuid.Nil || (category == TestData && problemSlug == "") {
 		return nil, ErrInvalid
 	}
 	if contentType == "" {
@@ -206,7 +227,7 @@ func (s *Service) Put(ctx context.Context, content, contentType string) (*FileRe
 	}
 	sum := sha256.Sum256([]byte(content))
 	fileID := uuid.NewString()
-	key := s.objectKey(fileID, 1)
+	key := string(category) + "/" + fileID
 	if s.client != nil {
 		_, err := s.client.PutObject(ctx, s.bucket, key, strings.NewReader(content), int64(len(content)),
 			minio.PutObjectOptions{ContentType: contentType})
@@ -215,36 +236,34 @@ func (s *Service) Put(ctx context.Context, content, contentType string) (*FileRe
 		}
 	}
 	record := &FileRecord{
-		ID: fileID, ObjectKey: key, ContentType: contentType,
+		ID: fileID, ObjectKey: key, ContentType: contentType, Category: category, OwnerID: ownerID, ProblemSlug: problemSlug,
 		Checksum: hex.EncodeToString(sum[:]), Size: int64(len(content)),
 		CreatedAt: time.Now().UTC(),
 	}
 	if s.client == nil {
 		record.content = content
 	}
-	s.mu.Lock()
-	s.files[fileID] = record
-	s.mu.Unlock()
 	if s.db != nil {
 		_, err := s.db.ExecContext(ctx, `
 			INSERT INTO storage.files (id, drive_id, parent_id, kind, path, object_key,
-			                           content_type, size_bytes, checksum_sha256, created_by, updated_at)
-			VALUES ($1, NULL, NULL, 'file', $2, $3, $4, $5, $6, NULL, now())`,
-			fileID, "registry/"+fileID, key, contentType, record.Size, record.Checksum)
+			                           content_type, size_bytes, checksum_sha256, created_by, updated_at, category, owner_id, problem_slug)
+            VALUES ($1, NULL, NULL, 'file', $2, $3, $4, $5, $6, $7, now(), $8, $7, $9)`,
+			fileID, "registry/"+fileID, key, contentType, record.Size, record.Checksum, ownerID, category, problemSlug)
 		if err != nil {
 			return nil, err
 		}
 	}
+	s.mu.Lock()
+	s.files[fileID] = record
+	s.mu.Unlock()
 	return record, nil
 }
 
 // Get returns the full content of one file by id.
 func (s *Service) Get(ctx context.Context, fileID string) (string, error) {
-	s.mu.RLock()
-	record, ok := s.files[fileID]
-	s.mu.RUnlock()
-	if !ok || record.Deleted {
-		return "", ErrNotFound
+	record, err := s.Record(fileID)
+	if err != nil {
+		return "", err
 	}
 	if s.client == nil {
 		if record.content == "" {
@@ -262,25 +281,6 @@ func (s *Service) Get(ctx context.Context, fileID string) (string, error) {
 		return "", err
 	}
 	return string(raw), nil
-}
-
-// Presign returns a short-lived download URL (MinIO deployments); ok=false
-// when only the in-memory fallback is active.
-func (s *Service) Presign(ctx context.Context, fileID string) (string, bool, error) {
-	s.mu.RLock()
-	record, ok := s.files[fileID]
-	s.mu.RUnlock()
-	if !ok || record.Deleted {
-		return "", false, ErrNotFound
-	}
-	if s.client == nil {
-		return "", false, nil
-	}
-	url, err := s.client.PresignedGetObject(ctx, s.bucket, record.ObjectKey, 5*time.Minute, nil)
-	if err != nil {
-		return "", false, err
-	}
-	return url.String(), true, nil
 }
 
 // SoftDelete hides a file while keeping registry + object history.
@@ -357,81 +357,60 @@ func (s *Service) Upload(ctx context.Context, ownerID uuid.UUID, name, contentTy
 	if strings.TrimSpace(name) == "" || len(name) > 255 {
 		return DriveNode{}, ErrInvalid
 	}
-	record, err := s.Put(ctx, content, contentType)
-	if err != nil {
-		return DriveNode{}, err
-	}
 	drive, err := s.EnsureUserDrive(ctx, ownerID, "")
 	if err != nil {
 		return DriveNode{}, err
 	}
+	record, err := s.Put(ctx, UserData, ownerID, "", content, contentType)
+	if err != nil {
+		return DriveNode{}, err
+	}
 	node := DriveNode{
-		ID: uuid.NewString(), DriveID: drive.ID, Name: name, FileID: record.ID,
+		ID: record.ID, DriveID: drive.ID, Name: name, FileID: record.ID,
 		Version: 1, Size: record.Size, UpdatedAt: time.Now().UTC(),
+	}
+	if err := s.persistVersion(ctx, node, *record, true); err != nil {
+		return DriveNode{}, err
 	}
 	s.mu.Lock()
 	s.nodes[node.ID] = &node
 	s.byDrive[drive.ID] = append(s.byDrive[drive.ID], node.ID)
-	s.versions[node.ID] = append(s.versions[node.ID], Version{
-		VersionNo: 1, FileID: node.FileID, Size: record.Size,
-		Checksum: record.Checksum, CreatedAt: node.UpdatedAt,
-	})
+	s.versions[node.ID] = append(s.versions[node.ID], Version{VersionNo: 1, FileID: record.ID, Size: record.Size, Checksum: record.Checksum, CreatedAt: node.UpdatedAt})
 	s.mu.Unlock()
-	if s.db != nil {
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE storage.files SET drive_id = $2, path = $3, object_key = $4,
-			       checksum_sha256 = $5, created_by = $6, updated_at = now()
-			WHERE id = $1`,
-			record.ID, drive.ID, "drive/"+drive.ID+"/"+node.ID, record.ObjectKey,
-			record.Checksum, ownerID)
-		if err != nil {
-			return DriveNode{}, err
-		}
-	}
 	return node, nil
 }
 
 // NewVersion adds another immutable version to an existing drive file.
 func (s *Service) NewVersion(ctx context.Context, ownerID uuid.UUID, nodeID, contentType, content string) (DriveNode, error) {
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	node, ok := s.nodes[nodeID]
-	driveID := ""
-	if ok {
-		if d, dok := s.drives[node.DriveID]; dok {
-			driveID = d.ID
-		}
-	}
-	versionNo := 0
-	if ok {
-		versionNo = node.Version
-	}
-	s.mu.RUnlock()
-	if !ok || driveID == "" {
+	if !ok {
 		return DriveNode{}, ErrNotFound
 	}
-	s.mu.RLock()
 	drive := s.drives[node.DriveID]
-	s.mu.RUnlock()
-	if drive.OwnerID != ownerID.String() {
+	if drive == nil || drive.OwnerID != ownerID.String() {
 		return DriveNode{}, ErrForbidden
 	}
-	record, err := s.Put(ctx, content, contentType)
+	// Release while uploading; serialize the version transition after the upload.
+	s.mu.Unlock()
+	record, err := s.Put(ctx, UserData, ownerID, "", content, contentType)
+	s.mu.Lock()
 	if err != nil {
 		return DriveNode{}, err
 	}
-	versionNo++
-	s.mu.Lock()
-	node.FileID = record.ID
-	node.Version = versionNo
-	node.Size = record.Size
-	node.UpdatedAt = time.Now().UTC()
-	node.DeletedAt = nil
-	s.versions[node.ID] = append(s.versions[node.ID], Version{
-		VersionNo: versionNo, FileID: record.ID, Size: record.Size,
-		Checksum: record.Checksum, CreatedAt: node.UpdatedAt,
-	})
-	s.mu.Unlock()
-	return *node, nil
+	next := *node
+	next.FileID = record.ID
+	next.Version++
+	next.Size = record.Size
+	next.UpdatedAt = time.Now().UTC()
+	next.DeletedAt = nil
+	if err := s.persistVersion(ctx, next, *record, false); err != nil {
+		return DriveNode{}, err
+	}
+	*node = next
+	s.versions[node.ID] = append(s.versions[node.ID], Version{VersionNo: next.Version, FileID: record.ID, Size: record.Size, Checksum: record.Checksum, CreatedAt: next.UpdatedAt})
+	return next, nil
 }
 
 // Nodes lists the drive's files (including soft-deleted ones for history).
@@ -496,10 +475,7 @@ func (s *Service) RestoreVersion(ctx context.Context, ownerID, nodeID uuid.UUID,
 	if err != nil {
 		return DriveNode{}, err
 	}
-	s.mu.RLock()
-	node := s.nodes[nodeID.String()]
-	current := node.FileID
-	s.mu.RUnlock()
+
 	var target Version
 	found := false
 	for _, v := range versions {
@@ -522,8 +498,8 @@ func (s *Service) RestoreVersion(ctx context.Context, ownerID, nodeID uuid.UUID,
 		contentType = record.ContentType
 		content = record.content
 	}
-	if s.client != nil {
-		object, err := s.client.GetObject(ctx, s.bucket, s.objectKey(target.FileID, 1), minio.GetObjectOptions{})
+	if s.client != nil && known {
+		object, err := s.client.GetObject(ctx, s.bucket, record.ObjectKey, minio.GetObjectOptions{})
 		if err == nil {
 			if raw, readErr := io.ReadAll(object); readErr == nil {
 				content = string(raw)
@@ -534,6 +510,5 @@ func (s *Service) RestoreVersion(ctx context.Context, ownerID, nodeID uuid.UUID,
 	if content == "" {
 		return DriveNode{}, ErrNotFound
 	}
-	_ = current
 	return s.NewVersion(ctx, ownerID, nodeID.String(), contentType, content)
 }

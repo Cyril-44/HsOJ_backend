@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -125,6 +126,10 @@ func (s *Store) LoadState(ctx context.Context, service string, target any) (bool
 // LoadFileRegistry returns (id, object_key, content_type, checksum, size,
 // deleted) for every registered file, used by the storage service at boot.
 type FileRow struct {
+	Category    string
+	OwnerID     uuid.UUID
+	ProblemSlug string
+	CreatedAt   time.Time
 	ID          string
 	ObjectKey   string
 	ContentType string
@@ -136,7 +141,7 @@ type FileRow struct {
 func (s *Store) LoadFileRegistry(ctx context.Context) (map[string]FileRow, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id::text, COALESCE(object_key,''), COALESCE(content_type,'application/octet-stream'),
-		       checksum, COALESCE(size_bytes,0), deleted_at IS NOT NULL
+		       checksum_sha256, COALESCE(size_bytes,0), deleted_at IS NOT NULL, category, COALESCE(owner_id, '00000000-0000-0000-0000-000000000000'::uuid), problem_slug, created_at
 		FROM storage.files`)
 	if err != nil {
 		return nil, err
@@ -145,7 +150,7 @@ func (s *Store) LoadFileRegistry(ctx context.Context) (map[string]FileRow, error
 	out := map[string]FileRow{}
 	for rows.Next() {
 		var row FileRow
-		if err := rows.Scan(&row.ID, &row.ObjectKey, &row.ContentType, &row.Checksum, &row.Size, &row.Deleted); err != nil {
+		if err := rows.Scan(&row.ID, &row.ObjectKey, &row.ContentType, &row.Checksum, &row.Size, &row.Deleted, &row.Category, &row.OwnerID, &row.ProblemSlug, &row.CreatedAt); err != nil {
 			return nil, err
 		}
 		out[row.ID] = row

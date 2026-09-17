@@ -85,8 +85,9 @@ paths:
               schema: {$ref: '#/components/schemas/DriveNodeListEnvelope'}
     post:
       summary: Upload a file (or a new version when nodeId is given)
-      description: Content is UTF-8 text in JSON; bytes land in MinIO (bucket hsoj-files) and only the file uuid is stored in the database.
-      security: [{bearerAuth: []}]
+      description: Content is UTF-8 text or base64 binary in JSON; bytes land at userdata/{uuid} in the configured MinIO bucket; file ownership and immutable versions are persisted.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -102,7 +103,8 @@ paths:
   /drives/me/nodes/{nodeId}:
     delete:
       summary: Soft-delete a drive file (history is kept)
-      security: [{bearerAuth: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
       requestBody:
@@ -126,7 +128,8 @@ paths:
   /drives/me/nodes/{nodeId}/versions/{versionNo}/restore:
     post:
       summary: Roll the file forward to a historical version (new version, history untouched)
-      security: [{bearerAuth: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
         - {name: versionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
@@ -144,23 +147,24 @@ paths:
               schema: {$ref: '#/components/schemas/DriveNodeEnvelope'}
   /drives/me/files/{fileId}/download-url:
     get:
-      summary: Presigned MinIO download pointer (ownership-checked)
-      security: [{bearerAuth: []}]
+      summary: Authenticated download pointer for the caller's userdata file
+      description: |
+        Compatibility alias of /files/{id}/download-url, restricted to userdata.
+        Historical file versions retain their original owner. Returns no MinIO URL
+        or preview; fetch the returned raw URL with bearer auth and a fresh v3 token.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50}
       parameters:
         - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
         "200":
-          description: Download pointer (url + expiresIn; inline preview in fallback mode)
+          description: Authenticated backend download pointer
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  fileId: {type: string, format: uuid}
-                  url: {type: string}
-                  expiresIn: {type: integer}
-                  preview: {type: string}
-        "403": {description: File not owned by the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              schema: {$ref: '#/components/schemas/FileDownloadEnvelope'}
+        "401": {description: Login required}
+        "403": {description: File not owned by caller, not userdata, or CAPTCHA failed}
+        "404": {description: File missing or deleted}
   /posts/{slug}/operations:
     get:
       summary: Immutable operation audit trail of one blog
@@ -1629,49 +1633,153 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "200": {description: Caller workspaces}
-  /files/{id}/download-url:
-    get:
-      summary: Resolve a persisted artifact to a short-lived content URL
+  /files:
+    post:
+      summary: Upload a testdata file or a statement asset
       description: |
-        Visibility follows the owning submission (submitter, their team,
-        open-source records, problem managers, platform admins); forbidden
-        and unknown ids both yield 403/404 without leaking existence.
-        The returned URL is served by GET /files/{id}/raw.
-      security: [{bearerAuth: []}]
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
+        Requires login. The server assigns the UUID and owner from the bearer token.
+        Objects are stored as testdata/{uuid} or assets/{uuid}. Testdata requires
+        management permission on problemSlug and reCAPTCHA v3 action file_write;
+        assets are exempt from CAPTCHA. Provide exactly one of content (UTF-8) or
+        contentBase64 (binary). Use /drives/me/nodes for personal userdata files.
+        Testdata downloads default to denied until a manager enables the policy.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category]
+              properties:
+                category: {type: string, enum: [testdata, assets]}
+                problemSlug: {type: string, description: Required for testdata; caller must manage this problem.}
+                contentType: {type: string, default: application/octet-stream}
+                content: {type: string}
+                contentBase64: {type: string, format: byte}
+              oneOf:
+                - required: [content]
+                - required: [contentBase64]
+      responses:
+        "201":
+          description: Immutable file registry record
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StoredFileEnvelope'}
+        "400": {description: Invalid category or content encoding}
+        "401": {description: Login required}
+        "403": {description: Problem management permission or CAPTCHA verification failed}
+  /files/{id}/download-policy:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read a testdata file's effective policy and immutable policy history
+      description: Requires management permission on the associated problem. No revisions means allowed=false.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
       responses:
         "200":
-          description: Download pointer
+          description: Current policy with oldest-first revisions
           content:
             application/json:
               schema:
                 type: object
-                required: [fileId, url, expiresIn]
                 properties:
-                  fileId: {type: string, format: uuid}
-                  url: {type: string, description: 'Content URL served by /files/{id}/raw'}
-                  expiresIn: {type: integer}
-        "403": {description: Artifact not visible to the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-  /files/{id}/raw:
-    get:
-      summary: Stream the full artifact content behind the same visibility rule
-      security: [{bearerAuth: []}]
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
+                  data:
+                    type: object
+                    required: [fileId, allowed, revisions]
+                    properties:
+                      fileId: {type: string, format: uuid}
+                      allowed: {type: boolean}
+                      revisions: {type: array, items: {$ref: '#/components/schemas/TestdataDownloadPolicy'}}
+        "401": {description: Login required}
+        "403": {description: Not a testdata manager or CAPTCHA failed}
+        "404": {description: File missing or deleted}
+    patch:
+      summary: Append a testdata download policy revision
+      description: |
+        Requires management permission on the associated problem. A non-empty reason
+        is mandatory. Revocation applies to subsequent raw and download-url requests.
+        Restore a historical setting by sending that allowed value with a new reason;
+        previous revisions are never rewritten. This policy does not block internal judging.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allowed, reason]
+              properties:
+                allowed: {type: boolean}
+                reason: {type: string, minLength: 1, maxLength: 2048}
       responses:
         "200":
-          description: Full artifact content (text/plain)
+          description: New immutable policy revision
           content:
-            text/plain:
-              schema: {type: string}
-        "403": {description: Artifact not visible to the caller, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {$ref: '#/components/schemas/TestdataDownloadPolicy'}
+        "400": {description: Invalid policy or missing reason}
+        "401": {description: Login required}
+        "403": {description: Not a testdata manager or CAPTCHA failed}
+        "404": {description: File missing or deleted}
+  /files/{id}/download-url:
+    get:
+      summary: Resolve a file to an authenticated backend download URL
+      description: |
+        All categories require login. Userdata requires exact owner/token identity;
+        administrators, team members and public submission visibility do not bypass it.
+        Testdata requires an explicitly enabled download policy and visibility of the
+        associated problem. Assets require login only. Non-assets require reCAPTCHA v3
+        action file_download. The returned URL is /files/{id}/raw and independently
+        rechecks login, permissions and a fresh CAPTCHA token on each request.
+        expiresIn=0 denotes a stable backend path, not a presigned bearer capability.
+        No inline preview or MinIO URL is returned. Responses use Cache-Control: private, no-store.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50, exemptCategory: assets}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Authenticated download pointer
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FileDownloadEnvelope'}
+        "401": {description: Login required}
+        "403": {description: Download denied or CAPTCHA failed}
+        "404": {description: File missing or deleted}
+        "503": {description: CAPTCHA verification unavailable}
+  /files/{id}/raw:
+    get:
+      summary: Download file bytes with authentication and category-specific authorization
+      description: |
+        Same policy as download-url, including v3 action file_download for non-assets.
+        This endpoint can be fetched directly with the file ID; a pointer request is
+        optional. Always send Authorization. Non-assets need a fresh X-Recaptcha-Token.
+        Safe raster assets are inline; other files are attachments. Responses include
+        private/no-store, nosniff and a sandbox CSP. Use authenticated fetch plus Blob
+        URLs for images, because ordinary img tags cannot attach a bearer header.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50, exemptCategory: assets}
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Original file bytes with the stored Content-Type
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "401": {description: Login required}
+        "403": {description: Download denied or CAPTCHA failed}
+        "404": {description: File missing or deleted}
+        "503": {description: CAPTCHA verification unavailable}
   /submissions:
     get:
       summary: List submissions (own history, public plaza, or per problem/contest/team)
@@ -2911,7 +3019,49 @@ components:
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
         reason: {type: string, maxLength: 2048}
+    StoredFileEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          required: [id, category, ownerId, objectKey, contentType, checksum, size, createdAt]
+          properties:
+            id: {type: string, format: uuid}
+            category: {type: string, enum: [testdata, userdata, assets]}
+            ownerId: {type: string, format: uuid}
+            problemSlug: {type: string}
+            objectKey: {type: string, description: Internal category/UUID key, not a download URL.}
+            contentType: {type: string}
+            checksum: {type: string}
+            size: {type: integer, format: int64}
+            createdAt: {type: string, format: date-time}
+    FileDownloadEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          required: [fileId, category, url, expiresIn]
+          properties:
+            fileId: {type: string, format: uuid}
+            category: {type: string, enum: [testdata, userdata, assets]}
+            url: {type: string, description: Authenticated backend raw endpoint.}
+            expiresIn: {type: integer, enum: [0], description: Stable path; authorization is rechecked per request.}
+    TestdataDownloadPolicy:
+      type: object
+      required: [revisionNo, allowed, changedBy, reason, createdAt]
+      properties:
+        revisionNo: {type: integer, minimum: 1}
+        allowed: {type: boolean}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+        createdAt: {type: string, format: date-time}
     TestAsset:
+      description: |
+        On write, provide text or an existing fileId, never both. Text is stored in
+        testdata/{uuid}; responses return fileId without text. File references must
+        belong to the same problem and category testdata. Download permission is
+        checked only through the authenticated file endpoints; internal judging
+        reads these objects independently of public download policy.
       type: object
       properties:
         text: {type: string}
@@ -3119,7 +3269,10 @@ components:
       description: |
         Persisted case artifact: `preview` carries the first 1 KiB of the
         content (truncated); `fileId` references the persisted full copy and
-        is downloadable via `GET /files/{id}/download-url`.
+        is downloadable via `GET /files/{id}/download-url` subject to file category rules.
+        Test input and expected-answer artifacts return fileId/bytes/truncated only,
+        never an inline preview. Their IDs retain the original testdata download
+        policy. Output/log downloads require the submitting user's credentials.
       required: [truncated]
       properties:
         preview: {type: string, description: First 1 KiB of the artifact text.}
@@ -4236,12 +4389,16 @@ components:
         error: {nullable: true}
     DriveUploadRequest:
       type: object
-      required: [name, content]
+      required: [name]
+      oneOf:
+        - required: [content]
+        - required: [contentBase64]
       additionalProperties: false
       properties:
         name: {type: string, minLength: 1, maxLength: 255}
         contentType: {type: string, default: application/octet-stream}
         content: {type: string, description: UTF-8 text content stored in MinIO}
+        contentBase64: {type: string, format: byte, description: Binary content; mutually exclusive with content.}
         nodeId: {type: string, format: uuid, description: Given, uploads a new version of that node instead}
     DriveVersion:
       type: object

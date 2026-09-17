@@ -56,8 +56,12 @@ type Server struct {
 // interface (Put returns the FileRecord identity/size).
 type objectStoreAdapter struct{ service *storage.Service }
 
-func (a objectStoreAdapter) Put(ctx context.Context, content, contentType string) (string, int64, error) {
-	record, err := a.service.Put(ctx, content, contentType)
+func (a objectStoreAdapter) Put(ctx context.Context, owner uuid.UUID, problemSlug string, testdata bool, content, contentType string) (string, int64, error) {
+	category := storage.UserData
+	if testdata {
+		category = storage.TestData
+	}
+	record, err := a.service.Put(ctx, category, owner, problemSlug, content, contentType)
 	if err != nil {
 		return "", 0, err
 	}
@@ -65,6 +69,17 @@ func (a objectStoreAdapter) Put(ctx context.Context, content, contentType string
 }
 
 func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, error) {
+	return a.service.Get(ctx, fileID)
+}
+
+func (a objectStoreAdapter) GetTestData(ctx context.Context, slug, fileID string) (string, error) {
+	record, err := a.service.Record(fileID)
+	if err != nil {
+		return "", err
+	}
+	if record.Category != storage.TestData || record.ProblemSlug != slug {
+		return "", storage.ErrForbidden
+	}
 	return a.service.Get(ctx, fileID)
 }
 
@@ -109,6 +124,28 @@ func New(cfg config.Config) *Server {
 			storageService, _ = storage.New("", "", "", "", false, nil)
 		}
 	}
+	problemService.SetTestAssetStore(func(actor uuid.UUID, slug string, asset problem.Asset) (problem.Asset, error) {
+		if asset.FileID != uuid.Nil {
+			record, err := storageService.Record(asset.FileID.String())
+			if err != nil || record.Category != storage.TestData || record.ProblemSlug != slug || asset.Text != "" {
+				return problem.Asset{}, problem.ErrInvalidInput
+			}
+			return asset, nil
+		}
+		if asset.Text == "" {
+			return asset, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if stateStore != nil {
+			(&Server{auth: authService, stateStore: stateStore}).syncAuthUsers(ctx)
+		}
+		record, err := storageService.Put(ctx, storage.TestData, actor, slug, asset.Text, "text/plain; charset=utf-8")
+		if err != nil {
+			return problem.Asset{}, err
+		}
+		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
+	})
 	if stateStore != nil {
 		slog.Warn("PERSISTENCE: durable — PostgreSQL checkpoints enabled; data survives restarts")
 		restoreAll(stateStore, "auth", authService)
@@ -303,18 +340,24 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problem-banks", s.createProblemBank)
 			})
 			r.Get("/workspaces", s.workspaces)
-			r.Get("/files/{id}/download-url", s.downloadURL)
-			r.Get("/files/{id}/raw", s.artifactRaw)
+			r.With(s.authorizeFileDownload).Get("/files/{id}/download-url", s.downloadURL)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Post("/files", s.uploadFile)
+				r.With(s.requireRecaptcha("file_write", true)).Patch("/files/{id}/download-policy", s.updateDownloadPolicy)
+			})
+			r.With(s.requireRecaptcha("file_read", true)).Get("/files/{id}/download-policy", s.downloadPolicy)
+			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
 			// Cloud drive (MinIO-backed, per-user, versioned).
 			r.Get("/drives/me", s.driveMe)
 			r.Get("/drives/me/nodes", s.driveNodes)
-			r.Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
+			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
 			r.Get("/drives/me/nodes/{nodeId}/versions", s.driveVersions)
-			r.Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
-			r.Get("/drives/me/files/{fileId}/download-url", s.driveDownload)
+			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
+			r.With(s.authorizeFileDownload).Get("/drives/me/files/{fileId}/download-url", s.downloadURL)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Post("/drives/me/nodes", s.driveUpload)
+				r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUpload)
 			})
 			// Admin user management (platform admins; /admin v2 policy).
 			r.Group(func(r chi.Router) {
@@ -1273,42 +1316,6 @@ func (s *Server) writeProblemError(w http.ResponseWriter, r *http.Request, err e
 func (s *Server) workspaces(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	httpx.Write(w, r, 200, map[string]any{"items": []any{map[string]any{"type": "personal", "ownerId": u.ID}}})
-}
-func (s *Server) downloadURL(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	fileID, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
-		return
-	}
-	// Visibility mirrors the owning submission (submitter/team/open-source/
-	// manager/admin); unresolvable or forbidden ids are indistinguishable.
-	if _, err := s.judgeService.ArtifactDownload(u.ID, fileID); err != nil {
-		s.writeJudgeError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{
-		"fileId": fileID, "url": "/files/" + fileID.String() + "/raw", "expiresIn": 300,
-	})
-}
-
-// artifactRaw streams the full artifact content behind the same visibility
-// check as download-url (the URL download-url hands out points here).
-func (s *Server) artifactRaw(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	fileID, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
-		return
-	}
-	content, err := s.judgeService.ArtifactDownload(u.ID, fileID)
-	if err != nil {
-		s.writeJudgeError(w, r, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("X-Request-ID", httpx.RequestID(r))
-	_, _ = w.Write([]byte(content))
 }
 func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())

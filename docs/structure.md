@@ -63,8 +63,10 @@ winning.  Initial policy rows are:
 | `/teams` | reCAPTCHA v3 action `team_write` for team create/member writes |
 | `/discussion-posts` | reCAPTCHA v3 action `discussion_publish` for floor edits/retracts |
 
-Read-only calls do not require a CAPTCHA token unless an abuse rule explicitly
-adds one.  The verifier must bind the expected v3 action and hostname, reject
+Read-only calls normally do not require a CAPTCHA token. File downloads are an
+exception: non-assets use v3 action `file_download`; testdata policy inspection
+uses `file_read`. File uploads, drive writes and policy changes use `file_write`.
+Assets are exempt from CAPTCHA but always require login.  The verifier must bind the expected v3 action and hostname, reject
 expired/replayed tokens, rate-limit failures, and record only provider metadata
 that is safe to retain.
 
@@ -166,3 +168,37 @@ Freeze a migration baseline only before admitting production data.
    common revision service.
 6. Finish administrator list/filter/export endpoints, retention jobs, metrics,
    integration tests and OpenAPI request/response schemas.
+
+## File storage and download authorization
+
+Objects are immutable and use exactly `testdata/<uuid>`, `userdata/<uuid>` or
+`assets/<uuid>` in the configured private bucket. The registry stores category,
+owner identity and (for testdata) the associated problem slug. Userdata includes
+personal drive versions and judge output/log files; ownership is checked against
+the authenticated user, with no admin/team/public-submission bypass. Safe raster
+assets may render inline; all assets still require login.
+
+`POST /files` uploads assets or problem-managed testdata (text or base64 bytes).
+Personal uploads use `POST /drives/me/nodes`. Inline testcase text is converted
+to immutable testdata objects when creating a revision; existing file references
+must be testdata for the same problem. Judge materialization resolves these
+references internally without requiring public download permission. Test input
+and expected-answer result artifacts keep the original file IDs, omit previews,
+and inherit the original download policy.
+
+`GET /files/{id}/download-url` returns an authenticated backend path, with
+`expiresIn: 0`; it does not return a presigned URL or inline content. Both this
+endpoint and `GET /files/{id}/raw` check login, stored category and authorization
+on every request. Non-assets also require a fresh v3 `file_download` token.
+`GET /drives/me/files/{fileId}/download-url` is a userdata-only compatibility alias.
+Responses are private and non-cacheable.
+
+Testdata downloads default to denied, including for the uploader. A manager of
+the associated problem may use `GET/PATCH /files/{id}/download-policy` to inspect
+or change the policy. Every patch appends an immutable revision (allowed, actor,
+reason, timestamp); sending a historical value creates a new revision. Once
+allowed, download still requires visibility of the problem. Revocation affects
+subsequent requests; internal judging remains independent of this policy.
+The append-only history is persisted in `storage.testdata_download_policies`.
+
+Frontend integration instructions: [`frontend-file-storage-prompt.md`](./frontend-file-storage-prompt.md).

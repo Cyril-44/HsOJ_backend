@@ -109,13 +109,19 @@ func (s *Server) driveNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		Name        string `json:"name"`
-		ContentType string `json:"contentType"`
-		Content     string `json:"content"`
-		NodeID      string `json:"nodeId,omitempty"`
+		Name          string  `json:"name"`
+		ContentType   string  `json:"contentType"`
+		Content       *string `json:"content"`
+		ContentBase64 *string `json:"contentBase64"`
+		NodeID        string  `json:"nodeId,omitempty"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid upload request", nil)
+		return
+	}
+	content, err := fileContent(input.Content, input.ContentBase64)
+	if err != nil {
+		s.writeStorageError(w, r, err)
 		return
 	}
 	if input.NodeID != "" {
@@ -124,7 +130,7 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid nodeId", nil)
 			return
 		}
-		node, err := s.storageService.NewVersion(r.Context(), u.ID, nodeID.String(), input.ContentType, input.Content)
+		node, err := s.storageService.NewVersion(r.Context(), u.ID, nodeID.String(), input.ContentType, content)
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
@@ -132,7 +138,7 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusCreated, node)
 		return
 	}
-	node, err := s.storageService.Upload(r.Context(), u.ID, input.Name, input.ContentType, input.Content)
+	node, err := s.storageService.Upload(r.Context(), u.ID, input.Name, input.ContentType, content)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
@@ -201,50 +207,16 @@ func (s *Server) driveRestoreVersion(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, node)
 }
 
-func (s *Server) driveDownload(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	fileID, err := uuid.Parse(chi.URLParam(r, "fileId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
-		return
-	}
-	// Ownership: the file must belong to one of the caller's drive nodes.
-	nodes, err := s.storageService.Nodes(u.ID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusInternalServerError, "storage_error", "drive unavailable", nil)
-		return
-	}
-	owned := false
-	for _, node := range nodes {
-		if node.FileID == fileID.String() {
-			owned = true
-			break
-		}
-	}
-	if !owned {
-		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "file not visible", nil)
-		return
-	}
-	if url, ok, err := s.storageService.Presign(r.Context(), fileID.String()); err == nil && ok {
-		httpx.Write(w, r, http.StatusOK, map[string]any{"fileId": fileID, "url": url, "expiresIn": 300})
-		return
-	}
-	content, err := s.storageService.Get(r.Context(), fileID.String())
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"fileId": fileID, "url": "/files/" + fileID.String() + "/raw", "expiresIn": 300, "preview": content})
-}
-
 func (s *Server) writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
 	switch err {
 	case storage.ErrNotFound:
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "file not found", nil)
 	case storage.ErrForbidden:
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
+	case storage.ErrInvalid:
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid storage request", nil)
 	default:
 		slog.Error("storage request failed", "error", err)
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid storage request", nil)
+		httpx.Fail(w, r, http.StatusInternalServerError, "storage_error", "storage unavailable", nil)
 	}
 }

@@ -303,8 +303,18 @@ type DomainPermissions interface {
 	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
 }
 
+// TestAssetStore persists and validates immutable testcase file references.
+type TestAssetStore func(actor uuid.UUID, slug string, asset Asset) (Asset, error)
+
+func (s *Service) SetTestAssetStore(store TestAssetStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.testAssetStore = store
+}
+
 type Service struct {
-	mu sync.RWMutex
+	testAssetStore TestAssetStore
+	mu             sync.RWMutex
 
 	banks       map[uuid.UUID]Bank
 	banksBySlug map[string]uuid.UUID
@@ -1234,6 +1244,16 @@ func (s *Service) createTestDataLocked(actor uuid.UUID, p *storedProblem, proble
 			c, err := s.buildCaseLocked(revision.ID, group.ID, ci+1, problemRevision.TypeCode, caseInput)
 			if err != nil {
 				return TestDataRevision{}, err
+			}
+			if s.testAssetStore != nil {
+				c.Input, err = s.testAssetStore(actor, p.Slug, c.Input)
+				if err != nil {
+					return TestDataRevision{}, err
+				}
+				c.ExpectedOutput, err = s.testAssetStore(actor, p.Slug, c.ExpectedOutput)
+				if err != nil {
+					return TestDataRevision{}, err
+				}
 			}
 			group.Cases = append(group.Cases, c)
 		}

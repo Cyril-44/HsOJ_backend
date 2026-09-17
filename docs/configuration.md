@@ -36,8 +36,9 @@ reject the protected request without retrying directly.
 threshold with the expected route action for v3 verification. Route policy
 contracts are described in [`structure.md`](./structure.md).
 
-For MinIO, the API creates restricted presigned upload/download URLs only after
-authorization. The browser never receives MinIO long-lived credentials. Use a
+For MinIO, the API uploads objects and serves downloads through authenticated
+backend endpoints; it never returns presigned download URLs. The browser never
+receives MinIO long-lived credentials. Use a
 private bucket, TLS in production (`MINIO_USE_SSL=true`), a dedicated least-
 privilege service account and a bucket lifecycle policy for abandoned multipart
 uploads.

@@ -58,5 +58,6 @@ sqlc generate
 - [开发约束](./docs/development-constraints.md)
 - [域与权限模型](./docs/domain-authorization.md)
 - [OpenAPI](./api/openapi.yaml)
+- [前端文件模块更新提示词](./docs/frontend-file-storage-prompt.md)
 - [数据库结构](./db/schema.sql)
 - [评测消息协议](./api/judge-protocol.schema.json)

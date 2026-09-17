@@ -24,7 +24,8 @@ change.
    rather than modifying repository-local `user.name` and `user.email`
    configurations.
 7. Any new development constraints must be continuously documented and updated in
-   [`docs/development-constraints.md`](./development-constraints.md).8. While the database is pre-release, change `db/schema.sql` and `db/seed.sql`
+   [`docs/development-constraints.md`](./development-constraints.md).
+8. While the database is pre-release, change `db/schema.sql` and `db/seed.sql`
    directly, recreate the development database, and execute both files. Do not
    reintroduce migration bridges before the first production-compatible schema
    snapshot is frozen.
@@ -34,3 +35,13 @@ change.
    symlink/escape checks are mandatory. Future HTTP and remote adapters must be
    additive and must never expose permanent storage credentials to a worker or
    client.
+
+10. Store immutable objects in the configured private MinIO bucket under
+    `testdata/<uuid>`, `userdata/<uuid>` or `assets/<uuid>`. Every public file
+    download must authenticate at the backend, including the raw byte endpoint;
+    do not expose presigned MinIO URLs or embed credentials in URLs. Userdata
+    requires exact owner identity. Testdata requires an explicit, persisted
+    download policy plus problem visibility. Policy changes append history and
+    require problem management permission and a reason. Assets require login
+    but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
+    Test input/answer bytes must not leak through testcase JSON or result previews.
