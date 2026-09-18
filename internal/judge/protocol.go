@@ -154,7 +154,6 @@ type JobConfig struct {
 type Job struct {
 	JobID        string          `json:"job_id"`
 	SubmissionID string          `json:"submission_id"`
-	RevisionNo   int             `json:"revision_no"`
 	RunID        string          `json:"run_id"`
 	Attempt      int             `json:"attempt"`
 	ProblemID    string          `json:"problem_id"`
@@ -250,8 +249,8 @@ func (j Job) Validate() error {
 			return fmt.Errorf("%s must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", name)
 		}
 	}
-	if j.Attempt < 1 || j.RevisionNo < 1 {
-		return errors.New("attempt and revision_no must be positive")
+	if j.Attempt < 1 {
+		return errors.New("attempt must be positive")
 	}
 	if !ProblemTypes[j.ProblemType] {
 		return fmt.Errorf("problem_type %q is not one of traditional/interactive/communication/output_only", j.ProblemType)

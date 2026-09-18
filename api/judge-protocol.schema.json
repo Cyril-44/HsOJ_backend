@@ -167,13 +167,12 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "job_id", "submission_id", "revision_no", "run_id", "attempt", "problem_id",
+        "job_id", "submission_id", "run_id", "attempt", "problem_id",
         "problem_type", "language", "sources", "tests", "limits", "config", "files", "storage"
       ],
       "properties": {
         "job_id": { "$ref": "#/definitions/safe_id" },
         "submission_id": { "$ref": "#/definitions/uuid" },
-        "revision_no": { "type": "integer", "minimum": 1 },
         "run_id": { "$ref": "#/definitions/safe_id" },
         "attempt": { "type": "integer", "minimum": 1 },
         "problem_id": { "$ref": "#/definitions/safe_id" },

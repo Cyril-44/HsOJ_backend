@@ -39,7 +39,7 @@ func baseFiles() []File {
 
 func baseJob() Job {
 	return Job{
-		JobID: "job-1", SubmissionID: sourceID, RevisionNo: 1,
+		JobID: "job-1", SubmissionID: sourceID,
 		RunID: uuid.NewString(), Attempt: 1, ProblemID: uuid.NewString(),
 		ProblemType: "traditional", Language: "python",
 		Sources: []Source{{Role: SourceRoleMain, FileID: sourceID}},
@@ -77,7 +77,7 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	}
 	// Exact v3 key set — additions or leftovers both break the strict worker.
 	wantKeys := []string{
-		"job_id", "submission_id", "revision_no", "run_id", "attempt", "problem_id",
+		"job_id", "submission_id", "run_id", "attempt", "problem_id",
 		"problem_type", "language", "sources", "tests", "limits", "config", "files", "storage",
 	}
 	if len(raw) != len(wantKeys) {
@@ -88,8 +88,9 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 			t.Fatalf("payload missing key %q: %v", key, raw)
 		}
 	}
-	// No v2 leftovers: the transfer block and per-asset refs are gone.
-	for _, forbidden := range []string{"transfer", "source"} {
+	// No v2 leftovers: the transfer block, per-asset refs and revision_no
+	// (API-internal submission versioning) are gone.
+	for _, forbidden := range []string{"transfer", "source", "revision_no"} {
 		if _, exists := raw[forbidden]; exists {
 			t.Fatalf("payload still carries v2 key %q", forbidden)
 		}
@@ -194,7 +195,7 @@ func TestJobValidationRejectsProtocolViolations(t *testing.T) {
 		{"unknown problem type", func(j *Job) { j.ProblemType = "submittive" }},
 		{"non-uuid submission id", func(j *Job) { j.SubmissionID = "job-submission-1" }},
 		{"unsafe id characters", func(j *Job) { j.ProblemID = "问题/1001" }},
-		{"zero revision", func(j *Job) { j.RevisionNo = 0 }},
+		{"zero attempt", func(j *Job) { j.Attempt = 0 }},
 		{"empty file table", func(j *Job) { j.Files = nil }},
 		{"non-uuid file id", func(j *Job) { j.Files[0].ID = "not-a-uuid" }},
 		{"unknown file kind", func(j *Job) { j.Files[0].Kind = "payload" }},

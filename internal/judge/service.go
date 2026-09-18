@@ -941,7 +941,7 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	dualCommunication := judgeConfig.Communication != nil && judgeConfig.Communication.Mode == "dual_source"
 	m := newMaterializer(objects, stored.UserID, stored.ProblemSlug)
 	job := Job{
-		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(), RevisionNo: revision.RevisionNo,
+		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(),
 		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
 		ProblemType: problemRevision.TypeCode, Language: language, Storage: storage,
 		Limits: Limits{

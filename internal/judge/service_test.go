@@ -261,7 +261,7 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	if err != nil || len(rejudged.Revisions) != 2 || rejudged.CurrentRevision.RevisionNo != 2 {
 		t.Fatalf("rejudge revision: %#v %v", rejudged, err)
 	}
-	if len(jobs) != 2 || jobs[1].RevisionNo != 2 || jobs[1].Attempt != 2 {
+	if len(jobs) != 2 || jobs[1].Attempt != 2 {
 		t.Fatalf("rejudge job linkage: %+v", jobs)
 	}
 }
@@ -325,8 +325,9 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Identity linkage: submission/revision/problem ids.
-	if job.SubmissionID != stored.ID.String() || job.RevisionNo != 1 || job.Attempt != 1 {
+	// Identity linkage: submission/problem ids; revision_no must be absent
+	// from the v3 wire shape entirely.
+	if job.SubmissionID != stored.ID.String() || job.Attempt != 1 {
 		t.Fatalf("identity linkage: %+v", job)
 	}
 	if job.ProblemID != stored.ProblemID.String() {
