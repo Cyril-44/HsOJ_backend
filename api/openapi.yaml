@@ -2969,6 +2969,17 @@ components:
         typeConfig:
           type: object
           additionalProperties: true
+          description: |
+            Typed judge configuration (unknown keys are rejected). checker:
+            {kind: default|token|testlib, source: {text|fileId}} — testlib
+            requires a testlib-compatible checker.cpp source. interactor:
+            {text|fileId} — required for interactive and communication.
+            communication: {mode: single_source|dual_source, harness:
+            {text|fileId}} — single_source (one submission, two functions)
+            requires the harness; dual_source means two submissions, each with
+            its own main. headers: [{name, source: {text|fileId}}] — files
+            placed for #include. wrap: {prepend: {text|fileId}, append:
+            {text|fileId}} — fragments concatenated around the user source.
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         locales:
@@ -3100,6 +3111,17 @@ components:
         typeConfig:
           type: object
           additionalProperties: true
+          description: |
+            Typed judge configuration (unknown keys are rejected). checker:
+            {kind: default|token|testlib, source: {text|fileId}} — testlib
+            requires a testlib-compatible checker.cpp source. interactor:
+            {text|fileId} — required for interactive and communication.
+            communication: {mode: single_source|dual_source, harness:
+            {text|fileId}} — single_source (one submission, two functions)
+            requires the harness; dual_source means two submissions, each with
+            its own main. headers: [{name, source: {text|fileId}}] — files
+            placed for #include. wrap: {prepend: {text|fileId}, append:
+            {text|fileId}} — fragments concatenated around the user source.
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
@@ -3114,6 +3136,17 @@ components:
         typeConfig:
           type: object
           additionalProperties: true
+          description: |
+            Typed judge configuration (unknown keys are rejected). checker:
+            {kind: default|token|testlib, source: {text|fileId}} — testlib
+            requires a testlib-compatible checker.cpp source. interactor:
+            {text|fileId} — required for interactive and communication.
+            communication: {mode: single_source|dual_source, harness:
+            {text|fileId}} — single_source (one submission, two functions)
+            requires the harness; dual_source means two submissions, each with
+            its own main. headers: [{name, source: {text|fileId}}] — files
+            placed for #include. wrap: {prepend: {text|fileId}, append:
+            {text|fileId}} — fragments concatenated around the user source.
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         locales:
@@ -3549,6 +3582,13 @@ components:
         teamId: {type: string, format: uuid, nullable: true}
         language: {type: string, enum: [python3, go, cpp17]}
         source: {type: string, minLength: 1, maxLength: 1048576}
+        partnerSource:
+          type: string
+          maxLength: 1048576
+          description: |
+            Second program of dual-source communication submissions
+            (typeConfig.communication.mode=dual_source); required there and
+            rejected for every other problem type.
         openSource:
           type: boolean
           nullable: true
@@ -3764,6 +3804,9 @@ components:
           description: Contest-scoped problem label (A, B, C, ...).
         language: {type: string}
         source: {type: string}
+        partnerSource:
+          type: string
+          description: Required for dual-source communication problems, rejected otherwise.
         openSource: {type: boolean}
         teamId:
           type: string

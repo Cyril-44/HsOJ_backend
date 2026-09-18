@@ -9,18 +9,13 @@ import (
 
 func TestLoadPortDefaults(t *testing.T) {
 	t.Setenv("HTTP_PORT", "")
-	t.Setenv("JUDGE_PORT", "")
 	t.Setenv("HTTP_ADDR", "")
-	t.Setenv("JUDGE_ADDR", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.HTTPPort != 8080 || cfg.HTTPAddr != ":8080" {
 		t.Fatalf("unexpected API defaults: port=%d addr=%q", cfg.HTTPPort, cfg.HTTPAddr)
-	}
-	if cfg.JudgePort != 9090 || cfg.JudgeAddr != ":9090" {
-		t.Fatalf("unexpected Worker defaults: port=%d addr=%q", cfg.JudgePort, cfg.JudgeAddr)
 	}
 }
 
@@ -44,39 +39,13 @@ func TestLoadYAMLThenEnvironmentOverride(t *testing.T) {
 
 func TestLoadPortAndAddressOverrides(t *testing.T) {
 	t.Setenv("HTTP_PORT", "18080")
-	t.Setenv("JUDGE_PORT", "19090")
 	t.Setenv("HTTP_ADDR", "")
-	t.Setenv("JUDGE_ADDR", "127.0.0.1:29090")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.HTTPAddr != ":18080" || cfg.HTTPPort != 18080 {
 		t.Fatalf("unexpected API override: port=%d addr=%q", cfg.HTTPPort, cfg.HTTPAddr)
-	}
-	if cfg.JudgeAddr != "127.0.0.1:29090" || cfg.JudgePort != 19090 {
-		t.Fatalf("unexpected Worker override: port=%d addr=%q", cfg.JudgePort, cfg.JudgeAddr)
-	}
-}
-
-// TestJudgeStubConsumerDefaultsOff guards deployment safety: the bundled
-// stub worker must never compete with an external judge fleet for the shared
-// consumer group unless explicitly enabled.
-func TestJudgeStubConsumerDefaultsOff(t *testing.T) {
-	cfg, err := Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.JudgeStubConsumer {
-		t.Fatal("stub consumer must default to false")
-	}
-	t.Setenv("JUDGE_STUB_CONSUMER", "true")
-	cfg, err = Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.JudgeStubConsumer {
-		t.Fatal("JUDGE_STUB_CONSUMER=true must enable the stub loop")
 	}
 }
 
@@ -88,14 +57,11 @@ func TestExampleConfigParsesAndApplies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("example config failed to load: %v", err)
 	}
-	if cfg.HTTPPort != 8080 || cfg.JudgePort != 9090 || cfg.JudgeAddr != ":9090" {
+	if cfg.HTTPPort != 8080 {
 		t.Fatalf("ports not applied: %+v", cfg)
 	}
 	if cfg.MinIOEndpoint != "192.168.0.107:9000" || cfg.MinIOBucket != "hsoj-files" || cfg.MinIOUseSSL {
 		t.Fatalf("minio not applied: %s %s", cfg.MinIOEndpoint, cfg.MinIOBucket)
-	}
-	if cfg.JudgeStubConsumer {
-		t.Fatal("example must default stub_consumer to false")
 	}
 	if cfg.RecaptchaEnabled || cfg.RecaptchaV3MinScore != 0.5 {
 		t.Fatalf("recaptcha defaults drifted: %+v", cfg)
@@ -113,12 +79,12 @@ func TestExampleConfigParsesAndApplies(t *testing.T) {
 	}
 }
 
-// TestYAMLStubConsumerWithoutConsumer guards the nesting bug: setting only
-// judge.stub_consumer must take effect without also setting consumer.
-func TestYAMLStubConsumerWithoutConsumer(t *testing.T) {
+// TestYAMLStreamsOnlyConfig guards the trimmed judge block: only the two
+// stream names remain configurable.
+func TestYAMLStreamsOnlyConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/cfg.yaml"
-	if err := os.WriteFile(path, []byte("judge:\n  stub_consumer: true\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("judge:\n  jobs_stream: custom:jobs\n  results_stream: custom:results\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CONFIG_FILE", path)
@@ -126,8 +92,8 @@ func TestYAMLStubConsumerWithoutConsumer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.JudgeStubConsumer {
-		t.Fatal("stub_consumer must apply without a consumer key")
+	if cfg.JudgeJobsStream != "custom:jobs" || cfg.JudgeResultsStream != "custom:results" {
+		t.Fatalf("streams not applied: %s %s", cfg.JudgeJobsStream, cfg.JudgeResultsStream)
 	}
 }
 

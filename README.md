@@ -32,9 +32,9 @@ OnlineJudge 后端，采用 Go 模块化单体 API 与独立 Judge Worker。Post
    curl http://127.0.0.1:8080/healthz
    ```
 
-实际评测需接入独立评测机，协议与接入说明见
-[`docs/judge-backend-prompt.md`](./docs/judge-backend-prompt.md)。
-仓库内的 `cmd/judge-worker` 为开发桩，默认仅提供健康检查。
+实际评测需接入独立评测机（协议 v3：任务携带对象存储文件表 + 题型配置，
+评测机自带 MinIO 凭据拉取文件），协议与接入说明见
+[`api/judge-protocol.schema.json`](./api/judge-protocol.schema.json)。
 
 ## 开发
 
@@ -42,7 +42,6 @@ OnlineJudge 后端，采用 Go 模块化单体 API 与独立 Judge Worker。Post
 go test ./...
 go vet ./...
 go build -o bin/api ./cmd/api
-go build -o bin/judge-worker ./cmd/judge-worker
 ```
 
 修改 SQL 查询后重新生成数据库访问代码：
@@ -60,5 +59,7 @@ sqlc generate
 - [OpenAPI](./api/openapi.yaml)
 - [前端文件模块更新提示词](./docs/frontend-file-storage-prompt.md)
 - [前端题面编辑更新提示词](./docs/frontend-problem-statement-prompt.md)
+- [前端评测配置与提交更新提示词](./docs/frontend-judge-v3-prompt.md)
 - [数据库结构](./db/schema.sql)
 - [评测消息协议](./api/judge-protocol.schema.json)
+- [评测机实现提示词](./docs/judge-backend-prompt.md)

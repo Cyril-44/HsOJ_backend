@@ -207,15 +207,15 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string, te
 	if s.objects != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if id, size, err := s.objects.Put(ctx, s.items[submissionID].UserID, s.items[submissionID].ProblemSlug, len(testdata) > 0 && testdata[0], content, "text/plain; charset=utf-8"); err == nil {
-			if parsed, parseErr := uuid.Parse(id); parseErr == nil {
+		if object, err := s.objects.Put(ctx, s.items[submissionID].UserID, s.items[submissionID].ProblemSlug, content, "text/plain; charset=utf-8"); err == nil {
+			if parsed, parseErr := uuid.Parse(object.ID); parseErr == nil {
 				if s.artifacts == nil {
 					s.artifacts = map[uuid.UUID]storedArtifact{}
 				}
 				// Empty content: the bytes live in the object store; the
 				// registry row only anchors download visibility.
 				s.artifacts[parsed] = storedArtifact{SubmissionID: submissionID}
-				return &Artifact{Preview: preview, Truncated: truncated, Bytes: size, FileID: parsed}
+				return &Artifact{Preview: preview, Truncated: truncated, Bytes: object.Bytes, FileID: parsed}
 			}
 		}
 	}

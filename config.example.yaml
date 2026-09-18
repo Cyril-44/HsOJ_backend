@@ -48,19 +48,11 @@ auth:
   refresh_token_ttl: 720h       # 刷新令牌有效期（默认 30 天）
 
 # ---------------------------------------------------------------------------
-# 评测（judge-worker 与 API 共用的流/组约定）
+# 评测（API 只负责发布任务/消费结果，评测机是独立部署的外部进程）
 # ---------------------------------------------------------------------------
 judge:
-  addr: :9090                   # Worker 健康/运维端口（不要暴露公网）
-  port: 9090
-  jobs_stream: oj:judge:jobs    # API → 评测机 任务流
+  jobs_stream: oj:judge:jobs        # API → 评测机 任务流
   results_stream: oj:judge:results  # 评测机 → API 结果流
-  group: judge-workers          # 消费组；与外部评测机保持一致
-  consumer: worker-1            # 消费者名
-  reclaim_after: 2m             # 认领超时回收窗口
-  # 离线开发专用：让内置桩 worker 消费任务流。有外部评测机务必保持 false
-  # （同组两个 worker 会互相抢单）。环境变量 JUDGE_STUB_CONSUMER=true
-  stub_consumer: false
 
 # ---------------------------------------------------------------------------
 # reCAPTCHA（策略按路由前缀继承：/auth /admin = v2 checkbox；

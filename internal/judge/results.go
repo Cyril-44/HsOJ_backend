@@ -15,6 +15,14 @@ const DefaultDeadStream = "oj:judge:dead"
 
 type ResultHandler func(context.Context, JobResult) error
 
+func ensureGroup(ctx context.Context, client *redis.Client, stream, group string) error {
+	err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err()
+	if err != nil && err.Error() != "BUSYGROUP Consumer Group name already exists" {
+		return err
+	}
+	return nil
+}
+
 type deadLetterWriter func(ctx context.Context, reason error, payload string)
 
 func redisDeadLetter(client *redis.Client, sourceStream string) deadLetterWriter {

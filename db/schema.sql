@@ -325,21 +325,6 @@ CREATE TABLE IF NOT EXISTS judge.submissions (
 );
 CREATE INDEX IF NOT EXISTS idx_submissions_team_time ON judge.submissions(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_submissions_open_time ON judge.submissions(is_open_source, created_at DESC);
-CREATE TABLE IF NOT EXISTS judge.file_transfers (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
- kind text NOT NULL CHECK (kind IN ('temp_directory','http_download','remote_adapter')),
- root_path text, configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
- status text NOT NULL DEFAULT 'prepared' CHECK (status IN ('prepared','ready','consumed','failed','expired')),
- expires_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
- CHECK ((kind = 'temp_directory' AND root_path LIKE '/tmp/problem/%') OR kind <> 'temp_directory')
-);
-CREATE TABLE IF NOT EXISTS judge.transfer_objects (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), transfer_id uuid NOT NULL REFERENCES judge.file_transfers(id) ON DELETE CASCADE,
- object_uuid uuid NOT NULL, role text NOT NULL, relative_path text,
- download_url text, sha256 char(64), size_bytes bigint CHECK (size_bytes >= 0), configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
- created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (transfer_id, object_uuid, role),
- CHECK (relative_path IS NULL OR (relative_path <> '' AND relative_path <> '.' AND relative_path !~ '^/' AND relative_path !~ '(^|/)\.\.(/|$)'))
-);
 CREATE TABLE IF NOT EXISTS judge.jobs (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), submission_id uuid NOT NULL REFERENCES judge.submissions(id) ON DELETE CASCADE,
  run_id uuid NOT NULL,
@@ -629,7 +614,6 @@ CREATE TABLE IF NOT EXISTS judge.submission_revisions (
  score numeric(5,2) NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
  total_time_ms bigint NOT NULL DEFAULT 0 CHECK (total_time_ms >= 0),
  peak_memory_kb bigint NOT NULL DEFAULT 0 CHECK (peak_memory_kb >= 0),
- transfer_id uuid REFERENCES judge.file_transfers(id) ON DELETE SET NULL,
  requested_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, state audit.revision_state NOT NULL DEFAULT 'active',
  reason text, created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
  UNIQUE (submission_id, revision_no)

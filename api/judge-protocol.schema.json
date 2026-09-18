@@ -1,29 +1,52 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hsoj.local/api/judge-protocol.schema.json",
-  "title": "HsOJ judge transport protocol v2",
-  "description": "Redis Stream message contract between the API and judge-worker v2. XADD fields: schema_version=2, message_type (judge.job | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields).",
+  "title": "HsOJ judge transport protocol v3",
+  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials.",
   "definitions": {
     "safe_id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
     },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
     "sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
-    "asset_ref": {
+    "object_key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$",
+      "description": "Object key inside the job's bucket; must not contain '..'."
+    },
+    "header_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+    },
+    "file_kind": {
+      "type": "string",
+      "enum": ["source", "input", "answer", "checker", "interactor", "harness", "header", "wrap"]
+    },
+    "file": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["transfer_kind", "path", "sha256", "size_bytes"],
+      "required": ["id", "kind", "object_key", "sha256", "bytes"],
       "properties": {
-        "transfer_kind": { "const": "temp_file" },
-        "path": {
-          "type": "string",
-          "description": "Relative path below the transfer root; must not escape it."
-        },
+        "id": { "$ref": "#/definitions/uuid" },
+        "kind": { "$ref": "#/definitions/file_kind" },
+        "object_key": { "$ref": "#/definitions/object_key" },
         "sha256": { "$ref": "#/definitions/sha256" },
-        "size_bytes": { "type": "integer", "minimum": 0 }
+        "bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "file_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file_id"],
+      "properties": {
+        "file_id": { "$ref": "#/definitions/uuid" }
       }
     },
     "checker": {
@@ -31,79 +54,152 @@
       "additionalProperties": false,
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["token", "exact"] },
-        "ignore_trailing_whitespace": { "type": "boolean" }
+        "kind": {
+          "type": "string",
+          "enum": ["default", "token", "testlib"],
+          "description": "default = worker built-in comparison; token = whitespace-insensitive; testlib = compile the referenced testlib-compatible checker.cpp."
+        },
+        "source": { "$ref": "#/definitions/file_ref" }
       },
-      "description": "Omitted checker defaults to byte-exact comparison. token ignores all whitespace (recommended while fixtures may differ in trailing newlines); exact compares bytes with an optional trailing-whitespace tolerance."
+      "description": "Traditional/output_only jobs always carry it; kind=testlib requires source referencing a checker-kind file, other kinds must omit source."
+    },
+    "communication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["single_source", "dual_source"],
+          "description": "single_source = one user submission (two functions) wired into the problem harness; dual_source = main + partner submissions, each with its own main, talking through the testlib interactor."
+        },
+        "harness": { "$ref": "#/definitions/file_ref" }
+      },
+      "description": "Communication jobs only: mode=single_source requires harness referencing a harness-kind file; dual_source requires a partner source and forbids harness."
+    },
+    "header_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "file_id"],
+      "properties": {
+        "name": { "$ref": "#/definitions/header_name" },
+        "file_id": { "$ref": "#/definitions/uuid" }
+      }
+    },
+    "wrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Fragments concatenated around the user source at compile time; at least one part required, each referencing a wrap-kind file.",
+      "properties": {
+        "prepend": { "$ref": "#/definitions/file_ref" },
+        "append": { "$ref": "#/definitions/file_ref" }
+      }
+    },
+    "job_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-problem judge configuration; every code asset is referenced by file-table id, never inlined. interactive requires interactor; communication requires interactor + communication.",
+      "properties": {
+        "checker": { "$ref": "#/definitions/checker" },
+        "interactor": { "$ref": "#/definitions/file_ref" },
+        "communication": { "$ref": "#/definitions/communication" },
+        "headers": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/header_file" },
+          "description": "Files placed next to the user source so it can #include them."
+        },
+        "wrap": { "$ref": "#/definitions/wrap" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "file_id"],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["main", "partner"],
+          "description": "partner is only valid for communication mode=dual_source (exactly one main + one partner there; all other types have exactly one main)."
+        },
+        "file_id": { "$ref": "#/definitions/uuid" }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case_id"],
+      "properties": {
+        "case_id": { "$ref": "#/definitions/safe_id" },
+        "input": { "$ref": "#/definitions/uuid", "description": "Optional; references an input-kind file." },
+        "answer": { "$ref": "#/definitions/uuid", "description": "Optional; references an answer-kind file." }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpu_ms", "wall_ms", "memory_bytes", "output_bytes", "processes"],
+      "properties": {
+        "cpu_ms": { "type": "integer", "minimum": 1 },
+        "wall_ms": { "type": "integer", "minimum": 1 },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Bytes (problem limits are stored in KB; multiply by 1024)."
+        },
+        "output_bytes": { "type": "integer", "minimum": 1 },
+        "processes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "endpoint", "bucket", "use_ssl"],
+      "properties": {
+        "kind": { "const": "minio" },
+        "endpoint": { "type": "string", "minLength": 1 },
+        "bucket": { "type": "string", "minLength": 1 },
+        "use_ssl": { "type": "boolean" }
+      },
+      "description": "Non-secret object-store pointer; the worker authenticates with its own credentials and verifies sha256/bytes after download."
     },
     "job": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "job_id", "submission_id", "revision_no", "run_id", "attempt", "problem_id",
-        "problem_type", "language", "source", "tests", "limits", "transfer"
+        "problem_type", "language", "sources", "tests", "limits", "config", "files", "storage"
       ],
       "properties": {
         "job_id": { "$ref": "#/definitions/safe_id" },
-        "submission_id": {
-          "allOf": [{ "$ref": "#/definitions/safe_id" }],
-          "description": "Must equal the UUID in transfer.root_path."
-        },
-        "revision_no": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Must equal the trailing number of transfer.root_path."
-        },
+        "submission_id": { "$ref": "#/definitions/uuid" },
+        "revision_no": { "type": "integer", "minimum": 1 },
         "run_id": { "$ref": "#/definitions/safe_id" },
         "attempt": { "type": "integer", "minimum": 1 },
         "problem_id": { "$ref": "#/definitions/safe_id" },
-        "problem_type": { "$ref": "#/definitions/safe_id" },
-        "language": { "enum": ["go", "cpp", "c", "python"] },
-        "source": { "$ref": "#/definitions/asset_ref" },
+        "problem_type": {
+          "type": "string",
+          "enum": ["traditional", "interactive", "communication", "output_only"]
+        },
+        "language": { "type": "string", "enum": ["go", "cpp", "c", "python"] },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/source" }
+        },
         "tests": {
           "type": "array",
           "minItems": 1,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["case_id"],
-            "properties": {
-              "case_id": { "$ref": "#/definitions/safe_id" },
-              "checker": { "$ref": "#/definitions/checker" },
-              "input": { "$ref": "#/definitions/asset_ref" },
-              "expected_output": { "$ref": "#/definitions/asset_ref" }
-            }
-          }
+          "items": { "$ref": "#/definitions/test" }
         },
-        "limits": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["cpu_ms", "wall_ms", "memory_bytes", "output_bytes", "processes"],
-          "properties": {
-            "cpu_ms": { "type": "integer", "minimum": 1 },
-            "wall_ms": { "type": "integer", "minimum": 1 },
-            "memory_bytes": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "Bytes (problem limits are stored in KB; multiply by 1024)."
-            },
-            "output_bytes": { "type": "integer", "minimum": 1 },
-            "processes": { "type": "integer", "minimum": 1 }
-          }
+        "limits": { "$ref": "#/definitions/limits" },
+        "config": { "$ref": "#/definitions/job_config" },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/file" }
         },
-        "transfer": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "root_path"],
-          "properties": {
-            "kind": { "const": "temp_directory" },
-            "root_path": {
-              "type": "string",
-              "pattern": "^/tmp/problem/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[1-9][0-9]*$",
-              "description": "Must be exactly /tmp/problem/<submission_id>/<revision_no>; the worker re-verifies the linkage."
-            }
-          }
-        }
+        "storage": { "$ref": "#/definitions/storage" }
       }
     },
     "case_result": {
@@ -129,6 +225,7 @@
         "input": { "type": "string" },
         "output": { "type": "string" },
         "stderr": { "type": "string" },
+        "feed": { "type": "string", "description": "Interactive transcript fragment." },
         "checker_message": { "type": "string" },
         "message": { "type": "string", "description": "Worker-side message; aliased into checker_message when persisting." },
         "sandbox": { "type": "string" }
@@ -143,7 +240,7 @@
         "job_id": { "$ref": "#/definitions/safe_id" },
         "submission_id": {
           "allOf": [{ "$ref": "#/definitions/safe_id" }],
-          "description": "Optional linkage echoed from the job; the API decodes results tolerantly and ignores fields from newer workers."
+          "description": "Optional linkage echoed from the job."
         },
         "revision_no": { "type": "integer", "minimum": 1 },
         "run_id": { "$ref": "#/definitions/safe_id" },
@@ -173,7 +270,7 @@
     {
       "type": "object",
       "properties": {
-        "schema_version": { "const": "2" },
+        "schema_version": { "const": "3" },
         "message_type": { "const": "judge.job" },
         "payload": { "$ref": "#/definitions/job" }
       },
@@ -183,7 +280,7 @@
     {
       "type": "object",
       "properties": {
-        "schema_version": { "const": "2" },
+        "schema_version": { "const": "3" },
         "message_type": { "const": "judge.job_result" },
         "payload": { "$ref": "#/definitions/job_result" }
       },

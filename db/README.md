@@ -41,11 +41,12 @@ from the authenticated operation, never from a client-provided actor field.
 
 Submission history is immutable at the revision level. A submission revision pins
 the problem revision and published test-data revision, retains the source hash
-and open-source decision, records aggregate and testcase results, and references
-its transfer. The resettable bootstrap transport is a dedicated directory below
-`/tmp/problem/`; `judge.file_transfers` and `judge.transfer_objects` keep the
-kind, root, relative object path, checksum, and size so HTTP and remote adapters
-can later use the same contract without rewriting submissions.
+and open-source decision, and records aggregate and testcase results. Job
+payloads follow transport protocol v3: every artifact (sources, per-case
+input/answer, checker/interactor/harness sources, headers, wrap fragments) is
+materialized into the object store and referenced by file uuid plus integrity
+metadata inside the Redis job message itself — no server-side transfer
+directories, no per-submission transport rows.
 
 `problem.current_revision_integrity_violations` reports problems whose current
 revision pointer is null/zero, missing, or belongs to another problem. For an

@@ -2,12 +2,12 @@ package judge
 
 import (
 	"crypto/sha256"
-
 	"encoding/hex"
 	"encoding/json"
-	"github.com/google/uuid"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func digest(content string) string {
@@ -15,26 +15,41 @@ func digest(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validAsset(path, content string) AssetRef {
-	return AssetRef{TransferKind: "temp_file", Path: path, SHA256: digest(content), SizeBytes: int64(len(content))}
+// fileEntry builds one file-table entry whose integrity metadata matches
+// content, as the materializer would produce it.
+func fileEntry(id, kind, content string) File {
+	return File{ID: id, Kind: kind, ObjectKey: "userdata/" + id, SHA256: digest(content), Bytes: int64(len(content))}
 }
 
-func validJob() Job {
-	return Job{
-		JobID: "job-1", SubmissionID: "67b67d18-0000-4000-8000-000000000001", RevisionNo: 1,
-		RunID: "run-1", Attempt: 1, ProblemID: "1001", ProblemType: "traditional", Language: "python",
-		Source: validAsset("source.txt", "print(2)"),
-		Tests: []Test{{
-			CaseID: "case-1", Checker: TokenChecker(),
-			Input:          refPtr(validAsset("cases/case-1/input.txt", "1")),
-			ExpectedOutput: refPtr(validAsset("cases/case-1/expected.txt", "2\n")),
-		}},
-		Limits:   Limits{CPUMs: 1000, WallMs: 2000, MemoryBytes: 268435456, OutputBytes: 67108864, Processes: 64},
-		Transfer: &TransferConfig{Kind: "temp_directory", RootPath: "/tmp/problem/67b67d18-0000-4000-8000-000000000001/1"},
+func ref(id string) *FileRef { return &FileRef{FileID: id} }
+
+var (
+	sourceID = "67b67d18-0000-4000-8000-000000000001"
+	inputID  = "67b67d18-0000-4000-8000-000000000002"
+	answerID = "67b67d18-0000-4000-8000-000000000003"
+)
+
+func baseFiles() []File {
+	return []File{
+		fileEntry(sourceID, "source", "print(2)"),
+		fileEntry(inputID, "input", "1"),
+		fileEntry(answerID, "answer", "2\n"),
 	}
 }
 
-func refPtr(ref AssetRef) *AssetRef { return &ref }
+func baseJob() Job {
+	return Job{
+		JobID: "job-1", SubmissionID: sourceID, RevisionNo: 1,
+		RunID: uuid.NewString(), Attempt: 1, ProblemID: uuid.NewString(),
+		ProblemType: "traditional", Language: "python",
+		Sources: []Source{{Role: SourceRoleMain, FileID: sourceID}},
+		Tests:   []Test{{CaseID: uuid.NewString(), Input: inputID, Answer: answerID}},
+		Limits:  Limits{CPUMs: 1000, WallMs: 2000, MemoryBytes: 268435456, OutputBytes: 67108864, Processes: 64},
+		Config:  JobConfig{Checker: &CheckerConfig{Kind: "token"}},
+		Files:   baseFiles(),
+		Storage: StorageEndpoint{Kind: "minio", Endpoint: "192.168.0.107:9000", Bucket: "hsoj-files"},
+	}
+}
 
 // jobValues builds the XADD field map exactly as the publisher writes it.
 func jobValues(t *testing.T, job Job) map[string]any {
@@ -49,7 +64,7 @@ func jobValues(t *testing.T, job Job) map[string]any {
 }
 
 func TestJobWireFormatIsProtocolClean(t *testing.T) {
-	job := validJob()
+	job := baseJob()
 	values := jobValues(t, job)
 
 	// The payload must be the Job object itself — no nested envelope.
@@ -60,13 +75,10 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	if _, nested := raw["schema_version"]; nested {
 		t.Fatal("payload must not nest schema_version (worker rejects unknown fields)")
 	}
-	if _, nested := raw["message_type"]; nested {
-		t.Fatal("payload must not nest message_type")
-	}
-	// Exact v2 key set — additions or leftovers both break the strict worker.
+	// Exact v3 key set — additions or leftovers both break the strict worker.
 	wantKeys := []string{
 		"job_id", "submission_id", "revision_no", "run_id", "attempt", "problem_id",
-		"problem_type", "language", "source", "tests", "limits", "transfer",
+		"problem_type", "language", "sources", "tests", "limits", "config", "files", "storage",
 	}
 	if len(raw) != len(wantKeys) {
 		t.Fatalf("payload key set drift: %v", raw)
@@ -76,33 +88,18 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 			t.Fatalf("payload missing key %q: %v", key, raw)
 		}
 	}
-	// Field mapping spot checks from the protocol examples.
-	limits := raw["limits"].(map[string]any)
-	for _, forbidden := range []string{"time_limit_ms", "wall_time_limit_ms", "memory_limit_kb", "output_limit_bytes", "max_processes", "max_parallel_cases", "network_disabled"} {
-		if _, exists := limits[forbidden]; exists {
-			t.Fatalf("limits still carries v1 field %q", forbidden)
+	// No v2 leftovers: the transfer block and per-asset refs are gone.
+	for _, forbidden := range []string{"transfer", "source"} {
+		if _, exists := raw[forbidden]; exists {
+			t.Fatalf("payload still carries v2 key %q", forbidden)
 		}
 	}
-	tests := raw["tests"].([]any)
-	first := tests[0].(map[string]any)
-	for _, forbidden := range []string{"uuid", "case_no", "case_type"} {
-		if _, exists := first[forbidden]; exists {
-			t.Fatalf("test entry still carries v1 field %q", forbidden)
+	files := raw["files"].([]any)
+	entry := files[0].(map[string]any)
+	for _, key := range []string{"id", "kind", "object_key", "sha256", "bytes"} {
+		if _, exists := entry[key]; !exists {
+			t.Fatalf("file entry missing %q: %v", key, entry)
 		}
-	}
-	if first["checker"].(map[string]any)["kind"] != "token" {
-		t.Fatalf("expected the uniform token checker: %v", first["checker"])
-	}
-	source := raw["source"].(map[string]any)
-	if _, exists := source["uuid"]; exists {
-		t.Fatal("source must not carry uuid in v2")
-	}
-	transfer := raw["transfer"].(map[string]any)
-	if _, exists := transfer["config"]; exists {
-		t.Fatal("transfer must not carry config in v2")
-	}
-	if transfer["root_path"] != "/tmp/problem/"+job.SubmissionID+"/1" {
-		t.Fatalf("root_path must mirror submission_id/revision_no: %v", transfer["root_path"])
 	}
 
 	decoded, err := DecodeJob(values)
@@ -114,28 +111,147 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	}
 }
 
+// TestAllProblemTypesRoundTrip covers the v3 contracts for all four problem
+// types, including both communication layouts.
+func TestAllProblemTypesRoundTrip(t *testing.T) {
+	newID := func() string { return uuid.NewString() }
+	traditional := baseJob()
+
+	interactive := baseJob()
+	interactorID := newID()
+	interactive.ProblemType = "interactive"
+	interactive.Config = JobConfig{Interactor: ref(interactorID)}
+	interactive.Files = append(baseFiles(), fileEntry(interactorID, "interactor", "#include \"testlib.h\"\nint main(){}"))
+	interactive.Tests = []Test{{CaseID: newID()}} // feed/answer optional
+
+	dualCommunication := baseJob()
+	partnerID, commInteractorID := newID(), newID()
+	dualCommunication.ProblemType = "communication"
+	dualCommunication.Sources = append(dualCommunication.Sources, Source{Role: SourceRolePartner, FileID: partnerID})
+	dualCommunication.Config = JobConfig{
+		Interactor:    ref(commInteractorID),
+		Communication: &CommunicationConfig{Mode: "dual_source"},
+	}
+	dualCommunication.Files = append(baseFiles(),
+		fileEntry(partnerID, "source", "int main(){}"),
+		fileEntry(commInteractorID, "interactor", "#include \"testlib.h\"\nint main(){}"),
+	)
+
+	singleCommunication := baseJob()
+	harnessID, singleInteractorID, headerID, wrapID := newID(), newID(), newID(), newID()
+	singleCommunication.ProblemType = "communication"
+	singleCommunication.Config = JobConfig{
+		Interactor:    ref(singleInteractorID),
+		Communication: &CommunicationConfig{Mode: "single_source", Harness: ref(harnessID)},
+		Headers:       []HeaderFile{{Name: "lib.h", FileID: headerID}},
+		Wrap:          &WrapConfig{Prepend: ref(wrapID)},
+	}
+	singleCommunication.Files = append(baseFiles(),
+		fileEntry(singleInteractorID, "interactor", "#include \"testlib.h\"\nint main(){}"),
+		fileEntry(harnessID, "harness", "#include \"lib.h\"\nint main(){}"),
+		fileEntry(headerID, "header", "#pragma once\n"),
+		fileEntry(wrapID, "wrap", "signed main(){\n"),
+	)
+
+	outputOnly := baseJob()
+	outputOnly.ProblemType = "output_only"
+	outputOnly.Config = JobConfig{Checker: &CheckerConfig{Kind: "testlib", Source: ref(answerID)}}
+	// Reusing the answer file as checker source is a kind conflict; give it
+	// its own checker file instead.
+	checkerID := newID()
+	outputOnly.Config = JobConfig{Checker: &CheckerConfig{Kind: "testlib", Source: ref(checkerID)}}
+	outputOnly.Files = append(baseFiles(), fileEntry(checkerID, "checker", "#include \"testlib.h\"\nint main(){}"))
+	outputOnly.Tests = []Test{{CaseID: newID(), Answer: answerID}}
+
+	for name, job := range map[string]Job{
+		"traditional":                      traditional,
+		"interactive":                      interactive,
+		"communication dual":               dualCommunication,
+		"communication single":             singleCommunication,
+		"output_only with testlib checker": outputOnly,
+	} {
+		if err := job.Validate(); err != nil {
+			t.Fatalf("%s: expected valid: %v", name, err)
+		}
+		decoded, err := DecodeJob(jobValues(t, job))
+		if err != nil {
+			t.Fatalf("%s: round trip: %v", name, err)
+		}
+		if decoded.ProblemType != job.ProblemType || len(decoded.Files) != len(job.Files) {
+			t.Fatalf("%s: round trip lost content: %+v", name, decoded)
+		}
+	}
+}
+
 func TestJobValidationRejectsProtocolViolations(t *testing.T) {
+	newID := func() string { return uuid.NewString() }
 	cases := []struct {
 		name string
 		mut  func(*Job)
 	}{
 		{"v1 language slug", func(j *Job) { j.Language = "python3" }},
 		{"unknown language", func(j *Job) { j.Language = "rust" }},
-		{"missing submission id", func(j *Job) { j.SubmissionID = "" }},
+		{"unknown problem type", func(j *Job) { j.ProblemType = "submittive" }},
+		{"non-uuid submission id", func(j *Job) { j.SubmissionID = "job-submission-1" }},
 		{"unsafe id characters", func(j *Job) { j.ProblemID = "问题/1001" }},
 		{"zero revision", func(j *Job) { j.RevisionNo = 0 }},
-		{"root path mismatch", func(j *Job) { j.Transfer.RootPath = "/tmp/problem/" + j.SubmissionID + "/2" }},
-		{"uppercase sha256", func(j *Job) { j.Source.SHA256 = strings.ToUpper(j.Source.SHA256) }},
-		{"escaping path", func(j *Job) { j.Source.Path = "../escape" }},
-		{"duplicate case id", func(j *Job) {
-			j.Tests = append(j.Tests, j.Tests[0])
+		{"empty file table", func(j *Job) { j.Files = nil }},
+		{"non-uuid file id", func(j *Job) { j.Files[0].ID = "not-a-uuid" }},
+		{"unknown file kind", func(j *Job) { j.Files[0].Kind = "payload" }},
+		{"uppercase sha256", func(j *Job) { j.Files[0].SHA256 = strings.ToUpper(j.Files[0].SHA256) }},
+		{"escaping object key", func(j *Job) { j.Files[0].ObjectKey = "../escape" }},
+		{"missing storage endpoint", func(j *Job) { j.Storage.Endpoint = "" }},
+		{"missing storage bucket", func(j *Job) { j.Storage.Bucket = "" }},
+		{"non-minio storage", func(j *Job) { j.Storage.Kind = "s3" }},
+		{"no sources", func(j *Job) { j.Sources = nil }},
+		{"partner on non-communication", func(j *Job) {
+			partner := uuid.NewString()
+			j.Sources = append(j.Sources, Source{Role: SourceRolePartner, FileID: partner})
+			j.Files = append(j.Files, fileEntry(partner, "source", "int main(){}"))
 		}},
-		{"bad checker kind", func(j *Job) { j.Tests[0].Checker = &Checker{Kind: "float"} }},
+		{"source outside file table", func(j *Job) { j.Sources[0].FileID = uuid.NewString() }},
+		{"duplicate case id", func(j *Job) { j.Tests = append(j.Tests, j.Tests[0]) }},
+		{"test input of wrong kind", func(j *Job) { j.Tests[0].Input = sourceID }},
+		{"bad checker kind", func(j *Job) { j.Config.Checker.Kind = "float" }},
+		{"checker source on token kind", func(j *Job) { j.Config.Checker.Source = ref(sourceID) }},
+		{"missing checker source on testlib", func(j *Job) { j.Config.Checker = &CheckerConfig{Kind: "testlib"} }},
+		{"checker source of wrong kind", func(j *Job) {
+			j.Config.Checker = &CheckerConfig{Kind: "testlib", Source: ref(inputID)}
+		}},
+		{"interactive without interactor", func(j *Job) { j.ProblemType = "interactive"; j.Config = JobConfig{} }},
+		{"interactor on traditional", func(j *Job) {
+			id := uuid.NewString()
+			j.Config.Interactor = ref(id)
+			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
+		}},
+		{"communication without mode", func(j *Job) {
+			j.ProblemType = "communication"
+			id := uuid.NewString()
+			j.Config = JobConfig{Interactor: ref(id)}
+			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
+		}},
+		{"dual communication without partner source", func(j *Job) {
+			j.ProblemType = "communication"
+			id := uuid.NewString()
+			j.Config = JobConfig{Interactor: ref(id), Communication: &CommunicationConfig{Mode: "dual_source"}}
+			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
+		}},
+		{"single communication without harness", func(j *Job) {
+			j.ProblemType = "communication"
+			id := uuid.NewString()
+			j.Config = JobConfig{Interactor: ref(id), Communication: &CommunicationConfig{Mode: "single_source"}}
+			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
+		}},
+		{"header with path in name", func(j *Job) {
+			id := newID()
+			j.Config.Headers = []HeaderFile{{Name: "../evil.h", FileID: id}}
+			j.Files = append(j.Files, fileEntry(id, "header", "x"))
+		}},
+		{"wrap without parts", func(j *Job) { j.Config.Wrap = &WrapConfig{} }},
 		{"non-positive limits", func(j *Job) { j.Limits.MemoryBytes = 0 }},
-		{"unsupported transfer kind", func(j *Job) { j.Transfer.Kind = "http_download" }},
 	}
 	for _, tc := range cases {
-		job := validJob()
+		job := baseJob()
 		tc.mut(&job)
 		if err := job.Validate(); err == nil {
 			t.Fatalf("%s: expected rejection", tc.name)
@@ -144,7 +260,7 @@ func TestJobValidationRejectsProtocolViolations(t *testing.T) {
 }
 
 func TestDecodeJobRejectsUnknownFieldsAndBadHeaders(t *testing.T) {
-	job := validJob()
+	job := baseJob()
 	values := jobValues(t, job)
 
 	// Unknown fields inside the payload are rejected, mirroring the worker.
@@ -153,7 +269,7 @@ func TestDecodeJobRejectsUnknownFieldsAndBadHeaders(t *testing.T) {
 	if err := json.Unmarshal([]byte(payload), &annotated); err != nil {
 		t.Fatal(err)
 	}
-	annotated["execution_policy"] = map[string]any{"time_limit_ms": 1000}
+	annotated["transfer"] = map[string]any{"root_path": "/tmp/problem/x"}
 	strict, _ := json.Marshal(annotated)
 	if _, err := DecodeJob(map[string]any{
 		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(strict),
@@ -162,21 +278,11 @@ func TestDecodeJobRejectsUnknownFieldsAndBadHeaders(t *testing.T) {
 	}
 
 	// Wrong XADD headers are rejected before the payload is parsed.
-	if _, err := DecodeJob(map[string]any{"schema_version": "1", "message_type": MessageTypeJob, "payload": payload}); err == nil {
+	if _, err := DecodeJob(map[string]any{"schema_version": "2", "message_type": MessageTypeJob, "payload": payload}); err == nil {
 		t.Fatal("wrong schema_version must be rejected")
 	}
 	if _, err := DecodeJob(map[string]any{"schema_version": SchemaVersion, "message_type": "judge.other", "payload": payload}); err == nil {
 		t.Fatal("wrong message_type must be rejected")
-	}
-
-	// A v1-style nested envelope payload must fail the strict decode.
-	nested, _ := json.Marshal(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": payload,
-	})
-	if _, err := DecodeJob(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(nested),
-	}); err == nil {
-		t.Fatal("nested v1 envelope must be rejected")
 	}
 }
 
@@ -200,7 +306,7 @@ func TestResultMessageDecode(t *testing.T) {
 }
 
 // TestResultDecodeToleratesWorkerExtensions reproduces the production
-// incident: the external v2 worker echoes submission_id (and may add more
+// incident: the external worker echoes submission_id (and may add more
 // fields later).  Result decoding must stay tolerant or the consumer dies.
 func TestResultDecodeToleratesWorkerExtensions(t *testing.T) {
 	payload := `{"job_id":"877298e3-e26e-4253-80f7-8b7af8cef5d7",` +

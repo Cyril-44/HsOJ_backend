@@ -13,7 +13,7 @@ import (
 // groups, submits once, and returns (service, owner, view, grouped case ids).
 func scoredFixture(t *testing.T, problemType string, groups []problem.GroupInput, typeConfig ...map[string]any) (*Service, uuid.UUID, SubmissionView, [][]string) {
 	t.Helper()
-	service, _, owner, _, _ := newJudgeFixture(t)
+	service, _, _, owner, _, _, _ := newJudgeFixture(t)
 	slug := "scored-" + strings.ToLower(strings.ReplaceAll(uuid.NewString()[:8], "-", "a"))
 	var config map[string]any
 	if len(typeConfig) > 0 {
@@ -238,7 +238,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 
 	// Interactive: feed + output + stderr + checkerOutput, no input/answer.
-	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.GroupInput{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"kind": "stdio"}})
+	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.GroupInput{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){}"}})
 	if err := interactiveService.ApplyResult(JobResult{
 		JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 1,

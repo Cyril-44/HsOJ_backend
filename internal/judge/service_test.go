@@ -6,9 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,7 +19,47 @@ import (
 
 func boolPointer(value bool) *bool { return &value }
 
-func newJudgeFixture(t *testing.T) (*Service, *auth.Service, uuid.UUID, uuid.UUID, []string) {
+// fakeObjectStore is the in-memory materialization backend for fixtures:
+// Put mints uuid-keyed objects, Record reuses them, Get reads them back.
+type fakeObjectStore struct {
+	mu       sync.Mutex
+	objects  map[string]StoredObject
+	contents map[string]string
+}
+
+func newFakeObjectStore() *fakeObjectStore {
+	return &fakeObjectStore{objects: map[string]StoredObject{}, contents: map[string]string{}}
+}
+
+func (f *fakeObjectStore) Put(_ context.Context, _ uuid.UUID, _ string, content, _ string) (StoredObject, error) {
+	id := uuid.NewString()
+	sum := sha256.Sum256([]byte(content))
+	object := StoredObject{ID: id, ObjectKey: "userdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content))}
+	f.mu.Lock()
+	f.objects[id] = object
+	f.contents[id] = content
+	f.mu.Unlock()
+	return object, nil
+}
+
+func (f *fakeObjectStore) Record(fileID string) (StoredObject, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	object, ok := f.objects[fileID]
+	return object, ok
+}
+
+func (f *fakeObjectStore) Get(_ context.Context, fileID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	content, ok := f.contents[fileID]
+	if !ok {
+		return "", fmt.Errorf("object %s not found", fileID)
+	}
+	return content, nil
+}
+
+func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, uuid.UUID, uuid.UUID, []string, *fakeObjectStore) {
 	t.Helper()
 	identities := auth.New("access", "refresh", time.Minute, time.Hour)
 	problems := problem.NewService()
@@ -67,24 +107,36 @@ func newJudgeFixture(t *testing.T) (*Service, *auth.Service, uuid.UUID, uuid.UUI
 			caseIDs = append(caseIDs, testCase.ID.String())
 		}
 	}
-	return NewService(problems, identities), identities, owner.ID, published.CurrentRevision.ID, caseIDs
+	objects := newFakeObjectStore()
+	service := NewService(problems, identities)
+	service.SetObjectStore(objects)
+	service.SetStorageInfo("192.168.0.107:9000", "hsoj-files", false)
+	return service, problems, identities, owner.ID, published.CurrentRevision.ID, caseIDs, objects
 }
 
-func TestSubmissionTemporaryTransferHistoryAndCodePermissions(t *testing.T) {
-	service, identities, ownerID, _, caseIDs := newJudgeFixture(t)
+// capturePublisher records published jobs for protocol assertions.
+func capturePublisher(jobs *[]Job) JobPublisher {
+	return func(_ context.Context, job Job) error {
+		*jobs = append(*jobs, job)
+		return nil
+	}
+}
+
+func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
+	service, _, identities, ownerID, _, caseIDs, objects := newJudgeFixture(t)
 	teamID := uuid.New()
 	if err := identities.AddTeamMember(teamID, ownerID); err != nil {
 		t.Fatal(err)
 	}
+	var jobs []Job
 	created, err := service.Create(context.Background(), SubmissionInput{
 		Actor: ownerID, TeamID: teamID, ProblemSlug: "judge-task", Language: "go",
 		SourceText: "package main\nfunc main(){}\n", OpenSource: boolPointer(false),
 		IdempotencyKey: "create-once",
-	}, nil)
+	}, capturePublisher(&jobs))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(filepath.Join("/tmp/problem", created.ID.String()))
 	if created.Source == nil || *created.Source != "package main\nfunc main(){}\n" || created.CodePermission != "owner" {
 		t.Fatalf("subject cannot access internal code: %#v", created)
 	}
@@ -106,17 +158,34 @@ func TestSubmissionTemporaryTransferHistoryAndCodePermissions(t *testing.T) {
 		Actor: ownerID, TeamID: teamID, ProblemSlug: "judge-task", Language: "go",
 		SourceText: "package main\nfunc main(){}\n", OpenSource: boolPointer(false),
 		IdempotencyKey: "create-once",
-	}, nil)
+	}, capturePublisher(&jobs))
 	if err != nil || replayed.ID != created.ID || replayed.CurrentRevision.JobID != created.CurrentRevision.JobID {
 		t.Fatalf("idempotency replay: %#v %v", replayed, err)
 	}
-	root := filepath.Join("/tmp/problem", created.ID.String(), "1")
-	source, err := os.ReadFile(filepath.Join(root, "source.txt"))
-	if err != nil || string(source) != "package main\nfunc main(){}\n" {
-		t.Fatalf("temporary source transfer failed: %q %v", source, err)
+
+	// The job's file table must cover source + both test cases with intact
+	// integrity metadata, and every referenced object must resolve through
+	// the store — nothing ever lands on the local filesystem.
+	job := jobs[0]
+	if job.SubmissionID != created.ID.String() || len(job.Sources) != 1 || job.Sources[0].Role != SourceRoleMain {
+		t.Fatalf("job linkage: %+v", job)
 	}
-	if _, err := os.Stat(filepath.Join(root, "cases")); err != nil {
-		t.Fatalf("temporary testdata transfer failed: %v", err)
+	byKind := map[string][]File{}
+	for _, file := range job.Files {
+		byKind[file.Kind] = append(byKind[file.Kind], file)
+	}
+	if len(byKind["source"]) != 1 || len(byKind["input"]) != 2 || len(byKind["answer"]) != 2 {
+		t.Fatalf("file table kinds: %+v", byKind)
+	}
+	sourceObject := byKind["source"][0]
+	if source, err := objects.Get(context.Background(), sourceObject.ID); err != nil || source != "package main\nfunc main(){}\n" {
+		t.Fatalf("source materialization broken: %q %v", source, err)
+	}
+	if sourceObject.SHA256 != digest("package main\nfunc main(){}\n") || sourceObject.Bytes != int64(len("package main\nfunc main(){}\n")) {
+		t.Fatalf("source integrity metadata: %+v", sourceObject)
+	}
+	if job.Storage.Endpoint != "192.168.0.107:9000" || job.Storage.Bucket != "hsoj-files" {
+		t.Fatalf("storage pointer: %+v", job.Storage)
 	}
 
 	other, _, err := identities.Register("judge-other@example.com", "password1234", "Other")
@@ -168,17 +237,17 @@ func TestSubmissionTemporaryTransferHistoryAndCodePermissions(t *testing.T) {
 		t.Fatalf("result was not stored: %#v %v", finished, err)
 	}
 
-	rejudged, err := service.Rejudge(context.Background(), ownerID, created.ID, "rejudge regression", nil)
+	rejudged, err := service.Rejudge(context.Background(), ownerID, created.ID, "rejudge regression", capturePublisher(&jobs))
 	if err != nil || len(rejudged.Revisions) != 2 || rejudged.CurrentRevision.RevisionNo != 2 {
 		t.Fatalf("rejudge revision: %#v %v", rejudged, err)
 	}
-	if _, err := os.Stat(filepath.Join("/tmp/problem", created.ID.String(), "2", "source.txt")); err != nil {
-		t.Fatalf("rejudge transfer failed: %v", err)
+	if len(jobs) != 2 || jobs[1].RevisionNo != 2 || jobs[1].Attempt != 2 {
+		t.Fatalf("rejudge job linkage: %+v", jobs)
 	}
 }
 
 func TestOpenSourceSubmissionVisibility(t *testing.T) {
-	service, identities, ownerID, _, _ := newJudgeFixture(t)
+	service, _, identities, ownerID, _, _, _ := newJudgeFixture(t)
 	submitter, _, err := identities.Register("open-submitter@example.com", "password1234", "Submitter")
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +270,6 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(filepath.Join("/tmp/problem", created.ID.String()))
 	other, _, err := identities.Register("open-viewer@example.com", "password1234", "Viewer")
 	if err != nil {
 		t.Fatal(err)
@@ -212,70 +280,37 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 	}
 }
 
-func TestTempTransferSecurityAndChecksum(t *testing.T) {
-	submissionID := "67b67d18-0000-4000-8000-000000000001"
-	root := filepath.Join("/tmp/problem", submissionID, "1")
-	if err := os.MkdirAll(filepath.Join(root, "source"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(root)
-	content := "source"
-	sum := sha256.Sum256([]byte(content))
-	if err := os.WriteFile(filepath.Join(root, "source", "main"), []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	job := Job{SubmissionID: submissionID, RevisionNo: 1, Transfer: &TransferConfig{Kind: "temp_directory", RootPath: root}}
-	ref := AssetRef{
-		TransferKind: "temp_file", Path: "source/main",
-		SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content)),
-	}
-	path, err := job.ResolveTempObject(ref)
-	if err != nil || path != filepath.Join(root, "source", "main") {
-		t.Fatalf("safe temp path rejected: %q %v", path, err)
-	}
-	escape := ref
-	escape.Path = "../escape"
-	if err := escape.Validate("object"); err == nil {
-		t.Fatal("escaping temporary path accepted")
-	}
-	// The worker strongly validates root_path against submission/revision.
-	if err := (TransferConfig{Kind: "temp_directory", RootPath: "/tmp/outside"}).Validate(submissionID, 1); err == nil {
-		t.Fatal("outside temporary root accepted")
-	}
-	if err := (TransferConfig{Kind: "temp_directory", RootPath: "/tmp/problem/" + submissionID + "/2"}).Validate(submissionID, 1); err == nil {
-		t.Fatal("root_path revision mismatch accepted")
-	}
-}
-
-func TestBuildTempJobMatchesProtocolV2(t *testing.T) {
-	_, _, _, _, caseIDs := newJudgeFixture(t)
+func TestBuildJobMatchesProtocolV3(t *testing.T) {
+	_, _, _, _, _, caseIDs, _ := newJudgeFixture(t)
+	caseID := uuid.MustParse(caseIDs[0])
+	objects := newFakeObjectStore()
+	storage := StorageEndpoint{Kind: "minio", Endpoint: "192.168.0.107:9000", Bucket: "hsoj-files"}
 	stored := &StoredSubmission{
-		Submission: Submission{ID: uuid.New(), ProblemID: uuid.New(), Language: "python3"},
-		revisions:  []SubmissionRevision{{ID: uuid.New(), JobID: uuid.New(), RevisionNo: 1}},
+		Submission: Submission{
+			ID: uuid.New(), UserID: uuid.New(), ProblemID: uuid.New(),
+			ProblemSlug: "judge-task", Language: "python3",
+		},
+		revisions: []SubmissionRevision{{ID: uuid.New(), JobID: uuid.New(), RevisionNo: 1}},
 	}
-	defer os.RemoveAll(filepath.Join(TempRootPrefix, stored.ID.String()))
 	revision := stored.currentRevision()
-	job, _, err := buildTempJob(stored,
+	job, err := buildJob(context.Background(), objects, storage, stored,
 		problem.Revision{TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144},
 		problem.TestDataRevision{Groups: []problem.Group{{Cases: []problem.Case{{
-			ID: uuid.MustParse(caseIDs[0]), Type: "traditional",
+			ID: caseID, Type: "traditional",
 			Input:          problem.Asset{Text: "1"},
 			ExpectedOutput: problem.Asset{Text: "2\n"},
 		}}}}},
-		revision, "print(2)")
+		revision, "print(2)", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Identity linkage: submission/revision/problem ids + root_path mirror.
+	// Identity linkage: submission/revision/problem ids.
 	if job.SubmissionID != stored.ID.String() || job.RevisionNo != 1 || job.Attempt != 1 {
 		t.Fatalf("identity linkage: %+v", job)
 	}
 	if job.ProblemID != stored.ProblemID.String() {
 		t.Fatalf("problem_id mismatch: %q", job.ProblemID)
-	}
-	if job.Transfer == nil || job.Transfer.RootPath != TempRootPrefix+"/"+job.SubmissionID+"/1" {
-		t.Fatalf("root_path must mirror submission/revision: %+v", job.Transfer)
 	}
 	// Internal python3 maps onto the worker table; KB limits become bytes.
 	if job.Language != "python" {
@@ -284,7 +319,18 @@ func TestBuildTempJobMatchesProtocolV2(t *testing.T) {
 	if job.Limits.MemoryBytes != 262144*1024 {
 		t.Fatalf("memory unit conversion: %d", job.Limits.MemoryBytes)
 	}
-	// Uniform token checker + v2 field names survive strict parsing.
+	// Traditional problems always carry an explicit checker kind.
+	if job.Config.Checker == nil || job.Config.Checker.Kind != "default" {
+		t.Fatalf("traditional checker default: %+v", job.Config.Checker)
+	}
+	// Every file entry resolves through the store with matching integrity.
+	for _, file := range job.Files {
+		object, ok := objects.Record(file.ID)
+		if !ok || object.ObjectKey != file.ObjectKey || object.SHA256 != file.SHA256 || object.Bytes != file.Bytes {
+			t.Fatalf("file table entry not backed by the object store: %+v", file)
+		}
+	}
+	// The built job survives the worker's strict parser verbatim.
 	payload, err := json.Marshal(job)
 	if err != nil {
 		t.Fatal(err)
@@ -293,19 +339,122 @@ func TestBuildTempJobMatchesProtocolV2(t *testing.T) {
 	strict.DisallowUnknownFields()
 	var roundTrip Job
 	if err := strict.Decode(&roundTrip); err != nil {
-		t.Fatalf("built job fails strict v2 parsing: %v", err)
+		t.Fatalf("built job fails strict v3 parsing: %v", err)
 	}
-	if roundTrip.Tests[0].Checker == nil || roundTrip.Tests[0].Checker.Kind != "token" {
-		t.Fatal("expected uniform token checker on scored cases")
+	if roundTrip.Tests[0].CaseID != caseID.String() || roundTrip.Tests[0].Input == "" || roundTrip.Tests[0].Answer == "" {
+		t.Fatalf("case wiring lost: %+v", roundTrip.Tests[0])
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(payload, &raw); err != nil {
+}
+
+// TestDualSourceCommunicationSubmission covers the communication-specific
+// submission rules: partner source required for dual_source, rejected
+// everywhere else, and both sources materialized.
+func TestDualSourceCommunicationSubmission(t *testing.T) {
+	service, problems, _, ownerID, _, _, _ := newJudgeFixture(t)
+	commOwner := ownerID
+	created, err := problems.CreateProblem(commOwner, problem.ProblemInput{
+		Slug: "comm-task", Locale: "en-US", Title: "Comm task", TypeCode: "communication",
+		TypeConfig: map[string]any{
+			"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){}"},
+			"communication": map[string]any{"mode": "dual_source"},
+		},
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := raw["source"].(map[string]any)["uuid"]; exists {
-		t.Fatal("v2 source must not carry uuid")
+	if _, err := problems.PublishRevision(commOwner, "comm-task", created.CurrentRevision.ID, "publish comm fixture"); err != nil {
+		t.Fatal(err)
 	}
-	if roundTrip.Tests[0].CaseID == "" {
-		t.Fatal("v2 case_id missing")
+	testdata, err := problems.CreateTestData(commOwner, "comm-task", problem.TestDataInput{Groups: []problem.GroupInput{{
+		Name: "all", Cases: []problem.CaseInput{{Type: "communication"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.PublishTestData(commOwner, "comm-task", testdata.ID.String(), "publish"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing partner source is rejected.
+	if _, err := service.Create(context.Background(), SubmissionInput{
+		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp17", SourceText: "int main(){}",
+	}, nil); !errors.Is(err, ErrInvalidSubmission) {
+		t.Fatalf("dual_source without partner must be rejected: %v", err)
+	}
+	// Partner source on a traditional problem is rejected.
+	if _, err := service.Create(context.Background(), SubmissionInput{
+		Actor: commOwner, ProblemSlug: "judge-task", Language: "cpp17",
+		SourceText: "int main(){}", PartnerSourceText: "int main(){}",
+	}, nil); !errors.Is(err, ErrInvalidSubmission) {
+		t.Fatalf("partner on traditional must be rejected: %v", err)
+	}
+
+	var jobs []Job
+	submission, err := service.Create(context.Background(), SubmissionInput{
+		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp17",
+		SourceText: "int main(){} // main", PartnerSourceText: "int main(){} // partner",
+	}, capturePublisher(&jobs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = submission
+	job := jobs[0]
+	if len(job.Sources) != 2 || job.Sources[0].Role != SourceRoleMain || job.Sources[1].Role != SourceRolePartner {
+		t.Fatalf("dual sources: %+v", job.Sources)
+	}
+	if job.Config.Communication == nil || job.Config.Communication.Mode != "dual_source" || job.Config.Interactor == nil {
+		t.Fatalf("communication config: %+v", job.Config)
+	}
+	// Interactor materialized from inline text.
+	found := false
+	for _, file := range job.Files {
+		if file.ID == job.Config.Interactor.FileID && file.Kind == "interactor" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("interactor file missing from table: %+v", job.Files)
+	}
+}
+
+// TestJudgingWithoutObjectPipeline guards the fail-closed behavior: without
+// an object store and storage pointer configured, submissions must not be
+// accepted (jobs could never reference their files).
+func TestJudgingWithoutObjectPipeline(t *testing.T) {
+	identities := auth.New("access", "refresh", time.Minute, time.Hour)
+	problems := problem.NewService()
+	if _, _, err := identities.Register("pipeline-bootstrap@example.com", "password1234", "Bootstrap"); err != nil {
+		t.Fatal(err)
+	}
+	owner, _, err := identities.Register("pipeline-owner@example.com", "password1234", "Owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
+		Slug: "pipeline-task", Locale: "en-US", Title: "Pipeline", TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.PublishRevision(owner.ID, "pipeline-task", created.CurrentRevision.ID, "publish"); err != nil {
+		t.Fatal(err)
+	}
+	testdata, err := problems.CreateTestData(owner.ID, "pipeline-task", problem.TestDataInput{Groups: []problem.GroupInput{{
+		Name: "all", Cases: []problem.CaseInput{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.PublishTestData(owner.ID, "pipeline-task", testdata.ID.String(), "publish"); err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(problems, identities)
+	// No SetObjectStore / SetStorageInfo: the pipeline is unavailable.
+	if _, err := service.Create(context.Background(), SubmissionInput{
+		Actor: owner.ID, ProblemSlug: "pipeline-task", Language: "cpp17", SourceText: "int main(){}",
+	}, nil); !errors.Is(err, ErrJudgeUnavailable) {
+		t.Fatalf("submission without object pipeline must fail closed: %v", err)
 	}
 }

@@ -11,16 +11,9 @@ import (
 )
 
 type Config struct {
-	AppEnv, HTTPAddr, DatabaseURL, RedisURL                        string
-	HTTPPort, JudgePort                                            int
-	JudgeAddr                                                      string
-	JudgeJobsStream, JudgeResultsStream, JudgeGroup, JudgeConsumer string
-	JudgeReclaimAfter                                              time.Duration
-	// JudgeStubConsumer enables the bundled stub worker's consume loop.
-	// It defaults to false: two worker implementations must never compete
-	// inside one consumer group, so the stub only runs when a deployment
-	// explicitly opts in (offline development without an external judge).
-	JudgeStubConsumer                                          bool
+	AppEnv, HTTPAddr, DatabaseURL, RedisURL                    string
+	HTTPPort                                                   int
+	JudgeJobsStream, JudgeResultsStream                        string
 	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey, MinIOBucket string
 	MinIOUseSSL                                                bool
 	JWTAccessSecret, JWTRefreshSecret                          string
@@ -56,11 +49,9 @@ func Load() (Config, error) {
 
 func defaults() Config {
 	return Config{
-		HTTPPort: 8080, JudgePort: 9090, RedisURL: "localhost:6379",
+		HTTPPort: 8080, RedisURL: "localhost:6379",
 		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
-		JudgeGroup: "judge-workers", JudgeConsumer: "worker-1", JudgeReclaimAfter: 2 * time.Minute,
-		JudgeStubConsumer: false,
-		JWTAccessSecret:   "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
+		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
 		WebSocketAllowedOrigins: []string{"http://localhost:5173"},
 		RecaptchaVerifyURL:      "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
@@ -76,14 +67,8 @@ type fileConfig struct {
 	RedisURL                string   `yaml:"redis_url"`
 	WebSocketAllowedOrigins []string `yaml:"websocket_allowed_origins"`
 	Judge                   struct {
-		Addr          string `yaml:"addr"`
 		JobsStream    string `yaml:"jobs_stream"`
 		ResultsStream string `yaml:"results_stream"`
-		Group         string `yaml:"group"`
-		Consumer      string `yaml:"consumer"`
-		Port          int    `yaml:"port"`
-		ReclaimAfter  string `yaml:"reclaim_after"`
-		StubConsumer  bool   `yaml:"stub_consumer"`
 	} `yaml:"judge"`
 	MinIO struct {
 		Endpoint  string `yaml:"endpoint"`
@@ -136,36 +121,14 @@ func applyFile(cfg *Config, path string) error {
 	if f.RedisURL != "" {
 		cfg.RedisURL = f.RedisURL
 	}
-	if len(f.WebSocketAllowedOrigins) != 0 {
-		cfg.WebSocketAllowedOrigins = f.WebSocketAllowedOrigins
-	}
-	if f.Judge.Port != 0 {
-		cfg.JudgePort = f.Judge.Port
-	}
-	if f.Judge.Addr != "" {
-		cfg.JudgeAddr = f.Judge.Addr
-	}
 	if f.Judge.JobsStream != "" {
 		cfg.JudgeJobsStream = f.Judge.JobsStream
 	}
 	if f.Judge.ResultsStream != "" {
 		cfg.JudgeResultsStream = f.Judge.ResultsStream
 	}
-	if f.Judge.Group != "" {
-		cfg.JudgeGroup = f.Judge.Group
-	}
-	if f.Judge.Consumer != "" {
-		cfg.JudgeConsumer = f.Judge.Consumer
-	}
-	if f.Judge.StubConsumer {
-		cfg.JudgeStubConsumer = true
-	}
-	if f.Judge.ReclaimAfter != "" {
-		if d, e := time.ParseDuration(f.Judge.ReclaimAfter); e != nil {
-			return fmt.Errorf("judge.reclaim_after: %w", e)
-		} else {
-			cfg.JudgeReclaimAfter = d
-		}
+	if len(f.WebSocketAllowedOrigins) != 0 {
+		cfg.WebSocketAllowedOrigins = f.WebSocketAllowedOrigins
 	}
 	if f.MinIO.Endpoint != "" {
 		cfg.MinIOEndpoint = f.MinIO.Endpoint
@@ -224,17 +187,11 @@ func applyFile(cfg *Config, path string) error {
 func applyEnv(cfg *Config) {
 	cfg.AppEnv = env("APP_ENV", cfg.AppEnv)
 	cfg.HTTPPort = envInt("HTTP_PORT", cfg.HTTPPort)
-	cfg.JudgePort = envInt("JUDGE_PORT", cfg.JudgePort)
 	cfg.HTTPAddr = env("HTTP_ADDR", cfg.HTTPAddr)
-	cfg.JudgeAddr = env("JUDGE_ADDR", cfg.JudgeAddr)
 	cfg.DatabaseURL = env("DATABASE_URL", cfg.DatabaseURL)
 	cfg.RedisURL = env("REDIS_URL", cfg.RedisURL)
 	cfg.JudgeJobsStream = env("JUDGE_JOBS_STREAM", cfg.JudgeJobsStream)
 	cfg.JudgeResultsStream = env("JUDGE_RESULTS_STREAM", cfg.JudgeResultsStream)
-	cfg.JudgeGroup = env("JUDGE_GROUP", cfg.JudgeGroup)
-	cfg.JudgeConsumer = env("JUDGE_CONSUMER", cfg.JudgeConsumer)
-	cfg.JudgeReclaimAfter = envDuration("JUDGE_RECLAIM_AFTER", cfg.JudgeReclaimAfter)
-	cfg.JudgeStubConsumer = envBool("JUDGE_STUB_CONSUMER", cfg.JudgeStubConsumer)
 	cfg.MinIOEndpoint = env("MINIO_ENDPOINT", cfg.MinIOEndpoint)
 	cfg.MinIOBucket = env("MINIO_BUCKET", cfg.MinIOBucket)
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
@@ -265,9 +222,6 @@ func applyEnv(cfg *Config) {
 	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = fmt.Sprintf(":%d", cfg.HTTPPort)
-	}
-	if cfg.JudgeAddr == "" {
-		cfg.JudgeAddr = fmt.Sprintf(":%d", cfg.JudgePort)
 	}
 }
 func envInt(k string, d int) int {

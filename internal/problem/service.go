@@ -1483,20 +1483,18 @@ func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permis
 	return allowed && !denied
 }
 
+// validTypeLocked parses the raw TypeConfig into the typed JudgeConfig and
+// enforces the per-type contract (see judgeconfig.go).
 func (s *Service) validTypeLocked(code string, config map[string]any) bool {
 	definition, ok := s.types[code]
 	if !ok || !definition.IsEnabled {
 		return false
 	}
-	if code == "interactive" {
-		_, hasInteractor := config["interactor"]
-		return hasInteractor
+	parsed, err := ParseJudgeConfig(config)
+	if err != nil {
+		return false
 	}
-	if code == "communication" {
-		participants, ok := config["participants"].(float64)
-		return ok && participants >= 2
-	}
-	return true
+	return ValidateJudgeConfig(code, parsed) == nil
 }
 
 func (s *Service) primaryBankIDLocked() uuid.UUID {

@@ -125,12 +125,16 @@ may administer and rejudge closed submissions but cannot read their source.
 Team and personal subjects always retain access to their own internally submitted
 code.
 
-The current transport is deliberately bounded to per-submission directories under
-`/tmp/problem/<submissionId>/<revisionNo>/`. Objects carry a relative path,
-SHA-256 checksum, and byte size, and workers resolve paths after symlink checks;
-`../`, absolute paths, and paths outside the dedicated root are rejected. The
-job transfer object also leaves explicit `http_download` and `remote_adapter`
-boundaries for future pluggable transports.
+Since transport protocol v3 there is no server-side transfer directory at all.
+Every job payload — user source(s), per-case input/answer, checker.cpp,
+interactor.cpp, communication harness, headers and wrap fragments — is
+materialized into the MinIO object store and referenced in the Redis job
+message by a file table (`files[]`: uuid + object key + sha256/bytes) plus a
+non-secret `storage` endpoint pointer; the worker downloads the bytes itself
+using its own credentials and verifies the digests after download. The job
+`config` block carries the per-type judge configuration (checker kind,
+interactor, communication mode/harness, headers, wrap), all as file-table
+references.
 
 The handoff prompt for a separate evaluator implementation is
 [`docs/judge-backend-prompt.md`](./judge-backend-prompt.md).

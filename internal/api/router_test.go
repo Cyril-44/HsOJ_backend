@@ -247,7 +247,7 @@ func TestProblemBankTypeRevisionAndTestdataEndpoints(t *testing.T) {
 
 	body := `{
 		"slug":"communication-task","locale":"zh-CN","title":"通信题",
-		"typeCode":"communication","typeConfig":{"participants":2},
+		"typeCode":"communication","typeConfig":{"interactor":{"text":"#include \"testlib.h\"\nint main(){}"},"communication":{"mode":"dual_source"}},
 		"visibility":"private","timeLimitMs":2000,"memoryLimitKb":262144
 	}`
 	request = authHeader(httptest.NewRequest(http.MethodPost, "/problems", strings.NewReader(body)))

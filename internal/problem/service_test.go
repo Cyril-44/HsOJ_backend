@@ -134,13 +134,16 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		},
 		{
 			typeCode: "interactive",
-			config:   map[string]any{"interactor": map[string]any{"entrypoint": "interactor"}},
+			config:   map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"}},
 			caseIn:   CaseInput{Config: map[string]any{"channel": "stdio"}},
 		},
 		{
 			typeCode: "communication",
-			config:   map[string]any{"participants": float64(2)},
-			caseIn:   CaseInput{Config: map[string]any{"role": "server"}},
+			config: map[string]any{
+				"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"},
+				"communication": map[string]any{"mode": "dual_source"},
+			},
+			caseIn: CaseInput{Config: map[string]any{"role": "server"}},
 		},
 		{
 			typeCode: "output_only",

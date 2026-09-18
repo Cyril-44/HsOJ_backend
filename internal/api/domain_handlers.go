@@ -202,12 +202,13 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		ProblemLabel string     `json:"problemLabel"`
-		Language     string     `json:"language"`
-		Source       string     `json:"source"`
-		OpenSource   *bool      `json:"openSource"`
-		TeamID       *uuid.UUID `json:"teamId"`
-		Reason       string     `json:"reason"`
+		ProblemLabel  string     `json:"problemLabel"`
+		Language      string     `json:"language"`
+		Source        string     `json:"source"`
+		PartnerSource string     `json:"partnerSource,omitempty"`
+		OpenSource    *bool      `json:"openSource"`
+		TeamID        *uuid.UUID `json:"teamId"`
+		Reason        string     `json:"reason"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest submission", nil)
@@ -242,8 +243,10 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ContestID: contestID, ProblemSlug: target.ProblemSlug,
-		Language: input.Language, SourceText: input.Source, DefaultOpen: u.DefaultCodeOpen,
-		OpenSource: input.OpenSource, Reason: input.Reason,
+		Language: input.Language, SourceText: input.Source, PartnerSourceText: input.PartnerSource,
+		DefaultOpen:    u.DefaultCodeOpen,
+		OpenSource:     input.OpenSource,
+		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	}, publisher)
 	if err != nil {

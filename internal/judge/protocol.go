@@ -5,29 +5,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
-// SchemaVersion is the wire schema shared with judge-worker v2.  The Redis
+// SchemaVersion is the wire schema shared with the judge worker.  The Redis
 // message carries schema_version/message_type as XADD fields and payload is
 // the domain object itself — never a nested envelope (the worker parses the
 // payload with DisallowUnknownFields and rejects unknown fields).
-const SchemaVersion = "2"
+//
+// Protocol v3 replaced the /tmp bootstrap-directory transfer with an object
+// store exchange: the job carries a table of file uuids (with object keys and
+// integrity digests) plus a storage endpoint pointer, and the worker pulls
+// the bytes itself using its own credentials.
+const SchemaVersion = "3"
 
 const (
 	MessageTypeJob       = "judge.job"
 	MessageTypeJobResult = "judge.job_result"
-	TransferKindTempFile = "temp_file"
-	TransferKindTempDir  = "temp_directory"
-	// TempRootPrefix is the dedicated bootstrap transfer root; the worker
-	// re-verifies that root_path equals /tmp/problem/<submission_id>/<revision_no>.
-	TempRootPrefix = "/tmp/problem"
 )
 
 // WireLanguages are the executor language slugs defined by the worker.
@@ -43,33 +42,59 @@ func WireLanguage(internal string) (string, bool) {
 	return wire, ok && WireLanguages[wire]
 }
 
+// Problem types understood by the worker.
+var ProblemTypes = map[string]bool{
+	"traditional": true, "interactive": true, "communication": true, "output_only": true,
+}
+
+// File kinds: every entry of the job's file table is tagged so config
+// references can be kind-checked.
+var FileKinds = map[string]bool{
+	"source": true, "input": true, "answer": true, "checker": true,
+	"interactor": true, "harness": true, "header": true, "wrap": true,
+}
+
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var objectKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$`)
+var headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
-// AssetRef is the v2 object reference: a transfer reference plus integrity
-// metadata.  UUID/download_url/config fields from v1 no longer exist.
-type AssetRef struct {
-	TransferKind string `json:"transfer_kind"`
-	Path         string `json:"path,omitempty"`
-	SHA256       string `json:"sha256"`
-	SizeBytes    int64  `json:"size_bytes"`
+// StorageEndpoint points the worker at the object store backing the file
+// table.  Credentials never ride on the job — the worker holds its own.
+type StorageEndpoint struct {
+	Kind     string `json:"kind"` // minio
+	Endpoint string `json:"endpoint"`
+	Bucket   string `json:"bucket"`
+	UseSSL   bool   `json:"use_ssl"`
 }
 
-// Checker selects the comparison strategy.  nil means the default
-// byte-exact comparison; "token" ignores all whitespace (recommended for
-// fixtures that may differ in trailing newlines).
-type Checker struct {
-	Kind                     string `json:"kind"` // token | exact
-	IgnoreTrailingWhitespace bool   `json:"ignore_trailing_whitespace,omitempty"`
+// File is one entry of the job's file table: a storage file uuid, its
+// object key and integrity metadata.  The worker verifies sha256/bytes after
+// download.
+type File struct {
+	ID        string `json:"id"` // storage file uuid
+	Kind      string `json:"kind"`
+	ObjectKey string `json:"object_key"`
+	SHA256    string `json:"sha256"`
+	Bytes     int64  `json:"bytes"`
 }
 
-func TokenChecker() *Checker { return &Checker{Kind: "token"} }
+// SourceRole distinguishes the submission's own source from the partner
+// source of dual-source communication problems.
+const (
+	SourceRoleMain    = "main"
+	SourceRolePartner = "partner"
+)
+
+type Source struct {
+	Role   string `json:"role"` // main | partner
+	FileID string `json:"file_id"`
+}
 
 type Test struct {
-	CaseID         string    `json:"case_id"`
-	Checker        *Checker  `json:"checker,omitempty"`
-	Input          *AssetRef `json:"input,omitempty"`
-	ExpectedOutput *AssetRef `json:"expected_output,omitempty"`
+	CaseID string `json:"case_id"`
+	Input  string `json:"input,omitempty"`  // file table id
+	Answer string `json:"answer,omitempty"` // file table id
 }
 
 type Limits struct {
@@ -80,12 +105,51 @@ type Limits struct {
 	Processes   int   `json:"processes"`
 }
 
-type TransferConfig struct {
-	Kind     string `json:"kind"`
-	RootPath string `json:"root_path"`
+type FileRef struct {
+	FileID string `json:"file_id"`
 }
 
-// Job is the judge.job payload (schema_version 2).  It marshals to exactly
+// CheckerConfig selects the comparison strategy for traditional and
+// output-only problems: "default" (built-in comparison), "token"
+// (whitespace-insensitive) or "testlib" (custom testlib-compatible
+// checker.cpp provided as a file).
+type CheckerConfig struct {
+	Kind   string   `json:"kind"`
+	Source *FileRef `json:"source,omitempty"` // required iff kind=testlib
+}
+
+// CommunicationConfig selects the communication layout: single_source means
+// one user submission with two functions wired into the problem harness;
+// dual_source means two submissions (main + partner), each with its own
+// main, talking through the testlib interactor.
+type CommunicationConfig struct {
+	Mode    string   `json:"mode"`              // single_source | dual_source
+	Harness *FileRef `json:"harness,omitempty"` // required iff mode=single_source
+}
+
+type HeaderFile struct {
+	Name   string `json:"name"`
+	FileID string `json:"file_id"`
+}
+
+// WrapConfig names the file-table fragments the worker concatenates around
+// the user source at compile time.
+type WrapConfig struct {
+	Prepend *FileRef `json:"prepend,omitempty"`
+	Append  *FileRef `json:"append,omitempty"`
+}
+
+// JobConfig carries the per-problem judge configuration; every code asset is
+// referenced by file-table id, never inlined.
+type JobConfig struct {
+	Checker       *CheckerConfig       `json:"checker,omitempty"`
+	Interactor    *FileRef             `json:"interactor,omitempty"`
+	Communication *CommunicationConfig `json:"communication,omitempty"`
+	Headers       []HeaderFile         `json:"headers,omitempty"`
+	Wrap          *WrapConfig          `json:"wrap,omitempty"`
+}
+
+// Job is the judge.job payload (schema_version 3).  It marshals to exactly
 // the fields below; schema_version/message_type live in the XADD fields.
 type Job struct {
 	JobID        string          `json:"job_id"`
@@ -94,18 +158,20 @@ type Job struct {
 	RunID        string          `json:"run_id"`
 	Attempt      int             `json:"attempt"`
 	ProblemID    string          `json:"problem_id"`
-	ProblemType  string          `json:"problem_type"`
-	Language     string          `json:"language"` // go | cpp | c | python
-	Source       AssetRef        `json:"source"`
+	ProblemType  string          `json:"problem_type"` // traditional|interactive|communication|output_only
+	Language     string          `json:"language"`     // go | cpp | c | python
+	Sources      []Source        `json:"sources"`
 	Tests        []Test          `json:"tests"`
 	Limits       Limits          `json:"limits"`
-	Transfer     *TransferConfig `json:"transfer,omitempty"`
+	Config       JobConfig       `json:"config"`
+	Files        []File          `json:"files"`
+	Storage      StorageEndpoint `json:"storage"`
 }
 
-// CaseResult mirrors the worker's per-test report.  Field aliases follow
-// the deployed v2 worker: status is optional (verdict carries the verdict),
-// memory arrives as peak_memory_kb (memory_kb is accepted as a legacy
-// alias), and output_bytes/message are informational.
+// CaseResult mirrors the worker's per-test report.  Field aliases follow the
+// deployed worker: status is optional (verdict carries the verdict), memory
+// arrives as peak_memory_kb (memory_kb is accepted as a legacy alias), and
+// output_bytes/message are informational.
 type CaseResult struct {
 	JobID          string  `json:"job_id"`
 	RunID          string  `json:"run_id"`
@@ -152,6 +218,29 @@ type JobResult struct {
 	CaseResults  []CaseResult `json:"case_results"`
 }
 
+// fileTable indexes the job's files by id for reference validation.
+func (j Job) fileTable() map[string]File {
+	table := make(map[string]File, len(j.Files))
+	for _, file := range j.Files {
+		table[file.ID] = file
+	}
+	return table
+}
+
+func validFileRef(table map[string]File, ref *FileRef, kind, name string) error {
+	if ref == nil {
+		return nil
+	}
+	file, ok := table[ref.FileID]
+	if !ok {
+		return fmt.Errorf("%s references file %q outside the file table", name, ref.FileID)
+	}
+	if file.Kind != kind {
+		return fmt.Errorf("%s must reference a %s file (got kind=%s)", name, kind, file.Kind)
+	}
+	return nil
+}
+
 func (j Job) Validate() error {
 	for name, id := range map[string]string{
 		"job_id": j.JobID, "submission_id": j.SubmissionID, "run_id": j.RunID,
@@ -164,125 +253,194 @@ func (j Job) Validate() error {
 	if j.Attempt < 1 || j.RevisionNo < 1 {
 		return errors.New("attempt and revision_no must be positive")
 	}
+	if !ProblemTypes[j.ProblemType] {
+		return fmt.Errorf("problem_type %q is not one of traditional/interactive/communication/output_only", j.ProblemType)
+	}
 	if !WireLanguages[j.Language] {
 		return fmt.Errorf("language %q is not in the worker language table (go/cpp/c/python)", j.Language)
 	}
-	if err := j.Source.Validate("source"); err != nil {
+	if _, err := uuid.Parse(j.SubmissionID); err != nil {
+		return errors.New("submission_id must be a uuid")
+	}
+	if j.Storage.Kind != "minio" || j.Storage.Endpoint == "" || j.Storage.Bucket == "" {
+		return errors.New("storage must point at a minio endpoint and bucket")
+	}
+	if strings.ContainsAny(j.Storage.Endpoint+j.Storage.Bucket, " \t\r\n") {
+		return errors.New("storage endpoint and bucket must not contain whitespace")
+	}
+	if len(j.Files) == 0 {
+		return errors.New("the file table must not be empty")
+	}
+	table := j.fileTable()
+	for i, file := range j.Files {
+		if _, err := uuid.Parse(file.ID); err != nil {
+			return fmt.Errorf("files[%d].id must be a uuid", i)
+		}
+		if !FileKinds[file.Kind] {
+			return fmt.Errorf("files[%d].kind %q is unknown", i, file.Kind)
+		}
+		if !objectKeyPattern.MatchString(file.ObjectKey) || strings.Contains(file.ObjectKey, "..") {
+			return fmt.Errorf("files[%d].object_key is invalid", i)
+		}
+		if !sha256Pattern.MatchString(file.SHA256) {
+			return fmt.Errorf("files[%d].sha256 must be 64 lowercase hex characters", i)
+		}
+		if file.Bytes < 0 {
+			return fmt.Errorf("files[%d].bytes must be non-negative", i)
+		}
+		if _, duplicate := table[file.ID]; duplicate && table[file.ID] != file {
+			return fmt.Errorf("files[%d].id is duplicated with conflicting metadata", i)
+		}
+	}
+	if err := j.validateSources(table); err != nil {
 		return err
 	}
 	if len(j.Tests) == 0 {
 		return errors.New("at least one test is required")
 	}
-	seen := make(map[string]struct{}, len(j.Tests))
+	seenCases := make(map[string]struct{}, len(j.Tests))
 	for i, test := range j.Tests {
 		if !safeIDPattern.MatchString(test.CaseID) {
 			return fmt.Errorf("tests[%d].case_id is invalid", i)
 		}
-		if _, duplicate := seen[test.CaseID]; duplicate {
+		if _, duplicate := seenCases[test.CaseID]; duplicate {
 			return fmt.Errorf("tests[%d].case_id is duplicated", i)
 		}
-		seen[test.CaseID] = struct{}{}
-		if test.Checker != nil && test.Checker.Kind != "token" && test.Checker.Kind != "exact" {
-			return fmt.Errorf("tests[%d].checker kind must be token or exact", i)
-		}
-		if test.Input != nil {
-			if err := test.Input.Validate(fmt.Sprintf("tests[%d].input", i)); err != nil {
+		seenCases[test.CaseID] = struct{}{}
+		if test.Input != "" {
+			if err := validFileRef(table, &FileRef{FileID: test.Input}, "input", fmt.Sprintf("tests[%d].input", i)); err != nil {
 				return err
 			}
 		}
-		if test.ExpectedOutput != nil {
-			if err := test.ExpectedOutput.Validate(fmt.Sprintf("tests[%d].expected_output", i)); err != nil {
+		if test.Answer != "" {
+			if err := validFileRef(table, &FileRef{FileID: test.Answer}, "answer", fmt.Sprintf("tests[%d].answer", i)); err != nil {
 				return err
 			}
 		}
+	}
+	if err := j.validateConfig(table); err != nil {
+		return err
 	}
 	if j.Limits.CPUMs < 1 || j.Limits.WallMs < 1 || j.Limits.MemoryBytes < 1 ||
 		j.Limits.OutputBytes < 1 || j.Limits.Processes < 1 {
 		return errors.New("limits must be positive")
 	}
-	if j.Transfer != nil {
-		if err := j.Transfer.Validate(j.SubmissionID, j.RevisionNo); err != nil {
+	return nil
+}
+
+func (j Job) validateSources(table map[string]File) error {
+	if len(j.Sources) == 0 {
+		return errors.New("at least one source is required")
+	}
+	roles := map[string]bool{}
+	for i, source := range j.Sources {
+		if source.Role != SourceRoleMain && source.Role != SourceRolePartner {
+			return fmt.Errorf("sources[%d].role must be main or partner", i)
+		}
+		if roles[source.Role] {
+			return fmt.Errorf("sources[%d].role %q is duplicated", i, source.Role)
+		}
+		roles[source.Role] = true
+		if err := validFileRef(table, &FileRef{FileID: source.FileID}, "source", fmt.Sprintf("sources[%d]", i)); err != nil {
+			return err
+		}
+	}
+	if !roles[SourceRoleMain] {
+		return errors.New("a main source is required")
+	}
+	dual := j.Config.Communication != nil && j.Config.Communication.Mode == "dual_source"
+	if dual != roles[SourceRolePartner] {
+		if dual {
+			return errors.New("communication mode=dual_source requires a partner source")
+		}
+		return errors.New("partner sources are only valid for communication mode=dual_source")
+	}
+	return nil
+}
+
+func (j Job) validateConfig(table map[string]File) error {
+	if j.Config.Checker != nil {
+		switch j.Config.Checker.Kind {
+		case "default", "token":
+			if j.Config.Checker.Source != nil {
+				return errors.New("checker.source is only valid with kind=testlib")
+			}
+		case "testlib":
+			if j.Config.Checker.Source == nil {
+				return errors.New("checker kind=testlib requires checker.source")
+			}
+			if err := validFileRef(table, j.Config.Checker.Source, "checker", "checker.source"); err != nil {
+				return err
+			}
+		default:
+			return errors.New("checker.kind must be default, token or testlib")
+		}
+	}
+	if j.Config.Interactor != nil {
+		if err := validFileRef(table, j.Config.Interactor, "interactor", "config.interactor"); err != nil {
+			return err
+		}
+	}
+	switch j.ProblemType {
+	case "interactive":
+		if j.Config.Interactor == nil {
+			return errors.New("interactive problems require config.interactor")
+		}
+		if j.Config.Communication != nil {
+			return errors.New("config.communication is only valid for communication problems")
+		}
+	case "communication":
+		if j.Config.Interactor == nil {
+			return errors.New("communication problems require config.interactor")
+		}
+		if j.Config.Communication == nil {
+			return errors.New("communication problems require config.communication")
+		}
+		switch j.Config.Communication.Mode {
+		case "single_source":
+			if err := validFileRef(table, j.Config.Communication.Harness, "harness", "config.communication.harness"); err != nil {
+				return err
+			}
+			if j.Config.Communication.Harness == nil {
+				return errors.New("communication mode=single_source requires a harness")
+			}
+		case "dual_source":
+			if j.Config.Communication.Harness != nil {
+				return errors.New("communication harness is only valid with mode=single_source")
+			}
+		default:
+			return errors.New("communication.mode must be single_source or dual_source")
+		}
+	default:
+		if j.Config.Interactor != nil || j.Config.Communication != nil {
+			return errors.New("interactor and communication are only valid for interactive/communication problems")
+		}
+	}
+	seenHeaders := map[string]struct{}{}
+	for i, header := range j.Config.Headers {
+		if !headerNamePattern.MatchString(header.Name) {
+			return fmt.Errorf("config.headers[%d].name is invalid", i)
+		}
+		if _, duplicate := seenHeaders[header.Name]; duplicate {
+			return fmt.Errorf("config.headers[%d].name is duplicated", i)
+		}
+		seenHeaders[header.Name] = struct{}{}
+		if err := validFileRef(table, &FileRef{FileID: header.FileID}, "header", fmt.Sprintf("config.headers[%d]", i)); err != nil {
+			return err
+		}
+	}
+	if j.Config.Wrap != nil {
+		if j.Config.Wrap.Prepend == nil && j.Config.Wrap.Append == nil {
+			return errors.New("config.wrap requires prepend, append or both")
+		}
+		if err := validFileRef(table, j.Config.Wrap.Prepend, "wrap", "config.wrap.prepend"); err != nil {
+			return err
+		}
+		if err := validFileRef(table, j.Config.Wrap.Append, "wrap", "config.wrap.append"); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (a AssetRef) Validate(name string) error {
-	if a.TransferKind != TransferKindTempFile {
-		return fmt.Errorf("%s has an unsupported transfer_kind", name)
-	}
-	if err := validateTempRelativePath(a.Path); err != nil {
-		return fmt.Errorf("%s %w", name, err)
-	}
-	if !sha256Pattern.MatchString(a.SHA256) {
-		return fmt.Errorf("%s sha256 must be 64 lowercase hex characters", name)
-	}
-	if a.SizeBytes < 0 {
-		return fmt.Errorf("%s size_bytes must be non-negative", name)
-	}
-	return nil
-}
-
-func (t TransferConfig) Validate(submissionID string, revisionNo int) error {
-	if t.Kind != TransferKindTempDir {
-		return fmt.Errorf("unsupported transfer kind %q", t.Kind)
-	}
-	expected := filepath.Join(TempRootPrefix, submissionID, strconv.Itoa(revisionNo))
-	if t.RootPath != expected {
-		return fmt.Errorf("transfer.root_path must be %s (must match submission_id/revision_no)", expected)
-	}
-	return nil
-}
-
-// validateTempRoot constrains the bootstrap transfer root to a dedicated
-// per-submission directory below /tmp/problem (symlink checks included).
-func validateTempRoot(root string) error {
-	if root == "" || !filepath.IsAbs(root) {
-		return errors.New("temporary transfer root must be absolute")
-	}
-	clean := filepath.Clean(root)
-	if clean != root || clean == TempRootPrefix || clean == "/tmp" || !strings.HasPrefix(clean, TempRootPrefix+"/") {
-		return errors.New("temporary transfer root must be a dedicated path below /tmp/problem")
-	}
-	return nil
-}
-
-func validateTempRelativePath(path string) error {
-	if path == "" || filepath.IsAbs(path) {
-		return errors.New("temporary transfer path must be relative")
-	}
-	clean := filepath.Clean(path)
-	if clean != path || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
-		return errors.New("temporary transfer path must not escape its root")
-	}
-	return nil
-}
-
-// ResolveTempObject resolves an asset reference inside the job's transfer
-// root after symlink checks; reserved for executors, never user-facing.
-func (j Job) ResolveTempObject(ref AssetRef) (string, error) {
-	if j.Transfer == nil || j.Transfer.Kind != TransferKindTempDir {
-		return "", errors.New("job does not use temporary-directory transfer")
-	}
-	if err := j.Transfer.Validate(j.SubmissionID, j.RevisionNo); err != nil {
-		return "", err
-	}
-	if err := ref.Validate("object"); err != nil {
-		return "", err
-	}
-	root, err := filepath.EvalSymlinks(j.Transfer.RootPath)
-	if err != nil {
-		return "", err
-	}
-	path, err := filepath.EvalSymlinks(filepath.Join(root, ref.Path))
-	if err != nil {
-		return "", err
-	}
-	if !strings.HasPrefix(path, root+string(filepath.Separator)) {
-		return "", errors.New("object path escapes its temporary transfer root")
-	}
-	return path, nil
 }
 
 func (j Job) IdempotencyKey() string { return fmt.Sprintf("%s:%d", j.JobID, j.Attempt) }
@@ -358,7 +516,7 @@ func DecodeResult(values map[string]any) (JobResult, error) {
 }
 
 // PublishJob XADDs one judge.job message.  The Job object is the payload
-// itself; schema_version/message_type ride as XADD fields per protocol v2.
+// itself; schema_version/message_type ride as XADD fields.
 func PublishJob(ctx context.Context, client *redis.Client, stream string, job Job) (string, error) {
 	if client == nil {
 		return "", errors.New("redis client is not configured")

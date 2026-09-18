@@ -54,33 +54,26 @@ type Server struct {
 }
 
 // objectStoreAdapter bridges *storage.Service to the judge ObjectStore
-// interface (Put returns the FileRecord identity/size).
+// interface (Put materializes new objects, Record reuses registry entries).
 type objectStoreAdapter struct{ service *storage.Service }
 
-func (a objectStoreAdapter) Put(ctx context.Context, owner uuid.UUID, problemSlug string, testdata bool, content, contentType string) (string, int64, error) {
-	category := storage.UserData
-	if testdata {
-		category = storage.TestData
-	}
-	record, err := a.service.Put(ctx, category, owner, problemSlug, content, contentType)
+func (a objectStoreAdapter) Put(ctx context.Context, owner uuid.UUID, problemSlug string, content, contentType string) (judge.StoredObject, error) {
+	record, err := a.service.Put(ctx, storage.UserData, owner, problemSlug, content, contentType)
 	if err != nil {
-		return "", 0, err
+		return judge.StoredObject{}, err
 	}
-	return record.ID, record.Size, nil
+	return judge.StoredObject{ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size}, nil
+}
+
+func (a objectStoreAdapter) Record(fileID string) (judge.StoredObject, bool) {
+	record, err := a.service.Record(fileID)
+	if err != nil || record.Deleted {
+		return judge.StoredObject{}, false
+	}
+	return judge.StoredObject{ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size}, true
 }
 
 func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, error) {
-	return a.service.Get(ctx, fileID)
-}
-
-func (a objectStoreAdapter) GetTestData(ctx context.Context, slug, fileID string) (string, error) {
-	record, err := a.service.Record(fileID)
-	if err != nil {
-		return "", err
-	}
-	if record.Category != storage.TestData || record.ProblemSlug != slug {
-		return "", storage.ErrForbidden
-	}
 	return a.service.Get(ctx, fileID)
 }
 
@@ -204,6 +197,18 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 	judgeService.SetTeamAccessSource(domainService)
 	if storageService != nil {
 		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
+		// Jobs reference the object store by endpoint/bucket; the worker
+		// authenticates with its own credentials.  Offline/memory runs (no
+		// MinIO configured, nothing ever published) keep jobs protocol-valid
+		// with a nominal endpoint.
+		storageEndpoint, storageBucket := cfg.MinIOEndpoint, cfg.MinIOBucket
+		if storageEndpoint == "" {
+			storageEndpoint = "127.0.0.1:9000"
+		}
+		if storageBucket == "" {
+			storageBucket = "hsoj-files"
+		}
+		judgeService.SetStorageInfo(storageEndpoint, storageBucket, cfg.MinIOUseSSL)
 		if stateStore != nil {
 			storageService.BeforeDriveInsert(func(ctx context.Context) {
 				s := &Server{auth: authService, stateStore: stateStore}
@@ -1515,12 +1520,13 @@ func writeEvent(w http.ResponseWriter, flusher http.Flusher, name string, data a
 func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		ProblemSlug string     `json:"problemSlug"`
-		TeamID      *uuid.UUID `json:"teamId,omitempty"`
-		Language    string     `json:"language"`
-		Source      string     `json:"source"`
-		OpenSource  *bool      `json:"openSource,omitempty"`
-		Reason      string     `json:"reason,omitempty"`
+		ProblemSlug   string     `json:"problemSlug"`
+		TeamID        *uuid.UUID `json:"teamId,omitempty"`
+		Language      string     `json:"language"`
+		Source        string     `json:"source"`
+		PartnerSource string     `json:"partnerSource,omitempty"`
+		OpenSource    *bool      `json:"openSource,omitempty"`
+		Reason        string     `json:"reason,omitempty"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission", nil)
@@ -1560,7 +1566,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ProblemSlug: input.ProblemSlug, Language: input.Language,
-		SourceText: input.Source, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
+		SourceText: input.Source, PartnerSourceText: input.PartnerSource, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
 		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	}, publisher)

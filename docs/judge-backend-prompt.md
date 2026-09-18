@@ -1,97 +1,88 @@
-# Judge worker implementation prompt
+# Judge worker implementation prompt (protocol v3)
 
-Use this prompt when asking a separate evaluator/judge-backend agent to finish
-`cmd/judge-worker` against the API contract in this repository.
+Use this prompt when asking a separate evaluator/judge-backend agent to
+implement the external judge worker against the API contract in this
+repository. 仓库内的旧桩 worker（`cmd/judge-worker`）已删除；评测机是完全独立部署的进程。
 
 ---
 
-你是 HsOJ 的评测后端实现者。请只实现 Worker 侧编译、执行、评测和结果发布，不连接业务数据库，不暴露 HTTP 业务接口，不接受用户 shell 命令，也不直接修改任何 API 内存/数据库状态。严格遵循 `docs/development-constraints.md`、`docs/structure.md`、`internal/judge/protocol.go` 和现有 Redis Stream 消息格式。
+你是 HsOJ 的评测后端实现者。请只实现 Worker 侧文件拉取、编译、执行、评测和结果发布，不连接业务数据库，不暴露 HTTP 业务接口，不接受用户 shell 命令，也不直接修改任何 API 内存/数据库状态。严格遵循 `docs/development-constraints.md`、`docs/structure.md`、`internal/judge/protocol.go` 和 Redis Stream 消息格式。权威 JSON Schema：`api/judge-protocol.schema.json`（v3）。
 
 ## 输入队列
 
-- Redis stream: `JUDGE_JOBS_STREAM`（默认 `oj:judge:jobs`）。
-- Consumer group: `JUDGE_GROUP`（默认 `judge-workers`）。
-- Consumer name: `JUDGE_CONSUMER`。
-- XADD 字段：`schema_version=2`、`message_type=judge.job`、`payload`。payload 就是
+- Redis stream：`JUDGE_JOBS_STREAM`（默认 `oj:judge:jobs`），consumer group 自定（API 不再消费该流）。
+- XADD 字段：`schema_version=3`、`message_type=judge.job`、`payload`。payload 就是
   `internal/judge.Job` 对象本身的 JSON——绝不允许再包一层信封（严格解析
   DisallowUnknownFields，未知字段直接进死信）。
-- 权威 schema：`api/judge-protocol.schema.json`。关键字段：`submission_id` 与
-  `revision_no` 必须与 `transfer.root_path`（`/tmp/problem/<submission_id>/<revision_no>`）
-  完全一致；`language` 仅限 go/cpp/c/python（内部 `python3`→`python`、`cpp17`→`cpp`）；
-  `limits.memory_bytes` 单位是字节（题面 KB × 1024）；`tests[].checker` 缺省为逐字节
-  精确比对，`{"kind":"token"}` 忽略空白。
-- 当前协议 `schema_version` 为 `2`；必须同时更新 API 与 Worker，不兼容 v1 的旧 Stream 残留。
+- 当前协议 `schema_version` 为 `3`；与 v2 完全不兼容（v2 的 `transfer` 块、`source`/`tests[].input` 资产引用已全部移除）。
 - 畸形消息进死信流 `oj:judge:dead`（保留原始 payload 与原因）。
 - 只有成功把 `judge.job_result` 写入 `JUDGE_RESULTS_STREAM`（默认 `oj:judge:results`）之后才能 ACK 输入消息。
 - 校验失败、无法恢复的沙箱错误也要发布终态 `system_error` 结果，避免 API 永久等待；对确认 malformed 的消息可进入死信/告警路径，不得无限重试。
 
-## 当前文件传输协议
+## 文件传输（v3：对象存储文件表）
 
-第一阶段使用临时目录传输：
+Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + 对象存储指针交付：
 
-- Job 的 `transfer.kind` 为 `temp_directory`。
-- `transfer.root_path` 必须是 `/tmp/problem/<submissionId>/<revisionNo>/` 下的专用目录。
-- `ObjectRef.transfer_kind` 为 `temp_file`，`ObjectRef.path` 是相对 root 的路径。
-- Worker 必须先调用 `Job.ResolveTempObject` / 等价安全解析，拒绝绝对路径、`..`、多个连续分隔符、空路径、符号链接逃逸和 root 外路径。
-- 读取文件前后都必须校验 SHA-256 与 `size_bytes`。
-- 不得把临时路径、源码或测试数据写入日志。
-- 文件内容只进入沙箱，不得拼进 shell 命令；所有编译/运行命令使用固定参数数组。
-- 这个 adapter 只是兜底实现。请把“取得 object”抽象成 `temp_directory` / `http_download` / future `remote_adapter` 接口，不得把 `/tmp` 路径硬编码进执行器。
+- `storage = {kind:"minio", endpoint, bucket, use_ssl}`：非机密指针。Worker 用**自己的** MinIO 凭据（环境变量/配置注入，绝不在 job 里）通过 S3 API `GetObject(bucket, object_key)` 拉取。
+- `files[] = {id, kind, object_key, sha256, bytes}`：文件表。`id` 即 storage 文件 uuid；`kind ∈ source|input|answer|checker|interactor|harness|header|wrap`；`object_key` 形如 `userdata/<uuid>` / `testdata/<uuid>`。
+- 下载后必须校验 `sha256`（64 位小写 hex）与 `bytes`；不匹配按 `system_error` 处理并记录对象 id（不得把内容写日志）。
+- 所有 config/测试点引用一律是 `file_id`，worker 不得凭空造路径：引用必须能在文件表中找到且 `kind` 匹配。
 
-## 必须支持的题型
+## 必须支持的题型（job.config）
 
 1. `traditional`
-   - 编译/运行提交。
-   - 每个测试点必须有 input 和 expected output。
-   - 支持默认精确比对，并为 checker 配置保留 JSON 扩展。
+   - 单源码（`sources = [{role:"main"}]`），逐测试点运行。
+   - `config.checker.kind`：`default`（内置比对，忽略行末空白/文末换行）、`token`（忽略全部空白）、`testlib`（编译 `checker.source` 引用的 testlib 兼容 checker.cpp，参数与退出码按 testlib 惯例：inf/ans/out 文件 + `_pc`/`_pe`/pts）。
+   - 每个测试点通常有 `input` 与 `answer`（均可缺省，缺省即空输入/空答案）。
 2. `interactive`
-   - 运行 interactor 与提交进程通信。
-   - 测试点 input/expected 可为空，交互协议、管道、超时和进程生命周期必须显式配置。
+   - 必有 `config.interactor`（testlib 兼容 interactor.cpp，文件 kind=interactor）。
+   - interactor 与用户进程以管道交互（testlib 交互惯例：interactor 读 stdin-inf、写 stdout-用户、ans 文件校验）。
+   - 测试点 `input`（作为 inf 输入文件）与 `answer` 可选。
 3. `communication`
-   - 支持多 participant 进程。
-   - 校验 `participants >= 2`，实现角色、回合、管道/socket、握手和整体超时。
+   - 必有 `config.interactor`（裁判）+ `config.communication.mode`：
+     - `dual_source`：`sources` 恰好两份（`main` + `partner`），两份都是完整程序（各有 main），由 interactor 经管道编排两进程。
+     - `single_source`：`sources` 恰好一份，另传 `config.communication.harness`（kind=harness 的 harness.cpp，自带 main，与用户源码中实现约定好的两个函数链接编译）。
 4. `output_only`
-   - 不运行用户提交的传统程序；将提交答案与 expected output 比对。
-   - 必须拒绝携带 input 的 output-only 测试点。
+   - 不编译运行用户程序；提交源码即答案文本，与 `answer` 按比对策略判分。
+   - checker 同 traditional（`default`/`token`/`testlib`）。
 
-题型来自注册表，不能把执行器写成只能识别四个硬编码 enum 的结构。新增类型应通过 executor kind + JSON 配置扩展。
+通用装配能力（所有题型可用）：
+
+- `config.headers[] = {name, file_id}`：把头文件以 `name` 放进编译目录，允许用户代码 `#include "name"`。
+- `config.wrap = {prepend?, append?}`（均引用 kind=wrap 文件）：编译前把 prepend 拼在用户源码之前、append 拼在之后（用于强制 include、main 重定义等技巧）。
 
 ## 执行安全
 
 - 每个进程使用 isolate 或等价 namespace/cgroup/seccomp 沙箱。
 - 禁止外网；文件系统只挂载当前 object 所需内容且只读。
-- 限制 CPU、wall time、memory、输出、进程数和并发测试点。
+- 限制 CPU、wall time、memory、输出、进程数和并发测试点（`limits` 单位：ms/bytes）。
 - 用户源码不能影响其他测试点；每个 case 或逻辑 run 使用干净沙箱。
-- 捕获 stdout/stderr/exit code/checker message，但不能把大文件无限制放入结果消息。
+- 捕获 stdout/stderr/exit code/checker message，但不能把大文件无限制放入结果消息（API 侧只留 4KB 级消息与预览）。
 - 编译产物必须按 job/run 隔离并在终态后清理。
 
 ## 结果消息
 
 发布到 `JUDGE_RESULTS_STREAM`：
 
-- envelope message type: `judge.job_result`；payload 即 `judge.JobResult` 对象本身。
+- envelope message type：`judge.job_result`；payload 即 `judge.JobResult` 对象本身。
 - 结果字段以已部署 worker 为准：case 级只带 `verdict`（无 `status`，API 落库时按 verdict 推导）、
   内存字段为 `peak_memory_kb`（`memory_kb` 为兼容别名），可附 `output_bytes`/`message`；
-  顶层可附 `problem_id`/`started_at`/`finished_at`/`sandbox`/`message`。API 侧宽容解码，worker
+  顶层可附 `problem_id`/`started_at`/`finished_at`/`sandbox`/`message`/`compile_error`。API 侧宽容解码，worker
   新增字段不会被拒绝。
 - `job_id`、`run_id`、`attempt` 必须与输入完全一致。
-- `case_count == len(case_results)`。
-- `case_results[i].case_no == i+1`。
-- 每个 case result 的 `job_id/run_id/case_id` 必须一致且非空。
+- `case_count == len(case_results)`；`case_results[i].case_no == i+1`；`tests` 顺序即 `case_id` 顺序。
 - verdict 使用小写规范：`accepted`、`wrong_answer`、`time_limit`、`memory_limit`、`output_limit_exceeded`、`runtime_error`、`compile_error`、`system_error`。
-- score 为 0..100。
-- `total_time_ms` 和 `peak_memory_kb` 必须由 case 结果汇总。
+- score 为 0..100；`total_time_ms` 与 `peak_memory_kb` 由 case 结果汇总。
 - 终态后发布，不能提前发布再改写同一结果。
 
 API 是唯一权限边界。Worker 不能根据 open-source、团队或 admin 做任何授权判断，也不能把源码发给未授权客户端。
 
-## 需要完善的功能
+## 实现清单
 
-1. 把 `Worker.Process` 从 placeholder 替换为真实 compile/run adapter。
-2. 增加执行器注册表：batch、interactive、communication、output-only。
-3. 增加安全 object loader 和 checksum 校验。
-4. 增加编译缓存与失败分类。
-5. 增加测试点依赖组、分组权重、checker 配置。
-6. 增加资源统计、取消、重试、reclaim 和幂等保护。
-7. 增加结构化日志、指标与死信处理，不记录敏感内容。
-8. 增加集成测试覆盖四种题型、超时、内存超限、输出超限、checker 失败、checksum 不匹配和路径逃逸。
+1. Redis 消费循环：XREADGROUP + 死信 + 结果发布后 ACK + 幂等（job_id:attempt）去重。
+2. MinIO 拉取器：按文件表下载、sha256/bytes 校验、按 job 隔离的工作目录、终态清理。
+3. 执行器：batch（traditional/output_only）、interactive、communication（dual/single）。
+4. 装配器：headers 落盘、wrap 拼接、harness 链接、testlib checker/interactor 编译（含编译缓存）。
+5. 资源统计、取消、重试、reclaim 和幂等保护。
+6. 结构化日志、指标与死信处理，不记录源码/测试数据内容。
+7. 集成测试覆盖四种题型、双源/单源通信、headers/wrap、三种 checker、超时、内存超限、输出超限、checker 失败、checksum 不匹配。

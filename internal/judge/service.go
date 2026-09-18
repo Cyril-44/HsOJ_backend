@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,22 +46,19 @@ const (
 )
 
 type SubmissionInput struct {
-	Actor          uuid.UUID
-	TeamID         uuid.UUID
-	ProblemSlug    string
-	Language       string
-	SourceText     string
-	DefaultOpen    bool
-	OpenSource     *bool
-	Reason         string
-	IdempotencyKey string
-	ContestID      uuid.UUID
-}
-
-type Transfer struct {
-	Kind     string         `json:"kind"`
-	RootPath string         `json:"rootPath"`
-	Config   map[string]any `json:"config,omitempty"`
+	Actor       uuid.UUID
+	TeamID      uuid.UUID
+	ProblemSlug string
+	Language    string
+	SourceText  string
+	// PartnerSourceText carries the second program of dual-source
+	// communication submissions; required there, forbidden elsewhere.
+	PartnerSourceText string
+	DefaultOpen       bool
+	OpenSource        *bool
+	Reason            string
+	IdempotencyKey    string
+	ContestID         uuid.UUID
 }
 
 type SubmissionRevision struct {
@@ -138,10 +133,10 @@ type SubmissionView struct {
 
 type StoredSubmission struct {
 	Submission
-	source    string
-	transfer  Transfer
-	revisions []SubmissionRevision
-	jobs      map[uuid.UUID]uuid.UUID
+	source        string
+	partnerSource string
+	revisions     []SubmissionRevision
+	jobs          map[uuid.UUID]uuid.UUID
 }
 
 type LiveEvent struct {
@@ -168,6 +163,7 @@ type Service struct {
 	byJob             map[uuid.UUID]uuid.UUID
 	artifacts         map[uuid.UUID]storedArtifact
 	objects           ObjectStore
+	storageInfo       *StorageEndpoint
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
 	subscribers       map[uuid.UUID]map[int64]subscriber
@@ -207,13 +203,20 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
+	judgeConfig, err := problem.ParseJudgeConfig(detail.CurrentRevision.TypeConfig)
+	if err != nil || problem.ValidateJudgeConfig(detail.CurrentRevision.TypeCode, judgeConfig) != nil {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	dualCommunication := judgeConfig.Communication != nil && judgeConfig.Communication.Mode == "dual_source"
+	if dualCommunication != (strings.TrimSpace(input.PartnerSourceText) != "") {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
+	if len(input.PartnerSourceText) > 1024*1024 {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
 	testdata, err := s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
 		return SubmissionView{}, ErrInvalidSubmission
-	}
-	testdata, err = s.resolveTestData(ctx, input.ProblemSlug, testdata)
-	if err != nil {
-		return SubmissionView{}, err
 	}
 	isOpen := input.DefaultOpen
 	if input.OpenSource != nil {
@@ -264,11 +267,15 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 			CurrentRevisionID: revision.ID,
 			CreatedAt:         now, UpdatedAt: now,
 		},
-		source: input.SourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
+		source: input.SourceText, partnerSource: input.PartnerSourceText,
+		revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
 	}
-	job, transfer, err := buildTempJob(stored, detail.CurrentRevision, testdata, revision, input.SourceText)
+	objects, storage, err := s.objectPipeline()
 	if err != nil {
-		_ = os.RemoveAll(transfer.RootPath)
+		return SubmissionView{}, err
+	}
+	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText)
+	if err != nil {
 		return SubmissionView{}, err
 	}
 	revision.RunID = job.RunID
@@ -276,10 +283,8 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	revision.scoreMeta = buildScoreSnapshot(detail.CurrentRevision.TypeCode, testdata)
 	revision.VerdictCode = VerdictCode(revision.Verdict)
 	stored.revisions = []SubmissionRevision{revision}
-	stored.transfer = transfer
 	if publish != nil {
 		if err := publish(ctx, job); err != nil {
-			_ = os.RemoveAll(transfer.RootPath)
 			return SubmissionView{}, ErrJudgeUnavailable
 		}
 	}
@@ -500,6 +505,13 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	if !validRevisionReason(reason) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
+	// Snapshot the materialization dependencies before taking the service
+	// lock: objectPipeline acquires the read lock and buildJob does storage
+	// IO, neither of which may happen under the write lock.
+	objects, storage, err := s.objectPipeline()
+	if err != nil {
+		return SubmissionView{}, err
+	}
 	s.mu.Lock()
 	stored, ok := s.items[id]
 	if !ok {
@@ -515,11 +527,6 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	if err != nil {
 		s.mu.Unlock()
 		return SubmissionView{}, ErrInvalidSubmission
-	}
-	testdata, err = s.resolveTestData(ctx, stored.ProblemSlug, testdata)
-	if err != nil {
-		s.mu.Unlock()
-		return SubmissionView{}, err
 	}
 	jobID := uuid.New()
 	now := time.Now().UTC()
@@ -538,10 +545,9 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	// A rejudge snapshots the scoring model afresh: historical revisions
 	// keep the weights they were judged under.
 	rejudgeSnapshot := buildScoreSnapshot(problemRevision.TypeCode, testdata)
-	job, transfer, err := buildTempJob(stored, problemRevision, testdata, revision, stored.source)
+	job, err := buildJob(ctx, objects, storage, stored, problemRevision, testdata, revision, stored.source, stored.partnerSource)
 	if err != nil {
 		s.mu.Unlock()
-		_ = os.RemoveAll(transfer.RootPath)
 		return SubmissionView{}, err
 	}
 	revision.RunID = job.RunID
@@ -551,7 +557,6 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	if publish != nil {
 		if err = publish(ctx, job); err != nil {
 			s.mu.Unlock()
-			_ = os.RemoveAll(transfer.RootPath)
 			return SubmissionView{}, ErrJudgeUnavailable
 		}
 	}
@@ -569,12 +574,24 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	return view, nil
 }
 
-// ObjectStore is the private storage adapter used by the judge. Public file
-// downloads use the storage category policy at the API boundary.
+// StoredObject is the object-store identity of one materialized file.
+type StoredObject struct {
+	ID        string
+	ObjectKey string
+	SHA256    string
+	Bytes     int64
+}
+
+// ObjectStore is the private storage adapter used by the judge.  Every job
+// payload — user sources, test data, checker/interactor/harness sources,
+// headers and wrap fragments — is materialized here and referenced by uuid
+// in the protocol v3 file table.  Public file downloads use the storage
+// category policy at the API boundary.
 type ObjectStore interface {
-	Put(ctx context.Context, owner uuid.UUID, problemSlug string, testdata bool, content, contentType string) (string, int64, error)
+	Put(ctx context.Context, owner uuid.UUID, problemSlug string, content, contentType string) (StoredObject, error)
+	Record(fileID string) (StoredObject, bool)
+	// Get fetches full content; used for artifact reads, never job building.
 	Get(ctx context.Context, fileID string) (string, error)
-	GetTestData(ctx context.Context, slug, fileID string) (string, error)
 }
 
 // SetObjectStore attaches the MinIO-backed storage service.
@@ -582,6 +599,26 @@ func (s *Service) SetObjectStore(objects ObjectStore) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.objects = objects
+}
+
+// SetStorageInfo points published jobs at the object-store endpoint.  The
+// worker carries its own credentials; only the non-secret pointer rides on
+// each job.
+func (s *Service) SetStorageInfo(endpoint, bucket string, useSSL bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.storageInfo = &StorageEndpoint{Kind: "minio", Endpoint: endpoint, Bucket: bucket, UseSSL: useSSL}
+}
+
+// objectPipeline snapshots the materialization dependencies; job building
+// performs storage IO and must not hold the service lock.
+func (s *Service) objectPipeline() (ObjectStore, StorageEndpoint, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.objects == nil || s.storageInfo == nil {
+		return nil, StorageEndpoint{}, ErrJudgeUnavailable
+	}
+	return s.objects, *s.storageInfo, nil
 }
 
 // ArtifactDownload is an internal legacy artifact reader. It is not used by
@@ -632,7 +669,6 @@ func (s *Service) ApplyResult(result JobResult) error {
 	}
 	stored := s.items[id]
 	ownerID := stored.UserID
-	transferRoot := ""
 	for i := range stored.revisions {
 		if stored.revisions[i].JobID != jobID {
 			continue
@@ -677,14 +713,9 @@ func (s *Service) ApplyResult(result JobResult) error {
 		}
 		stored.revisions[i].FinishedAt = &now
 		stored.UpdatedAt = now
-		transferRoot = filepath.Join("/tmp/problem", stored.ID.String(), fmt.Sprint(stored.revisions[i].RevisionNo))
 		break
 	}
 	s.mu.Unlock()
-	if transferRoot == "" {
-		return ErrSubmissionNotFound
-	}
-	_ = os.RemoveAll(transferRoot)
 	view, err := s.View(ownerID, id)
 	if err != nil {
 		return err
@@ -818,121 +849,207 @@ func problemTitle(detail problem.ProblemDetail) string {
 	return ""
 }
 
-func buildTempJob(stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source string) (Job, Transfer, error) {
-	root := filepath.Join(TempRootPrefix, stored.ID.String(), fmt.Sprint(revision.RevisionNo))
-	if err := ensureTempRoot(root); err != nil {
-		return Job{}, Transfer{}, err
+// materializer accumulates the job's file table, deduplicating by storage
+// file id (reused uploaded assets) and uploading inline text as new objects.
+type materializer struct {
+	objects ObjectStore
+	owner   uuid.UUID
+	slug    string
+	entries []File
+	byID    map[string]File
+}
+
+func newMaterializer(objects ObjectStore, owner uuid.UUID, slug string) *materializer {
+	return &materializer{objects: objects, owner: owner, slug: slug, byID: map[string]File{}}
+}
+
+func (m *materializer) add(object StoredObject, kind string) (File, error) {
+	file := File{ID: object.ID, Kind: kind, ObjectKey: object.ObjectKey, SHA256: object.SHA256, Bytes: object.Bytes}
+	if existing, ok := m.byID[object.ID]; ok {
+		// The same uploaded asset may back several roles; the first kind
+		// wins and later references reuse it via their own entries.
+		if existing != file && existing.Kind != kind {
+			return File{}, ErrInvalidSubmission
+		}
+		return existing, nil
 	}
-	transfer := Transfer{
-		Kind: "temp_directory", RootPath: root,
-		Config: map[string]any{"owner": "api", "cleanup": "after_result_and_retention"},
+	m.entries = append(m.entries, file)
+	m.byID[file.ID] = file
+	return file, nil
+}
+
+// text uploads inline content as a fresh object.
+func (m *materializer) text(ctx context.Context, content, kind, contentType string) (string, error) {
+	object, err := m.objects.Put(ctx, m.owner, m.slug, content, contentType)
+	if err != nil {
+		return "", ErrJudgeUnavailable
 	}
-	// The worker only knows go/cpp/c/python; map the internal slugs.
+	if _, err := m.add(object, kind); err != nil {
+		return "", err
+	}
+	return object.ID, nil
+}
+
+// judgeAsset adapts the typed problem-side asset onto the materializer.
+func (m *materializer) judgeAsset(ctx context.Context, asset problem.JudgeAsset, kind, contentType string) (string, error) {
+	return m.asset(ctx, problem.Asset{Text: asset.Text, FileID: asset.FileID}, kind, contentType)
+}
+
+// asset materializes an authored asset: an uploaded file id is reused from
+// the registry (no re-upload, no content read); inline text is uploaded.
+func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, contentType string) (string, error) {
+	if asset.FileID != uuid.Nil {
+		if asset.Text != "" {
+			return "", ErrInvalidSubmission
+		}
+		object, ok := m.objects.Record(asset.FileID.String())
+		if !ok {
+			return "", ErrInvalidSubmission
+		}
+		if _, err := m.add(object, kind); err != nil {
+			return "", err
+		}
+		return object.ID, nil
+	}
+	return m.text(ctx, asset.Text, kind, contentType)
+}
+
+// buildJob assembles the protocol v3 job for one submission revision.  Every
+// payload — user source(s), per-case input/answer, checker.cpp,
+// interactor.cpp, harness, headers and wrap fragments — is materialized into
+// the object store and referenced by uuid in the file table; nothing is
+// written to the API host's filesystem.
+func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint, stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source, partnerSource string) (Job, error) {
 	language, ok := WireLanguage(stored.Language)
 	if !ok {
-		return Job{}, Transfer{}, ErrInvalidSubmission
+		return Job{}, ErrInvalidSubmission
 	}
-	sourceRef, err := writeTempObject(root, "source.txt", source)
-	if err != nil {
-		return Job{}, transfer, err
+	judgeConfig, err := problem.ParseJudgeConfig(problemRevision.TypeConfig)
+	if err != nil || problem.ValidateJudgeConfig(problemRevision.TypeCode, judgeConfig) != nil {
+		return Job{}, ErrInvalidSubmission
 	}
+	dualCommunication := judgeConfig.Communication != nil && judgeConfig.Communication.Mode == "dual_source"
+	m := newMaterializer(objects, stored.UserID, stored.ProblemSlug)
 	job := Job{
 		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(), RevisionNo: revision.RevisionNo,
 		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
-		ProblemType: problemRevision.TypeCode, Language: language, Source: sourceRef,
+		ProblemType: problemRevision.TypeCode, Language: language, Storage: storage,
 		Limits: Limits{
 			CPUMs: int64(problemRevision.TimeLimitMS), WallMs: int64(problemRevision.TimeLimitMS * 2),
-			// Protocol v2 memory limit is bytes; problem limits are KB.
+			// Protocol memory limit is bytes; problem limits are KB.
 			MemoryBytes: int64(problemRevision.MemoryLimitKB) * 1024, OutputBytes: 64 * 1024 * 1024,
 			Processes: 64,
 		},
-		Transfer: &TransferConfig{Kind: TransferKindTempDir, RootPath: root},
+	}
+	mainID, err := m.text(ctx, source, "source", "text/plain; charset=utf-8")
+	if err != nil {
+		return Job{}, err
+	}
+	job.Sources = append(job.Sources, Source{Role: SourceRoleMain, FileID: mainID})
+	if dualCommunication {
+		partnerID, err := m.text(ctx, partnerSource, "source", "text/plain; charset=utf-8")
+		if err != nil {
+			return Job{}, err
+		}
+		job.Sources = append(job.Sources, Source{Role: SourceRolePartner, FileID: partnerID})
 	}
 	for _, group := range testdata.Groups {
 		for _, testCase := range group.Cases {
 			remoteCase := Test{CaseID: testCase.ID.String()}
-			if testCase.Input.Text != "" || testCase.Input.FileID != uuid.Nil {
-				if testCase.Input.FileID != uuid.Nil && testCase.Input.Text == "" {
-					return Job{}, transfer, ErrInvalidSubmission
-				}
-				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "input.txt"), testCase.Input.Text)
+			if assetPresent(testCase.Input) {
+				id, err := m.asset(ctx, testCase.Input, "input", "text/plain; charset=utf-8")
 				if err != nil {
-					return Job{}, transfer, err
+					return Job{}, err
 				}
-				remoteCase.Input = &ref
+				remoteCase.Input = id
 			}
-			if testCase.ExpectedOutput.Text != "" || testCase.ExpectedOutput.FileID != uuid.Nil {
-				if testCase.ExpectedOutput.FileID != uuid.Nil && testCase.ExpectedOutput.Text == "" {
-					return Job{}, transfer, ErrInvalidSubmission
-				}
-				ref, err := writeTempObject(root, filepath.Join("cases", testCase.ID.String(), "expected.txt"), testCase.ExpectedOutput.Text)
+			if assetPresent(testCase.ExpectedOutput) {
+				id, err := m.asset(ctx, testCase.ExpectedOutput, "answer", "text/plain; charset=utf-8")
 				if err != nil {
-					return Job{}, transfer, err
+					return Job{}, err
 				}
-				remoteCase.ExpectedOutput = &ref
-				// Uniform token checker: fixtures may legally differ in
-				// trailing whitespace, which byte-exact comparison would
-				// turn into wrong answers.
-				remoteCase.Checker = TokenChecker()
+				remoteCase.Answer = id
 			}
 			job.Tests = append(job.Tests, remoteCase)
 		}
 	}
+	if err := applyJobConfig(ctx, m, &job, judgeConfig); err != nil {
+		return Job{}, err
+	}
+	job.Files = m.entries
 	if err := job.Validate(); err != nil {
-		return Job{}, transfer, err
+		return Job{}, err
 	}
-	return job, transfer, nil
+	return job, nil
 }
 
-func writeTempObject(root, relative, content string) (AssetRef, error) {
-	if err := validateTempRelativePath(relative); err != nil {
-		return AssetRef{}, err
+// applyJobConfig materializes the problem's judge configuration into the
+// wire config, uploading or reusing assets as needed.
+func applyJobConfig(ctx context.Context, m *materializer, job *Job, config problem.JudgeConfig) error {
+	switch job.ProblemType {
+	case "traditional", "output_only":
+		checker := &CheckerConfig{Kind: "default"}
+		if config.Checker != nil && config.Checker.Kind != "" {
+			checker.Kind = config.Checker.Kind
+		}
+		if checker.Kind == "testlib" {
+			id, err := m.judgeAsset(ctx, *config.Checker.Source, "checker", "text/x-c++src")
+			if err != nil {
+				return err
+			}
+			checker.Source = &FileRef{FileID: id}
+		}
+		job.Config.Checker = checker
+	case "interactive", "communication":
+		interactorID, err := m.judgeAsset(ctx, *config.Interactor, "interactor", "text/x-c++src")
+		if err != nil {
+			return err
+		}
+		job.Config.Interactor = &FileRef{FileID: interactorID}
+		if config.Communication != nil {
+			communication := &CommunicationConfig{Mode: config.Communication.Mode}
+			if config.Communication.Mode == "single_source" {
+				harnessID, err := m.judgeAsset(ctx, *config.Communication.Harness, "harness", "text/x-c++src")
+				if err != nil {
+					return err
+				}
+				communication.Harness = &FileRef{FileID: harnessID}
+			}
+			job.Config.Communication = communication
+		}
 	}
-	path := filepath.Join(root, relative)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return AssetRef{}, err
+	for _, header := range config.Headers {
+		id, err := m.judgeAsset(ctx, header.Source, "header", "text/plain; charset=utf-8")
+		if err != nil {
+			return err
+		}
+		job.Config.Headers = append(job.Config.Headers, HeaderFile{Name: header.Name, FileID: id})
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return AssetRef{}, err
+	if config.Wrap != nil {
+		wrap := &WrapConfig{}
+		if config.Wrap.Prepend.NonEmpty() {
+			id, err := m.judgeAsset(ctx, *config.Wrap.Prepend, "wrap", "text/plain; charset=utf-8")
+			if err != nil {
+				return err
+			}
+			wrap.Prepend = &FileRef{FileID: id}
+		}
+		if config.Wrap.Append.NonEmpty() {
+			id, err := m.judgeAsset(ctx, *config.Wrap.Append, "wrap", "text/plain; charset=utf-8")
+			if err != nil {
+				return err
+			}
+			wrap.Append = &FileRef{FileID: id}
+		}
+		job.Config.Wrap = wrap
 	}
-	if _, err := file.WriteString(content); err != nil {
-		_ = file.Close()
-		return AssetRef{}, err
-	}
-	if err := file.Close(); err != nil {
-		return AssetRef{}, err
-	}
-	sum := sha256.Sum256([]byte(content))
-	return AssetRef{
-		TransferKind: TransferKindTempFile, Path: relative,
-		SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(content)),
-	}, nil
+	return nil
 }
 
-func ensureTempRoot(root string) error {
-	if err := validateTempRoot(root); err != nil {
-		return err
-	}
-	parent := filepath.Dir(root)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
-	}
-	if err := os.Mkdir(root, 0o700); err != nil && !os.IsExist(err) {
-		return err
-	}
-	physicalRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return err
-	}
-	physicalParent, err := filepath.EvalSymlinks(parent)
-	if err != nil {
-		return err
-	}
-	if physicalRoot != root || physicalParent != parent {
-		return errors.New("temporary transfer root must not traverse a symlink")
-	}
-	return os.Chmod(root, 0o700)
+// assetPresent mirrors problem.Asset authoring: either inline text or an
+// uploaded file id.
+func assetPresent(asset problem.Asset) bool {
+	return asset.Text != "" || asset.FileID != uuid.Nil
 }
 
 func countCases(testdata problem.TestDataRevision) int {
@@ -958,6 +1075,8 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte(fmt.Sprintf("%d:%d", len(input.SourceText), len(input.IdempotencyKey))))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.SourceText))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.PartnerSourceText))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(fmt.Sprintf("%t", isOpen)))
 	return hex.EncodeToString(sum.Sum(nil))
@@ -1113,30 +1232,4 @@ func (s *Service) publish(id uuid.UUID, event LiveEvent) {
 		default:
 		}
 	}
-}
-
-// resolveTestData hydrates a private copy only for the internal judge adapter.
-// Public download policy never grants or restricts worker material access.
-func (s *Service) resolveTestData(ctx context.Context, slug string, revision problem.TestDataRevision) (problem.TestDataRevision, error) {
-	revision.Groups = append([]problem.Group(nil), revision.Groups...)
-	for gi := range revision.Groups {
-		g := &revision.Groups[gi]
-		g.Cases = append([]problem.Case(nil), g.Cases...)
-		for ci := range g.Cases {
-			for _, asset := range []*problem.Asset{&g.Cases[ci].Input, &g.Cases[ci].ExpectedOutput} {
-				if asset.FileID == uuid.Nil {
-					continue
-				}
-				if s.objects == nil {
-					return problem.TestDataRevision{}, ErrInvalidSubmission
-				}
-				content, err := s.objects.GetTestData(ctx, slug, asset.FileID.String())
-				if err != nil {
-					return problem.TestDataRevision{}, ErrJudgeUnavailable
-				}
-				asset.Text = content
-			}
-		}
-	}
-	return revision, nil
 }

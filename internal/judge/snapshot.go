@@ -7,18 +7,18 @@ import "github.com/google/uuid"
 // queue and SSE subscribers are runtime-only and never checkpointed.
 
 type submissionState struct {
-	Submission Submission           `json:"submission"`
-	Source     string               `json:"source"`
-	Revisions  []SubmissionRevision `json:"revisions"`
-	Current    uuid.UUID            `json:"currentRevisionId"`
-	Jobs       map[string]string    `json:"jobs"` // jobID -> submissionID
+	Submission    Submission           `json:"submission"`
+	Source        string               `json:"source"`
+	PartnerSource string               `json:"partnerSource,omitempty"`
+	Revisions     []SubmissionRevision `json:"revisions"`
+	Current       uuid.UUID            `json:"currentRevisionId"`
+	Jobs          map[string]string    `json:"jobs"` // jobID -> submissionID
 }
 
 type judgeSnapshot struct {
 	Submissions []submissionState `json:"submissions"`
 	NextSubID   int64             `json:"nextSubId"`
 	Artifacts   map[string]string `json:"artifacts"` // fileID -> content (fallback store)
-	Transfers   map[string]string `json:"transfers"` // submissionID -> root path
 }
 
 func (s *Service) ExportState() any {
@@ -27,11 +27,10 @@ func (s *Service) ExportState() any {
 	snapshot := judgeSnapshot{
 		NextSubID: s.nextSubID,
 		Artifacts: map[string]string{},
-		Transfers: map[string]string{},
 	}
 	for _, stored := range s.items {
 		state := submissionState{
-			Submission: stored.Submission, Source: stored.source,
+			Submission: stored.Submission, Source: stored.source, PartnerSource: stored.partnerSource,
 			Revisions: append([]SubmissionRevision(nil), stored.revisions...),
 			Current:   stored.CurrentRevisionID,
 			Jobs:      map[string]string{},
@@ -58,7 +57,7 @@ func (s *Service) ImportState(payload any) error {
 	s.byJob = map[uuid.UUID]uuid.UUID{}
 	for _, state := range raw.Submissions {
 		stored := &StoredSubmission{
-			Submission: state.Submission, source: state.Source,
+			Submission: state.Submission, source: state.Source, partnerSource: state.PartnerSource,
 			revisions: state.Revisions,
 			jobs:      map[uuid.UUID]uuid.UUID{},
 		}
