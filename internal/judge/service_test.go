@@ -31,15 +31,34 @@ func newFakeObjectStore() *fakeObjectStore {
 	return &fakeObjectStore{objects: map[string]StoredObject{}, contents: map[string]string{}}
 }
 
-func (f *fakeObjectStore) Put(_ context.Context, _ uuid.UUID, _ string, content, _ string) (StoredObject, error) {
+func (f *fakeObjectStore) Put(_ context.Context, _ uuid.UUID, slug string, content, _ string) (StoredObject, error) {
 	id := uuid.NewString()
 	sum := sha256.Sum256([]byte(content))
-	object := StoredObject{ID: id, ObjectKey: "userdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content))}
+	object := StoredObject{
+		ID: id, ObjectKey: "userdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
+		Category: "userdata", ProblemSlug: slug,
+	}
 	f.mu.Lock()
 	f.objects[id] = object
 	f.contents[id] = content
 	f.mu.Unlock()
 	return object, nil
+}
+
+// seedTestdata registers a pre-uploaded testdata file bound to a slug, as
+// the authoring test-asset store would produce.
+func (f *fakeObjectStore) seedTestdata(slug, content string) StoredObject {
+	id := uuid.NewString()
+	sum := sha256.Sum256([]byte(content))
+	object := StoredObject{
+		ID: id, ObjectKey: "testdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
+		Category: "testdata", ProblemSlug: slug,
+	}
+	f.mu.Lock()
+	f.objects[id] = object
+	f.contents[id] = content
+	f.mu.Unlock()
+	return object
 }
 
 func (f *fakeObjectStore) Record(fileID string) (StoredObject, bool) {
@@ -456,5 +475,33 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 		Actor: owner.ID, ProblemSlug: "pipeline-task", Language: "cpp17", SourceText: "int main(){}",
 	}, nil); !errors.Is(err, ErrJudgeUnavailable) {
 		t.Fatalf("submission without object pipeline must fail closed: %v", err)
+	}
+}
+
+// TestMaterializerRejectsForeignCategoryAssets guards the last line of
+// defense: fileId-reused problem assets must be testdata files of the very
+// problem being judged.  Assets-category files (downloadable by any
+// authenticated user) and other problems' testdata must never back judge
+// config or case files.
+func TestMaterializerRejectsForeignCategoryAssets(t *testing.T) {
+	_, _, _, _, _, _, _ = newJudgeFixture(t)
+	objects := newFakeObjectStore()
+	foreign := objects.seedTestdata("other-problem", "secret checker")
+	assets := StoredObject{ID: uuid.NewString(), ObjectKey: "assets/" + uuid.NewString(), SHA256: digest("x"), Bytes: 1, Category: "assets", ProblemSlug: "judge-task"}
+	objects.mu.Lock()
+	objects.objects[assets.ID] = assets
+	objects.contents[assets.ID] = "leaky checker"
+	objects.mu.Unlock()
+
+	m := newMaterializer(objects, uuid.New(), "judge-task")
+	if _, err := m.asset(context.Background(), problem.Asset{FileID: uuid.MustParse(foreign.ID)}, "checker", "text/x-c++src"); err == nil {
+		t.Fatal("another problem's testdata must be rejected")
+	}
+	if _, err := m.asset(context.Background(), problem.Asset{FileID: uuid.MustParse(assets.ID)}, "checker", "text/x-c++src"); err == nil {
+		t.Fatal("assets-category file must be rejected")
+	}
+	own := objects.seedTestdata("judge-task", "own checker")
+	if _, err := m.asset(context.Background(), problem.Asset{FileID: uuid.MustParse(own.ID)}, "checker", "text/x-c++src"); err != nil {
+		t.Fatalf("own testdata asset must be accepted: %v", err)
 	}
 }

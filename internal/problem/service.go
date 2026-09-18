@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"encoding/json"
 	"errors"
 	"regexp"
 	"sort"
@@ -501,7 +502,11 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 			visible = s.canLocked(actor, p, PermissionView)
 		}
 		if visible {
-			out = append(out, s.summaryLocked(p))
+			summary := s.summaryLocked(p)
+			if !s.canLocked(actor, p, PermissionEdit) {
+				summary.CurrentRevision.TypeConfig = projectedTypeConfig(summary.CurrentRevision.TypeConfig)
+			}
+			out = append(out, summary)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
@@ -554,6 +559,13 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if !ok || !bank.IsEnabled || bank.Kind != BankKindLocal {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	// Judge-config assets normalize before validation: inline code uploads
+	// as problem-bound testdata files, uploaded ids are category-checked.
+	materialized, err := s.materializeTypeConfigLocked(actor, input.Slug, input.TypeConfig)
+	if err != nil {
+		return ProblemDetail{}, err
+	}
+	input.TypeConfig = materialized
 	if !s.validTypeLocked(input.TypeCode, input.TypeConfig) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -603,6 +615,65 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 	return s.detailLocked(p), nil
 }
 
+// ReaderProblem is the HTTP-facing read: same visibility rule as Problem,
+// but actors without edit rights receive the SubmissionConfig projection
+// instead of the full typeConfig (secret checker/interactor/harness/header/
+// wrap assets never leave the service for readers).  Internal pipelines
+// (judge, grants) keep using Problem for the full configuration.
+func (s *Service) ReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canReadLocked(actor, p) {
+		return ProblemDetail{}, ErrNotFound
+	}
+	return s.readerDetailLocked(actor, p), nil
+}
+
+// SystemReaderProblem is the contest read path: the caller has already made
+// its own contest authorization decision (registration + window + contest
+// visibility); the service still applies the reader projection unless the
+// actor holds edit rights on the problem itself.
+func (s *Service) SystemReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil {
+		return ProblemDetail{}, ErrNotFound
+	}
+	return s.readerDetailLocked(actor, p), nil
+}
+
+// readerDetailLocked projects every revision's typeConfig for non-editors.
+func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemDetail {
+	detail := s.detailLocked(p)
+	if s.canLocked(actor, p, PermissionEdit) {
+		return detail
+	}
+	detail.CurrentRevision.TypeConfig = projectedTypeConfig(detail.CurrentRevision.TypeConfig)
+	for i := range detail.Revisions {
+		detail.Revisions[i].TypeConfig = projectedTypeConfig(detail.Revisions[i].TypeConfig)
+	}
+	return detail
+}
+
+// ReaderRevisions is the projection counterpart of Revisions.
+func (s *Service) ReaderRevisions(actor uuid.UUID, slug string) ([]Revision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || !s.canReadLocked(actor, p) {
+		return nil, ErrNotFound
+	}
+	revisions := cloneRevisionsDescending(p.revisions)
+	if !s.canLocked(actor, p, PermissionEdit) {
+		for i := range revisions {
+			revisions[i].TypeConfig = projectedTypeConfig(revisions[i].TypeConfig)
+		}
+	}
+	return revisions, nil
+}
+
 // SystemProblem returns the problem without actor visibility filtering.  It
 // is reserved for backend evaluators (the contest temporary-privilege
 // bypass) that have already made their own authorization decision; it never
@@ -650,7 +721,11 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 		next.TypeCode = *update.TypeCode
 	}
 	if update.TypeConfig != nil {
-		next.TypeConfig = cloneMap(*update.TypeConfig)
+		materialized, err := s.materializeTypeConfigLocked(actor, p.Slug, *update.TypeConfig)
+		if err != nil {
+			return ProblemDetail{}, err
+		}
+		next.TypeConfig = materialized
 	}
 	if update.TimeLimitMS != nil {
 		next.TimeLimitMS = *update.TimeLimitMS
@@ -1495,6 +1570,69 @@ func (s *Service) validTypeLocked(code string, config map[string]any) bool {
 		return false
 	}
 	return ValidateJudgeConfig(code, parsed) == nil
+}
+
+// materializeTypeConfigLocked normalizes authored judge-config assets: every
+// inline code asset is uploaded as a testdata file bound to the problem (so
+// secret code never rides in revision JSON), and uploaded file ids must be
+// testdata files of this same problem — assets-category files are
+// downloadable by any authenticated user and must never carry secret code.
+// Without a test asset store (unit fixtures) the config is stored verbatim.
+func (s *Service) materializeTypeConfigLocked(actor uuid.UUID, slug string, raw map[string]any) (map[string]any, error) {
+	config, err := ParseJudgeConfig(raw)
+	if err != nil {
+		return nil, ErrInvalidInput
+	}
+	if s.testAssetStore == nil {
+		return cloneMap(raw), nil
+	}
+	materialize := func(asset *JudgeAsset) (*JudgeAsset, error) {
+		if asset == nil {
+			return nil, nil
+		}
+		stored, err := s.testAssetStore(actor, slug, Asset{Text: asset.Text, FileID: asset.FileID})
+		if err != nil {
+			return nil, err
+		}
+		return &JudgeAsset{FileID: stored.FileID}, nil
+	}
+	if config.Checker != nil {
+		if config.Checker.Source, err = materialize(config.Checker.Source); err != nil {
+			return nil, err
+		}
+	}
+	if config.Interactor, err = materialize(config.Interactor); err != nil {
+		return nil, err
+	}
+	if config.Communication != nil {
+		if config.Communication.Harness, err = materialize(config.Communication.Harness); err != nil {
+			return nil, err
+		}
+	}
+	for i := range config.Headers {
+		stored, err := materialize(&config.Headers[i].Source)
+		if err != nil {
+			return nil, err
+		}
+		config.Headers[i].Source = *stored
+	}
+	if config.Wrap != nil {
+		if config.Wrap.Prepend, err = materialize(config.Wrap.Prepend); err != nil {
+			return nil, err
+		}
+		if config.Wrap.Append, err = materialize(config.Wrap.Append); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Service) primaryBankIDLocked() uuid.UUID {

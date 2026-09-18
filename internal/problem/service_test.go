@@ -1,7 +1,9 @@
 package problem
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -209,5 +211,144 @@ func TestTestCaseMutationCreatesNewRevision(t *testing.T) {
 	final, err := service.DeleteCase(owner, updated.Groups[0].Cases[0].ID.String(), "delete testcase regression")
 	if err != nil || final.RevisionNo != 3 || len(final.Groups[0].Cases) != 0 {
 		t.Fatalf("case delete: %#v %v", final, err)
+	}
+}
+
+func TestWrapSingleSideValidation(t *testing.T) {
+	prepend := func() *JudgeAsset { return &JudgeAsset{Text: "#include \"x.h\"\n"} }
+	append := func() *JudgeAsset { return &JudgeAsset{Text: "// suffix\n"} }
+	cases := []struct {
+		name    string
+		wrap    *JudgeWrap
+		wantErr bool
+	}{
+		{"prepend only", &JudgeWrap{Prepend: prepend()}, false},
+		{"append only", &JudgeWrap{Append: append()}, false},
+		{"both sides", &JudgeWrap{Prepend: prepend(), Append: append()}, false},
+		{"wrap absent", nil, false},
+		{"empty wrap object", &JudgeWrap{}, true},
+		{"explicit empty prepend", &JudgeWrap{Prepend: &JudgeAsset{}, Append: append()}, true},
+		{"explicit empty append", &JudgeWrap{Prepend: prepend(), Append: &JudgeAsset{}}, true},
+		{"empty via fileId-less asset", &JudgeWrap{Prepend: &JudgeAsset{Text: " ", FileID: uuid.Nil}}, true},
+	}
+	for _, tc := range cases {
+		config := JudgeConfig{Wrap: tc.wrap}
+		err := ValidateJudgeConfig("traditional", config)
+		if tc.wantErr && err == nil {
+			t.Fatalf("%s: expected rejection", tc.name)
+		}
+		if !tc.wantErr && err != nil {
+			t.Fatalf("%s: expected acceptance, got %v", tc.name, err)
+		}
+	}
+}
+
+// TestReaderProjectionHidesSecretAssets proves the reader view of a problem
+// keeps only the submission-facing facts (checker kind, communication mode,
+// header names, wrap presence) and never the code assets or their file ids.
+func TestReaderProjectionHidesSecretAssets(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	checkerID := uuid.New()
+	interactorID := uuid.New()
+	full := map[string]any{
+		"checker":       map[string]any{"kind": "testlib", "source": map[string]any{"fileId": checkerID.String()}},
+		"interactor":    map[string]any{"fileId": interactorID.String()},
+		"communication": map[string]any{"mode": "dual_source"},
+		"headers":       []any{map[string]any{"name": "lib.h", "source": map[string]any{"text": "SECRET-HEADER"}}},
+		"wrap":          map[string]any{"prepend": map[string]any{"text": "SECRET-PREPEND"}},
+	}
+	// communication problem so interactor/communication are valid together.
+	if _, err := service.CreateProblem(owner, problemInput("comm-proj", "communication", full)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// A second revision with a different checker keeps history varied.
+	updated := map[string]any{
+		"interactor":    map[string]any{"text": "SECRET-INTERACTOR-V2"},
+		"communication": map[string]any{"mode": "single_source", "harness": map[string]any{"text": "SECRET-HARNESS-V2"}},
+		"headers": []any{
+			map[string]any{"name": "lib.h", "source": map[string]any{"text": "SECRET-HEADER"}},
+			map[string]any{"name": "util.h", "source": map[string]any{"text": "SECRET-UTIL"}},
+		},
+		"wrap": map[string]any{"prepend": map[string]any{"text": "P"}, "append": map[string]any{"text": "S"}},
+	}
+	if _, err := service.UpdateProblem(owner, "comm-proj", ProblemUpdate{TypeConfig: &updated}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	reader := uuid.New()
+	// Direct read of a private problem needs a grant; give view only.
+	if _, err := service.CreateGrant(owner, "comm-proj", GrantInput{
+		Subject: SubjectUser, SubjectID: reader, Permission: PermissionView, Effect: EffectAllow, Reason: "reader grant",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := service.ReaderProblem(reader, "comm-proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoSecrets(t, "ReaderProblem.current", detail.CurrentRevision.TypeConfig)
+	for _, revision := range detail.Revisions {
+		assertNoSecrets(t, "ReaderProblem.history", revision.TypeConfig)
+	}
+	revisions, err := service.ReaderRevisions(reader, "comm-proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revisions) != 2 {
+		t.Fatalf("expected both revisions, got %d", len(revisions))
+	}
+	for _, revision := range revisions {
+		assertNoSecrets(t, "ReaderRevisions", revision.TypeConfig)
+	}
+
+	// The projected shape keeps exactly the submission-facing facts.
+	projected := detail.CurrentRevision.TypeConfig
+	comm, _ := projected["communication"].(map[string]any)
+	if comm == nil || comm["mode"] != "single_source" || len(comm) != 1 {
+		t.Fatalf("communication projection: %#v", projected["communication"])
+	}
+	headers, _ := projected["headers"].([]any)
+	if len(headers) != 2 || headers[0] != "lib.h" || headers[1] != "util.h" {
+		t.Fatalf("headers projection: %#v", projected["headers"])
+	}
+	wrap, _ := projected["wrap"].(map[string]any)
+	if wrap == nil || wrap["prepend"] != true || wrap["append"] != true {
+		t.Fatalf("wrap projection: %#v", projected["wrap"])
+	}
+
+	// Editors (and the internal judge path) still see the full config.
+	ownerDetail, err := service.Problem(owner, "comm-proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ownerDetail.CurrentRevision.TypeConfig["interactor"] == nil {
+		t.Fatal("owner lost the full interactor config")
+	}
+}
+
+func assertNoSecrets(t *testing.T, where string, config map[string]any) {
+	t.Helper()
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := string(encoded)
+	if strings.Contains(blob, "SECRET") {
+		t.Fatalf("%s leaked inline source: %s", where, blob)
+	}
+	if strings.Contains(blob, "fileId") {
+		t.Fatalf("%s leaked asset references: %s", where, blob)
+	}
+	if strings.Contains(blob, "text") {
+		t.Fatalf("%s leaked asset text: %s", where, blob)
+	}
+}
+
+func problemInput(slug, typeCode string, config map[string]any) ProblemInput {
+	return ProblemInput{
+		Slug: slug, Locale: "en-US", Title: slug, TypeCode: typeCode, TypeConfig: config,
+		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}
 }

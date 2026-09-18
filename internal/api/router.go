@@ -62,7 +62,10 @@ func (a objectStoreAdapter) Put(ctx context.Context, owner uuid.UUID, problemSlu
 	if err != nil {
 		return judge.StoredObject{}, err
 	}
-	return judge.StoredObject{ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size}, nil
+	return judge.StoredObject{
+		ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size,
+		Category: string(record.Category), ProblemSlug: record.ProblemSlug,
+	}, nil
 }
 
 func (a objectStoreAdapter) Record(fileID string) (judge.StoredObject, bool) {
@@ -70,7 +73,10 @@ func (a objectStoreAdapter) Record(fileID string) (judge.StoredObject, bool) {
 	if err != nil || record.Deleted {
 		return judge.StoredObject{}, false
 	}
-	return judge.StoredObject{ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size}, true
+	return judge.StoredObject{
+		ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size,
+		Category: string(record.Category), ProblemSlug: record.ProblemSlug,
+	}, true
 }
 
 func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, error) {
@@ -435,6 +441,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
+			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("contest_submission", true))
@@ -964,7 +971,7 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	detail, err := s.problemService.Problem(u.ID, chi.URLParam(r, "slug"))
+	detail, err := s.problemService.ReaderProblem(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1038,7 +1045,7 @@ func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) problemRevisions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	items, err := s.problemService.Revisions(u.ID, chi.URLParam(r, "slug"))
+	items, err := s.problemService.ReaderRevisions(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return

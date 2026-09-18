@@ -1,6 +1,6 @@
-# 前端评测配置与提交更新提示词（协议 v3）
+# 前端评测配置与提交更新提示词（协议 v3，含读者投影与比赛端点）
 
-后端已把题目评测配置（typeConfig）类型化，并为通信题引入双份源码提交。请依据 `api/openapi.yaml` 更新题目编辑页与提交页。沿用现有样式、鉴权和 reCAPTCHA，不需要感知评测机协议（那是后端与评测机之间的 Redis/MinIO 契约）。
+后端已把题目评测配置（typeConfig）类型化，为通信题引入双份源码提交，并新增了读者投影与比赛内题目读取端点。请依据 `api/openapi.yaml` 更新题目编辑页、题目页与提交页。沿用现有样式、鉴权和 reCAPTCHA，不需要感知评测机协议（那是后端与评测机之间的 Redis/MinIO 契约）。
 
 ## typeConfig：按题型渲染表单
 
@@ -68,16 +68,48 @@
 - 提交页对通信双源题显示两个并排代码编辑器（"主程序 / 伙伴程序"），其余题型保持现状。
 - `language` 取值仍是 `python3` / `go` / `cpp17`。
 
+## 读者投影：typeConfig 两种形态
+
+非题目管理者的读取响应（`GET /problems`、`GET /problems/{slug}`、`GET /problems/{slug}/revisions`）中 `typeConfig` 是**安全投影**（schema `ProblemTypeConfigReader`）：
+
+```json
+{
+  "checker": {"kind": "testlib"},
+  "communication": {"mode": "dual_source"},
+  "headers": ["lib.h"],
+  "wrap": {"prepend": true, "append": false}
+}
+```
+
+- 没有任何 `text`/`fileId` 字段——这是服务端保证，前端无需（也不能）自行隐藏源码。
+- 题目管理者（编辑页）拿到的仍是完整配置（schema `ProblemTypeConfigFull`）。
+- 前端按 `typeConfig.communication.mode` 决定一个/两个编辑器；`headers` 为文件名数组，直接列出；`wrap.prepend/append` 布尔值用于"代码会被包裹编译"提示。
+- 编辑器回显：管理端编辑时读到的 checker/interactor 等资产是 `{fileId}`（服务端已把内联文本归一化为文件），显示"已上传文件"占位即可，允许重新上传或粘贴新文本替换。
+
+## 比赛内题目读取（新端点）
+
+比赛引用的私有题不能走普通 `GET /problems/{slug}`（会 404）。新增：
+
+```
+GET /contests/{contestId}/problems/{problemLabel}
+```
+
+- 返回 `{contestId, label, points, maxSubmissions, problem}`，其中 `problem` 就是读者投影后的题目详情（题面 + 提交配置投影）。
+- 授权：需比赛可见 + 已报名选手（观察员不行）；选手仅限比赛进行中；比赛管理员与平台管理员不限窗口。
+- 前端流程：比赛题目页优先调用该端点；成功后用 `problem.currentRevision.typeConfig`（投影）决定单/双编辑器，用 `problem.currentRevision.locales` 渲染题面。未报名（409 `not_registered`）显示报名引导；未开始（403 `contest_not_running`）显示倒计时并禁提提交。
+- 提交仍走 `POST /contests/{contestId}/submit`（不变）。
+
 ## 展示侧
 
-- 题目详情已返回解析后的 `typeConfig`（原样 JSON）。可在题面页提示：
+- 题目详情已返回投影或完整 `typeConfig`。可在题面页提示：
   - interactive/communication："本题交互/通信，评测时由 interactor 编排"；
   - `headers` 非空：列出可 `#include` 的文件名；
   - `wrap` 非空：提示"提交的代码会被包裹编译"；
   - 通信双源：提示需提交两份代码。
-- checker/interactor/harness 源码属于题目机密，**不要**在题面页展示给非题目管理者。
+- checker/interactor/harness 源码属于题目机密：读者响应里根本没有这些字段，管理端也不要外传。
 
 ## 错误处理
 
 - typeConfig 校验失败统一 400 `invalid_input`：请检查未知键、text/fileId 二选一、testlib checker 缺 source、interactive 缺 interactor、communication 缺 mode、single_source 缺 harness、header 名不合法或重复。
 - 提交 400 且带 `partnerSource` 时优先提示双源要求；不带时提示"本题不需两份代码"。
+- 代码资产上传（checker.cpp/interactor.cpp/harness/头文件/wrap 片段）必须用 `category=testdata` 且带 `problemSlug`；`assets` 分类的文件会被 typeConfig 校验拒绝（400）。

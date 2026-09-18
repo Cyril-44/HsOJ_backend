@@ -575,11 +575,18 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 }
 
 // StoredObject is the object-store identity of one materialized file.
+// StoredObject is the object-store identity of one materialized file.
+// Category/ProblemSlug ride along so problem-bound assets can be verified:
+// fileId-reused judge assets must be testdata files of the very problem
+// being judged (assets-category files are downloadable by any authenticated
+// user and must never back secret code).
 type StoredObject struct {
-	ID        string
-	ObjectKey string
-	SHA256    string
-	Bytes     int64
+	ID          string
+	ObjectKey   string
+	SHA256      string
+	Bytes       int64
+	Category    string
+	ProblemSlug string
 }
 
 // ObjectStore is the private storage adapter used by the judge.  Every job
@@ -896,14 +903,17 @@ func (m *materializer) judgeAsset(ctx context.Context, asset problem.JudgeAsset,
 }
 
 // asset materializes an authored asset: an uploaded file id is reused from
-// the registry (no re-upload, no content read); inline text is uploaded.
+// the registry (no re-upload, no content read), but only if it is a testdata
+// file bound to this problem — other categories (notably assets, which any
+// authenticated user may download) must never back problem code.  Inline
+// text is uploaded fresh.
 func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, contentType string) (string, error) {
 	if asset.FileID != uuid.Nil {
 		if asset.Text != "" {
 			return "", ErrInvalidSubmission
 		}
 		object, ok := m.objects.Record(asset.FileID.String())
-		if !ok {
+		if !ok || object.Category != "testdata" || object.ProblemSlug != m.slug {
 			return "", ErrInvalidSubmission
 		}
 		if _, err := m.add(object, kind); err != nil {

@@ -136,6 +136,17 @@ using its own credentials and verifies the digests after download. The job
 interactor, communication mode/harness, headers, wrap), all as file-table
 references.
 
+Problem reads are projected at the service boundary: actors without edit
+rights receive only the submission config (checker kind, communication mode,
+header names, wrap presence) — secret code assets never leave the service
+for readers, on the detail, revision-history and list surfaces alike.
+Authoring normalizes inline code assets into problem-bound testdata files;
+assets-category (publicly downloadable) files are rejected as judge-config
+sources, and the judge materializer re-verifies category and problem binding
+on every fileId reuse. Contest-private problems are readable only through
+`GET /contests/{contestId}/problems/{problemLabel}`, gated by contest
+visibility, contestant registration and the contest window.
+
 The handoff prompt for a separate evaluator implementation is
 [`docs/judge-backend-prompt.md`](./judge-backend-prompt.md).
 

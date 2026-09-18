@@ -256,6 +256,53 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusAccepted, created)
 }
 
+// contestProblem serves the in-contest read of one linked problem: the
+// reader-projected problem detail (statement + safe submission config).
+// Authorization follows the contest rules — contest visibility, then a
+// contestant registration (managers and platform admins bypass the window;
+// contestants must be inside it).  Private problems stay invisible on every
+// other read path; the projection never carries checker/interactor/harness
+// code or asset references.
+func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
+		return
+	}
+	contest, ok := s.domainService.Contest(contestID)
+	if !ok || !s.domainService.CanViewContest(u.ID, contest) {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
+		return
+	}
+	target, ok := s.domainService.ContestProblemByLabel(contestID, chi.URLParam(r, "problemLabel"))
+	if !ok {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
+		return
+	}
+	role, registered := s.domainService.ContestParticipantRole(contestID, u.ID)
+	managesContest := registered && role == domain.ParticipantManager
+	if !managesContest && !s.domainService.IsPlatformAdmin(u.ID) {
+		if !registered || role == domain.ParticipantObserver {
+			s.writeDomainError(w, r, domain.ErrNotRegistered)
+			return
+		}
+		if !contest.Running(time.Now().UTC()) {
+			s.writeDomainError(w, r, domain.ErrContestNotRunning)
+			return
+		}
+	}
+	problem, err := s.problemService.SystemReaderProblem(u.ID, target.ProblemSlug)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"contestId": contestID, "label": target.Label, "points": target.Points,
+		"maxSubmissions": target.MaxSubmissions, "problem": problem,
+	})
+}
+
 func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))

@@ -144,14 +144,20 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 		}
 	}
 	if config.Wrap != nil {
-		if !config.Wrap.Prepend.NonEmpty() && !config.Wrap.Append.NonEmpty() {
+		// A wrap may legally carry only one side; present() runs on the
+		// provided sides only, but an explicit empty part still fails.
+		if config.Wrap.Prepend == nil && config.Wrap.Append == nil {
 			return errors.New("wrap requires prepend, append or both")
 		}
-		if err := config.Wrap.Prepend.present(); err != nil {
-			return fmt.Errorf("wrap.prepend: %w", err)
+		if config.Wrap.Prepend != nil {
+			if err := config.Wrap.Prepend.present(); err != nil {
+				return fmt.Errorf("wrap.prepend: %w", err)
+			}
 		}
-		if err := config.Wrap.Append.present(); err != nil {
-			return fmt.Errorf("wrap.append: %w", err)
+		if config.Wrap.Append != nil {
+			if err := config.Wrap.Append.present(); err != nil {
+				return fmt.Errorf("wrap.append: %w", err)
+			}
 		}
 	}
 	switch typeCode {
@@ -199,4 +205,83 @@ func (a *JudgeAsset) present() error {
 // optional slots where nil/zero means "not configured").
 func (a *JudgeAsset) NonEmpty() bool {
 	return a != nil && (strings.TrimSpace(a.Text) != "" || a.FileID != uuid.Nil)
+}
+
+// ---------------------------------------------------------------------------
+// Reader projection
+//
+// Problem reads served to actors without edit rights must never expose the
+// secret code assets (checker.cpp, interactor.cpp, harness, header/wrap
+// sources or their file ids).  SubmissionConfig keeps only what the client
+// needs to pick the submission form and render compile hints.
+
+// SubmissionConfig is the safe projection of a revision's judge config.
+type SubmissionConfig struct {
+	Checker       *SubmissionChecker `json:"checker,omitempty"`
+	Communication *SubmissionMode    `json:"communication,omitempty"`
+	Headers       []string           `json:"headers,omitempty"`
+	Wrap          *WrapPresence      `json:"wrap,omitempty"`
+}
+
+// SubmissionChecker exposes only the comparison strategy, never its source.
+type SubmissionChecker struct {
+	Kind string `json:"kind"`
+}
+
+// SubmissionMode exposes only the communication layout (which submission
+// form to render), never the harness.
+type SubmissionMode struct {
+	Mode string `json:"mode"`
+}
+
+// WrapPresence reports which compile-time fragments wrap the user source.
+type WrapPresence struct {
+	Prepend bool `json:"prepend"`
+	Append  bool `json:"append"`
+}
+
+// ProjectSubmissionConfig derives the reader projection from a stored
+// TypeConfig.  Configs that fail to parse project to the zero value: the
+// stored revision passed validation at write time, so a parse failure means
+// foreign/legacy data that must not leak verbatim.
+func ProjectSubmissionConfig(raw map[string]any) SubmissionConfig {
+	config, err := ParseJudgeConfig(raw)
+	if err != nil {
+		return SubmissionConfig{}
+	}
+	projected := SubmissionConfig{}
+	if config.Checker != nil {
+		kind := config.Checker.Kind
+		if kind == "" {
+			kind = "default"
+		}
+		projected.Checker = &SubmissionChecker{Kind: kind}
+	}
+	if config.Communication != nil {
+		projected.Communication = &SubmissionMode{Mode: config.Communication.Mode}
+	}
+	for _, header := range config.Headers {
+		projected.Headers = append(projected.Headers, header.Name)
+	}
+	if config.Wrap != nil {
+		projected.Wrap = &WrapPresence{
+			Prepend: config.Wrap.Prepend != nil,
+			Append:  config.Wrap.Append != nil,
+		}
+	}
+	return projected
+}
+
+// projectedTypeConfig renders the projection back into the revision shape
+// (TypeConfig is a free-form map on the wire).
+func projectedTypeConfig(raw map[string]any) map[string]any {
+	encoded, err := json.Marshal(ProjectSubmissionConfig(raw))
+	if err != nil {
+		return map[string]any{}
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		return map[string]any{}
+	}
+	return out
 }

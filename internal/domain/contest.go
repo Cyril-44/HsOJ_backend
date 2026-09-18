@@ -575,6 +575,16 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 	return ContestProblem{}, false
 }
 
+// ContestParticipantRole reports a user's registration in a contest.
+// Contest in-contest reads (problem statements, submission configs) are
+// granted to contestants and managers; observers never qualify.
+func (s *Service) ContestParticipantRole(contestID, user uuid.UUID) (ParticipantRole, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	role, registered := s.participants[contestID][user]
+	return role, registered
+}
+
 // Register records a contest participant, enforcing the participation
 // policy: open accepts anyone, domain_members requires domain membership
 // with contest.participate, invite requires a valid token.

@@ -982,6 +982,41 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ContestEnvelope'}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /contests/{contestId}/problems/{problemLabel}:
+    get:
+      summary: Read one contest problem (statement + safe submission config)
+      description: |
+        The only read path for team-private contest problems. Authorization
+        follows the contest rules: contest visibility, then a contestant or
+        manager registration. Contestants must be inside the contest window;
+        contest managers and platform admins bypass it. The problem payload
+        is the reader projection — statements plus the submission config
+        (checker kind, communication mode, header names, wrap presence);
+        secret code assets never appear.
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: contestId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: problemLabel
+          in: path
+          required: true
+          description: Contest-scoped problem label (A, B, C, ...).
+          schema: {type: string}
+      responses:
+        "200":
+          description: Contest problem view with the reader-projected problem
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestProblemViewEnvelope'}
+        "409":
+          description: Registration required (not_registered)
+        "403":
+          description: Contest window closed for contestants (contest_not_running)
+        "404":
+          description: Contest, label or problem not found
+      x-required-roles: [authenticated]
   /contests/{contestId}/submit:
     post:
       summary: Submit code to a contest problem and create submission revision 1
@@ -2957,6 +2992,107 @@ components:
         data: {$ref: '#/components/schemas/LocalizedContentList'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ProblemTypeConfigFull:
+      type: object
+      additionalProperties: false
+      description: Manager/editor view of the typed judge configuration.
+      properties:
+        checker:
+          type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {type: string, enum: [default, token, testlib]}
+            source:
+              type: object
+              additionalProperties: false
+              description: Required iff kind=testlib; exactly one of text/fileId.
+              properties:
+                text: {type: string}
+                fileId: {type: string, format: uuid}
+        interactor:
+          type: object
+          additionalProperties: false
+          description: testlib-compatible interactor.cpp; required for interactive/communication.
+          properties:
+            text: {type: string}
+            fileId: {type: string, format: uuid}
+        communication:
+          type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: {type: string, enum: [single_source, dual_source]}
+            harness:
+              type: object
+              additionalProperties: false
+              properties:
+                text: {type: string}
+                fileId: {type: string, format: uuid}
+        headers:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, source]
+            properties:
+              name: {type: string}
+              source:
+                type: object
+                additionalProperties: false
+                properties:
+                  text: {type: string}
+                  fileId: {type: string, format: uuid}
+        wrap:
+          type: object
+          additionalProperties: false
+          minProperties: 1
+          properties:
+            prepend:
+              type: object
+              additionalProperties: false
+              properties:
+                text: {type: string}
+                fileId: {type: string, format: uuid}
+            append:
+              type: object
+              additionalProperties: false
+              properties:
+                text: {type: string}
+                fileId: {type: string, format: uuid}
+    ProblemTypeConfigReader:
+      type: object
+      additionalProperties: false
+      description: |
+        Submission-config projection served to readers without edit rights:
+        exactly the facts needed to pick the submission form and render
+        compile hints. Secret code assets (checker/interactor/harness/header/
+        wrap sources and their file ids) never appear.
+      properties:
+        checker:
+          type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {type: string, enum: [default, token, testlib]}
+        communication:
+          type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: {type: string, enum: [single_source, dual_source]}
+        headers:
+          type: array
+          description: Names of files the user code may #include.
+          items: {type: string}
+        wrap:
+          type: object
+          additionalProperties: false
+          required: [prepend, append]
+          description: Which compile-time fragments wrap the user source.
+          properties:
+            prepend: {type: boolean}
+            append: {type: boolean}
     ProblemRevision:
       type: object
       required: [id, problemId, revisionNo, visibility, typeCode, typeConfig, timeLimitMs, memoryLimitKb, locales, createdBy, createdAt, state]
@@ -2967,19 +3103,14 @@ components:
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
         typeCode: {type: string}
         typeConfig:
-          type: object
-          additionalProperties: true
+          oneOf:
+            - $ref: '#/components/schemas/ProblemTypeConfigFull'
+            - $ref: '#/components/schemas/ProblemTypeConfigReader'
           description: |
-            Typed judge configuration (unknown keys are rejected). checker:
-            {kind: default|token|testlib, source: {text|fileId}} — testlib
-            requires a testlib-compatible checker.cpp source. interactor:
-            {text|fileId} — required for interactive and communication.
-            communication: {mode: single_source|dual_source, harness:
-            {text|fileId}} — single_source (one submission, two functions)
-            requires the harness; dual_source means two submissions, each with
-            its own main. headers: [{name, source: {text|fileId}}] — files
-            placed for #include. wrap: {prepend: {text|fileId}, append:
-            {text|fileId}} — fragments concatenated around the user source.
+            Editors and managers receive the full configuration; every other
+            reader receives the submission-config projection (checker kind,
+            communication mode, header names, wrap presence) — never secret
+            code assets or their file ids.
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         locales:
@@ -3108,20 +3239,7 @@ components:
           items: {$ref: '#/components/schemas/LocalizedContent'}
           description: Complete initial language list; mutually exclusive with top-level locale/title/body fields.
         typeCode: {type: string}
-        typeConfig:
-          type: object
-          additionalProperties: true
-          description: |
-            Typed judge configuration (unknown keys are rejected). checker:
-            {kind: default|token|testlib, source: {text|fileId}} — testlib
-            requires a testlib-compatible checker.cpp source. interactor:
-            {text|fileId} — required for interactive and communication.
-            communication: {mode: single_source|dual_source, harness:
-            {text|fileId}} — single_source (one submission, two functions)
-            requires the harness; dual_source means two submissions, each with
-            its own main. headers: [{name, source: {text|fileId}}] — files
-            placed for #include. wrap: {prepend: {text|fileId}, append:
-            {text|fileId}} — fragments concatenated around the user source.
+        typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
@@ -3133,20 +3251,7 @@ components:
       properties:
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
         typeCode: {type: string}
-        typeConfig:
-          type: object
-          additionalProperties: true
-          description: |
-            Typed judge configuration (unknown keys are rejected). checker:
-            {kind: default|token|testlib, source: {text|fileId}} — testlib
-            requires a testlib-compatible checker.cpp source. interactor:
-            {text|fileId} — required for interactive and communication.
-            communication: {mode: single_source|dual_source, harness:
-            {text|fileId}} — single_source (one submission, two functions)
-            requires the harness; dual_source means two submissions, each with
-            its own main. headers: [{name, source: {text|fileId}}] — files
-            placed for #include. wrap: {prepend: {text|fileId}, append:
-            {text|fileId}} — fragments concatenated around the user source.
+        typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         locales:
@@ -3571,6 +3676,22 @@ components:
       required: [data, meta]
       properties:
         data: {$ref: '#/components/schemas/SubmissionRevisionList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestProblemView:
+      type: object
+      required: [contestId, label, points, problem]
+      properties:
+        contestId: {type: string, format: uuid}
+        label: {type: string}
+        points: {type: number}
+        maxSubmissions: {type: integer, description: 0 = contest default}
+        problem: {$ref: '#/components/schemas/ProblemDetail'}
+    ContestProblemViewEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ContestProblemView'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     SubmissionCreateRequest:
