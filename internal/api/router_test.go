@@ -267,30 +267,17 @@ func TestProblemBankTypeRevisionAndTestdataEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	testdataBody := fmt.Sprintf(`{
-		"problemRevisionId":%q,
-		"groups":[{"name":"defaults","scoreWeight":2,"cases":[
-			{"type":"communication","config":{"role":"server"}}
+	testdataBody := `{
+		"expectedVersion":0,"typeCode":"communication","subtaskMode":false,
+		"reason":"publish fixture",
+		"groups":[{"name":"defaults","scoringType":"sum","scoreWeight":100,"cases":[
+			{"type":"communication","weight":1}
 		]}]
-	}`, created.Data.CurrentRevision.ID)
-	request = authHeader(httptest.NewRequest(http.MethodPost, "/problems/communication-task/testdata-revisions", strings.NewReader(testdataBody)))
+	}`
+	request = authHeader(httptest.NewRequest(http.MethodPost, "/problems/communication-task/testdata/publish", strings.NewReader(testdataBody)))
 	record = httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"cases":[`) {
-		t.Fatalf("create testdata: %d %s", record.Code, record.Body.String())
-	}
-	var testdata struct {
-		Data struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(record.Body.Bytes(), &testdata); err != nil {
-		t.Fatal(err)
-	}
-	request = authHeader(httptest.NewRequest(http.MethodPost, "/problems/communication-task/testdata-revisions/"+testdata.Data.ID+"/publish", strings.NewReader(`{"reason":"publish fixture"}`)))
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"publishedAt"`) {
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"publishedRevisionId"`) {
 		t.Fatalf("publish testdata: %d %s", record.Code, record.Body.String())
 	}
 
@@ -581,25 +568,13 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := s.problemService.PublishRevision(owner.ID, "submission-task", created.CurrentRevision.ID, "publish submission fixture")
-	if err != nil {
+	if _, err := s.problemService.PublishRevision(owner.ID, "submission-task", created.CurrentRevision.ID, "publish submission fixture"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := s.problemService.CreateTestData(owner.ID, "submission-task", problem.TestDataInput{
-		ProblemRevisionID: &published.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{
-			Name: "samples", Cases: []problem.CaseInput{{
-				Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
-			}},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	publishedTestdata, err := s.problemService.PublishTestData(owner.ID, "submission-task", testdata.ID.String(), "publish submission testdata")
-	if err != nil {
-		t.Fatal(err)
-	}
+	publishedTestdata := publishTestdataFixture(t, s, owner.ID, "submission-task", "traditional", []problem.DraftGroup{{
+		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+	}})
 
 	var request *http.Request
 	var record *httptest.ResponseRecorder
@@ -722,22 +697,13 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := s.problemService.PublishRevision(owner.ID, "team-task", created.CurrentRevision.ID, "publish team fixture")
-	if err != nil {
+	if _, err := s.problemService.PublishRevision(owner.ID, "team-task", created.CurrentRevision.ID, "publish team fixture"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := s.problemService.CreateTestData(owner.ID, "team-task", problem.TestDataInput{
-		ProblemRevisionID: &published.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{Name: "samples", Cases: []problem.CaseInput{{
-			Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
-		}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.problemService.PublishTestData(owner.ID, "team-task", testdata.ID.String(), "publish team testdata"); err != nil {
-		t.Fatal(err)
-	}
+	publishTestdataFixture(t, s, owner.ID, "team-task", "traditional", []problem.DraftGroup{{
+		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+	}})
 	teamID, err := uuid.Parse(team.Data.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -864,38 +830,30 @@ func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
 		t.Fatalf("published problem revision metadata missing: %#v", published.Data.CurrentRevision)
 	}
 
-	testdataBody := fmt.Sprintf(`{
-		"problemRevisionId":%q,
-		"reason":"testdata creation regression",
-		"groups":[{"name":"samples","cases":[{"type":"traditional","input":{"text":"1"},"expectedOutput":{"text":"2"}}]}]
-	}`, patched.Data.CurrentRevision.ID)
-	record = do(http.MethodPost, "/problems/metadata-problem/testdata-revisions", testdataBody)
-	if record.Code != http.StatusCreated {
-		t.Fatalf("testdata create reason: status=%d body=%s", record.Code, record.Body.String())
-	}
-	var testdata struct {
-		Data struct {
-			ID        string `json:"id"`
-			CreatedBy string `json:"createdBy"`
-			Reason    string `json:"reason"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(record.Body.Bytes(), &testdata); err != nil {
-		t.Fatal(err)
-	}
-	if testdata.Data.CreatedBy != user.ID.String() || testdata.Data.Reason != "testdata creation regression" {
-		t.Fatalf("testdata revision metadata missing: %#v", testdata.Data)
-	}
-
-	record = do(http.MethodPost, "/problems/metadata-problem/testdata-revisions/"+testdata.Data.ID+"/publish", `{
-		"reason":"testdata publish regression"
-	}`)
+	testdataBody := `{
+		"expectedVersion":0,"typeCode":"traditional","subtaskMode":false,
+		"reason":"testdata publish regression",
+		"groups":[{"name":"samples","scoringType":"sum","scoreWeight":100,
+			"cases":[{"type":"traditional","weight":1,"input":{"text":"1"},"expectedOutput":{"text":"2"}}]}]
+	}`
+	record = do(http.MethodPost, "/problems/metadata-problem/testdata/publish", testdataBody)
 	if record.Code != http.StatusOK {
 		t.Fatalf("testdata publish reason: status=%d body=%s", record.Code, record.Body.String())
 	}
-	if !strings.Contains(record.Body.String(), `"createdBy":"`+user.ID.String()+`"`) ||
-		!strings.Contains(record.Body.String(), `"reason":"testdata publish regression"`) {
-		t.Fatalf("published testdata revision metadata missing: %s", record.Body.String())
+	var published2 struct {
+		Data struct {
+			Draft struct {
+				Version   int    `json:"version"`
+				Reason    string `json:"reason"`
+				UpdatedBy string `json:"updatedBy"`
+			} `json:"draft"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &published2); err != nil {
+		t.Fatal(err)
+	}
+	if published2.Data.Draft.UpdatedBy != user.ID.String() || published2.Data.Draft.Reason != "testdata publish regression" {
+		t.Fatalf("testdata draft metadata missing: %#v", published2.Data.Draft)
 	}
 
 	record = do(http.MethodPost, "/submissions", `{

@@ -11,7 +11,7 @@ import (
 
 // scoredFixture builds a service + problem whose testdata has the given
 // groups, submits once, and returns (service, owner, view, grouped case ids).
-func scoredFixture(t *testing.T, problemType string, groups []problem.GroupInput, typeConfig ...map[string]any) (*Service, uuid.UUID, SubmissionView, [][]string) {
+func scoredFixture(t *testing.T, problemType string, groups []problem.DraftGroup, typeConfig ...map[string]any) (*Service, uuid.UUID, SubmissionView, [][]string) {
 	t.Helper()
 	service, _, _, owner, _, _, _ := newJudgeFixture(t)
 	slug := "scored-" + strings.ToLower(strings.ReplaceAll(uuid.NewString()[:8], "-", "a"))
@@ -33,13 +33,13 @@ func scoredFixture(t *testing.T, problemType string, groups []problem.GroupInput
 	return service, owner, view, created
 }
 
-func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, problemType string, groups []problem.GroupInput, typeConfig map[string]any) ([][]string, error) {
+func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, problemType string, groups []problem.DraftGroup, typeConfig map[string]any) ([][]string, error) {
 	t.Helper()
 	store := service.problems.(interface {
 		CreateProblem(uuid.UUID, problem.ProblemInput) (problem.ProblemDetail, error)
 		PublishRevision(uuid.UUID, string, uuid.UUID, string) (problem.ProblemDetail, error)
-		CreateTestData(uuid.UUID, string, problem.TestDataInput) (problem.TestDataRevision, error)
-		PublishTestData(uuid.UUID, string, string, string) (problem.TestDataRevision, error)
+		PublishTestdataDraft(uuid.UUID, string, problem.DraftInput) (problem.PublishResult, error)
+		TestDataRevision(uuid.UUID, string, string) (problem.TestDataRevision, error)
 	})
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
 		Slug: slug, Locale: "en-US", Title: "Scored " + slug, TypeCode: problemType,
@@ -49,17 +49,16 @@ func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, probl
 	if err != nil {
 		return nil, err
 	}
-	published, err := store.PublishRevision(owner, slug, created.CurrentRevision.ID, "publish")
-	if err != nil {
+	if _, err := store.PublishRevision(owner, slug, created.CurrentRevision.ID, "publish"); err != nil {
 		return nil, err
 	}
-	testdata, err := store.CreateTestData(owner, slug, problem.TestDataInput{
-		ProblemRevisionID: &published.CurrentRevision.ID, Groups: groups,
+	result, err := store.PublishTestdataDraft(owner, slug, problem.DraftInput{
+		TypeCode: problemType, SubtaskMode: len(groups) > 1, Groups: groups, Reason: "publish scored fixture",
 	})
 	if err != nil {
 		return nil, err
 	}
-	publishedTestdata, err := store.PublishTestData(owner, slug, testdata.ID.String(), "publish")
+	publishedTestdata, err := store.TestDataRevision(owner, slug, result.PublishedRevisionID.String())
 	if err != nil {
 		return nil, err
 	}
@@ -74,30 +73,30 @@ func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, probl
 	return caseIDs, nil
 }
 
-func evenGroup(name string, cases int, scoringType string) problem.GroupInput {
+func evenGroup(name string, cases int, scoringType string) problem.DraftGroup {
 	return typedGroup(name, cases, scoringType, "traditional")
 }
 
-func typedGroup(name string, cases int, scoringType, caseType string) problem.GroupInput {
-	input := problem.GroupInput{Name: name, ScoringType: scoringType}
+func typedGroup(name string, cases int, scoringType, caseType string) problem.DraftGroup {
+	group := problem.DraftGroup{Name: name, ScoringType: scoringType, ScoreWeight: 1}
 	for i := 0; i < cases; i++ {
-		caseInput := problem.CaseInput{Type: caseType}
+		draftCase := problem.DraftCase{Type: caseType, Weight: 1}
 		switch caseType {
 		case "traditional":
-			caseInput.Input = problem.Asset{Text: "1"}
-			caseInput.ExpectedOutput = problem.Asset{Text: "2\n"}
+			draftCase.Input = problem.Asset{Text: "1"}
+			draftCase.ExpectedOutput = problem.Asset{Text: "2\n"}
 		case "output_only":
-			caseInput.ExpectedOutput = problem.Asset{Text: "42\n"}
+			draftCase.ExpectedOutput = problem.Asset{Text: "42\n"}
 		}
-		input.Cases = append(input.Cases, caseInput)
+		group.Cases = append(group.Cases, draftCase)
 	}
-	return input
+	return group
 }
 
 // Acceptance 2: a 10-case, 100-point problem — AC exactly one case → that
 // case scores 10 points; subtaskResults aggregates (sum and group_min).
 func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
-	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("all", 10, "")})
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 10, "")})
 	all := caseIDs[0]
 
 	// AC case #3 only; every other case wrong.
@@ -151,7 +150,7 @@ func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
 
 	// Two groups (5+5) with group_min on the second: one accepted case in
 	// each group gives group A 20 (sum) and group B 0 (group_min).
-	service2, _, view2, groups := scoredFixture(t, "traditional", []problem.GroupInput{
+	service2, _, view2, groups := scoredFixture(t, "traditional", []problem.DraftGroup{
 		evenGroup("alpha", 5, "sum"), evenGroup("beta", 5, "group_min"),
 	})
 	var results []CaseResult
@@ -194,7 +193,7 @@ func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
 
 // Acceptance 1 + 3: artifacts per problem type with previews and download.
 func TestCaseArtifactsByProblemType(t *testing.T) {
-	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
 	caseID := caseIDs[0][0]
 	longOutput := strings.Repeat("x", 3000)
 	if err := service.ApplyResult(JobResult{
@@ -238,7 +237,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 
 	// Interactive: feed + output + stderr + checkerOutput, no input/answer.
-	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.GroupInput{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){}"}})
+	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.DraftGroup{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){}"}})
 	if err := interactiveService.ApplyResult(JobResult{
 		JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 1,
@@ -259,7 +258,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 
 	// Output-only: answer + output + checkerOutput, nothing else.
-	ooService, _, ooview, oocaseIDs := scoredFixture(t, "output_only", []problem.GroupInput{typedGroup("g", 1, "", "output_only")})
+	ooService, _, ooview, oocaseIDs := scoredFixture(t, "output_only", []problem.DraftGroup{typedGroup("g", 1, "", "output_only")})
 	if err := ooService.ApplyResult(JobResult{
 		JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 1,
@@ -282,7 +281,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 
 // Acceptance 4 + compile output + verdict normalisation.
 func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
-	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
 	// Simulate a pre-contract revision: strip the snapshot and apply a
 	// legacy worker report; the legacy shape must survive verbatim.
 	service.mu.Lock()
@@ -322,7 +321,7 @@ func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
 
 	// Compile errors persist the compile log artifact; the deployed worker
 	// reports it via the dedicated top-level compile_error field (dump shape).
-	compileService, _, cview, compileCases := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 1, "")})
+	compileService, _, cview, compileCases := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
 	if err := compileService.ApplyResult(JobResult{
 		JobID: cview.CurrentRevision.JobID.String(), RunID: cview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "compile_error", Score: 0, CaseCount: 1,
@@ -346,7 +345,7 @@ func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
 
 // Acceptance 5: SSE snapshots and /result share one shape.
 func TestSSEAndResultShareShape(t *testing.T) {
-	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.GroupInput{evenGroup("g", 2, "")})
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 2, "")})
 	if err := service.ApplyResult(JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 2,

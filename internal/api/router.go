@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Server struct {
@@ -365,11 +366,10 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problem-types", s.problemTypes)
 			r.Get("/problems/{slug}/revisions", s.problemRevisions)
 			r.Get("/problems/{slug}/locales", s.problemLocales)
-			r.Get("/problems/{slug}/testdata-revisions", s.testdataRevisions)
-			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}", s.testdataRevision)
 			r.Get("/problems/{slug}/grants", s.problemGrants)
-			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}/cases", s.testCases)
-			r.Get("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups", s.testCaseGroups)
+			r.Get("/problems/{slug}/testdata/draft", s.testdataDraftGet)
+			r.Get("/problems/{slug}/testdata/draft/history", s.testdataDraftHistory)
+			r.With(s.requireRecaptcha("file_read", true)).Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("problem_write", true))
@@ -378,12 +378,9 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems/{slug}/locales", s.createProblemLocale)
 				r.Patch("/problems/{slug}/locales/{locale}", s.updateProblemLocale)
 				r.Delete("/problems/{slug}/locales/{locale}", s.deleteProblemLocale)
-				r.Post("/problems/{slug}/testdata-revisions", s.createTestdataRevision)
-				r.Patch("/problems/{slug}/testdata-revisions/{testdataRevisionId}", s.patchTestdataRevision)
-				r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups", s.createTestCaseGroup)
-				r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/groups/{groupId}/cases", s.createTestCase)
-				r.Patch("/testcases/{caseId}", s.updateTestCase)
-				r.Delete("/testcases/{caseId}", s.deleteTestCase)
+				r.Put("/problems/{slug}/testdata/draft", s.testdataDraftPut)
+				r.Post("/problems/{slug}/testdata/draft/restore", s.testdataDraftRestore)
+				r.Post("/problems/{slug}/testdata/publish", s.testdataPublish)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Delete("/problems/{slug}", s.deleteProblem)
@@ -391,7 +388,6 @@ func (s *Server) Router() http.Handler {
 					r.Post("/problems/{slug}/revisions/{revisionId}/restore", s.restoreProblemRevision)
 					r.Post("/problems/{slug}/publish", s.publishProblemRevision)
 					r.Post("/problems/{slug}/expose", s.exposeProblem)
-					r.Post("/problems/{slug}/testdata-revisions/{testdataRevisionId}/publish", s.publishTestdataRevision)
 					r.Post("/problems/{slug}/grants", s.createProblemGrant)
 					r.Patch("/problems/{slug}/grants/{grantId}", s.updateProblemGrant)
 					r.Delete("/problems/{slug}/grants/{grantId}", s.deleteProblemGrant)
@@ -1167,148 +1163,122 @@ func (s *Server) deleteProblemLocale(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.Write(w, r, http.StatusOK, updated)
 }
-func (s *Server) testdataRevisions(w http.ResponseWriter, r *http.Request) {
+func (s *Server) testdataDraftGet(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	items, err := s.problemService.TestDataRevisions(u.ID, chi.URLParam(r, "slug"))
+	draft, err := s.problemService.TestdataDraft(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, draft)
+}
+
+func (s *Server) testdataDraftPut(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.DraftInput
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata draft", nil)
+		return
+	}
+	draft, err := s.problemService.SaveTestdataDraft(u.ID, chi.URLParam(r, "slug"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, draft)
+}
+
+func (s *Server) testdataDraftHistory(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items, err := s.problemService.TestdataDraftHistory(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
-func (s *Server) createTestdataRevision(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.TestDataInput
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata revision", nil)
-		return
-	}
-	created, err := s.problemService.CreateTestData(u.ID, chi.URLParam(r, "slug"), input)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusCreated, created)
-}
-func (s *Server) testdataRevision(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, revision)
-}
-func (s *Server) patchTestdataRevision(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.TestDataPatch
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata revision", nil)
-		return
-	}
-	updated, err := s.problemService.PatchTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, updated)
-}
-func (s *Server) publishTestdataRevision(w http.ResponseWriter, r *http.Request) {
+
+func (s *Server) testdataDraftRestore(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		Reason string `json:"reason"`
+		Version         int    `json:"version"`
+		ExpectedVersion int    `json:"expectedVersion"`
+		Reason          string `json:"reason"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata publish request", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata draft restore", nil)
 		return
 	}
-	published, err := s.problemService.PublishTestData(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input.Reason)
+	draft, err := s.problemService.RestoreTestdataDraft(u.ID, chi.URLParam(r, "slug"), input.Version, input.ExpectedVersion, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, published)
+	httpx.Write(w, r, http.StatusOK, draft)
 }
-func (s *Server) testCaseGroups(w http.ResponseWriter, r *http.Request) {
+
+func (s *Server) testdataPublish(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revision.Groups})
-}
-func (s *Server) createTestCaseGroup(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.GroupInput
+	var input problem.DraftInput
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase group", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testdata publish", nil)
 		return
 	}
-	updated, err := s.problemService.AddGroup(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), input)
+	result, err := s.problemService.PublishTestdataDraft(u.ID, chi.URLParam(r, "slug"), input)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusCreated, updated)
+	httpx.Write(w, r, http.StatusOK, result)
 }
-func (s *Server) testCases(w http.ResponseWriter, r *http.Request) {
+
+// testdataFilePreview serves the manager-only small-file preview: edit
+// permission on the problem, the file must be this problem's testdata, and
+// only UTF-8 text strictly below 1024 bytes carries content.  Independent
+// from the student download policies, which stay untouched.
+func (s *Server) testdataFilePreview(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	revision, err := s.problemService.TestDataRevision(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"))
+	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
+	fileID, err := uuid.Parse(chi.URLParam(r, "fileId"))
 	if err != nil {
-		s.writeProblemError(w, r, err)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
 		return
 	}
-	items := make([]problem.Case, 0)
-	for _, group := range revision.Groups {
-		items = append(items, group.Cases...)
+	if _, err := s.problemService.SystemProblem(slug); err != nil {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
+		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	if !s.problemService.Can(u.ID, slug, problem.PermissionEdit) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "problem edit permission is required", nil)
+		return
+	}
+	record, err := s.storageService.Record(fileID.String())
+	if err != nil || record.Category != storage.TestData || record.ProblemSlug != slug {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "testdata file not found", nil)
+		return
+	}
+	preview := struct {
+		FileID      string  `json:"fileId"`
+		Size        int64   `json:"size"`
+		ContentType string  `json:"contentType"`
+		Editable    bool    `json:"editable"`
+		Text        *string `json:"text,omitempty"`
+	}{FileID: record.ID, Size: record.Size, ContentType: record.ContentType}
+	if record.Size < 1024 {
+		// Zero bytes are trivially valid UTF-8; avoid the content read.
+		if record.Size == 0 {
+			preview.Editable = true
+			empty := ""
+			preview.Text = &empty
+		} else if content, err := s.storageService.Get(r.Context(), record.ID); err == nil && utf8.ValidString(content) {
+			preview.Editable = true
+			preview.Text = &content
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.Write(w, r, http.StatusOK, preview)
 }
-func (s *Server) createTestCase(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.CaseInput
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase", nil)
-		return
-	}
-	updated, err := s.problemService.AddCase(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "testdataRevisionId"), chi.URLParam(r, "groupId"), input)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusCreated, updated)
-}
-func (s *Server) updateTestCase(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input problem.CaseInput
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase", nil)
-		return
-	}
-	updated, err := s.problemService.UpdateCase(u.ID, chi.URLParam(r, "caseId"), input)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, updated)
-}
-func (s *Server) deleteTestCase(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	var input struct {
-		Reason string `json:"reason"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid testcase deletion request", nil)
-		return
-	}
-	updated, err := s.problemService.DeleteCase(u.ID, chi.URLParam(r, "caseId"), input.Reason)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, updated)
-}
+
 func (s *Server) problemGrants(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	items, err := s.problemService.Grants(u.ID, chi.URLParam(r, "slug"))
@@ -1356,7 +1326,12 @@ func (s *Server) deleteProblemGrant(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
 func (s *Server) writeProblemError(w http.ResponseWriter, r *http.Request, err error) {
+	var draftInvalid *problem.DraftValidationError
 	switch {
+	case errors.As(err, &draftInvalid):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", draftInvalid.Message, nil)
+	case errors.Is(err, problem.ErrDraftConflict):
+		httpx.Fail(w, r, http.StatusConflict, "draft_conflict", "testdata draft was modified concurrently; reload and retry", nil)
 	case errors.Is(err, problem.ErrInvalidCurrentRevision):
 		httpx.Fail(w, r, http.StatusInternalServerError, "invalid_problem_revision_state", "problem current revision is invalid", nil)
 	case errors.Is(err, problem.ErrInvalidInput):

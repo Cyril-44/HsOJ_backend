@@ -128,16 +128,16 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 	tests := []struct {
 		typeCode string
 		config   map[string]any
-		caseIn   CaseInput
+		caseIn   DraftCase
 	}{
 		{
 			typeCode: "traditional",
-			caseIn:   CaseInput{Input: Asset{Text: "1 2"}, ExpectedOutput: Asset{Text: "3"}},
+			caseIn:   DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "1 2"}, ExpectedOutput: Asset{Text: "3"}},
 		},
 		{
 			typeCode: "interactive",
 			config:   map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"}},
-			caseIn:   CaseInput{Config: map[string]any{"channel": "stdio"}},
+			caseIn:   DraftCase{Type: "interactive", Weight: 1},
 		},
 		{
 			typeCode: "communication",
@@ -145,11 +145,11 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 				"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"},
 				"communication": map[string]any{"mode": "dual_source"},
 			},
-			caseIn: CaseInput{Config: map[string]any{"role": "server"}},
+			caseIn: DraftCase{Type: "communication", Weight: 1},
 		},
 		{
 			typeCode: "output_only",
-			caseIn:   CaseInput{ExpectedOutput: Asset{Text: "answer"}},
+			caseIn:   DraftCase{Type: "output_only", Weight: 1, ExpectedOutput: Asset{Text: "answer"}},
 		},
 	}
 
@@ -164,26 +164,30 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s create: %v", tt.typeCode, err)
 		}
-		revision, err := service.CreateTestData(actor, p.Slug, TestDataInput{Groups: []GroupInput{{
-			Name: "all", Cases: []CaseInput{tt.caseIn},
-		}}})
+		result, err := service.PublishTestdataDraft(actor, p.Slug, DraftInput{
+			TypeCode: tt.typeCode, SubtaskMode: false,
+			Groups: []DraftGroup{{
+				Name: "all", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{tt.caseIn},
+			}},
+			Reason: "publish testdata regression",
+		})
 		if err != nil {
-			t.Fatalf("%s testdata: %v", tt.typeCode, err)
-		}
-		if revision.RevisionNo != 1 || len(revision.Groups) != 1 || len(revision.Groups[0].Cases) != 1 {
-			t.Fatalf("%s unexpected revision: %#v", tt.typeCode, revision)
-		}
-		c := revision.Groups[0].Cases[0]
-		if c.Type != tt.typeCode {
-			t.Fatalf("%s case became %q", tt.typeCode, c.Type)
-		}
-		if _, err := service.PublishTestData(actor, p.Slug, revision.ID.String(), "publish testdata regression"); err != nil {
 			t.Fatalf("%s publish: %v", tt.typeCode, err)
+		}
+		published, err := service.TestDataRevision(actor, p.Slug, result.PublishedRevisionID.String())
+		if err != nil {
+			t.Fatalf("%s read published: %v", tt.typeCode, err)
+		}
+		if published.RevisionNo != 1 || len(published.Groups) != 1 || len(published.Groups[0].Cases) != 1 {
+			t.Fatalf("%s unexpected revision: %#v", tt.typeCode, published)
+		}
+		if c := published.Groups[0].Cases[0]; c.Type != tt.typeCode {
+			t.Fatalf("%s case became %q", tt.typeCode, c.Type)
 		}
 	}
 }
 
-func TestTestCaseMutationCreatesNewRevision(t *testing.T) {
+func TestDraftSaveEditAndRestoreFlow(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
 	p, err := service.CreateProblem(owner, ProblemInput{
@@ -193,24 +197,40 @@ func TestTestCaseMutationCreatesNewRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := service.CreateTestData(owner, p.Slug, TestDataInput{Groups: []GroupInput{{
-		Name: "samples", Cases: []CaseInput{{Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}}},
-	}}})
-	if err != nil {
-		t.Fatal(err)
+	sample := func(input, answer string, weight float64) DraftCase {
+		return DraftCase{Type: "traditional", Weight: weight, Input: Asset{Text: input}, ExpectedOutput: Asset{Text: answer}}
 	}
-	caseID := created.Groups[0].Cases[0].ID
-	updated, err := service.UpdateCase(owner, caseID.String(), CaseInput{
-		Input:          Asset{Text: "3"},
-		ExpectedOutput: Asset{Text: "4"},
-		Weight:         pointer(2.0),
+	first, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
+		TypeCode: "traditional", SubtaskMode: false,
+		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{sample("1", "2", 1)}}},
+		Reason: "first save",
 	})
-	if err != nil || updated.RevisionNo != 2 || updated.Groups[0].Cases[0].Input.Text != "3" {
-		t.Fatalf("case update: %#v %v", updated, err)
+	if err != nil || first.Version != 1 {
+		t.Fatalf("first save: %#v %v", first, err)
 	}
-	final, err := service.DeleteCase(owner, updated.Groups[0].Cases[0].ID.String(), "delete testcase regression")
-	if err != nil || final.RevisionNo != 3 || len(final.Groups[0].Cases) != 0 {
-		t.Fatalf("case delete: %#v %v", final, err)
+	second, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
+		ExpectedVersion: 1, TypeCode: "traditional", SubtaskMode: false,
+		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{sample("3", "4", 2)}}},
+		Reason: "edit case",
+	})
+	if err != nil || second.Version != 2 || second.Groups[0].Cases[0].Input.Text != "3" {
+		t.Fatalf("second save: %#v %v", second, err)
+	}
+	history, err := service.TestdataDraftHistory(owner, p.Slug)
+	if err != nil || len(history) != 2 || history[0].Version != 2 {
+		t.Fatalf("history: %#v %v", history, err)
+	}
+	restored, err := service.RestoreTestdataDraft(owner, p.Slug, 1, 2, "restore first save")
+	if err != nil || restored.Version != 3 || restored.Groups[0].Cases[0].Input.Text != "1" {
+		t.Fatalf("restore: %#v %v", restored, err)
+	}
+	// History stays metadata-only (no groups) and immutable.
+	history, _ = service.TestdataDraftHistory(owner, p.Slug)
+	if history[0].Reason != "restore first save" || history[0].Version != 3 {
+		t.Fatalf("restore history entry: %#v", history[0])
+	}
+	if history[2].Reason != "first save" || history[2].Version != 1 {
+		t.Fatalf("original history entry mutated: %#v", history[2])
 	}
 }
 

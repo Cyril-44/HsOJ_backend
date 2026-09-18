@@ -105,18 +105,10 @@ func publishProblemForSubmissions(t *testing.T, s *Server, owner uuid.UUID, slug
 	if _, err := s.problemService.PublishRevision(owner, slug, detail.CurrentRevision.ID, "publish sf fixture"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := s.problemService.CreateTestData(owner, slug, problem.TestDataInput{
-		ProblemRevisionID: &detail.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{Name: "g", Cases: []problem.CaseInput{{
-			Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"},
-		}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.problemService.PublishTestData(owner, slug, testdata.ID.String(), "publish sf fixture"); err != nil {
-		t.Fatal(err)
-	}
+	publishTestdataFixture(t, s, owner, slug, "traditional", []problem.DraftGroup{{
+		Name: "g", ScoringType: "sum", ScoreWeight: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
+	}})
 }
 
 func (f *subFilterFixture) list(t *testing.T, token, query string) []string {

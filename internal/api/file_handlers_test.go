@@ -170,7 +170,13 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 		t.Fatalf("binary roundtrip: %d %q", raw.Code, raw.Body.String())
 	}
 	// A different category cannot be attached as test input to exfiltrate bytes.
-	_, err = s.problemService.CreateTestData(owner, "upload-task", problem.TestDataInput{Groups: []problem.GroupInput{{Name: "bad", Cases: []problem.CaseInput{{Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(response.Data.ID)}, ExpectedOutput: problem.Asset{Text: "answer"}}}}}})
+	_, err = s.problemService.PublishTestdataDraft(owner, "upload-task", problem.DraftInput{
+		TypeCode: "traditional",
+		Groups: []problem.DraftGroup{{Name: "bad", ScoringType: "sum", ScoreWeight: 100, Cases: []problem.DraftCase{{
+			Type: "traditional", Weight: 1, Input: problem.Asset{FileID: uuid.MustParse(response.Data.ID)}, ExpectedOutput: problem.Asset{Text: "answer"},
+		}}}},
+		Reason: "attempt exfiltration",
+	})
 	if err == nil {
 		t.Fatal("asset accepted as testdata")
 	}

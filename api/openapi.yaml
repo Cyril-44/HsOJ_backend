@@ -1398,208 +1398,168 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/testdata-revisions:
+  /problems/{slug}/testdata/draft:
     parameters:
       - name: slug
         in: path
         required: true
         schema: {type: string}
     get:
+      summary: Read the current testdata draft
+      description: |
+        Login + problem edit permission; problem readability never grants
+        draft access.  Always 200: version=0 is the synthetic seed (current
+        published testdata, or the problem typeCode with one empty default
+        group).  Asset references are {fileId} only — content never returns.
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Immutable test-data revision history
+          description: Current draft snapshot
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionListEnvelope'}
-    post:
-      summary: Create a test-data revision
+              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
+        "404":
+          description: Problem not found (or no edit permission)
+    put:
+      summary: Save the testdata draft
+      description: |
+        Optimistic lock: expectedVersion must equal the current version,
+        otherwise 409 draft_conflict and nothing is written.  Inline {text}
+        assets materialize into fresh problem-bound testdata files (new
+        uuids, never overwriting); incomplete cases/groups are preserved.
+        Every successful save appends one immutable history entry.  Same
+        Idempotency-Key + same body replays the first response; a reused key
+        with a different body is a conflict.
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/TestdataCreateRequest'}
+            schema: {$ref: '#/components/schemas/TestdataDraftSaveRequest'}
       responses:
-        "201":
-          description: Test-data revision created
+        "200":
+          description: Saved draft snapshot (new version)
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-  /problems/{slug}/testdata-revisions/{testdataRevisionId}:
+              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
+        "400":
+          description: Invalid field types, asset ownership or reason
+        "409":
+          description: draft_conflict (stale expectedVersion or reused idempotency key)
+  /problems/{slug}/testdata/draft/history:
     parameters:
       - name: slug
         in: path
         required: true
         schema: {type: string}
-      - name: testdataRevisionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
     get:
+      summary: Testdata draft history (newest first)
+      description: Metadata only — version/typeCode/subtaskMode/reason/updatedAt/updatedBy, no groups.
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Test-data revision with groups and cases
+          description: History entries
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-    patch:
-      summary: Create a new test-data revision from changes
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestdataPatchRequest'}
-      responses:
-        "200":
-          description: New test-data revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-  /problems/{slug}/testdata-revisions/{testdataRevisionId}/publish:
-    post:
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-        - name: testdataRevisionId
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/PrivilegedReason'}
-      responses:
-        "200":
-          description: Published test-data revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-  /problems/{slug}/testdata-revisions/{testdataRevisionId}/groups:
+              schema: {$ref: '#/components/schemas/TestdataDraftHistoryEnvelope'}
+        "404":
+          description: Problem not found (or no edit permission)
+  /problems/{slug}/testdata/draft/restore:
     parameters:
       - name: slug
         in: path
         required: true
         schema: {type: string}
-      - name: testdataRevisionId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
-    get:
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: Testcase groups
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestCaseGroupListEnvelope'}
     post:
-      summary: Add a group by creating a new test-data revision
+      summary: Restore a draft history version as the new current draft
+      description: |
+        Copies the full content (types, mode, group order, weights, file
+        references) of the given history version into a new current draft
+        with a new version.  Old records are never modified or deleted and
+        nothing is published.  expectedVersion is checked atomically.
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/TestCaseGroupInput'}
-      responses:
-        "201":
-          description: New test-data revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-  /problems/{slug}/testdata-revisions/{testdataRevisionId}/cases:
-    get:
-      security: [{bearerAuth: []}]
-      parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-        - name: testdataRevisionId
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
+            schema: {$ref: '#/components/schemas/TestdataDraftRestoreRequest'}
       responses:
         "200":
-          description: Testcases across all groups
+          description: Restored draft snapshot (new version)
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TestCaseListEnvelope'}
-  /problems/{slug}/testdata-revisions/{testdataRevisionId}/groups/{groupId}/cases:
-    post:
-      summary: Add a testcase by creating a new test-data revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-        - name: testdataRevisionId
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-        - name: groupId
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestCaseInput'}
-      responses:
-        "201":
-          description: New test-data revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-  /testcases/{caseId}:
+              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
+        "404":
+          description: Unknown version or problem
+        "409":
+          description: draft_conflict
+  /problems/{slug}/testdata/publish:
     parameters:
-      - name: caseId
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      summary: Atomically save the draft and publish it
+      description: |
+        One transaction: permission/version/completeness validation → draft
+        history appended → immutable published testdata revision created →
+        set as the current published data.  On a type switch a new problem
+        revision (with the valid judge config for the target type) is created
+        in the same transaction; an incompatible config is a readable 400 and
+        everything rolls back.  Failures never leave a saved draft without
+        the matching publish, and idempotent retries never publish twice.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestdataDraftSaveRequest'}
+      responses:
+        "200":
+          description: Draft snapshot plus the published revision id
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestdataPublishResultEnvelope'}
+        "400":
+          description: Completeness/validation error locating the group/case
+        "409":
+          description: draft_conflict
+  /problems/{slug}/testdata/files/{fileId}/preview:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      - name: fileId
         in: path
         required: true
         schema: {type: string, format: uuid}
-    patch:
-      summary: Update a testcase by creating a new test-data revision
+    get:
+      summary: Manager-only small-file preview (testdata of this problem)
+      description: |
+        Bearer + v3 file_read; requires edit permission on the problem.  The
+        file must be this problem's testdata.  UTF-8 text strictly below 1024
+        bytes returns text verbatim (empty file → text=""); size >= 1024 or
+        non-UTF-8 returns editable=false with no content whatsoever.  This
+        is a management capability independent of the student download
+        policies — it never enables downloads.  Cache-Control: no-store.
       security: [{bearerAuth: [], recaptchaToken: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestCaseInput'}
       responses:
         "200":
-          description: New test-data revision
+          description: File preview metadata (text only when editable)
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
-    delete:
-      summary: Delete a testcase by creating a new test-data revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/RevisionReason'}
-      responses:
-        "200":
-          description: New test-data revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataRevisionEnvelope'}
+              schema: {$ref: '#/components/schemas/TestdataFilePreviewEnvelope'}
+        "403":
+          description: No edit permission or captcha failure
+        "404":
+          description: Problem or file not found / file belongs elsewhere
+        "503":
+          description: CAPTCHA service unavailable
   /problems/{slug}/grants:
     parameters:
       - name: slug
@@ -3323,6 +3283,127 @@ components:
           type: object
           additionalProperties: true
         reason: {type: string, maxLength: 2048}
+    TestdataDraft:
+      type: object
+      required: [version, typeCode, subtaskMode, groups, updatedAt, updatedBy]
+      properties:
+        version: {type: integer, minimum: 0, description: Problem-scoped monotonic version; 0 is the synthetic seed.}
+        typeCode: {type: string, enum: [traditional, interactive, communication, output_only]}
+        subtaskMode:
+          type: boolean
+          description: false = one default sum group with independent per-case scoring; true = groups are ordered subtasks (name/scoreWeight/scoringType).
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/TestdataDraftGroup'}
+        reason: {type: string}
+        updatedAt: {type: string, format: date-time}
+        updatedBy: {type: string, format: uuid}
+    TestdataDraftGroup:
+      type: object
+      required: [name, cases]
+      properties:
+        name: {type: string}
+        ordinal: {type: integer, description: Readonly convenience mirroring array order.}
+        scoringType: {type: string, enum: [sum, group_min]}
+        scoreWeight: {type: number}
+        cases:
+          type: array
+          items: {$ref: '#/components/schemas/TestdataDraftCase'}
+    TestdataDraftCase:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, description: Must equal the page typeCode.}
+        weight: {type: number, description: Positive at publish.}
+        input: {$ref: '#/components/schemas/TestdataDraftAsset'}
+        expectedOutput: {$ref: '#/components/schemas/TestdataDraftAsset'}
+    TestdataDraftAsset:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Exactly one of fileId (this problem's testdata) or text (materialized into a new file on save); responses carry fileId only.
+      properties:
+        fileId: {type: string, format: uuid}
+        text: {type: string}
+    TestdataDraftEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestdataDraft'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataDraftSaveRequest:
+      type: object
+      required: [expectedVersion, typeCode, subtaskMode, groups, reason]
+      additionalProperties: false
+      properties:
+        expectedVersion: {type: integer, minimum: 0}
+        typeCode: {type: string, enum: [traditional, interactive, communication, output_only]}
+        subtaskMode: {type: boolean}
+        groups:
+          type: array
+          items: {$ref: '#/components/schemas/TestdataDraftGroup'}
+        reason: {type: string, minLength: 1, maxLength: 2048, description: Manual save, autosave or pre-restore save — always explicit.}
+    TestdataDraftRestoreRequest:
+      type: object
+      required: [version, expectedVersion, reason]
+      additionalProperties: false
+      properties:
+        version: {type: integer, minimum: 1}
+        expectedVersion: {type: integer, minimum: 0}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    TestdataDraftHistoryEntry:
+      type: object
+      required: [version, typeCode, subtaskMode, updatedAt, updatedBy]
+      properties:
+        version: {type: integer, minimum: 1}
+        typeCode: {type: string}
+        subtaskMode: {type: boolean}
+        reason: {type: string}
+        updatedAt: {type: string, format: date-time}
+        updatedBy: {type: string, format: uuid}
+    TestdataDraftHistoryEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/TestdataDraftHistoryEntry'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataPublishResult:
+      type: object
+      required: [draft, publishedRevisionId]
+      properties:
+        draft: {$ref: '#/components/schemas/TestdataDraft'}
+        publishedRevisionId: {type: string, format: uuid}
+    TestdataPublishResultEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestdataPublishResult'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    TestdataFilePreview:
+      type: object
+      required: [fileId, size, contentType, editable]
+      properties:
+        fileId: {type: string, format: uuid}
+        size: {type: integer}
+        contentType: {type: string}
+        editable: {type: boolean, description: true only for UTF-8 text strictly below 1024 bytes.}
+        text: {type: string, description: Verbatim content (trailing whitespace/newlines preserved) only when editable; empty file → "".}
+    TestdataFilePreviewEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TestdataFilePreview'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     TestCase:
       allOf:
         - $ref: '#/components/schemas/TestCaseInput'
@@ -3369,13 +3450,6 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/TestCaseGroup'}
-    TestCaseGroupListEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/TestCaseGroupList'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
     TestCaseList:
       type: object
       required: [items]
@@ -3383,13 +3457,6 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/TestCase'}
-    TestCaseListEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/TestCaseList'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
     TestdataRevision:
       type: object
       required: [id, problemId, problemRevisionId, revisionNo, createdBy, createdAt, groups]
@@ -3406,13 +3473,6 @@ components:
         groups:
           type: array
           items: {$ref: '#/components/schemas/TestCaseGroup'}
-    TestdataRevisionEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/TestdataRevision'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
     TestdataRevisionList:
       type: object
       required: [items]
@@ -3420,32 +3480,6 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/TestdataRevision'}
-    TestdataRevisionListEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/TestdataRevisionList'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
-    TestdataCreateRequest:
-      type: object
-      required: [groups]
-      additionalProperties: false
-      properties:
-        problemRevisionId: {type: string, format: uuid}
-        groups:
-          type: array
-          items: {$ref: '#/components/schemas/TestCaseGroupInput'}
-        reason: {type: string, maxLength: 2048}
-    TestdataPatchRequest:
-      type: object
-      required: [groups]
-      additionalProperties: false
-      properties:
-        groups:
-          type: array
-          items: {$ref: '#/components/schemas/TestCaseGroupInput'}
-        reason: {type: string, maxLength: 2048}
     GrantSubjectKind:
       type: string
       enum: [user, team, workspace_role, system_role]

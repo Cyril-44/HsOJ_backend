@@ -222,7 +222,9 @@ func (s *Service) loadRegistry(ctx context.Context) error {
 // the bytes go to the object store; otherwise they ride in the record
 // (fallback mode only).
 func (s *Service) Put(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, content, contentType string) (*FileRecord, error) {
-	if content == "" || (category != TestData && category != UserData && category != Assets) || ownerID == uuid.Nil || (category == TestData && problemSlug == "") {
+	// Empty content is legal (zero-byte testdata files); only the category
+	// and ownership invariants are enforced here.
+	if category != TestData && category != UserData && category != Assets || ownerID == uuid.Nil || (category == TestData && problemSlug == "") {
 		return nil, ErrInvalid
 	}
 	if contentType == "" {

@@ -214,26 +214,15 @@ func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibi
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := s.problemService.PublishRevision(mustUUID(ownerID), slug, created.CurrentRevision.ID, "publish contest fixture")
-	if err != nil {
+	if _, err := s.problemService.PublishRevision(mustUUID(ownerID), slug, created.CurrentRevision.ID, "publish contest fixture"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := s.problemService.CreateTestData(mustUUID(ownerID), slug, problem.TestDataInput{
-		ProblemRevisionID: &published.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{
-			Name: "samples", Cases: []problem.CaseInput{{
-				Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
-			}},
+	return publishTestdataFixture(t, s, mustUUID(ownerID), slug, "traditional", []problem.DraftGroup{{
+		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+		Cases: []problem.DraftCase{{
+			Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
 		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	publishedTestdata, err := s.problemService.PublishTestData(mustUUID(ownerID), slug, testdata.ID.String(), "publish contest testdata")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return publishedTestdata
+	}})
 }
 
 func TestContestSubmitAndScoreboardRoutes(t *testing.T) {

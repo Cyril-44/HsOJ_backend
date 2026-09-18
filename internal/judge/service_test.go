@@ -103,20 +103,21 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, u
 	if err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := problems.CreateTestData(owner.ID, "judge-task", problem.TestDataInput{
-		ProblemRevisionID: &published.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{
-			Name: "samples",
-			Cases: []problem.CaseInput{
-				{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}},
-				{Type: "traditional", Input: problem.Asset{Text: "3"}, ExpectedOutput: problem.Asset{Text: "4"}},
+	publishedResult, err := problems.PublishTestdataDraft(owner.ID, "judge-task", problem.DraftInput{
+		TypeCode: "traditional", SubtaskMode: false,
+		Groups: []problem.DraftGroup{{
+			Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+			Cases: []problem.DraftCase{
+				{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}},
+				{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "3"}, ExpectedOutput: problem.Asset{Text: "4"}},
 			},
 		}},
+		Reason: "publish judge testdata",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedTestdata, err := problems.PublishTestData(owner.ID, "judge-task", testdata.ID.String(), "publish judge testdata")
+	publishedTestdata, err := problems.TestDataRevision(owner.ID, "judge-task", publishedResult.PublishedRevisionID.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,13 +386,14 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 	if _, err := problems.PublishRevision(commOwner, "comm-task", created.CurrentRevision.ID, "publish comm fixture"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := problems.CreateTestData(commOwner, "comm-task", problem.TestDataInput{Groups: []problem.GroupInput{{
-		Name: "all", Cases: []problem.CaseInput{{Type: "communication"}},
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := problems.PublishTestData(commOwner, "comm-task", testdata.ID.String(), "publish"); err != nil {
+	if _, err := problems.PublishTestdataDraft(commOwner, "comm-task", problem.DraftInput{
+		TypeCode: "communication", SubtaskMode: false,
+		Groups: []problem.DraftGroup{{
+			Name: "all", ScoringType: "sum", ScoreWeight: 100,
+			Cases: []problem.DraftCase{{Type: "communication", Weight: 1}},
+		}},
+		Reason: "publish comm testdata",
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -460,13 +462,14 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 	if _, err := problems.PublishRevision(owner.ID, "pipeline-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := problems.CreateTestData(owner.ID, "pipeline-task", problem.TestDataInput{Groups: []problem.GroupInput{{
-		Name: "all", Cases: []problem.CaseInput{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := problems.PublishTestData(owner.ID, "pipeline-task", testdata.ID.String(), "publish"); err != nil {
+	if _, err := problems.PublishTestdataDraft(owner.ID, "pipeline-task", problem.DraftInput{
+		TypeCode: "traditional", SubtaskMode: false,
+		Groups: []problem.DraftGroup{{
+			Name: "all", ScoringType: "sum", ScoreWeight: 100,
+			Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+		}},
+		Reason: "publish pipeline testdata",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	service := NewService(problems, identities)

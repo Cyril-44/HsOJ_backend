@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"hsoj/internal/problem"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -478,4 +479,20 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 	if record.Code != http.StatusOK {
 		t.Fatalf("GET /domains must stay captcha-free: %d", record.Code)
 	}
+}
+
+// publishTestdataFixture publishes complete draft testdata in one step.
+func publishTestdataFixture(t *testing.T, s *Server, owner uuid.UUID, slug, typeCode string, groups []problem.DraftGroup) problem.TestDataRevision {
+	t.Helper()
+	result, err := s.problemService.PublishTestdataDraft(owner, slug, problem.DraftInput{
+		TypeCode: typeCode, SubtaskMode: len(groups) > 1, Groups: groups, Reason: "publish fixture",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := s.problemService.TestDataRevision(owner, slug, result.PublishedRevisionID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return revision
 }

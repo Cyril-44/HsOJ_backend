@@ -14,10 +14,11 @@ type problemSnapshot struct {
 }
 
 type problemState struct {
-	Problem   Problem    `json:"problem"`
-	Revisions []Revision `json:"revisions"`
-	Current   uuid.UUID  `json:"currentRevisionId"`
-	Exposed   bool       `json:"isGloballyExposed"`
+	Problem      Problem       `json:"problem"`
+	Revisions    []Revision    `json:"revisions"`
+	Current      uuid.UUID     `json:"currentRevisionId"`
+	Exposed      bool          `json:"isGloballyExposed"`
+	DraftHistory []storedDraft `json:"draftHistory,omitempty"`
 }
 
 type testdataState struct {
@@ -41,6 +42,7 @@ func (s *Service) ExportState() any {
 		snapshot.Problems = append(snapshot.Problems, problemState{
 			Problem: p.Problem, Revisions: cloneRevisionHistory(p.revisions),
 			Current: p.CurrentRevisionID, Exposed: p.IsGloballyExposed,
+			DraftHistory: append([]storedDraft(nil), p.draftHistory...),
 		})
 		if len(p.grants) > 0 {
 			snapshot.Grants[p.ID.String()] = append([]Grant(nil), p.grants...)
@@ -95,9 +97,10 @@ func (s *Service) ImportState(payload any) error {
 	s.problemsBySlug = map[string]uuid.UUID{}
 	for _, state := range raw.Problems {
 		stored := &storedProblem{
-			Problem:   state.Problem,
-			revisions: cloneRevisionHistory(state.Revisions),
-			grants:    raw.Grants[state.Problem.ID.String()],
+			Problem:      state.Problem,
+			revisions:    cloneRevisionHistory(state.Revisions),
+			grants:       raw.Grants[state.Problem.ID.String()],
+			draftHistory: append([]storedDraft(nil), state.DraftHistory...),
 		}
 		stored.CurrentRevisionID = state.Current
 		s.problems[stored.ID] = stored

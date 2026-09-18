@@ -42,18 +42,10 @@ func TestServiceSnapshotsRoundTrip(t *testing.T) {
 	if _, err := s.problemService.PublishRevision(ownerID, "snap-task", created.CurrentRevision.ID, "seed"); err != nil {
 		t.Fatal(err)
 	}
-	testdata, err := s.problemService.CreateTestData(ownerID, "snap-task", problem.TestDataInput{
-		ProblemRevisionID: &created.CurrentRevision.ID,
-		Groups: []problem.GroupInput{{Name: "g", Cases: []problem.CaseInput{{
-			Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"},
-		}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.problemService.PublishTestData(ownerID, "snap-task", testdata.ID.String(), "seed"); err != nil {
-		t.Fatal(err)
-	}
+	publishTestdataFixture(t, s, ownerID, "snap-task", "traditional", []problem.DraftGroup{{
+		Name: "g", ScoringType: "sum", ScoreWeight: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
+	}})
 	post, _, err := s.contentService.CreatePost(ownerID, contentPkg.PostInput{
 		Slug: "snap-blog", Title: "Snap blog", Body: "hello", Visibility: contentPkg.VisibilityPublic,
 	})

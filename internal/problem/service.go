@@ -222,37 +222,6 @@ type TestDataRevision struct {
 	Groups            []Group    `json:"groups"`
 }
 
-type CaseInput struct {
-	Type           string         `json:"type"`
-	Input          Asset          `json:"input,omitempty"`
-	ExpectedOutput Asset          `json:"expectedOutput,omitempty"`
-	Weight         *float64       `json:"weight,omitempty"`
-	Config         map[string]any `json:"config,omitempty"`
-	Reason         string         `json:"reason,omitempty"`
-}
-
-type GroupInput struct {
-	Name                string         `json:"name"`
-	Ordinal             *int           `json:"ordinal,omitempty"`
-	ScoreWeight         *float64       `json:"scoreWeight,omitempty"`
-	ScoringType         string         `json:"scoringType,omitempty"`
-	DependencyGroupName string         `json:"dependencyGroupName,omitempty"`
-	CheckerConfig       map[string]any `json:"checkerConfig,omitempty"`
-	Cases               []CaseInput    `json:"cases,omitempty"`
-	Reason              string         `json:"reason,omitempty"`
-}
-
-type TestDataInput struct {
-	ProblemRevisionID *uuid.UUID   `json:"problemRevisionId,omitempty"`
-	Groups            []GroupInput `json:"groups"`
-	Reason            string       `json:"reason,omitempty"`
-}
-
-type TestDataPatch struct {
-	Groups *[]GroupInput `json:"groups,omitempty"`
-	Reason string        `json:"reason,omitempty"`
-}
-
 type SubjectKind string
 
 const (
@@ -300,8 +269,9 @@ type GrantInput struct {
 
 type storedProblem struct {
 	Problem
-	revisions []Revision
-	grants    []Grant
+	revisions    []Revision
+	grants       []Grant
+	draftHistory []storedDraft
 }
 
 type IdentityDirectory interface {
@@ -956,68 +926,32 @@ func (s *Service) DeleteLocale(actor uuid.UUID, slug string, locale, reason stri
 	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &filtered, Reason: reason})
 }
 
-func (s *Service) TestDataRevisions(actor uuid.UUID, slug string) ([]TestDataRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canReadLocked(actor, p) {
-		return nil, ErrNotFound
-	}
-	ids := s.problemTestData[p.ID]
-	out := make([]TestDataRevision, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, s.testdata[id])
-	}
-	return out, nil
-}
-
-func (s *Service) CreateTestData(actor uuid.UUID, slug string, input TestDataInput) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	problemRevision := p.Current()
-	if input.ProblemRevisionID != nil && *input.ProblemRevisionID != uuid.Nil {
-		problemRevision = Revision{}
-		for _, item := range p.revisions {
-			if item.ID == *input.ProblemRevisionID {
-				problemRevision = item
-				break
-			}
-		}
-		if problemRevision.ID == uuid.Nil {
-			return TestDataRevision{}, ErrNotFound
-		}
-	}
-	created, err := s.createTestDataLocked(actor, p, problemRevision.ID, input.Groups, input.Reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	return created, nil
-}
-
 func (s *Service) TestDataRevision(actor uuid.UUID, slug, id string) (TestDataRevision, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p, revisionID, ok := s.testdataContextLocked(slug, id)
-	if !ok || !s.canReadLocked(actor, p) {
+	p := s.problemBySlugLocked(slug)
+	revisionID, err := uuid.Parse(strings.TrimSpace(id))
+	if err != nil || p == nil || !s.canReadLocked(actor, p) {
 		return TestDataRevision{}, ErrNotFound
 	}
-	return s.testdata[revisionID], nil
+	revision, ok := s.testdata[revisionID]
+	if !ok || revision.ProblemID != p.ID {
+		return TestDataRevision{}, ErrNotFound
+	}
+	return revision, nil
 }
 func (s *Service) LatestPublishedTestData(actor uuid.UUID, slug string) (TestDataRevision, error) {
-	items, err := s.TestDataRevisions(actor, slug)
-	if err != nil {
-		return TestDataRevision{}, err
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canReadLocked(actor, p) {
+		return TestDataRevision{}, ErrNotFound
 	}
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i].PublishedAt != nil {
-			return items[i], nil
-		}
+	revision, ok := s.latestPublishedTestdataLocked(p.ID)
+	if !ok {
+		return TestDataRevision{}, ErrNotFound
 	}
-	return TestDataRevision{}, ErrNotFound
+	return revision, nil
 }
 
 // SystemLatestPublishedTestData is the SystemProblem counterpart for the
@@ -1047,166 +981,6 @@ func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool 
 
 func (s *Service) CanManage(actor uuid.UUID, slug string) bool {
 	return s.Can(actor, slug, PermissionManage)
-}
-
-func (s *Service) PatchTestData(actor uuid.UUID, slug, id string, patch TestDataPatch) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, oldID, ok := s.testdataContextLocked(slug, id)
-	if !ok || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[oldID]
-	groups := groupInputsFromGroups(old.Groups)
-	if patch.Groups != nil {
-		groups = *patch.Groups
-	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, patch.Reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	created.SourceRevisionID = old.ID
-	s.testdata[created.ID] = created
-	return created, nil
-}
-
-func (s *Service) PublishTestData(actor uuid.UUID, slug, id, reason string) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, revisionID, ok := s.testdataContextLocked(slug, id)
-	if !ok || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[revisionID]
-	if old.PublishedAt != nil {
-		return old, nil
-	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groupInputsFromGroups(old.Groups), reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	now := time.Now().UTC()
-	created.SourceRevisionID = old.ID
-	created.PublishedAt = &now
-	s.testdata[created.ID] = created
-	return created, nil
-}
-
-func (s *Service) AddGroup(actor uuid.UUID, slug, testdataID string, input GroupInput) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, oldID, ok := s.testdataContextLocked(slug, testdataID)
-	if !ok || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[oldID]
-	groups := append(groupInputsFromGroups(old.Groups), input)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	created.SourceRevisionID = old.ID
-	s.testdata[created.ID] = created
-	return created, nil
-}
-
-func (s *Service) AddCase(actor uuid.UUID, slug, testdataID, groupID string, input CaseInput) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, oldID, ok := s.testdataContextLocked(slug, testdataID)
-	if !ok || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[oldID]
-	groups := groupInputsFromGroups(old.Groups)
-	found := false
-	for i := range groups {
-		if old.Groups[i].ID.String() == strings.TrimSpace(groupID) {
-			groups[i].Cases = append(groups[i].Cases, input)
-			found = true
-			break
-		}
-	}
-	if !found {
-		return TestDataRevision{}, ErrNotFound
-	}
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	created.SourceRevisionID = old.ID
-	s.testdata[created.ID] = created
-	return created, nil
-}
-
-func (s *Service) UpdateCase(actor uuid.UUID, caseID string, input CaseInput) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var oldID uuid.UUID
-	var groupIndex, caseIndex int
-	for id := range s.testdata {
-		for gi, group := range s.testdata[id].Groups {
-			for ci, c := range group.Cases {
-				if c.ID.String() == strings.TrimSpace(caseID) {
-					oldID, groupIndex, caseIndex = id, gi, ci
-				}
-			}
-		}
-	}
-	if oldID == uuid.Nil {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[oldID]
-	p := s.problems[old.ProblemID]
-	if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	groups := groupInputsFromGroups(old.Groups)
-	groups[groupIndex].Cases[caseIndex].Type = input.Type
-	groups[groupIndex].Cases[caseIndex].Input = input.Input
-	groups[groupIndex].Cases[caseIndex].ExpectedOutput = input.ExpectedOutput
-	groups[groupIndex].Cases[caseIndex].Weight = input.Weight
-	groups[groupIndex].Cases[caseIndex].Config = cloneMap(input.Config)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, input.Reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	created.SourceRevisionID = old.ID
-	s.testdata[created.ID] = created
-	return created, nil
-}
-
-func (s *Service) DeleteCase(actor uuid.UUID, caseID, reason string) (TestDataRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var oldID uuid.UUID
-	var groupIndex, caseIndex int
-	for id := range s.testdata {
-		for gi, group := range s.testdata[id].Groups {
-			for ci, c := range group.Cases {
-				if c.ID.String() == strings.TrimSpace(caseID) {
-					oldID, groupIndex, caseIndex = id, gi, ci
-				}
-			}
-		}
-	}
-	if oldID == uuid.Nil {
-		return TestDataRevision{}, ErrNotFound
-	}
-	old := s.testdata[oldID]
-	p := s.problems[old.ProblemID]
-	if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-		return TestDataRevision{}, ErrNotFound
-	}
-	groups := groupInputsFromGroups(old.Groups)
-	groups[groupIndex].Cases = append(groups[groupIndex].Cases[:caseIndex], groups[groupIndex].Cases[caseIndex+1:]...)
-	created, err := s.createTestDataLocked(actor, p, old.ProblemRevisionID, groups, reason)
-	if err != nil {
-		return TestDataRevision{}, err
-	}
-	created.SourceRevisionID = old.ID
-	s.testdata[created.ID] = created
-	return created, nil
 }
 
 func (s *Service) Grants(actor uuid.UUID, slug string) ([]Grant, error) {
@@ -1290,133 +1064,6 @@ func (s *Service) DeleteGrant(actor uuid.UUID, slug, grantID string) ([]Grant, e
 		}
 	}
 	return nil, ErrNotFound
-}
-
-func (s *Service) createTestDataLocked(actor uuid.UUID, p *storedProblem, problemRevisionID uuid.UUID, groups []GroupInput, reason string) (TestDataRevision, error) {
-	if !validRevisionReason(reason) {
-		return TestDataRevision{}, ErrInvalidInput
-	}
-	problemRevision, ok := p.revisionByID(problemRevisionID)
-	if !ok || !s.validTypeLocked(problemRevision.TypeCode, problemRevision.TypeConfig) {
-		return TestDataRevision{}, ErrInvalidInput
-	}
-	revision := TestDataRevision{
-		ID: uuid.New(), ProblemID: p.ID, ProblemRevisionID: problemRevisionID,
-		RevisionNo: len(s.problemTestData[p.ID]) + 1, CreatedBy: actor,
-		Reason: normalizeRevisionReason(reason), CreatedAt: time.Now().UTC(),
-	}
-	seenGroups := map[string]uuid.UUID{}
-	for gi, input := range groups {
-		input.Name = strings.TrimSpace(input.Name)
-		if input.Name == "" {
-			return TestDataRevision{}, ErrInvalidInput
-		}
-		if _, duplicate := seenGroups[input.Name]; duplicate {
-			return TestDataRevision{}, ErrInvalidInput
-		}
-		group := Group{
-			ID: uuid.New(), TestdataID: revision.ID, Name: input.Name, Ordinal: gi + 1,
-			ScoreWeight: 1, CheckerConfig: cloneMap(input.CheckerConfig),
-		}
-		if input.Ordinal != nil {
-			group.Ordinal = *input.Ordinal
-		}
-		if input.ScoreWeight != nil {
-			group.ScoreWeight = *input.ScoreWeight
-		}
-		switch strings.TrimSpace(input.ScoringType) {
-		case "":
-			group.ScoringType = "sum"
-		case "sum", "group_min":
-			group.ScoringType = strings.TrimSpace(input.ScoringType)
-		default:
-			return TestDataRevision{}, ErrInvalidInput
-		}
-		if group.Ordinal < 0 || group.ScoreWeight <= 0 {
-			return TestDataRevision{}, ErrInvalidInput
-		}
-		if input.DependencyGroupName != "" {
-			dependency, ok := seenGroups[input.DependencyGroupName]
-			if !ok {
-				return TestDataRevision{}, ErrInvalidInput
-			}
-			group.DependencyGroupID = dependency
-		}
-		for ci, caseInput := range input.Cases {
-			c, err := s.buildCaseLocked(revision.ID, group.ID, ci+1, problemRevision.TypeCode, caseInput)
-			if err != nil {
-				return TestDataRevision{}, err
-			}
-			if s.testAssetStore != nil {
-				c.Input, err = s.testAssetStore(actor, p.Slug, c.Input)
-				if err != nil {
-					return TestDataRevision{}, err
-				}
-				c.ExpectedOutput, err = s.testAssetStore(actor, p.Slug, c.ExpectedOutput)
-				if err != nil {
-					return TestDataRevision{}, err
-				}
-			}
-			group.Cases = append(group.Cases, c)
-		}
-		revision.Groups = append(revision.Groups, group)
-		seenGroups[group.Name] = group.ID
-	}
-	s.testdata[revision.ID] = revision
-	s.problemTestData[p.ID] = append(s.problemTestData[p.ID], revision.ID)
-	return revision, nil
-}
-
-func (s *Service) buildCaseLocked(testdataID, groupID uuid.UUID, ordinal int, problemType string, input CaseInput) (Case, error) {
-	if input.Type == "" {
-		input.Type = problemType
-	}
-	if !s.validCaseForTypeLocked(problemType, input) {
-		return Case{}, ErrInvalidInput
-	}
-	weight := 1.0
-	if input.Weight != nil {
-		weight = *input.Weight
-	}
-	if weight <= 0 {
-		return Case{}, ErrInvalidInput
-	}
-	return Case{
-		ID: uuid.New(), TestdataID: testdataID, GroupID: groupID, Ordinal: ordinal,
-		Type: input.Type, Input: input.Input, ExpectedOutput: input.ExpectedOutput,
-		Weight: weight, Config: cloneMap(input.Config),
-	}, nil
-}
-
-func (s *Service) validCaseForTypeLocked(problemType string, input CaseInput) bool {
-	if input.Type != problemType {
-		return false
-	}
-	switch problemType {
-	case "traditional":
-		return input.Input.present() && input.ExpectedOutput.present()
-	case "output_only":
-		return !input.Input.present() && input.ExpectedOutput.present()
-	case "interactive", "communication":
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Service) testdataContextLocked(slug, id string) (*storedProblem, uuid.UUID, bool) {
-	p := s.problemBySlugLocked(slug)
-	if p == nil {
-		return nil, uuid.Nil, false
-	}
-	revisionID, err := uuid.Parse(strings.TrimSpace(id))
-	if err != nil {
-		return nil, uuid.Nil, false
-	}
-	if _, ok := s.testdata[revisionID]; !ok || s.testdata[revisionID].ProblemID != p.ID {
-		return nil, uuid.Nil, false
-	}
-	return p, revisionID, true
 }
 
 func (s *Service) problemBySlugLocked(slug string) *storedProblem {
@@ -1698,35 +1345,6 @@ func cloneRevisionsDescending(in []Revision) []Revision {
 		out[i] = cloneRevision(revision)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].RevisionNo > out[j].RevisionNo })
-	return out
-}
-
-func groupInputsFromGroups(in []Group) []GroupInput {
-	out := make([]GroupInput, len(in))
-	for i, group := range in {
-		ordinal := group.Ordinal
-		weight := group.ScoreWeight
-		scoringType := group.ScoringType
-		out[i] = GroupInput{
-			Name: group.Name, Ordinal: &ordinal, ScoreWeight: &weight,
-			ScoringType:   scoringType,
-			CheckerConfig: cloneMap(group.CheckerConfig),
-		}
-		for _, c := range group.Cases {
-			caseWeight := c.Weight
-			out[i].Cases = append(out[i].Cases, CaseInput{
-				Type: c.Type, Input: c.Input, ExpectedOutput: c.ExpectedOutput,
-				Weight: &caseWeight, Config: cloneMap(c.Config),
-			})
-		}
-		if group.DependencyGroupID != uuid.Nil {
-			for _, dependency := range in {
-				if dependency.ID == group.DependencyGroupID {
-					out[i].DependencyGroupName = dependency.Name
-				}
-			}
-		}
-	}
 	return out
 }
 
