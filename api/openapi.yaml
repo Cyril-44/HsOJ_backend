@@ -3268,19 +3268,6 @@ components:
     TestCaseType:
       type: string
       enum: [traditional, interactive, communication, output_only]
-    TestCaseInput:
-      type: object
-      required: [type]
-      additionalProperties: false
-      properties:
-        type: {$ref: '#/components/schemas/TestCaseType'}
-        input: {$ref: '#/components/schemas/TestAsset'}
-        expectedOutput: {$ref: '#/components/schemas/TestAsset'}
-        weight: {type: number, exclusiveMinimum: 0}
-        config:
-          type: object
-          additionalProperties: true
-        reason: {type: string, maxLength: 2048}
     TestdataDraft:
       type: object
       required: [version, typeCode, subtaskMode, groups, updatedAt, updatedBy]
@@ -3304,6 +3291,17 @@ components:
         ordinal: {type: integer, description: Readonly convenience mirroring array order.}
         scoringType: {type: string, enum: [sum, group_min]}
         scoreWeight: {type: number}
+        dependencyGroupNames:
+          type: array
+          description: |
+            Subtasks that must all be fully accepted before this group
+            scores (gating runs before sum/group_min aggregation; failures
+            cascade transitively).  Replaces the legacy single-value
+            dependencyGroupName.  Every name must exist in this revision;
+            self-dependencies and cycles are rejected with 400.  Empty or
+            omitted = no dependencies.  Legacy single-dependency data reads
+            back as a one-element array.
+          items: {type: string}
         cases:
           type: array
           items: {$ref: '#/components/schemas/TestdataDraftCase'}
@@ -3402,82 +3400,6 @@ components:
         data: {$ref: '#/components/schemas/TestdataFilePreview'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
-    TestCase:
-      allOf:
-        - $ref: '#/components/schemas/TestCaseInput'
-        - type: object
-          required: [id, testdataRevisionId, groupId, ordinal, weight]
-          properties:
-            id: {type: string, format: uuid}
-            testdataRevisionId: {type: string, format: uuid}
-            groupId: {type: string, format: uuid}
-            ordinal: {type: integer, minimum: 1}
-    TestCaseGroupInput:
-      type: object
-      required: [name]
-      additionalProperties: false
-      properties:
-        scoringType: {type: string, enum: [sum, group_min], default: sum, description: Subtask aggregation over case scores.}
-        name: {type: string, minLength: 1, maxLength: 128}
-        ordinal: {type: integer, minimum: 0}
-        scoreWeight: {type: number, exclusiveMinimum: 0}
-        dependencyGroupName: {type: string}
-        checkerConfig:
-          type: object
-          additionalProperties: true
-        cases:
-          type: array
-          items: {$ref: '#/components/schemas/TestCaseInput'}
-        reason: {type: string, maxLength: 2048}
-    TestCaseGroup:
-      allOf:
-        - $ref: '#/components/schemas/TestCaseGroupInput'
-        - type: object
-          required: [id, testdataRevisionId, name, ordinal, scoreWeight, cases]
-          properties:
-            id: {type: string, format: uuid}
-            testdataRevisionId: {type: string, format: uuid}
-            dependencyGroupId: {type: string, format: uuid}
-            cases:
-              type: array
-              items: {$ref: '#/components/schemas/TestCase'}
-    TestCaseGroupList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: {$ref: '#/components/schemas/TestCaseGroup'}
-    TestCaseList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: {$ref: '#/components/schemas/TestCase'}
-    TestdataRevision:
-      type: object
-      required: [id, problemId, problemRevisionId, revisionNo, createdBy, createdAt, groups]
-      properties:
-        id: {type: string, format: uuid}
-        problemId: {type: string, format: uuid}
-        problemRevisionId: {type: string, format: uuid}
-        revisionNo: {type: integer, minimum: 1}
-        sourceRevisionId: {type: string, format: uuid}
-        createdBy: {type: string, format: uuid}
-        reason: {type: string, maxLength: 2048}
-        createdAt: {type: string, format: date-time}
-        publishedAt: {type: string, format: date-time, nullable: true}
-        groups:
-          type: array
-          items: {$ref: '#/components/schemas/TestCaseGroup'}
-    TestdataRevisionList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: {$ref: '#/components/schemas/TestdataRevision'}
     GrantSubjectKind:
       type: string
       enum: [user, team, workspace_role, system_role]

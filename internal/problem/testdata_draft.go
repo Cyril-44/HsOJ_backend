@@ -43,11 +43,15 @@ type DraftCase struct {
 
 // DraftGroup keeps the user's array order; ordinal mirrors the position.
 type DraftGroup struct {
-	Name        string      `json:"name"`
-	Ordinal     int         `json:"ordinal"`
-	ScoringType string      `json:"scoringType"`
-	ScoreWeight float64     `json:"scoreWeight"`
-	Cases       []DraftCase `json:"cases"`
+	Name        string  `json:"name"`
+	Ordinal     int     `json:"ordinal"`
+	ScoringType string  `json:"scoringType"`
+	ScoreWeight float64 `json:"scoreWeight"`
+	// DependencyGroupNames lists subtasks that must all be fully accepted
+	// before this group scores.  Empty = no dependencies; every name must
+	// exist in this revision, self-dependencies and cycles are rejected.
+	DependencyGroupNames []string    `json:"dependencyGroupNames,omitempty"`
+	Cases                []DraftCase `json:"cases"`
 }
 
 // TestdataDraft is the draft snapshot served to the editor.
@@ -209,11 +213,15 @@ func (s *Service) normalizeDraftAssetsLocked(actor uuid.UUID, slug, typeCode str
 	if typeCode != "" && !s.typeExists(typeCode) {
 		return nil, ErrInvalidInput
 	}
+	if err := validateDraftGroupDependencies(groups); err != nil {
+		return nil, err
+	}
 	out := make([]DraftGroup, len(groups))
 	for gi, group := range groups {
 		out[gi] = DraftGroup{
 			Name: group.Name, Ordinal: group.Ordinal,
 			ScoringType: group.ScoringType, ScoreWeight: group.ScoreWeight,
+			DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
 		}
 		for _, draftCase := range group.Cases {
 			normalized := DraftCase{Type: draftCase.Type, Weight: draftCase.Weight}
@@ -360,6 +368,9 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 	if !subtaskMode && len(groups) != 1 {
 		return &DraftValidationError{Message: "非 Subtask 模式必须恰好一个分组"}
 	}
+	if err := validateDraftGroupDependencies(groups); err != nil {
+		return err
+	}
 	caseCount := 0
 	seenNames := map[string]bool{}
 	for gi, group := range groups {
@@ -416,6 +427,25 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 	}
 	now := revision.CreatedAt
 	revision.PublishedAt = &now
+	groupIDs := make([]uuid.UUID, len(groups))
+	for i := range groups {
+		groupIDs[i] = uuid.New()
+	}
+	nameToID := map[string]uuid.UUID{}
+	for i, group := range groups {
+		if name := strings.TrimSpace(group.Name); name != "" {
+			nameToID[name] = groupIDs[i]
+		}
+	}
+	dependencyIDs := func(names []string) []uuid.UUID {
+		ids := make([]uuid.UUID, 0, len(names))
+		for _, name := range names {
+			if id, ok := nameToID[strings.TrimSpace(name)]; ok {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
 	for gi, group := range groups {
 		effective := group.ScoringType
 		if !subtaskMode {
@@ -428,8 +458,11 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 			weight = 100
 		}
 		stored := Group{
-			ID: uuid.New(), TestdataID: revision.ID, Name: group.Name,
+			ID: groupIDs[gi], TestdataID: revision.ID, Name: group.Name,
 			Ordinal: gi + 1, ScoreWeight: weight, ScoringType: effective,
+		}
+		if subtaskMode {
+			stored.DependencyGroupIDs = dependencyIDs(group.DependencyGroupNames)
 		}
 		for ci, draftCase := range group.Cases {
 			caseWeight := draftCase.Weight
@@ -449,6 +482,10 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 
 // draftGroupsFromRevision seeds the version-0 view from published data.
 func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
+	idsToName := map[uuid.UUID]string{}
+	for _, group := range revision.Groups {
+		idsToName[group.ID] = group.Name
+	}
 	groups := make([]DraftGroup, 0, len(revision.Groups))
 	for gi, group := range revision.Groups {
 		draft := DraftGroup{
@@ -458,6 +495,11 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 			draft.ScoringType = "group_min"
 		} else {
 			draft.ScoringType = "sum"
+		}
+		for _, id := range group.DependencyGroupIDs {
+			if name, ok := idsToName[id]; ok {
+				draft.DependencyGroupNames = append(draft.DependencyGroupNames, name)
+			}
 		}
 		for _, testCase := range group.Cases {
 			draft.Cases = append(draft.Cases, DraftCase{
@@ -484,6 +526,71 @@ func (s *Service) latestPublishedTestdataLocked(problemID uuid.UUID) (TestDataRe
 // materialization, or inline text when no asset store is attached).
 func draftAssetPresent(asset Asset) bool {
 	return asset.FileID != uuid.Nil || strings.TrimSpace(asset.Text) != ""
+}
+
+// validateDraftGroupDependencies enforces the multi-dependency contract:
+// every referenced name must exist in the same revision, self-dependencies
+// and dependency cycles are rejected.  Blank names are ignored (empty
+// array = no dependencies).
+func validateDraftGroupDependencies(groups []DraftGroup) error {
+	index := map[string]int{}
+	for i, group := range groups {
+		name := strings.TrimSpace(group.Name)
+		if name != "" {
+			index[name] = i
+		}
+	}
+	dependencies := make([][]int, len(groups))
+	for i, group := range groups {
+		seen := map[string]bool{}
+		for _, raw := range group.DependencyGroupNames {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				continue
+			}
+			target, ok := index[name]
+			if !ok {
+				return &DraftValidationError{Message: fmt.Sprintf("分组 %q 依赖了不存在的分组 %q", group.Name, name)}
+			}
+			if target == i {
+				return &DraftValidationError{Message: fmt.Sprintf("分组 %q 不能依赖自身", name)}
+			}
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			dependencies[i] = append(dependencies[i], target)
+		}
+	}
+	// Cycle detection: DFS with visit states (0=unseen, 1=in-stack, 2=done).
+	const (
+		unseen  = 0
+		inStack = 1
+		done    = 2
+	)
+	state := make([]int, len(groups))
+	var visit func(int) bool
+	visit = func(node int) bool {
+		state[node] = inStack
+		for _, next := range dependencies[node] {
+			switch state[next] {
+			case inStack:
+				return false
+			case unseen:
+				if !visit(next) {
+					return false
+				}
+			}
+		}
+		state[node] = done
+		return true
+	}
+	for i := range groups {
+		if state[i] == unseen && !visit(i) {
+			return &DraftValidationError{Message: "分组依赖存在循环（A→B→A）"}
+		}
+	}
+	return nil
 }
 
 func validDraftReason(reason string) bool {

@@ -203,10 +203,31 @@ type Group struct {
 	// ScoringType aggregates case scores into the subtask score: sum adds
 	// every case, group_min takes the minimum (all-or-nothing for binary
 	// per-case scores).  Empty defaults to sum.
-	ScoringType       string         `json:"scoringType,omitempty"`
-	DependencyGroupID uuid.UUID      `json:"dependencyGroupId,omitempty"`
-	CheckerConfig     map[string]any `json:"checkerConfig,omitempty"`
-	Cases             []Case         `json:"cases"`
+	ScoringType string `json:"scoringType,omitempty"`
+	// DependencyGroupIDs lists the subtasks that must all be fully accepted
+	// before this group scores.  Legacy single-dependency snapshots (the
+	// v1 dependencyGroupId field) unmarshal as one-element slices.
+	DependencyGroupIDs []uuid.UUID    `json:"dependencyGroupIds,omitempty"`
+	CheckerConfig      map[string]any `json:"checkerConfig,omitempty"`
+	Cases              []Case         `json:"cases"`
+}
+
+// UnmarshalJSON migrates the legacy single-value dependencyGroupId onto the
+// dependencyGroupIds slice (snapshot restore path).
+func (g *Group) UnmarshalJSON(data []byte) error {
+	type groupAlias Group
+	var aux struct {
+		groupAlias
+		DependencyGroupID uuid.UUID `json:"dependencyGroupId"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*g = Group(aux.groupAlias)
+	if aux.DependencyGroupID != uuid.Nil && len(g.DependencyGroupIDs) == 0 {
+		g.DependencyGroupIDs = []uuid.UUID{aux.DependencyGroupID}
+	}
+	return nil
 }
 
 type TestDataRevision struct {
@@ -1354,6 +1375,7 @@ func cloneGroups(in []Group) []Group {
 	for i := range out {
 		out[i].Cases = append([]Case(nil), in[i].Cases...)
 		out[i].CheckerConfig = cloneMap(in[i].CheckerConfig)
+		out[i].DependencyGroupIDs = append([]uuid.UUID(nil), in[i].DependencyGroupIDs...)
 	}
 	return out
 }

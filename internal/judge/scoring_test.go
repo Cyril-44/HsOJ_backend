@@ -405,3 +405,83 @@ func TestSSEAndResultShareShape(t *testing.T) {
 		t.Fatal("expected the SSE broadcast to carry the updated view")
 	}
 }
+
+// Multi-dependency gating: a group scores only when every dependency group
+// is fully accepted; gated groups lose their accepted status so failures
+// cascade (A fails → C (depends on A,B) gates → D (depends on C) gates).
+func TestSubtaskDependencyGating(t *testing.T) {
+	depGroup := func(name string, deps []string) problem.DraftGroup {
+		return problem.DraftGroup{
+			Name: name, ScoringType: "sum", ScoreWeight: 10, DependencyGroupNames: deps,
+			Cases: []problem.DraftCase{{
+				Type: "traditional", Weight: 1,
+				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
+			}},
+		}
+	}
+	groups := []problem.DraftGroup{
+		depGroup("A", nil),
+		depGroup("B", nil),
+		depGroup("C", []string{"A", "B"}),
+		depGroup("D", []string{"C"}),
+	}
+	service, _, view, caseIDs := scoredFixture(t, "traditional", groups)
+
+	apply := func(verdicts ...string) []SubtaskResult {
+		t.Helper()
+		results := make([]CaseResult, 0, len(verdicts))
+		for gi, verdict := range verdicts {
+			percent := 0.0
+			if verdict == "accepted" {
+				percent = 100
+			}
+			results = append(results, CaseResult{
+				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Status: "done", Verdict: verdict, Score: percent,
+				TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+			})
+		}
+		if err := service.ApplyResult(JobResult{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+			Verdict: "wrong_answer", Score: 25, CaseCount: len(results), CaseResults: results,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		finished, err := service.View(view.UserID, view.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return finished.CurrentRevision.SubtaskResults
+	}
+
+	byName := func(results []SubtaskResult) map[string]SubtaskResult {
+		out := map[string]SubtaskResult{}
+		for _, result := range results {
+			out[result.Name] = result
+		}
+		return out
+	}
+
+	// A accepted, B wrong, C and D fully correct: C gates on B, D cascades.
+	gated := byName(apply("accepted", "wrong_answer", "accepted", "accepted"))
+	if c := gated["C"]; c.Score != 0 || c.VerdictCode != "dependency_failed" {
+		t.Fatalf("C must gate on B: %+v", c)
+	}
+	if d := gated["D"]; d.Score != 0 || d.VerdictCode != "dependency_failed" {
+		t.Fatalf("D must cascade from gated C: %+v", d)
+	}
+	if a := gated["A"]; a.Score <= 0 || a.VerdictCode != "accepted" {
+		t.Fatalf("A must keep its score: %+v", a)
+	}
+	if b := gated["B"]; b.Score != 0 || b.VerdictCode != "wrong_answer" {
+		t.Fatalf("B keeps its own failure: %+v", b)
+	}
+
+	// All accepted: no gating anywhere.
+	clear := byName(apply("accepted", "accepted", "accepted", "accepted"))
+	for _, name := range []string{"A", "B", "C", "D"} {
+		if result := clear[name]; result.VerdictCode != "accepted" || result.Score <= 0 {
+			t.Fatalf("%s must score when dependencies hold: %+v", name, result)
+		}
+	}
+}

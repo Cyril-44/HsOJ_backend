@@ -102,6 +102,10 @@ type scoreGroupMeta struct {
 	ScoringType string
 	MaxScore    float64
 	CaseIDs     []string
+	// DependencyNames lists the subtasks that must all be fully accepted
+	// before this group scores (multi-dependency; resolved from the pinned
+	// testdata revision's group ids).
+	DependencyNames []string
 }
 
 // scoreSnapshot pins the scoring model of the linked testdata revision (and
@@ -142,6 +146,10 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 	if totalWeight <= 0 {
 		totalWeight = 1
 	}
+	idsToName := map[uuid.UUID]string{}
+	for _, group := range testdata.Groups {
+		idsToName[group.ID] = group.Name
+	}
 	for _, group := range testdata.Groups {
 		groupWeight := group.ScoreWeight
 		if groupWeight <= 0 {
@@ -153,6 +161,11 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 		}
 		groupMeta := scoreGroupMeta{
 			Name: group.Name, Ordinal: group.Ordinal, ScoringType: scoringType,
+		}
+		for _, id := range group.DependencyGroupIDs {
+			if name, ok := idsToName[id]; ok {
+				groupMeta.DependencyNames = append(groupMeta.DependencyNames, name)
+			}
 		}
 		for _, testCase := range group.Cases {
 			weight := testCase.Weight
@@ -319,6 +332,33 @@ func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, c
 			}
 		}
 		out = append(out, result)
+	}
+	// Dependency gating (before sum/group_min results are exposed): a group
+	// only scores when every dependency group is fully accepted; gated groups
+	// lose their accepted status so failures cascade transitively.  The
+	// fixpoint loop handles dependency edges in any order.
+	index := map[string]int{}
+	for i, group := range snapshot.Groups {
+		index[group.Name] = i
+	}
+	gated := make([]bool, len(out))
+	for changed := true; changed; {
+		changed = false
+		for i, group := range snapshot.Groups {
+			if gated[i] {
+				continue
+			}
+			for _, dep := range group.DependencyNames {
+				j, ok := index[dep]
+				if !ok || gated[j] || out[j].VerdictCode != "accepted" {
+					out[i].Score = 0
+					out[i].VerdictCode = "dependency_failed"
+					gated[i] = true
+					changed = true
+					break
+				}
+			}
+		}
 	}
 	return out
 }

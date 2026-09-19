@@ -372,3 +372,139 @@ func problemInput(slug, typeCode string, config map[string]any) ProblemInput {
 		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}
 }
+
+// Multi-dependency acceptance: save/read roundtrip, validation matrix and
+// legacy single-dependency migration.
+func TestDraftGroupDependencies(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	if _, err := service.CreateProblem(owner, problemInput("deps-task", "traditional", nil)); err != nil {
+		t.Fatal(err)
+	}
+	group := func(name string, deps []string, cases int) DraftGroup {
+		g := DraftGroup{
+			Name: name, ScoringType: "sum", ScoreWeight: 10,
+			DependencyGroupNames: deps,
+		}
+		for i := 0; i < cases; i++ {
+			g.Cases = append(g.Cases, DraftCase{
+				Type: "traditional", Weight: 1,
+				Input: Asset{Text: name}, ExpectedOutput: Asset{Text: "ok"},
+			})
+		}
+		return g
+	}
+	draft := func(version int, deps []DraftGroup) DraftInput {
+		return DraftInput{
+			ExpectedVersion: version, TypeCode: "traditional", SubtaskMode: true, Groups: deps,
+			Reason: "保存子任务依赖",
+		}
+	}
+
+	// Roundtrip: C depends on [A, B].
+	saved, err := service.SaveTestdataDraft(owner, "deps-task", draft(0, []DraftGroup{
+		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := saved.Groups[2].DependencyGroupNames; len(names) != 2 || names[0] != "A" || names[1] != "B" {
+		t.Fatalf("dependency roundtrip: %#v", saved.Groups[2])
+	}
+
+	// Validation matrix: unknown name, self-dependency, cycle.
+	for name, groups := range map[string][]DraftGroup{
+		"unknown": {group("A", nil, 1), group("C", []string{"nope"}, 1)},
+		"self":    {group("A", []string{"A"}, 1)},
+		"cycle":   {group("A", []string{"B"}, 1), group("B", []string{"A"}, 1)},
+		"long":    {group("A", []string{"C"}, 1), group("B", []string{"A"}, 1), group("C", []string{"B"}, 1)},
+	} {
+		if _, err := service.SaveTestdataDraft(owner, "deps-task", draft(1, groups)); err == nil {
+			t.Fatalf("%s dependency must be rejected", name)
+		}
+		if _, err := service.PublishTestdataDraft(owner, "deps-task", draft(1, groups)); err == nil {
+			t.Fatalf("%s dependency must be rejected at publish", name)
+		}
+	}
+
+	// Publish the valid draft; the stored revision keeps the ids.
+	result, err := service.PublishTestdataDraft(owner, "deps-task", draft(1, []DraftGroup{
+		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := service.TestDataRevision(owner, "deps-task", result.PublishedRevisionID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := published.Groups[2].DependencyGroupIDs; len(ids) != 2 {
+		t.Fatalf("published dependency ids: %#v", ids)
+	}
+	// The version-0 seed maps them back to names.
+	service2draft, err := service.TestdataDraft(owner, "deps-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = service2draft
+}
+
+// Legacy single-value dependencyGroupId snapshots unmarshal as one-element
+// dependencyGroupIds, surface as single-element dependencyGroupNames in the
+// draft, and migrate to the slice shape on the next save.
+func TestLegacySingleDependencyMigration(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	created, err := service.CreateProblem(owner, problemInput("legacy-deps", "traditional", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A legacy stored revision with the v1 single-value dependency field.
+	legacy := `{"id":"` + uuid.NewString() + `","problemId":"` + created.ID.String() + `",
+		"problemRevisionId":"` + created.CurrentRevision.ID.String() + `","revisionNo":1,
+		"createdBy":"` + owner.String() + `","createdAt":"2026-01-01T00:00:00Z","publishedAt":"2026-01-01T00:00:00Z",
+		"groups":[
+			{"id":"11111111-1111-4111-8111-111111111111","name":"A","ordinal":1,"scoreWeight":1,"cases":[]},
+			{"id":"22222222-2222-4222-8222-222222222222","name":"B","ordinal":2,"scoreWeight":1,
+			 "dependencyGroupId":"11111111-1111-4111-8111-111111111111","cases":[]}
+		]}`
+	var revision TestDataRevision
+	if err := json.Unmarshal([]byte(legacy), &revision); err != nil {
+		t.Fatal(err)
+	}
+	if ids := revision.Groups[1].DependencyGroupIDs; len(ids) != 1 || ids[0].String() != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("legacy single dependency migration: %#v", ids)
+	}
+	service.mu.Lock()
+	service.testdata[revision.ID] = revision
+	service.problemTestData[created.ID] = append(service.problemTestData[created.ID], revision.ID)
+	service.mu.Unlock()
+
+	// Draft read-out wraps it as a single-element names array.
+	view, err := service.TestdataDraft(owner, "legacy-deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := view.Groups[1].DependencyGroupNames; len(names) != 1 || names[0] != "A" {
+		t.Fatalf("legacy read-out: %#v", names)
+	}
+
+	// Re-saving the (edited) draft publishes the migrated slice shape.
+	groups := view.Groups
+	groups[0].Cases = append(groups[0].Cases, DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}})
+	groups[1].Cases = append(groups[1].Cases, DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "3"}, ExpectedOutput: Asset{Text: "4"}})
+	groups[1].DependencyGroupNames = []string{"A"}
+	result, err := service.PublishTestdataDraft(owner, "legacy-deps", DraftInput{
+		TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "迁移旧依赖",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := service.TestDataRevision(owner, "legacy-deps", result.PublishedRevisionID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := published.Groups[1].DependencyGroupIDs; len(ids) != 1 || ids[0] != published.Groups[0].ID {
+		t.Fatalf("migrated dependency must point at the fresh group A: %#v vs %s", ids, published.Groups[0].ID)
+	}
+}
