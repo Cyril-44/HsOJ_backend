@@ -1799,10 +1799,6 @@ paths:
         (open-source policy, ownership, admin) still apply on top.
         `problemSlug` scopes to one problem (problem submission history
         page); `contestId` to one contest; `teamId` alone to a team subject.
-        `scope=team` (designed; requires `teamId`, team members/domain
-        admins only) returns the team's full in-team feed: team members'
-        personal submissions plus team-subject submissions — restricted to
-        this team and to content the caller may view.
         Filters compose; limit/cursor paginate (cursor opaque). Invalid
         values return 400 rather than being ignored.
       security: [{bearerAuth: []}]
