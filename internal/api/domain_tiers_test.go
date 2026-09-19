@@ -324,9 +324,14 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	if input == nil || input.Preview != "1" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
 		t.Fatalf("test input must reference the original file and preview its content: %+v", input)
 	}
-	denied := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", ownerToken, "")
+	// Problem managers download testdata by default; strangers stay gated
+	// by the per-file download policy.
+	if managed := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", ownerToken, ""); managed.Code != http.StatusOK {
+		t.Fatalf("owner must download test input by default: %d", managed.Code)
+	}
+	denied := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", strangerToken, "")
 	if denied.Code != http.StatusForbidden {
-		t.Fatalf("input policy bypass: %d", denied.Code)
+		t.Fatalf("stranger input download must stay policy-gated: %d", denied.Code)
 	}
 	output := cases[0].Artifacts.Output
 	if output.Preview != "3" || output.Truncated || output.FileID == "" {

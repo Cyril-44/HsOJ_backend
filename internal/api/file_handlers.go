@@ -36,10 +36,20 @@ func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
 			httpx.Fail(w, r, 400, "invalid_input", "invalid file id", nil)
 			return
 		}
-		record, err := s.storageService.AuthorizeDownload(actor.ID, id.String())
+		// Problem managers (owner, manage grants, platform admins) download
+		// their problem's testdata by default; the per-file download
+		// policies gate ordinary readers only.
+		record, err := s.storageService.Record(id.String())
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
+		}
+		if record.Category != storage.TestData || !s.problemService.CanManage(actor.ID, record.ProblemSlug) {
+			record, err = s.storageService.AuthorizeDownload(actor.ID, id.String())
+			if err != nil {
+				s.writeStorageError(w, r, err)
+				return
+			}
 		}
 		// The personal-drive alias must not provide a second path to other categories.
 		if chi.URLParam(r, "fileId") != "" && record.Category != storage.UserData {

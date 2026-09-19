@@ -1734,8 +1734,10 @@ paths:
       description: |
         All categories require login. Userdata requires exact owner/token identity;
         administrators, team members and public submission visibility do not bypass it.
-        Testdata requires an explicitly enabled download policy and visibility of the
-        associated problem. Assets require login only. Non-assets require reCAPTCHA v3
+        Testdata downloads are default-allow for problem managers (the problem owner,
+        manage-granted users and platform admins); ordinary readers additionally need
+        an explicitly enabled download policy and visibility of the associated
+        problem. Assets require login only. Non-assets require reCAPTCHA v3
         action file_download. The returned URL is /files/{id}/raw and independently
         rechecks login, permissions and a fresh CAPTCHA token on each request.
         expiresIn=0 denotes a stable backend path, not a presigned bearer capability.

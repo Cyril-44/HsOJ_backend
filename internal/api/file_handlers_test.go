@@ -98,10 +98,18 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		}
 	}
 
-	// Testdata denies even its owner until a manager explicitly enables it.
+	// Testdata downloads default-allow problem managers (owner, grants,
+	// platform admins); ordinary readers stay denied until a manager
+	// explicitly enables the per-file policy.
 	path := "/files/" + testID
-	if w := request("GET", path+"/raw", ownerToken, "file_download", ""); w.Code != 403 {
-		t.Fatalf("default deny: %d", w.Code)
+	if w := request("GET", path+"/raw", ownerToken, "file_download", ""); w.Code != 200 {
+		t.Fatalf("manager default download: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("GET", path+"/raw", otherToken, "file_download", ""); w.Code != 403 {
+		t.Fatalf("reader default deny: %d", w.Code)
+	}
+	if w := request("GET", path+"/raw", adminToken, "file_download", ""); w.Code != 200 {
+		t.Fatalf("platform admin default download: %d", w.Code)
 	}
 	if w := request("PATCH", path+"/download-policy", otherToken, "file_write", `{"allowed":true,"reason":"steal"}`); w.Code != 403 {
 		t.Fatalf("non-manager policy: %d", w.Code)

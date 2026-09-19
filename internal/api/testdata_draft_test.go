@@ -264,9 +264,13 @@ func TestTestdataFilePreviewBoundaries(t *testing.T) {
 	if record := preview(ownerToken, "preview-task", "00000000-0000-4000-8000-000000000000"); record.Code != http.StatusNotFound {
 		t.Fatalf("missing file: %d", record.Code)
 	}
-	// Student download policy stays denied by default and preview works anyway.
-	if record := doJSON(t, s, http.MethodGet, "/files/"+small+"/download-url", ownerToken, ""); record.Code != http.StatusForbidden {
-		t.Fatalf("download policy must stay denied: %d", record.Code)
+	// Problem managers download testdata by default; the reader grant
+	// (view-only) stays policy-gated — and the preview works regardless.
+	if record := doJSON(t, s, http.MethodGet, "/files/"+small+"/download-url", ownerToken, ""); record.Code != http.StatusOK {
+		t.Fatalf("manager default download: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/files/"+small+"/download-url", otherToken, ""); record.Code != http.StatusForbidden {
+		t.Fatalf("reader must stay policy-gated: %d", record.Code)
 	}
 	assertEditable(small, true, strings.Repeat("a", 1023))
 }
