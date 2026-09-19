@@ -223,8 +223,14 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	if artifacts.Stderr.Preview != "boom" || artifacts.Stderr.Truncated {
 		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
 	}
-	if artifacts.Input.FileID == uuid.Nil || artifacts.Answer.Preview != "" || artifacts.Input.Preview != "" {
-		t.Fatalf("snapshot-backed artifacts: %+v %+v", artifacts.Input, artifacts.Answer)
+	// Input/answer file references must carry previews read back from the
+	// object store (fileId-backed since the draft workspace materializes
+	// every test asset), plus true byte sizes.
+	if artifacts.Input.FileID == uuid.Nil || artifacts.Input.Preview != "1" || artifacts.Input.Bytes != 1 || artifacts.Input.Truncated {
+		t.Fatalf("input artifact preview: %+v", artifacts.Input)
+	}
+	if artifacts.Answer.FileID == uuid.Nil || artifacts.Answer.Preview != "2\n" || artifacts.Answer.Bytes != 2 {
+		t.Fatalf("answer artifact preview: %+v", artifacts.Answer)
 	}
 	// Full content downloads through the visibility-checked store.
 	content, err := service.ArtifactDownload(view.UserID, artifacts.Output.FileID)
@@ -273,7 +279,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
 	ooartifacts := ooresult.CurrentRevision.CaseResults[0].Artifacts
-	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "" || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
+	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "42\n" || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
 		ooartifacts.Input != nil || ooartifacts.Stderr != nil {
 		t.Fatalf("output-only artifacts: %+v", ooartifacts)
 	}

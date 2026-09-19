@@ -128,6 +128,22 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, u
 		}
 	}
 	objects := newFakeObjectStore()
+	// Mirror the production authoring path: inline test assets materialize
+	// into problem-bound files, so snapshots carry fileId references (the
+	// shape the artifact preview must handle since the draft workspace).
+	problems.SetTestAssetStore(func(actor uuid.UUID, slug string, asset problem.Asset) (problem.Asset, error) {
+		if asset.FileID != uuid.Nil {
+			if _, ok := objects.Record(asset.FileID.String()); !ok {
+				return problem.Asset{}, problem.ErrInvalidInput
+			}
+			return asset, nil
+		}
+		if asset.Text == "" {
+			return asset, nil
+		}
+		object := objects.seedTestdata(slug, asset.Text)
+		return problem.Asset{FileID: uuid.MustParse(object.ID)}, nil
+	})
 	service := NewService(problems, identities)
 	service.SetObjectStore(objects)
 	service.SetStorageInfo("192.168.0.107:9000", "hsoj-files", false)

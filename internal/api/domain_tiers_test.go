@@ -321,8 +321,8 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 		t.Fatalf("artifacts missing from /result: %s", record.Body.String())
 	}
 	input := cases[0].Artifacts.Input
-	if input == nil || input.Preview != "" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
-		t.Fatal("test input lost its original file policy reference")
+	if input == nil || input.Preview != "1" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
+		t.Fatalf("test input must reference the original file and preview its content: %+v", input)
 	}
 	denied := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", ownerToken, "")
 	if denied.Code != http.StatusForbidden {
