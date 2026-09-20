@@ -167,6 +167,7 @@ type Service struct {
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
 	subscribers       map[uuid.UUID]map[int64]subscriber
+	sampleResults     map[uuid.UUID]JobResult
 	idempotency       map[string]idempotencyRecord
 	nextSubID         int64
 }
@@ -202,6 +203,32 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
 		return SubmissionView{}, ErrInvalidSubmission
+	}
+	// Per-problem language pinning: TopCoder-class problems accept exactly
+	// the listed language/version refs; problems without a list keep the
+	// legacy gate.
+	if len(detail.AllowedLanguages) > 0 {
+		ref := strings.ToLower(strings.TrimSpace(input.Language))
+		if i := strings.IndexByte(ref, '/'); i < 0 {
+			// Legacy slugs map onto refs so old clients keep working where
+			// the ref is in the list.
+			switch ref {
+			case "cpp17":
+				ref = "cpp/17"
+			case "python3":
+				ref = "python/3"
+			}
+		}
+		allowed := false
+		for _, entry := range detail.AllowedLanguages {
+			if strings.EqualFold(entry, ref) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return SubmissionView{}, ErrInvalidSubmission
+		}
 	}
 	judgeConfig, err := problem.ParseJudgeConfig(detail.CurrentRevision.TypeConfig)
 	if err != nil || problem.ValidateJudgeConfig(detail.CurrentRevision.TypeCode, judgeConfig) != nil {
@@ -991,7 +1018,9 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	job := Job{
 		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(),
 		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
-		ProblemType: problemRevision.TypeCode, Language: language, Storage: storage,
+		ProblemType: problemRevision.TypeCode, Language: language,
+		LanguageVersion: problem.WireLanguageVersion(stored.Language),
+		Storage:         storage,
 		Limits: Limits{
 			CPUMs: int64(problemRevision.TimeLimitMS), WallMs: int64(problemRevision.TimeLimitMS * 2),
 			// Protocol memory limit is bytes; problem limits are KB.
@@ -1045,6 +1074,15 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 // wire config, uploading or reusing assets as needed.
 func applyJobConfig(ctx context.Context, m *materializer, job *Job, config problem.JudgeConfig) error {
 	switch job.ProblemType {
+	case "tc_class":
+		if config.Grader.NonEmpty() {
+			graderID, err := m.judgeAsset(ctx, *config.Grader, "grader", "text/x-c++src")
+			if err != nil {
+				return err
+			}
+			job.Config.Grader = &FileRef{FileID: graderID}
+		}
+		job.Config.Checker = &CheckerConfig{Kind: "default"}
 	case "traditional", "output_only":
 		checker := &CheckerConfig{Kind: "default"}
 		if config.Checker != nil && config.Checker.Kind != "" {
@@ -1104,10 +1142,193 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 	return nil
 }
 
+// WaitSample polls for one IDE sample-run result.  The results consumer
+// stores results by job id; sample jobs are registered on demand.
+func (s *Service) WaitSample(ctx context.Context, jobID string, timeout time.Duration) (JobResult, error) {
+	id, err := uuid.Parse(jobID)
+	if err != nil {
+		return JobResult{}, ErrInvalidSubmission
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.RLock()
+		result, ok := s.sampleResults[id]
+		s.mu.RUnlock()
+		if ok {
+			return result, nil
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return JobResult{}, ErrJudgeUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return JobResult{}, ErrJudgeUnavailable
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+// StoreSampleResult is wired from the results consumer for sample jobs
+// (before ApplyResult's submission lookup rejects the unknown submission).
+func (s *Service) StoreSampleResult(result JobResult) {
+	if id, err := uuid.Parse(result.JobID); err == nil {
+		s.mu.Lock()
+		if s.sampleResults == nil {
+			s.sampleResults = map[uuid.UUID]JobResult{}
+		}
+		s.sampleResults[id] = result
+		s.mu.Unlock()
+	}
+}
+
+// CaseOutputOf returns the first case's stdout (IDE runs are single-case).
+func (r JobResult) CaseOutputOf(jobID string) string {
+	if len(r.CaseResults) != 0 {
+		return r.CaseResults[0].Output
+	}
+	return ""
+}
+
+// CaseStderrOf returns the first case's stderr.
+func (r JobResult) CaseStderrOf(jobID string) string {
+	if len(r.CaseResults) != 0 {
+		return r.CaseResults[0].Stderr
+	}
+	return ""
+}
+
+// FormatTopCoderValue renders stdout in TopCoder's brace notation when it
+// parses as a flat token list (one value per line, or whitespace/JSON-array
+// separated); unparseable output is returned verbatim.
+func FormatTopCoderValue(stdout string) string {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return ""
+	}
+	// Already brace-shaped or multi-token with braces: keep verbatim.
+	if strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	tokens := strings.Fields(trimmed)
+	if len(tokens) <= 1 {
+		return trimmed
+	}
+	// All-token list like "1 2 3" or newline-separated values.
+	allAtomic := true
+	for _, token := range tokens {
+		if strings.ContainsAny(token, `"{}()'`) {
+			allAtomic = false
+			break
+		}
+	}
+	if allAtomic {
+		return "{" + strings.Join(tokens, ",") + "}"
+	}
+	return trimmed
+}
+
 // assetPresent mirrors problem.Asset authoring: either inline text or an
 // uploaded file id.
 func assetPresent(asset problem.Asset) bool {
 	return asset.Text != "" || asset.FileID != uuid.Nil
+}
+
+// SampleRunRequest is one online-IDE run: user source plus the sample
+// inputs of one problem (the caller materializes them).
+type SampleRunRequest struct {
+	Actor       uuid.UUID
+	ProblemSlug string
+	Language    string
+	Source      string
+	SampleInput string
+}
+
+// RunSample builds a single-test job for the online IDE and publishes it.
+// Returns the job identity the caller waits on; the result flows through
+// the normal results stream, and SampleResultOf extracts stdout/stderr.
+func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish JobPublisher) (jobID, runID string, err error) {
+	req.ProblemSlug = strings.ToLower(strings.TrimSpace(req.ProblemSlug))
+	if req.Actor == uuid.Nil || req.ProblemSlug == "" || len(req.Source) == 0 || len(req.Source) > 1024*1024 {
+		return "", "", ErrInvalidSubmission
+	}
+	language := strings.ToLower(strings.TrimSpace(req.Language))
+	if !validSubmissionLanguage(language) {
+		return "", "", ErrInvalidSubmission
+	}
+	detail, err := s.problems.Problem(req.Actor, req.ProblemSlug)
+	if err != nil {
+		return "", "", ErrSubmissionForbidden
+	}
+	if len(detail.AllowedLanguages) > 0 {
+		ref := language
+		if i := strings.IndexByte(ref, '/'); i < 0 {
+			switch ref {
+			case "cpp17":
+				ref = "cpp/17"
+			case "python3":
+				ref = "python/3"
+			}
+		}
+		allowed := false
+		for _, entry := range detail.AllowedLanguages {
+			if strings.EqualFold(entry, ref) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "", "", ErrInvalidSubmission
+		}
+	}
+	objects, storage, err := s.objectPipeline()
+	if err != nil {
+		return "", "", err
+	}
+	caseID := "ide-sample-" + uuid.NewString()[:8]
+	job := Job{
+		JobID: uuid.NewString(), SubmissionID: uuid.NewString(),
+		RunID: uuid.NewString(), Attempt: 1, ProblemID: detail.ID.String(),
+		ProblemType:     detail.CurrentRevision.TypeCode,
+		Language:        language,
+		LanguageVersion: problem.WireLanguageVersion(language),
+		Storage:         storage,
+		Limits: Limits{
+			CPUMs: int64(detail.CurrentRevision.TimeLimitMS), WallMs: int64(detail.CurrentRevision.TimeLimitMS * 2),
+			MemoryBytes: int64(detail.CurrentRevision.MemoryLimitKB) * 1024, OutputBytes: 1024 * 1024,
+			Processes: 64,
+		},
+	}
+	job.Tests = []Test{{CaseID: caseID}}
+	m := newMaterializer(objects, req.Actor, req.ProblemSlug)
+	mainID, err := m.text(ctx, req.Source, "source", "text/plain; charset=utf-8")
+	if err != nil {
+		return "", "", err
+	}
+	job.Sources = append(job.Sources, Source{Role: SourceRoleMain, FileID: mainID})
+	inputID, err := m.text(ctx, req.SampleInput, "input", "text/plain; charset=utf-8")
+	if err != nil {
+		return "", "", err
+	}
+	job.Tests[0].Input = inputID
+	if detail.CurrentRevision.TypeConfig != nil {
+		judgeConfig, err := problem.ParseJudgeConfig(detail.CurrentRevision.TypeConfig)
+		if err == nil {
+			if err := applyJobConfig(ctx, m, &job, judgeConfig); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	job.Files = m.entries
+	if err := job.Validate(); err != nil {
+		return "", "", err
+	}
+	if publish == nil {
+		return "", "", ErrJudgeUnavailable
+	}
+	if err := publish(ctx, job); err != nil {
+		return "", "", ErrJudgeUnavailable
+	}
+	return job.JobID, job.RunID, nil
 }
 
 func countCases(testdata problem.TestDataRevision) int {
@@ -1140,7 +1361,12 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// validSubmissionLanguage accepts every registered language/version ref
+// (bare "go" or "cpp/11"); per-problem allow-lists gate further in Create.
 func validSubmissionLanguage(language string) bool {
+	if problem.ValidLanguageRef(language) {
+		return true
+	}
 	return language == "python3" || language == "go" || language == "cpp17"
 }
 

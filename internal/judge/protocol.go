@@ -30,16 +30,42 @@ const (
 )
 
 // WireLanguages are the executor language slugs defined by the worker.
-var WireLanguages = map[string]bool{"go": true, "cpp": true, "c": true, "python": true}
+var WireLanguages = map[string]bool{"go": true, "cpp": true, "c": true, "python": true, "java": true, "pascal": true}
 
-// wireLanguage maps internal language slugs onto the worker's table.
+// wireLanguage maps internal slugs ("python3", "cpp17", "cpp/11") onto the
+// worker's table.
 var wireLanguageAliases = map[string]string{
 	"python3": "python", "go": "go", "cpp17": "cpp", "c": "c", "cpp": "cpp", "python": "python",
+	"java": "java", "pascal": "pascal", "fpc": "pascal",
 }
 
+// WireLanguage resolves an internal language reference (bare slug or
+// "lang/version") to the worker's executor slug; the version rides in
+// job_language_version.
 func WireLanguage(internal string) (string, bool) {
-	wire, ok := wireLanguageAliases[strings.ToLower(strings.TrimSpace(internal))]
+	ref := strings.ToLower(strings.TrimSpace(internal))
+	if i := strings.IndexByte(ref, '/'); i >= 0 {
+		ref = ref[:i]
+	}
+	wire, ok := wireLanguageAliases[ref]
 	return wire, ok && WireLanguages[wire]
+}
+
+// WireLanguageVersion extracts the version part of "cpp/11" ("11"); bare
+// slugs map to their historical version tags.
+func WireLanguageVersion(internal string) string {
+	ref := strings.ToLower(strings.TrimSpace(internal))
+	if i := strings.IndexByte(ref, '/'); i >= 0 {
+		return ref[i+1:]
+	}
+	switch ref {
+	case "cpp17":
+		return "17"
+	case "python3":
+		return "3"
+	default:
+		return ""
+	}
 }
 
 // Problem types understood by the worker.
@@ -52,6 +78,7 @@ var ProblemTypes = map[string]bool{
 var FileKinds = map[string]bool{
 	"source": true, "input": true, "answer": true, "checker": true,
 	"interactor": true, "harness": true, "header": true, "wrap": true,
+	"grader": true,
 }
 
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -147,24 +174,29 @@ type JobConfig struct {
 	Communication *CommunicationConfig `json:"communication,omitempty"`
 	Headers       []HeaderFile         `json:"headers,omitempty"`
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
+	// Grader is the tc_class harness file (owns main, invokes the solution).
+	Grader *FileRef `json:"grader,omitempty"`
 }
 
 // Job is the judge.job payload (schema_version 3).  It marshals to exactly
 // the fields below; schema_version/message_type live in the XADD fields.
 type Job struct {
-	JobID        string          `json:"job_id"`
-	SubmissionID string          `json:"submission_id"`
-	RunID        string          `json:"run_id"`
-	Attempt      int             `json:"attempt"`
-	ProblemID    string          `json:"problem_id"`
-	ProblemType  string          `json:"problem_type"` // traditional|interactive|communication|output_only
-	Language     string          `json:"language"`     // go | cpp | c | python
-	Sources      []Source        `json:"sources"`
-	Tests        []Test          `json:"tests"`
-	Limits       Limits          `json:"limits"`
-	Config       JobConfig       `json:"config"`
-	Files        []File          `json:"files"`
-	Storage      StorageEndpoint `json:"storage"`
+	JobID        string `json:"job_id"`
+	SubmissionID string `json:"submission_id"`
+	RunID        string `json:"run_id"`
+	Attempt      int    `json:"attempt"`
+	ProblemID    string `json:"problem_id"`
+	ProblemType  string `json:"problem_type"` // traditional|interactive|communication|output_only
+	Language     string `json:"language"`     // go | cpp | c | python | java | pascal
+	// LanguageVersion is the secondary selector ("11" for cpp, "8" for
+	// java; empty for version-less executors).
+	LanguageVersion string          `json:"language_version,omitempty"`
+	Sources         []Source        `json:"sources"`
+	Tests           []Test          `json:"tests"`
+	Limits          Limits          `json:"limits"`
+	Config          JobConfig       `json:"config"`
+	Files           []File          `json:"files"`
+	Storage         StorageEndpoint `json:"storage"`
 }
 
 // CaseResult mirrors the worker's per-test report.  Field aliases follow the
@@ -436,6 +468,11 @@ func (j Job) validateConfig(table map[string]File) error {
 			return err
 		}
 		if err := validFileRef(table, j.Config.Wrap.Append, "wrap", "config.wrap.append"); err != nil {
+			return err
+		}
+	}
+	if j.Config.Grader != nil {
+		if err := validFileRef(table, j.Config.Grader, "grader", "config.grader"); err != nil {
 			return err
 		}
 	}

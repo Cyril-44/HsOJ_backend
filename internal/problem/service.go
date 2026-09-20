@@ -122,6 +122,10 @@ type Problem struct {
 	// "no tags" from an old build.
 	Tags       []string   `json:"tags"`
 	Difficulty Difficulty `json:"difficulty,omitempty"`
+	// AllowedLanguages pins the exact "language/version" refs the problem
+	// accepts (TopCoder-class problems list all supported versions);
+	// empty keeps the legacy default set.
+	AllowedLanguages []string `json:"allowedLanguages,omitempty"`
 	// Stats and the caller's solve state are filled by the API layer.
 	Stats     *ProblemStats `json:"stats,omitempty"`
 	MyStatus  string        `json:"myStatus,omitempty"`
@@ -163,23 +167,24 @@ type ProblemInput struct {
 	Constraints   string             `json:"constraints,omitempty"`
 	Sections      []StatementSection `json:"sections,omitempty"`
 
-	Locales       []LocalizedContent `json:"locales,omitempty"`
-	Slug          string             `json:"slug"`
-	BankID        *uuid.UUID         `json:"bankId,omitempty"`
-	DomainID      uuid.UUID          `json:"domainId,omitempty"`
-	Locale        string             `json:"locale"`
-	Title         string             `json:"title"`
-	Statement     string             `json:"statement,omitempty"`
-	InputSpec     string             `json:"inputSpec,omitempty"`
-	OutputSpec    string             `json:"outputSpec,omitempty"`
-	TypeCode      string             `json:"typeCode"`
-	TypeConfig    map[string]any     `json:"typeConfig,omitempty"`
-	Visibility    Visibility         `json:"visibility"`
-	Tags          []string           `json:"tags,omitempty"`
-	Difficulty    *Difficulty        `json:"difficulty,omitempty"`
-	TimeLimitMS   int                `json:"timeLimitMs"`
-	MemoryLimitKB int                `json:"memoryLimitKb"`
-	Reason        string             `json:"reason,omitempty"`
+	Locales          []LocalizedContent `json:"locales,omitempty"`
+	Slug             string             `json:"slug"`
+	BankID           *uuid.UUID         `json:"bankId,omitempty"`
+	DomainID         uuid.UUID          `json:"domainId,omitempty"`
+	Locale           string             `json:"locale"`
+	Title            string             `json:"title"`
+	Statement        string             `json:"statement,omitempty"`
+	InputSpec        string             `json:"inputSpec,omitempty"`
+	OutputSpec       string             `json:"outputSpec,omitempty"`
+	TypeCode         string             `json:"typeCode"`
+	TypeConfig       map[string]any     `json:"typeConfig,omitempty"`
+	Visibility       Visibility         `json:"visibility"`
+	Tags             []string           `json:"tags,omitempty"`
+	Difficulty       *Difficulty        `json:"difficulty,omitempty"`
+	AllowedLanguages []string           `json:"allowedLanguages,omitempty"`
+	TimeLimitMS      int                `json:"timeLimitMs"`
+	MemoryLimitKB    int                `json:"memoryLimitKb"`
+	Reason           string             `json:"reason,omitempty"`
 }
 
 type ProblemUpdate struct {
@@ -365,6 +370,7 @@ func NewService(identities ...IdentityDirectory) *Service {
 		"interactive":   {Code: "interactive", DisplayName: "Interactive", ExecutorKind: "interactive", ConfigurationSchema: map[string]any{"interactor": map[string]any{"type": "object"}}, IsEnabled: true},
 		"communication": {Code: "communication", DisplayName: "Communication", ExecutorKind: "communication", ConfigurationSchema: map[string]any{"participants": map[string]any{"type": "integer", "minimum": 2}}, IsEnabled: true},
 		"output_only":   {Code: "output_only", DisplayName: "Output only", ExecutorKind: "output_only", ConfigurationSchema: map[string]any{}, IsEnabled: true},
+		"tc_class":      {Code: "tc_class", DisplayName: "TopCoder class", ExecutorKind: "tc_class", ConfigurationSchema: map[string]any{"grader": map[string]any{"type": "object"}}, IsEnabled: true},
 	}
 	var identity IdentityDirectory
 	if len(identities) != 0 {
@@ -600,6 +606,14 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if input.Difficulty != nil && !validDifficulty(*input.Difficulty) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	allowed := make([]string, 0, len(input.AllowedLanguages))
+	for _, ref := range input.AllowedLanguages {
+		l, v, ok := SplitLanguageRef(ref)
+		if !ok {
+			return ProblemDetail{}, ErrInvalidInput
+		}
+		allowed = append(allowed, l+"/"+v)
+	}
 	localized := input.Locales
 	if localized == nil {
 		localized = []LocalizedContent{{Locale: input.Locale, Title: input.Title, Statement: input.Statement, InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
@@ -624,6 +638,9 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	}
 	if input.Difficulty != nil {
 		p.meta.Difficulty = *input.Difficulty
+	}
+	if len(allowed) > 0 {
+		p.AllowedLanguages = allowed
 	}
 	revision := Revision{
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,

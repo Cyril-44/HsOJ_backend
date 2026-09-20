@@ -432,6 +432,8 @@ func (s *Server) Router() http.Handler {
 				r.Get("/admin/users", s.adminListUsers)
 				r.Patch("/admin/users/{userId}", s.adminPatchUser)
 			})
+			// Online IDE: compile-and-run one sample input synchronously.
+			r.Post("/problems/{slug}/ide/run", s.ideRun)
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -1683,6 +1685,50 @@ func (s *Server) rejudgeSubmission(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusAccepted, updated)
 }
 
+// ideRun serves POST /problems/{slug}/ide/run: the online IDE compile-and-
+// run.  Body {language, source, input, expect?}; returns stdout/stderr plus
+// the input echoed back wrapped in TopCoder brace notation when it parses
+// as a flat list (unparseable inputs are returned verbatim).
+func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Language string `json:"language"`
+		Source   string `json:"source"`
+		Input    string `json:"input"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "language, source and input are required", map[string]any{"fields": []string{"language", "source", "input"}, "reason": "format"})
+		return
+	}
+	var publisher judge.JobPublisher
+	if s.redis != nil {
+		publisher = func(ctx context.Context, job judge.Job) error {
+			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
+			return err
+		}
+	}
+	jobID, runID, err := s.judgeService.RunSample(r.Context(), judge.SampleRunRequest{
+		Actor: u.ID, ProblemSlug: chi.URLParam(r, "slug"), Language: input.Language,
+		Source: input.Source, SampleInput: input.Input,
+	}, publisher)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	result, err := s.judgeService.WaitSample(r.Context(), jobID, 60*time.Second)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"jobId": jobID, "runId": runID,
+		"verdict":      result.Verdict,
+		"stdout":       judge.FormatTopCoderValue(result.CaseOutputOf(jobID)),
+		"stderr":       result.CaseStderrOf(jobID),
+		"compileError": result.CompileError,
+	})
+}
+
 func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, judge.ErrInvalidSubmission):
@@ -1707,11 +1753,16 @@ func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
 // single bad worker message must never stop the consumer; only genuine
 // persistence failures propagate and halt the loop for operators.
 func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) error {
+	// Online-IDE sample runs are not submissions; park their results for
+	// the polling waiter (bounded map, pruned on read).
 	err := s.judgeService.ApplyResult(result)
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, judge.ErrSubmissionNotFound):
+		// Online-IDE sample runs are not submissions; park their results
+		// for the polling waiter.
+		s.judgeService.StoreSampleResult(result)
 		return nil
 	case errors.Is(err, judge.ErrInvalidSubmission):
 		slog.Error("judge result rejected as invalid; skipping",

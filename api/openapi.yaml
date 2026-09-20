@@ -22,6 +22,25 @@ paths:
     get:
       responses:
         "200": {description: Service health}
+  /admin/problems/trash:
+    get:
+      summary: Problem recycle bin — all deleted (retracted) problems (designed)
+      description: |
+        Platform administrators only. Lists every problem whose current
+        revision is retracted (soft-deleted), ordered by deletedAt
+        descending. Data is never destroyed: restoring is the regular
+        POST /problems/{slug}/restore, which creates a new active revision.
+        `q` filters by case-insensitive slug/title substring.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 128}}
+      responses:
+        "200":
+          description: Deleted problem entries ordered by deletedAt descending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeletedProblemListEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /admin/users:
     get:
       summary: List the user directory (platform administrators)
@@ -1400,6 +1419,39 @@ paths:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
         "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problems/{slug}/ide/run:
+    post:
+      summary: Online IDE — compile and run one sample input synchronously
+      description: |
+        Login required. Body {language, source, input}. The run is judged
+        like a single-test submission (per-problem language allow-list and
+        limits apply) and the handler waits up to 60s for the result.
+        `stdout` is echoed in TopCoder brace notation ({1,2,3}) when it
+        parses as a flat token list; otherwise verbatim. stderr and
+        compile errors are returned as-is.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [language, source, input]
+              additionalProperties: false
+              properties:
+                language: {type: string}
+                source: {type: string, maxLength: 1048576}
+                input: {type: string}
+      responses:
+        "200":
+          description: Sample run outcome (verdict/stdout/stderr/compileError)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IdeRunResultEnvelope'}
+        "400": {description: Invalid language/source or not in the allow-list}
+        "503": {description: Judge unavailable or timed out}
   /problems/{slug}/locales:
     parameters:
       - name: slug
@@ -2665,20 +2717,25 @@ components:
       type: object
       required: [code, message]
       description: |
-        `code` is a stable snake_case machine code (see the vocabulary in
-        handlers; frontend maps it via an error-code catalog). `message` must
-        be specific and actionable, naming the offending field/value class
-        (e.g. "password must be 12-72 characters"), never a bare "invalid
-        input". `details` carries structured context when applicable, e.g.
-        `{field: "slug", reason: "pattern"}`.
+        `code` is a stable snake_case machine code; the frontend maps it via
+        an error-code catalog and does NOT display `message` (English prose
+        for developers). `details` carries structured context. Conventions:
+        `{field}` names a single offending request field; `{fields: [...]}`
+        lists several missing or malformed fields; `{field, reason}` refines
+        invalid_input with reason ∈ pattern|length|range|format; other codes
+        may carry their own details (e.g. permission_hierarchy_violation
+        lists the offending userIds).
       properties:
         code: {type: string}
         message: {type: string}
         details:
           type: object
-          description: Structured error context; `field` names the offending request field when the error is field-specific.
           properties:
             field: {type: string}
+            fields:
+              type: array
+              items: {type: string}
+            reason: {type: string, enum: [pattern, length, range, format]}
     ErrorEnvelope:
       type: object
       required: [data, meta, error]
@@ -3439,6 +3496,23 @@ components:
       properties:
         text: {type: string}
         fileId: {type: string, format: uuid}
+    IdeRunResult:
+      type: object
+      required: [jobId, runId, verdict, stdout, stderr]
+      properties:
+        jobId: {type: string}
+        runId: {type: string}
+        verdict: {type: string}
+        stdout: {type: string, description: TopCoder brace notation when parseable, else verbatim.}
+        stderr: {type: string}
+        compileError: {type: string}
+    IdeRunResultEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/IdeRunResult'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     TestCaseType:
       type: string
       enum: [traditional, interactive, communication, output_only]
@@ -3829,7 +3903,13 @@ components:
       properties:
         problemSlug: {type: string}
         teamId: {type: string, format: uuid, nullable: true}
-        language: {type: string, enum: [python3, go, cpp17]}
+        language:
+          type: string
+          description: |
+            Executor reference: bare slug (python3|go|cpp17, legacy) or
+            "language/version" (cpp/11..23, java/8..25, pascal/fpc,
+            python/3) — must be in the problem's allowedLanguages when it
+            pins a list (TopCoder-class problems do).
         source: {type: string, minLength: 1, maxLength: 1048576}
         partnerSource:
           type: string
@@ -4725,6 +4805,30 @@ components:
             items:
               type: array
               items: {$ref: '#/components/schemas/AdminUser'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DeletedProblemSummary:
+      type: object
+      required: [slug]
+      description: Recycle-bin entry for a soft-deleted problem.
+      properties:
+        slug: {type: string}
+        title: {type: string, description: Title of the retracted revision's best-matching locale.}
+        domainId: {type: string, format: uuid}
+        deletedAt: {type: string, format: date-time}
+        deletedBy: {type: string, format: uuid}
+        reason: {type: string, description: Reason recorded on the retracted revision.}
+    DeletedProblemListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/DeletedProblemSummary'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     AdminUserPatchRequest:

@@ -400,7 +400,7 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 			}
 			hasInput, hasAnswer := draftAssetPresent(draftCase.Input), draftAssetPresent(draftCase.ExpectedOutput)
 			switch typeCode {
-			case "traditional":
+			case "traditional", "tc_class":
 				if !hasInput || !hasAnswer {
 					return fmt.Errorf("分组 %q 用例 #%d 需要 input 与 expectedOutput", group.Name, ci+1)
 				}

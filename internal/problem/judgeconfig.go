@@ -30,6 +30,10 @@ type JudgeConfig struct {
 	Communication *JudgeCommunication `json:"communication,omitempty"`
 	Headers       []JudgeHeader       `json:"headers,omitempty"`
 	Wrap          *JudgeWrap          `json:"wrap,omitempty"`
+	// Grader is the tc_class harness: the TopCoder-style tester that owns
+	// main(), parses the stdin parameter lines, invokes the user's solution
+	// method and prints the return value.
+	Grader *JudgeAsset `json:"grader,omitempty"`
 }
 
 // JudgeChecker selects the comparison strategy.  Kind "default" is the
@@ -161,6 +165,13 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 		}
 	}
 	switch typeCode {
+	case "tc_class":
+		// Grader is optional: an omitted grader means the worker's built-in
+		// per-language harness (TopCoder semantics); an explicit one
+		// overrides it.  Interactor/communication stay exclusive.
+		if config.Interactor.NonEmpty() || config.Communication != nil {
+			return errors.New("interactor and communication are only valid for interactive/communication problems")
+		}
 	case "traditional", "output_only":
 		if config.Interactor.NonEmpty() || config.Communication != nil {
 			return errors.New("interactor and communication are only valid for interactive/communication problems")
