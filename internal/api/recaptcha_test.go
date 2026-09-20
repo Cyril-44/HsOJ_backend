@@ -1,13 +1,18 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	"hsoj/internal/storage"
 )
 
 func TestRecaptchaVersionCredentialsAndProxy(t *testing.T) {
@@ -97,5 +102,133 @@ func TestRecaptchaEmptyProxyConnectsDirectly(t *testing.T) {
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("direct verification: %d %s", response.Code, response.Body.String())
+	}
+}
+
+// Session endpoints are CAPTCHA-exempt: the refresh rotation runs in the
+// background after the 15-minute access-token TTL and must never surface an
+// interactive checkbox; logout is a harmless cookie clear.
+func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("session management must not verify any captcha")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	}))
+	defer verifier.Close()
+	s := New(config.Config{
+		JWTAccessSecret: "a", JWTRefreshSecret: "r", AccessTokenTTL: time.Hour, RefreshTokenTTL: time.Hour,
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2-secret", RecaptchaV3SecretKey: "v3-secret",
+		RecaptchaVerifyURL: verifier.URL,
+	})
+	user, _, err := s.auth.Register("session-exempt@hsoj.local", "password1234", "Exempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := s.auth.NewRefreshToken(user)
+
+	// Refresh without any captcha token rotates the cookie (single use).
+	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refresh})
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("captcha-free refresh: %d %s", rec.Code, rec.Body.String())
+	}
+	// The rotated (single-use) token replays to 401.
+	req = httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refresh})
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed refresh token must be rejected: %d", rec.Code)
+	}
+
+	// Logout without any captcha token.
+	req = httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "loggedOut") {
+		t.Fatalf("captcha-free logout: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Register/login still require the interactive captcha.
+	req = httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"session-exempt@hsoj.local","password":"password1234"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "recaptcha_required") {
+		t.Fatalf("login must keep the v2 captcha: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// domain_admin verifies v3 tokens (the frontend signs v3), /admin users
+// carries the admin v3 policy, and download-policy reads are bearer-only.
+func TestRecaptchaPolicyAlignment(t *testing.T) {
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		if r.Form.Get("secret") != "v3-secret" {
+			t.Errorf("policy %s must select the v3 secret", r.Form.Get("response"))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "score": 0.9, "action": r.Form.Get("response")})
+	}))
+	defer verifier.Close()
+	s := New(config.Config{
+		JWTAccessSecret: "a", JWTRefreshSecret: "r", AccessTokenTTL: time.Hour, RefreshTokenTTL: time.Hour,
+		RecaptchaEnabled: true, RecaptchaV3SecretKey: "v3-secret",
+		RecaptchaVerifyURL: verifier.URL, RecaptchaV3MinScore: 0.5,
+	})
+	sinkBootstrapAdmin(t, s)
+	teamOwnerID, teamOwnerToken := fixUser(t, s, "policy-owner@hsoj.local")
+	team, err := s.domainService.CreateTeam(teamOwnerID, domain.TeamInput{Name: "PolicyTeam", JoinType: domain.JoinOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PATCH /domains/{id}/profile with a v3 token passes.
+	patch := httptest.NewRequest(http.MethodPatch, "/domains/"+team.ID.String()+"/profile", strings.NewReader(`{"description":"v3 aligned"}`))
+	patch.Header.Set("Authorization", "Bearer "+teamOwnerToken)
+	patch.Header.Set("X-Recaptcha-Token", "domain_admin")
+	patchRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(patchRec, patch)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("domain profile with v3 token: %d %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	// /admin/users carries the admin v3 policy; the pre-issued token stays
+	// valid after the role assignment (ParseAccess verifies signatures).
+	adminID, adminToken := fixUser(t, s, "policy-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("X-Recaptcha-Token", "admin")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin users with v3 token: %d %s", rec.Code, rec.Body.String())
+	}
+	// Without the token it must fail closed.
+	bare := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
+	bare.Header.Set("Authorization", "Bearer "+adminToken)
+	bareRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(bareRec, bare)
+	if bareRec.Code != http.StatusForbidden || !strings.Contains(bareRec.Body.String(), "recaptcha_required") {
+		t.Fatalf("admin without token must fail closed: %d", bareRec.Code)
+	}
+
+	// download-policy reads are bearer-only (no captcha token).
+	owner, fileOwnerToken := fixUser(t, s, "policy-file-owner@hsoj.local")
+	record, err := s.storageService.Put(context.Background(), storage.TestData, owner, "policy-task", "x", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := httptest.NewRequest(http.MethodGet, "/files/"+record.ID+"/download-policy", nil)
+	policy.Header.Set("Authorization", "Bearer "+fileOwnerToken)
+	policyRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(policyRec, policy)
+	if policyRec.Code == http.StatusForbidden && strings.Contains(policyRec.Body.String(), "recaptcha") {
+		t.Fatalf("download-policy must be bearer-only: %d %s", policyRec.Code, policyRec.Body.String())
 	}
 }

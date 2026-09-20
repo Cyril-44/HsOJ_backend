@@ -26,7 +26,7 @@ paths:
     get:
       summary: List the user directory (platform administrators)
       security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v2_checkbox, policy: /admin, action: admin}
+      x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: admin, minScore: 0.50}
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Email/display-name substring}
         - {name: role, in: query, schema: {type: string, enum: [user, moderator, admin]}}
@@ -46,7 +46,7 @@ paths:
         Administrators cannot modify their own account here. Suspending
         revokes all refresh sessions immediately.
       security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v2_checkbox, policy: /admin, action: admin}
+      x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: admin, minScore: 0.50}
       parameters:
         - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -285,7 +285,11 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: End the current session
-      security: [{recaptchaToken: []}]
+      description: |
+        Session management endpoints (logout/refresh) are cookie-bearer and
+        exempt from CAPTCHA: refresh runs automatically in the background
+        after the 15-minute access-token TTL and cannot solve an interactive
+        checkbox.
       responses:
         "200": {description: Logged out}
   /auth/refresh:
@@ -293,7 +297,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Rotate refresh token and issue a new access token
-      security: [{recaptchaToken: []}]
+      description: CAPTCHA-exempt (see /auth/logout); single-use rotation.
       responses:
         "200": {description: Token refreshed}
   /i18n/locales:
@@ -678,7 +682,7 @@ paths:
         audited.  Response carries the updated DomainProfile including the
         viewer flags.
       security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v2_checkbox, policy: /domains, action: domain_admin}
+      x-hsoj-recaptcha: {version: v3_score, policy: /domains, action: domain_admin, minScore: 0.50}
       parameters:
         - $ref: '#/components/parameters/DomainId'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -848,7 +852,7 @@ paths:
         Owner, and promoting anyone to Admin or above requires at least
         SuperAdmin. Every applied entry writes an audit.admin_actions row.
       security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v2_checkbox, policy: /domains, action: domain_admin}
+      x-hsoj-recaptcha: {version: v3_score, policy: /domains, action: domain_admin, minScore: 0.50}
       parameters:
         - $ref: '#/components/parameters/DomainId'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1674,9 +1678,8 @@ paths:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Read a testdata file's effective policy and immutable policy history
-      description: Requires management permission on the associated problem. No revisions means allowed=false.
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
+      description: Requires management permission on the associated problem. No revisions means allowed=false. Reads are CAPTCHA-exempt (bearer only).
+      security: [{bearerAuth: []}]
       responses:
         "200":
           description: Current policy with oldest-first revisions

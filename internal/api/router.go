@@ -314,13 +314,20 @@ func (s *Server) Router() http.Handler {
 	r.Group(func(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(s.withIdempotency)
-			r.Use(s.requireAuthCaptcha)
-			r.Post("/auth/register", s.register)
-			r.Post("/auth/login", s.login)
+			// Session management is cookie-bearer and CAPTCHA-exempt:
+			// refresh runs automatically in the background after the
+			// access-token TTL and cannot solve an interactive checkbox;
+			// logout is a harmless cookie clear.
 			r.Post("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
 				httpx.Write(w, r, 200, map[string]any{"loggedOut": true})
 			})
 			r.Post("/auth/refresh", s.refresh)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(s.withIdempotency)
+			r.Use(s.requireAuthCaptcha)
+			r.Post("/auth/register", s.register)
+			r.Post("/auth/login", s.login)
 		})
 		r.Get("/users/{id}/profile", s.publicProfile)
 		// Domain homepage profiles are publicly readable (root + public
@@ -401,7 +408,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/files", s.uploadFile)
 				r.With(s.requireRecaptcha("file_write", true)).Patch("/files/{id}/download-policy", s.updateDownloadPolicy)
 			})
-			r.With(s.requireRecaptcha("file_read", true)).Get("/files/{id}/download-policy", s.downloadPolicy)
+			r.Get("/files/{id}/download-policy", s.downloadPolicy)
 			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
 			// Cloud drive (MinIO-backed, per-user, versioned).
 			r.Get("/drives/me", s.driveMe)
@@ -417,6 +424,7 @@ func (s *Server) Router() http.Handler {
 			// Admin user management (platform admins; /admin v2 policy).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
+				r.Use(s.requireRecaptcha("admin", true))
 				r.Get("/admin/users", s.adminListUsers)
 				r.Patch("/admin/users/{userId}", s.adminPatchUser)
 			})
@@ -457,7 +465,7 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("domain_admin", false))
+				r.Use(s.requireRecaptcha("domain_admin", true))
 				r.Post("/domains/{domainId}/admin/users/batch-permissions", s.batchPermissions)
 				r.Patch("/domains/{domainId}/profile", s.patchDomainProfile)
 			})
