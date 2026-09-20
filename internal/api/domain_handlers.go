@@ -211,7 +211,7 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		Reason        string     `json:"reason"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest submission", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "problemLabel, language and source are required", map[string]any{"fields": []string{"problemLabel", "language", "source"}, "reason": "format"})
 		return
 	}
 	now := time.Now().UTC()

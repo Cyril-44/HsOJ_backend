@@ -3,17 +3,20 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 	"net/mail"
 	"net/url"
-	"sort"
-	"strings"
-	"sync"
-	"time"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
@@ -416,6 +419,72 @@ func (s *Service) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
 	}
 	return out
 }
+
+// PublicUserSummary is one read-only directory entry: minimal public fields,
+// never an email address or preference data.
+type PublicUserSummary struct {
+	ID          uuid.UUID `json:"id"`
+	DisplayName string    `json:"displayName"`
+	Signature   string    `json:"signature,omitempty"`
+	Role        string    `json:"role,omitempty"`
+	CreatedAt   time.Time `json:"createdAt,omitempty"`
+}
+
+// PublicUserPage is one cursor page of the directory; NextCursor is empty on
+// the final page.
+type PublicUserPage struct {
+	Items      []PublicUserSummary `json:"items"`
+	NextCursor string              `json:"nextCursor,omitempty"`
+}
+
+// PublicUsers lists the directory ordered by createdAt descending (cursor
+// pagination over an offset encoded in the cursor token).  q filters by
+// case-insensitive substring over displayName/signature.
+func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries := make([]PublicUserSummary, 0, len(s.users))
+	needle := strings.ToLower(strings.TrimSpace(q))
+	for _, x := range s.users {
+		if needle != "" &&
+			!strings.Contains(strings.ToLower(x.profile.DisplayName), needle) &&
+			!strings.Contains(strings.ToLower(x.profile.Signature), needle) {
+			continue
+		}
+		// The first profile revision was written at registration and is
+		// immutable — the public creation-time proxy.
+		createdAt := x.profile.UpdatedAt
+		if len(x.revisions) > 0 {
+			createdAt = x.revisions[0].CreatedAt
+		}
+		entries = append(entries, PublicUserSummary{
+			ID: x.user.ID, DisplayName: x.profile.DisplayName,
+			Signature: x.profile.Signature, Role: x.user.Role, CreatedAt: createdAt,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].CreatedAt.After(entries[j].CreatedAt) })
+	offset := 0
+	if cursor != "" {
+		if decoded, err := base64.URLEncoding.DecodeString(cursor); err == nil {
+			if parsed, err := strconv.Atoi(string(decoded)); err == nil && parsed >= 0 {
+				offset = parsed
+			}
+		}
+	}
+	page := PublicUserPage{Items: []PublicUserSummary{}}
+	if offset < len(entries) {
+		end := offset + limit
+		if end > len(entries) {
+			end = len(entries)
+		}
+		page.Items = entries[offset:end]
+		if end < len(entries) {
+			page.NextCursor = base64.URLEncoding.EncodeToString([]byte(strconv.Itoa(end)))
+		}
+	}
+	return page
+}
+
 func (s *Service) PublicProfileByID(id, viewerID uuid.UUID) (PublicProfile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

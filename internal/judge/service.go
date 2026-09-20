@@ -453,6 +453,54 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	return detail.CurrentRevision.Visibility == problem.VisibilityPublic
 }
 
+// ProblemStats counts judged submissions per problem: submissionCount is
+// every submission with a final verdict (status done/failed), acceptedCount
+// those whose current verdict is accepted.
+func (s *Service) ProblemStats() map[uuid.UUID]problem.ProblemStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[uuid.UUID]problem.ProblemStats{}
+	for _, stored := range s.items {
+		revision := stored.currentRevision()
+		if revision.Status != SubmissionStatusDone && revision.Status != SubmissionStatusFailed {
+			continue
+		}
+		stats := out[stored.ProblemID]
+		stats.SubmissionCount++
+		if revision.VerdictCode == "accepted" {
+			stats.AcceptedCount++
+		}
+		out[stored.ProblemID] = stats
+	}
+	return out
+}
+
+// ProblemActorStatus reports the caller's solve state per problem:
+// solved (any accepted) beats attempted (submitted without acceptance).
+func (s *Service) ProblemActorStatus(actor uuid.UUID) map[uuid.UUID]string {
+	out := map[uuid.UUID]string{}
+	if actor == uuid.Nil {
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, stored := range s.items {
+		if stored.UserID != actor || stored.TeamID != uuid.Nil {
+			continue
+		}
+		revision := stored.currentRevision()
+		if revision.Status != SubmissionStatusDone && revision.Status != SubmissionStatusFailed {
+			continue
+		}
+		if revision.VerdictCode == "accepted" {
+			out[stored.ProblemID] = "solved"
+		} else if _, exists := out[stored.ProblemID]; !exists {
+			out[stored.ProblemID] = "attempted"
+		}
+	}
+	return out
+}
+
 // ContestSubmission is the scoreboard feed record for one contest-linked
 // submission, carrying its current verdict and score.
 type ContestSubmission struct {

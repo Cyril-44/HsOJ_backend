@@ -63,3 +63,4 @@ sqlc generate
 - [数据库结构](./db/schema.sql)
 - [评测消息协议](./api/judge-protocol.schema.json)
 - [评测机实现提示词](./docs/judge-backend-prompt.md)
+- [错误码目录（前端本地化用）](./docs/error-codes.md)

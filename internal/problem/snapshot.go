@@ -11,6 +11,7 @@ type problemSnapshot struct {
 	Problems []problemState     `json:"problems"`
 	Testdata []testdataState    `json:"testdata"`
 	Grants   map[string][]Grant `json:"grants"`
+	Tags     map[string]Tag     `json:"tags,omitempty"`
 }
 
 type problemState struct {
@@ -19,6 +20,7 @@ type problemState struct {
 	Current      uuid.UUID     `json:"currentRevisionId"`
 	Exposed      bool          `json:"isGloballyExposed"`
 	DraftHistory []storedDraft `json:"draftHistory,omitempty"`
+	Meta         problemMeta   `json:"meta,omitempty"`
 }
 
 type testdataState struct {
@@ -43,9 +45,16 @@ func (s *Service) ExportState() any {
 			Problem: p.Problem, Revisions: cloneRevisionHistory(p.revisions),
 			Current: p.CurrentRevisionID, Exposed: p.IsGloballyExposed,
 			DraftHistory: append([]storedDraft(nil), p.draftHistory...),
+			Meta:         p.meta,
 		})
 		if len(p.grants) > 0 {
 			snapshot.Grants[p.ID.String()] = append([]Grant(nil), p.grants...)
+		}
+	}
+	if len(s.tagsByKey) > 0 {
+		snapshot.Tags = map[string]Tag{}
+		for key, tag := range s.tagsByKey {
+			snapshot.Tags[key] = tag
 		}
 	}
 	// Testdata is stored per problem revision; de-duplicate via problemTestData.
@@ -95,12 +104,16 @@ func (s *Service) ImportState(payload any) error {
 	}
 	s.problems = map[uuid.UUID]*storedProblem{}
 	s.problemsBySlug = map[string]uuid.UUID{}
+	for key, tag := range raw.Tags {
+		s.tagsByKey[key] = tag
+	}
 	for _, state := range raw.Problems {
 		stored := &storedProblem{
 			Problem:      state.Problem,
 			revisions:    cloneRevisionHistory(state.Revisions),
 			grants:       raw.Grants[state.Problem.ID.String()],
 			draftHistory: append([]storedDraft(nil), state.DraftHistory...),
+			meta:         state.Meta,
 		}
 		stored.CurrentRevisionID = state.Current
 		s.problems[stored.ID] = stored
@@ -108,6 +121,7 @@ func (s *Service) ImportState(payload any) error {
 	}
 	s.testdata = map[uuid.UUID]TestDataRevision{}
 	s.problemTestData = map[uuid.UUID][]uuid.UUID{}
+	s.tagsByKey = map[string]Tag{}
 	for _, state := range raw.Testdata {
 		for _, revision := range state.Revisions {
 			s.testdata[revision.ID] = revision

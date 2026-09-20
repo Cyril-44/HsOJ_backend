@@ -110,16 +110,31 @@ type Revision struct {
 }
 
 type Problem struct {
-	ID                uuid.UUID  `json:"id"`
-	BankID            uuid.UUID  `json:"bankId"`
-	DomainID          uuid.UUID  `json:"domainId"`
-	IsGloballyExposed bool       `json:"isGloballyExposed"`
-	Slug              string     `json:"slug"`
-	OwnerID           uuid.UUID  `json:"ownerId"`
-	CurrentRevisionID uuid.UUID  `json:"currentRevisionId"`
-	CreatedAt         time.Time  `json:"createdAt"`
-	UpdatedAt         time.Time  `json:"updatedAt"`
-	DeletedAt         *time.Time `json:"deletedAt,omitempty"`
+	ID                uuid.UUID `json:"id"`
+	BankID            uuid.UUID `json:"bankId"`
+	DomainID          uuid.UUID `json:"domainId"`
+	IsGloballyExposed bool      `json:"isGloballyExposed"`
+	Slug              string    `json:"slug"`
+	OwnerID           uuid.UUID `json:"ownerId"`
+	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
+	// Curation metadata (mutable, never part of a revision).  Tags
+	// serialize explicitly (possibly empty) so clients can distinguish
+	// "no tags" from an old build.
+	Tags       []string   `json:"tags"`
+	Difficulty Difficulty `json:"difficulty,omitempty"`
+	// Stats and the caller's solve state are filled by the API layer.
+	Stats     *ProblemStats `json:"stats,omitempty"`
+	MyStatus  string        `json:"myStatus,omitempty"`
+	CreatedAt time.Time     `json:"createdAt"`
+	UpdatedAt time.Time     `json:"updatedAt"`
+	DeletedAt *time.Time    `json:"deletedAt,omitempty"`
+}
+
+// ProblemStats aggregates judged submissions; the judge service supplies
+// the numbers (materialized at read time).
+type ProblemStats struct {
+	SubmissionCount int64 `json:"submissionCount"`
+	AcceptedCount   int64 `json:"acceptedCount"`
 }
 
 type ProblemSummary struct {
@@ -160,6 +175,8 @@ type ProblemInput struct {
 	TypeCode      string             `json:"typeCode"`
 	TypeConfig    map[string]any     `json:"typeConfig,omitempty"`
 	Visibility    Visibility         `json:"visibility"`
+	Tags          []string           `json:"tags,omitempty"`
+	Difficulty    *Difficulty        `json:"difficulty,omitempty"`
 	TimeLimitMS   int                `json:"timeLimitMs"`
 	MemoryLimitKB int                `json:"memoryLimitKb"`
 	Reason        string             `json:"reason,omitempty"`
@@ -293,6 +310,7 @@ type storedProblem struct {
 	revisions    []Revision
 	grants       []Grant
 	draftHistory []storedDraft
+	meta         problemMeta
 }
 
 type IdentityDirectory interface {
@@ -331,6 +349,7 @@ type Service struct {
 	problemsBySlug  map[string]uuid.UUID
 	testdata        map[uuid.UUID]TestDataRevision
 	problemTestData map[uuid.UUID][]uuid.UUID
+	tagsByKey       map[string]Tag
 	identities      IdentityDirectory
 	domains         DomainPermissions
 }
@@ -356,6 +375,7 @@ func NewService(identities ...IdentityDirectory) *Service {
 		types: types, typeOrder: []string{"traditional", "interactive", "communication", "output_only"},
 		problems: map[uuid.UUID]*storedProblem{}, problemsBySlug: map[string]uuid.UUID{},
 		testdata: map[uuid.UUID]TestDataRevision{}, problemTestData: map[uuid.UUID][]uuid.UUID{},
+		tagsByKey:  map[string]Tag{},
 		identities: identity,
 	}
 }
@@ -566,6 +586,20 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if !validRevisionReason(input.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	var names []string
+	for _, raw := range input.Tags {
+		name, err := normalizeTagName(raw)
+		if err != nil {
+			return ProblemDetail{}, ErrInvalidInput
+		}
+		names = append(names, name)
+	}
+	if len(names) > MaxTagsPerProblem {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	if input.Difficulty != nil && !validDifficulty(*input.Difficulty) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	localized := input.Locales
 	if localized == nil {
 		localized = []LocalizedContent{{Locale: input.Locale, Title: input.Title, Statement: input.Statement, InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
@@ -582,6 +616,15 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		ID: uuid.New(), BankID: bank.ID, DomainID: input.DomainID, Slug: input.Slug, OwnerID: actor,
 		CreatedAt: now, UpdatedAt: now,
 	}}
+	if len(names) > 0 {
+		for i, name := range names {
+			names[i] = s.ensureTagLocked(name)
+		}
+		p.meta.TagNames = names
+	}
+	if input.Difficulty != nil {
+		p.meta.Difficulty = *input.Difficulty
+	}
 	revision := Revision{
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
@@ -1123,7 +1166,9 @@ func (p *storedProblem) revisionByID(id uuid.UUID) (Revision, bool) {
 }
 
 func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
-	return ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
+	summary := ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
+	summary.Tags, summary.Difficulty = s.viewMetaLocked(p)
+	return summary
 }
 
 func (s *Service) detailLocked(p *storedProblem) ProblemDetail {

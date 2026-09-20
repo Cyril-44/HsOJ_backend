@@ -1,0 +1,196 @@
+package problem
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// ---------------------------------------------------------------------------
+// Problem metadata: curated tags and difficulty.
+//
+// Tags and difficulty are curation data, not revision content: updating them
+// never creates a problem revision.  Tags follow "reference creates": an
+// unknown name submitted on problem create or the meta update is inserted
+// into the dictionary automatically; there is no dedicated create endpoint.
+
+const (
+	MaxTagsPerProblem = 16
+	maxTagNameBytes   = 32
+)
+
+type Difficulty string
+
+const (
+	DifficultyUnrated Difficulty = "unrated"
+	DifficultyEasy    Difficulty = "easy"
+	DifficultyMedium  Difficulty = "medium"
+	DifficultyHard    Difficulty = "hard"
+)
+
+// Tag is one dictionary entry; usageCount is the number of problems
+// referencing it.
+type Tag struct {
+	ID         uuid.UUID `json:"id"`
+	Name       string    `json:"name"`
+	UsageCount int64     `json:"usageCount"`
+}
+
+// ProblemMetaUpdate is the PATCH /problems/{slug}/meta body: at least one
+// field required, tags are a full replacement.
+type ProblemMetaUpdate struct {
+	Tags       *[]string   `json:"tags,omitempty"`
+	Difficulty *Difficulty `json:"difficulty,omitempty"`
+}
+
+var tagNameWhitespace = regexp.MustCompile(`\s+`)
+
+// normalizeTagName trims and collapses internal whitespace, then enforces
+// the 1..32-byte length.  Returned values are dictionary-canonical.
+func normalizeTagName(raw string) (string, error) {
+	name := strings.TrimSpace(tagNameWhitespace.ReplaceAllString(raw, " "))
+	if name == "" {
+		return "", fmt.Errorf("标签名不能为空")
+	}
+	if len(name) > maxTagNameBytes {
+		return "", fmt.Errorf("标签名 %q 超过 32 字节", name)
+	}
+	return name, nil
+}
+
+func validDifficulty(d Difficulty) bool {
+	switch d {
+	case DifficultyUnrated, DifficultyEasy, DifficultyMedium, DifficultyHard:
+		return true
+	}
+	return false
+}
+
+// problemMeta is the mutable per-problem metadata block.  TagNames stores
+// the canonical spellings; the dictionary (tagsByKey) is authoritative.
+type problemMeta struct {
+	TagNames   []string   `json:"tagNames"`
+	Difficulty Difficulty `json:"difficulty"`
+}
+
+// ProblemMetaUpdateRequest validates and applies the meta update.  The
+// returned ProblemDetail carries the refreshed tags/difficulty.
+func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update ProblemMetaUpdate) (ProblemDetail, error) {
+	if update.Tags == nil && update.Difficulty == nil {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	if update.Difficulty != nil && !validDifficulty(*update.Difficulty) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	var names []string
+	if update.Tags != nil {
+		if len(*update.Tags) > MaxTagsPerProblem {
+			return ProblemDetail{}, ErrInvalidInput
+		}
+		seen := map[string]struct{}{}
+		names = make([]string, 0, len(*update.Tags))
+		for _, raw := range *update.Tags {
+			name, err := normalizeTagName(raw)
+			if err != nil {
+				return ProblemDetail{}, ErrInvalidInput
+			}
+			key := strings.ToLower(name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
+		return ProblemDetail{}, ErrNotFound
+	}
+	if update.Tags != nil {
+		for i, name := range names {
+			names[i] = s.ensureTagLocked(name)
+		}
+		p.meta.TagNames = append([]string(nil), names...)
+	}
+	if update.Difficulty != nil {
+		p.meta.Difficulty = *update.Difficulty
+	}
+	return s.detailLocked(p), nil
+}
+
+// ensureTagLocked resolves a tag reference to the dictionary entry,
+// creating it on first reference ("reference creates").  The dictionary's
+// canonical spelling wins over the caller's casing so one tag never
+// forks into case variants.
+func (s *Service) ensureTagLocked(name string) string {
+	key := strings.ToLower(name)
+	if existing, ok := s.tagsByKey[key]; ok {
+		return existing.Name
+	}
+	s.tagsByKey[key] = Tag{ID: uuid.New(), Name: name}
+	return name
+}
+
+// canonicalTagName resolves the dictionary-canonical spelling.
+func (s *Service) canonicalTagName(name string) (string, bool) {
+	tag, ok := s.tagsByKey[strings.ToLower(name)]
+	return tag.Name, ok
+}
+
+// ListTags serves GET /tags: q filters by case-insensitive substring
+// (empty q returns the most used tags), ordered by usageCount descending.
+func (s *Service) ListTags(q string, limit int) []Tag {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	usage := map[string]int64{}
+	for _, p := range s.problems {
+		if p.DeletedAt != nil {
+			continue
+		}
+		for _, name := range p.meta.TagNames {
+			key := strings.ToLower(name)
+			usage[key]++
+		}
+	}
+	query := strings.ToLower(strings.TrimSpace(q))
+	out := make([]Tag, 0, len(s.tagsByKey))
+	for key, tag := range s.tagsByKey {
+		if query != "" && !strings.Contains(key, query) {
+			continue
+		}
+		out = append(out, Tag{ID: tag.ID, Name: tag.Name, UsageCount: usage[key]})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UsageCount != out[j].UsageCount {
+			return out[i].UsageCount > out[j].UsageCount
+		}
+		return out[i].Name < out[j].Name
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// viewMetaLocked projects the metadata onto the wire shape: canonical tag
+// spellings and the unrated default.
+func (s *Service) viewMetaLocked(p *storedProblem) ([]string, Difficulty) {
+	names := make([]string, 0)
+	for _, name := range p.meta.TagNames {
+		if canonical, ok := s.canonicalTagName(name); ok {
+			names = append(names, canonical)
+		} else {
+			names = append(names, name)
+		}
+	}
+	difficulty := p.meta.Difficulty
+	if difficulty == "" {
+		difficulty = DifficultyUnrated
+	}
+	return names, difficulty
+}

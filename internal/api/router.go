@@ -330,6 +330,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/auth/login", s.login)
 		})
 		r.Get("/users/{id}/profile", s.publicProfile)
+		// Public read-only user directory (no email/preference data ever).
+		r.Get("/users", s.users)
 		// Domain homepage profiles are publicly readable (root + public
 		// teams); the service enforces visibility for private teams.
 		r.Get("/domains/{domainId}", s.domainProfile)
@@ -369,6 +371,7 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Get("/problems", s.problems)
 			r.Get("/problems/{slug}", s.problem)
+			r.Get("/tags", s.tags)
 			r.Get("/problem-banks", s.problemBanks)
 			r.Get("/problem-types", s.problemTypes)
 			r.Get("/problems/{slug}/revisions", s.problemRevisions)
@@ -382,6 +385,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requireRecaptcha("problem_write", true))
 				r.Post("/problems", s.createProblem)
 				r.Patch("/problems/{slug}", s.updateProblem)
+				r.Patch("/problems/{slug}/meta", s.problemMetaPatch)
 				r.Post("/problems/{slug}/locales", s.createProblemLocale)
 				r.Patch("/problems/{slug}/locales/{locale}", s.updateProblemLocale)
 				r.Delete("/problems/{slug}/locales/{locale}", s.deleteProblemLocale)
@@ -587,12 +591,12 @@ func (s *Server) requireReason(next http.Handler) http.Handler {
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	var x struct{ Email, Password, DisplayName string }
 	if decode(r, &x) != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid registration request", nil)
+		httpx.Fail(w, r, 400, "invalid_input", "email, password and displayName are required", map[string]any{"fields": []string{"email", "password", "displayName"}, "reason": "format"})
 		return
 	}
 	u, t, e := s.auth.Register(x.Email, x.Password, x.DisplayName)
 	if e == auth.ErrInvalidProfile {
-		httpx.Fail(w, r, 400, "invalid_input", "valid email, display name, and a password of at least 12 characters are required", nil)
+		httpx.Fail(w, r, 400, "invalid_input", "password must be 12-72 characters", map[string]any{"field": "password", "reason": "length"})
 		return
 	}
 	if e != nil {
@@ -605,7 +609,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var x struct{ Email, Password string }
 	if decode(r, &x) != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid request", nil)
+		httpx.Fail(w, r, 400, "invalid_input", "email and password are required", map[string]any{"fields": []string{"email", "password"}, "reason": "format"})
 		return
 	}
 	u, t, e := s.auth.Login(x.Email, x.Password)
@@ -780,6 +784,30 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	httpx.Write(w, r, 200, u)
 }
+
+// users serves GET /users: the public directory.  Anonymous access allowed;
+// q filters by case-insensitive displayName/signature substring, cursor
+// pagination orders by createdAt descending.
+func (s *Server) users(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "limit must be an integer between 1 and 100", map[string]any{"field": "limit", "reason": "range"})
+			return
+		}
+		limit = parsed
+	}
+	viewer, _ := s.auth.ContextUser(r.Context())
+	_ = viewer
+	page := s.auth.PublicUsers(r.URL.Query().Get("q"), r.URL.Query().Get("cursor"), limit)
+	response := map[string]any{"items": page.Items}
+	if page.NextCursor != "" {
+		response["nextCursor"] = page.NextCursor
+	}
+	httpx.Write(w, r, http.StatusOK, response)
+}
+
 func (s *Server) publicProfile(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -933,7 +961,9 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.OwnerID = ownerID
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.ListProblems(u.ID, filter), "nextCursor": nil})
+	items := s.problemService.ListProblems(u.ID, filter)
+	s.fillProblemStats(u.ID, items)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})
 }
 func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -976,6 +1006,63 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	detail, err := s.problemService.ReaderProblem(u.ID, chi.URLParam(r, "slug"))
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	withDetail := []problem.ProblemSummary{detail.ProblemSummary}
+	s.fillProblemStats(u.ID, withDetail)
+	detail.ProblemSummary = withDetail[0]
+	httpx.Write(w, r, http.StatusOK, detail)
+}
+
+// fillProblemStats materializes the read-time statistics: per-problem
+// judged-submission counts plus the caller's solve state (omitted for
+// anonymous callers and never-submitted problems).
+func (s *Server) fillProblemStats(actor uuid.UUID, summaries []problem.ProblemSummary) {
+	if len(summaries) == 0 {
+		return
+	}
+	stats := s.judgeService.ProblemStats()
+	statuses := s.judgeService.ProblemActorStatus(actor)
+	for i := range summaries {
+		if stat, ok := stats[summaries[i].ID]; ok {
+			summaries[i].Stats = &stat
+		}
+		if status, ok := statuses[summaries[i].ID]; ok && actor != uuid.Nil {
+			summaries[i].MyStatus = status
+		}
+	}
+}
+
+// tags serves GET /tags: login required, no captcha; q filters
+// case-insensitively, empty q returns the most used tags.
+func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
+	limit := 10
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 50 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "limit must be an integer between 1 and 50", map[string]any{"field": "limit", "reason": "range"})
+			return
+		}
+		limit = parsed
+	}
+	items := s.problemService.ListTags(r.URL.Query().Get("q"), limit)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+
+// problemMetaPatch serves PATCH /problems/{slug}/meta: tags/difficulty are
+// curation data — no revision is created; edit permission applies.
+func (s *Server) problemMetaPatch(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input problem.ProblemMetaUpdate
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
+			"body must be an object with at least one of tags (string array, full replacement) or difficulty (unrated/easy/medium/hard)",
+			map[string]any{"reason": "format"})
+		return
+	}
+	detail, err := s.problemService.ProblemMetaUpdateRequest(u.ID, chi.URLParam(r, "slug"), input)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1371,7 +1458,7 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 		query.Scope = "mine"
 	}
 	if query.Scope != "mine" && query.Scope != "public" && query.Scope != "team" {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be mine, public or team", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be mine, public or team", map[string]any{"field": "scope", "reason": "pattern"})
 		return
 	}
 	for name, target := range map[string]*uuid.UUID{"contestId": &query.ContestID, "teamId": &query.TeamID} {
@@ -1387,13 +1474,13 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 		*target = parsed
 	}
 	if query.Scope == "team" && query.TeamID == uuid.Nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "teamId is required with scope=team", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "teamId is required with scope=team", map[string]any{"field": "teamId", "reason": "format"})
 		return
 	}
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > 100 {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "limit must be 1..100", nil)
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "limit must be an integer between 1 and 100", map[string]any{"field": "limit", "reason": "range"})
 			return
 		}
 		query.Limit = limit
@@ -1519,7 +1606,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 		Reason        string     `json:"reason,omitempty"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "problemSlug, language and source are required", map[string]any{"fields": []string{"problemSlug", "language", "source"}, "reason": "format"})
 		return
 	}
 	teamID := uuid.Nil

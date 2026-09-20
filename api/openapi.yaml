@@ -514,6 +514,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /users:
+    get:
+      summary: Public user directory for the users page
+      description: |
+        Read-only site-wide user directory powering the users list page.
+        Returns the minimal public field set only — never emails or
+        preference data. `q` filters by case-insensitive display-name /
+        signature substring; cursor pagination ordered by createdAt
+        descending.
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring filter on display name / signature.}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Public user summaries ordered by createdAt descending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicUserListEnvelope'}
   /users/{id}/profile:
     get:
       summary: Visibility-aware personal-homepage profile and signature
@@ -1139,6 +1161,26 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemTypeListEnvelope'}
+  /tags:
+    get:
+      summary: List enumerable tags for autocomplete
+      description: |
+        Global tag dictionary powering tag pickers. `q` filters by
+        case-insensitive substring (empty `q` returns the most used tags).
+        Tags are created implicitly by referencing a new name on an object
+        (problem create / meta update); there is no dedicated create
+        endpoint, so the enumeration only grows through usage.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: kind, in: query, schema: {type: string, enum: [problem], default: problem}, description: Reserved for future object kinds (blogs, discussions); only problem is enumerable today.}
+        - {name: q, in: query, schema: {type: string, maxLength: 32}, description: Case-insensitive substring filter; omit to list the most used tags.}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 10}}
+      responses:
+        "200":
+          description: Tag dictionary entries ordered by usage descending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TagListEnvelope'}
   /problems:
     get:
       summary: List visible problems with domain/owner filters
@@ -1330,6 +1372,33 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problems/{slug}/meta:
+    patch:
+      summary: Update mutable problem metadata (tags, difficulty) without a revision
+      description: |
+        Tags and difficulty are curation metadata, not statement content:
+        updating them never creates a problem revision. `tags` is a full
+        replacement of the problem's tag names; unknown names are created in
+        the dictionary on the fly. Omitted fields keep their current values
+        .
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemMetaUpdateRequest'}
+      responses:
+        "200":
+          description: Problem with updated metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
+        "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /problems/{slug}/locales:
     parameters:
@@ -2595,10 +2664,21 @@ components:
     Error:
       type: object
       required: [code, message]
+      description: |
+        `code` is a stable snake_case machine code (see the vocabulary in
+        handlers; frontend maps it via an error-code catalog). `message` must
+        be specific and actionable, naming the offending field/value class
+        (e.g. "password must be 12-72 characters"), never a bare "invalid
+        input". `details` carries structured context when applicable, e.g.
+        `{field: "slug", reason: "pattern"}`.
       properties:
         code: {type: string}
         message: {type: string}
-        details: {}
+        details:
+          type: object
+          description: Structured error context; `field` names the offending request field when the error is field-specific.
+          properties:
+            field: {type: string}
     ErrorEnvelope:
       type: object
       required: [data, meta, error]
@@ -2686,6 +2766,32 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/PublicProfile'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    PublicUserSummary:
+      type: object
+      required: [id, displayName]
+      description: Minimal public directory entry; never includes an email address.
+      properties:
+        id: {type: string, format: uuid}
+        displayName: {type: string, maxLength: 128}
+        signature: {type: string}
+        role: {type: string, enum: [user, moderator, admin]}
+        createdAt: {type: string, format: date-time}
+    PublicUserList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/PublicUserSummary'}
+        nextCursor: {type: string, description: Omitted when the final page is reached.}
+    PublicUserListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/PublicUserList'}
         meta:
           $ref: '#/components/schemas/RequestMeta'
         error: {nullable: true}
@@ -3105,6 +3211,21 @@ components:
           properties:
             bank: {$ref: '#/components/schemas/ProblemBank'}
             currentRevision: {$ref: '#/components/schemas/ProblemRevision'}
+            tags:
+              type: array
+              items: {type: string, minLength: 1, maxLength: 32}
+              maxItems: 16
+              description: Curated tag names referenced by this problem (mutable metadata, not revision content).
+            difficulty:
+              type: string
+              enum: [unrated, easy, medium, hard]
+              description: Setter-chosen difficulty (defaults to unrated).
+            stats:
+              $ref: '#/components/schemas/ProblemStats'
+            myStatus:
+              type: string
+              enum: [solved, attempted]
+              description: The caller's solve state — solved = at least one accepted submission, attempted = submitted without any acceptance; absent when anonymous or never submitted.
     ProblemDetail:
       allOf:
         - $ref: '#/components/schemas/ProblemSummary'
@@ -3137,6 +3258,47 @@ components:
       required: [data, meta]
       properties:
         data: {$ref: '#/components/schemas/ProblemSummaryList'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemStats:
+      type: object
+      required: [submissionCount, acceptedCount]
+      description: Aggregated judge statistics for a problem; counts consider judged submissions only.
+      properties:
+        submissionCount: {type: integer, format: int64, description: Total judged submissions.}
+        acceptedCount: {type: integer, format: int64, description: Submissions whose final verdict is accepted.}
+    ProblemMetaUpdateRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        tags:
+          type: array
+          items: {type: string, minLength: 1, maxLength: 32}
+          maxItems: 16
+          description: Full replacement of the problem's tag names; unknown names are created in the dictionary on the fly.
+        difficulty:
+          type: string
+          enum: [unrated, easy, medium, hard]
+    Tag:
+      type: object
+      required: [name, usageCount]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, maxLength: 32}
+        usageCount: {type: integer, format: int64, description: Number of problems referencing the tag.}
+    TagList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Tag'}
+    TagListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TagList'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     ProblemRevisionList:
@@ -3199,6 +3361,15 @@ components:
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
           description: Complete initial language list; mutually exclusive with top-level locale/title/body fields.
+        tags:
+          type: array
+          items: {type: string, minLength: 1, maxLength: 32}
+          maxItems: 16
+          description: Initial tag names; unknown names are created in the dictionary on the fly.
+        difficulty:
+          type: string
+          enum: [unrated, easy, medium, hard]
+          description: Initial difficulty; defaults to unrated.
         typeCode: {type: string}
         typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
         visibility: {$ref: '#/components/schemas/ProblemVisibility'}
