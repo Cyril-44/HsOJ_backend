@@ -338,8 +338,9 @@ class HsOJClient:
 
 
 def slugify(name, round_name, statement_id):
-    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:64] or "problem"
-    return f"{base}-{statement_id}"
+    """统一题号：tc + TopCoder statement id（如 tc18239）；题目名保留在
+    标题与信息板块里。"""
+    return f"tc{statement_id}"
 
 
 def difficulty_of(entry):
