@@ -24,13 +24,14 @@ paths:
         "200": {description: Service health}
   /admin/problems/trash:
     get:
-      summary: Problem recycle bin — all deleted (retracted) problems (designed)
+      summary: Problem recycle bin — all deleted (retracted) problems
       description: |
         Platform administrators only. Lists every problem whose current
         revision is retracted (soft-deleted), ordered by deletedAt
         descending. Data is never destroyed: restoring is the regular
         POST /problems/{slug}/restore, which creates a new active revision.
-        `q` filters by case-insensitive slug/title substring.
+        `q` filters by case-insensitive substring over the slug and any
+        locale's title (not just the Accept-Language-selected one).
       security: [{bearerAuth: []}]
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 128}}

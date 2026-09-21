@@ -432,6 +432,12 @@ func (s *Server) Router() http.Handler {
 				r.Get("/admin/users", s.adminListUsers)
 				r.Patch("/admin/users/{userId}", s.adminPatchUser)
 			})
+			// Problem recycle bin: platform admin read, bearer-only (no
+			// captcha, no idempotency per the OpenAPI contract).
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/problems/trash", s.adminProblemTrash)
+			})
 			// Online IDE: compile-and-run one sample input synchronously.
 			r.Post("/problems/{slug}/ide/run", s.ideRun)
 			r.Get("/submissions", s.submissions)
@@ -785,6 +791,18 @@ func (s *Server) recordCaptchaFailure(ip string) {
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	httpx.Write(w, r, 200, u)
+}
+
+// adminProblemTrash serves GET /admin/problems/trash: every problem whose
+// current revision is retracted, newest deletion first; q filters by
+// case-insensitive slug/title substring; Accept-Language steers the title.
+func (s *Server) adminProblemTrash(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	items := s.problemService.AdminProblemTrash(u.ID, r.Header.Get("Accept-Language"), r.URL.Query().Get("q"))
+	if items == nil {
+		items = []problem.DeletedProblemSummary{}
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
 
 // users serves GET /users: the public directory.  Anonymous access allowed;
