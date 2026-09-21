@@ -26,6 +26,11 @@
 - `language`: 新增 `java` 与 `pascal`；`language_version`: java 为 "8"|"11"|
   "17"|"21"|"25"，pascal 为 "fpc"，cpp 为 "11"|"14"|"17"|"20"|"23"。
   worker 按版本选择编译器/flags（javac -source/-target 或等价 JDK；fpc）。
+- `language_options`（可选，≤256 字符）：题目钉死的编译附加参数（如 `-O2
+  -march=native`）。worker 把它按空白切分后原样追加到编译命令的 argv 末尾
+  （Java 路径忽略或映射到 javac 侧；Pascal 传给 fpc）。该字段服务端创建题目
+  时已校验为 shell 安全字符集，worker 无需再过滤，但仍必须用固定 argv 数组，
+  禁止拼接 shell 字符串。
 
 ## 编译/运行约束
 

@@ -336,7 +336,7 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 			Input:          problem.Asset{Text: "1"},
 			ExpectedOutput: problem.Asset{Text: "2\n"},
 		}}}}},
-		revision, "print(2)", "")
+		revision, "print(2)", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

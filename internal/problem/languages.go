@@ -1,6 +1,8 @@
 package problem
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -72,29 +74,77 @@ func SplitLanguageRef(ref string) (language, version string, ok bool) {
 	return "", "", false
 }
 
-// problemLanguages is the per-problem allow-list (Problem.AllowedLanguages;
-// nil/empty keeps the legacy default set).
-func validProblemLanguage(ref string, allowed []string) bool {
+// ProblemLanguage is one entry of a problem's pinned language list: the
+// executor (language/version), optional compile options appended to the
+// worker's build command, and an optional starter template the frontend
+// pre-fills the editor with.
+type ProblemLanguage struct {
+	Language string `json:"language"` // cpp | java | pascal | python | go | c
+	Version  string `json:"version"`  // 11..23 | 8..25 | fpc | 3 | ""
+	Options  string `json:"options,omitempty"`
+	Template string `json:"template,omitempty"`
+}
+
+// Ref returns the "language/version" wire reference.
+func (l ProblemLanguage) Ref() string {
+	if l.Version == "" {
+		return l.Language
+	}
+	return l.Language + "/" + l.Version
+}
+
+const (
+	maxLanguageOptionsBytes  = 256
+	maxLanguageTemplateBytes = 64 * 1024
+)
+
+// languageOptionsPattern constrains compile options to a shell-safe
+// charset: the worker splits the string on whitespace into fixed argv
+// entries, so quotes, semicolons, backslashes and redirects are rejected.
+var languageOptionsPattern = regexp.MustCompile(`^[A-Za-z0-9+=.,:_@/ \-]*$`)
+
+// ValidateProblemLanguages checks a problem's pinned language list: known
+// refs, no duplicate language/version pairs, shell-safe options.
+func ValidateProblemLanguages(languages []ProblemLanguage) error {
+	seen := map[string]bool{}
+	for _, entry := range languages {
+		if entry.Version == "" && entry.Language != "" {
+			if _, _, ok := SplitLanguageRef(entry.Language); !ok {
+				return fmt.Errorf("unknown language %q", entry.Ref())
+			}
+		} else if _, _, ok := SplitLanguageRef(entry.Ref()); !ok {
+			return fmt.Errorf("unknown language %q", entry.Ref())
+		}
+		ref := entry.Ref()
+		if seen[ref] {
+			return fmt.Errorf("duplicate language %q", ref)
+		}
+		seen[ref] = true
+		if len(entry.Options) > maxLanguageOptionsBytes {
+			return fmt.Errorf("language %q options too long", ref)
+		}
+		if entry.Options != "" && !languageOptionsPattern.MatchString(entry.Options) {
+			return fmt.Errorf("language %q options contain unsupported characters", ref)
+		}
+		if len(entry.Template) > maxLanguageTemplateBytes {
+			return fmt.Errorf("language %q template too large", ref)
+		}
+	}
+	return nil
+}
+
+// FindProblemLanguage returns the pinned entry for a language/version ref.
+func FindProblemLanguage(languages []ProblemLanguage, ref string) (ProblemLanguage, bool) {
 	language, version, ok := SplitLanguageRef(ref)
 	if !ok {
-		return false
+		return ProblemLanguage{}, false
 	}
-	if len(allowed) == 0 {
-		// Legacy default: the pre-TopCoder slugs only.
-		switch language {
-		case "python", "go", "cpp":
-			return version == "" || language == "cpp" && version == "17" || language == "python" && version == "3"
-		default:
-			return version == ""
+	for _, entry := range languages {
+		if entry.Language == language && entry.Version == version {
+			return entry, true
 		}
 	}
-	for _, entry := range allowed {
-		l, v, ok := SplitLanguageRef(entry)
-		if ok && l == language && v == version {
-			return true
-		}
-	}
-	return false
+	return ProblemLanguage{}, false
 }
 
 // WireLanguageVersion extracts the version part of "cpp/11" ("11"); bare

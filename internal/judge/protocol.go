@@ -190,7 +190,10 @@ type Job struct {
 	Language     string `json:"language"`     // go | cpp | c | python | java | pascal
 	// LanguageVersion is the secondary selector ("11" for cpp, "8" for
 	// java; empty for version-less executors).
-	LanguageVersion string          `json:"language_version,omitempty"`
+	LanguageVersion string `json:"language_version,omitempty"`
+	// LanguageOptions carries problem-pinned compile flags ("-O2" etc.);
+	// the worker appends them verbatim to its compile argv.
+	LanguageOptions string          `json:"language_options,omitempty"`
 	Sources         []Source        `json:"sources"`
 	Tests           []Test          `json:"tests"`
 	Limits          Limits          `json:"limits"`
@@ -289,6 +292,9 @@ func (j Job) Validate() error {
 	}
 	if !WireLanguages[j.Language] {
 		return fmt.Errorf("language %q is not in the worker language table (go/cpp/c/python)", j.Language)
+	}
+	if j.LanguageOptions != "" && len(j.LanguageOptions) > 256 {
+		return errors.New("language_options must be at most 256 characters")
 	}
 	if _, err := uuid.Parse(j.SubmissionID); err != nil {
 		return errors.New("submission_id must be a uuid")

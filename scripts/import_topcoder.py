@@ -360,6 +360,124 @@ def display_difficulty(entry):
     return "unrated"
 
 
+# ---------------------------------------------------------------------------
+# Per-language starter templates generated from the Definition signature.
+
+TC_TYPE_MAP = {
+    "int":      {"cpp": "int",            "java": "int",       "pascal": "longint"},
+    "int[]":    {"cpp": "vector<int>",    "java": "int[]",     "pascal": "array of longint"},
+    "long":     {"cpp": "long long",      "java": "long",      "long": "long"},
+    "long[]":   {"cpp": "vector<long long>", "java": "long[]", "pascal": "array of int64"},
+    "String":   {"cpp": "string",         "java": "String",    "pascal": "AnsiString"},
+    "String[]": {"cpp": "vector<string>", "java": "String[]",  "pascal": "array of AnsiString"},
+    "double":   {"cpp": "double",         "java": "double",    "pascal": "double"},
+    "double[]": {"cpp": "vector<double>", "java": "double[]",  "pascal": "array of double"},
+    "bool":     {"cpp": "bool",           "java": "boolean",   "pascal": "boolean"},
+    "char":     {"cpp": "char",           "java": "char",      "pascal": "char"},
+}
+
+SIGNATURE_PATTERN = re.compile(
+    r"\s*([A-Za-z0-9_\[\]]+)\s+([A-Za-z0-9_]+)\s*\((.*)\)\s*$", re.S)
+
+DEFAULT_RETURNS = {
+    "int": "0", "long": "0", "long long": "0", "double": "0",
+    "String": '""', "bool": "false", "char": "'\\0'",
+}
+
+
+def parse_signature(signature):
+    """Return (return_type, method_name, [(type, name), ...])."""
+    match = SIGNATURE_PATTERN.match(signature or "")
+    if not match:
+        return None
+    ret, method, params_text = match.group(1), match.group(2), match.group(3).strip()
+    params = []
+    if params_text:
+        for i, chunk in enumerate(params_text.split(",")):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            parts = chunk.rsplit(" ", 1)
+            if len(parts) == 2:
+                params.append((parts[0].strip(), parts[1].strip()))
+            else:
+                params.append((chunk, f"param{i}"))
+    return ret, method, params
+
+
+def mapped(tc_type, language):
+    return TC_TYPE_MAP.get(tc_type, {}).get(language, tc_type)
+
+
+def default_return(ret_type, language):
+    cpp_type = TC_TYPE_MAP.get(ret_type, {}).get("cpp", ret_type)
+    if cpp_type.startswith("vector"):
+        return "{}"
+    return DEFAULT_RETURNS.get(ret_type, DEFAULT_RETURNS.get(cpp_type, ""))
+
+
+def cpp_template(class_name, ret, method, params):
+    rendered = ", ".join(f"{mapped(t, 'cpp')} {n}" for t, n in params)
+    body = default_return(ret, "cpp")
+    return (
+        "#include <bits/stdc++.h>\nusing namespace std;\n\n"
+        f"class {class_name} {{\n  public:\n"
+        f"    {mapped(ret, 'cpp')} {method}({rendered}) {{\n"
+        f"        // TODO: solve\n        return {body};\n    }}\n}};\n"
+    )
+
+
+def java_template(class_name, ret, method, params):
+    rendered = ", ".join(f"{mapped(t, 'java')} {n}" for t, n in params)
+    body = default_return(ret, "java")
+    if mapped(ret, "java") == "String":
+        body = '""'
+    if mapped(ret, "java") == "boolean":
+        body = "false"
+    if mapped(ret, "java") == "boolean":
+        body = "false"
+    return (
+        "import java.util.*;\n\n"
+        f"public class {class_name} {{\n"
+        f"    public {mapped(ret, 'java')} {method}({rendered}) {{\n"
+        f"        // TODO: solve\n        return {body};\n    }}\n}}\n"
+    )
+
+
+def pascal_template(class_name, ret, method, params):
+    # Pascal separates parameter groups with semicolons.
+    rendered = "; ".join(f"{n}: {mapped(t, 'pascal')}" for t, n in params)
+    unit_ret = mapped(ret, "pascal")
+    return (
+        "{$mode objfpc}{$H+}\nuses SysUtils, Math;\n\n"
+        f"type\n  T{class_name} = class\n"
+        f"    function {method}({rendered}): {unit_ret};\n  end;\n\n"
+        f"function T{class_name}.{method}({rendered}): {unit_ret};\nbegin\n"
+        f"  Result := {default_return(ret, 'pascal') or '0'};\nend;\n\n"
+        "begin\nend.\n"
+    )
+
+
+def build_languages(parsed, cpp_options="-O2"):
+    """The pinned TopCoder language list: C++ 11-23 / Java 8-25 /
+    Free Pascal, each carrying a starter template generated from the
+    Definition signature."""
+    definition = parsed.get("definition") or {}
+    signature = definition.get("Method signature", "")
+    class_name = definition.get("Class", "Solution")
+    parsed_signature = parse_signature(signature)
+    languages = []
+    cpp = cpp_template(class_name, *(parsed_signature[0], parsed_signature[1], parsed_signature[2])) if parsed_signature else ""
+    java = java_template(class_name, *parsed_signature[0:3]) if parsed_signature else ""
+    pascal = pascal_template(class_name, *parsed_signature[0:3]) if parsed_signature else ""
+    for version in ("11", "14", "17", "20", "23"):
+        languages.append({"language": "cpp", "version": version, "options": cpp_options, "template": cpp})
+    for version in ("8", "11", "17", "21", "25"):
+        languages.append({"language": "java", "version": version, "template": java})
+    languages.append({"language": "pascal", "version": "fpc", "template": pascal})
+    return languages
+
+
 def build_sections(problem, parsed):
     """Custom-mode sections: 信息 / 描述 / 定义 / 约定 (markdown blocks)."""
     base = "https://archive.topcoder.com"
@@ -481,11 +599,7 @@ def import_problem(client, entry, bank_id, dry_run=False):
         "visibility": "public",
         "tags": entry["categories"],
         "difficulty": difficulty_of(entry),
-        "allowedLanguages": [
-            "cpp/11", "cpp/14", "cpp/17", "cpp/20", "cpp/23",
-            "java/8", "java/11", "java/17", "java/21", "java/25",
-            "pascal/fpc",
-        ],
+        "languages": build_languages(parsed),
         "reason": f"TopCoder archive import ({entry['round']}, {statement_id})",
     }
     detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")

@@ -205,28 +205,11 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	// Per-problem language pinning: TopCoder-class problems accept exactly
-	// the listed language/version refs; problems without a list keep the
+	// the listed language/version entries; problems without a list keep the
 	// legacy gate.
-	if len(detail.AllowedLanguages) > 0 {
-		ref := strings.ToLower(strings.TrimSpace(input.Language))
-		if i := strings.IndexByte(ref, '/'); i < 0 {
-			// Legacy slugs map onto refs so old clients keep working where
-			// the ref is in the list.
-			switch ref {
-			case "cpp17":
-				ref = "cpp/17"
-			case "python3":
-				ref = "python/3"
-			}
-		}
-		allowed := false
-		for _, entry := range detail.AllowedLanguages {
-			if strings.EqualFold(entry, ref) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+	if len(detail.Languages) > 0 {
+		ref := normalizeLanguageRef(input.Language)
+		if _, pinned := problem.FindProblemLanguage(detail.Languages, ref); !pinned {
 			return SubmissionView{}, ErrInvalidSubmission
 		}
 	}
@@ -301,7 +284,8 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if err != nil {
 		return SubmissionView{}, err
 	}
-	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText)
+	_, languageOptions := resolveLanguageOptions(detail.Languages, stored.Language)
+	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText, languageOptions)
 	if err != nil {
 		return SubmissionView{}, err
 	}
@@ -620,7 +604,9 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	// A rejudge snapshots the scoring model afresh: historical revisions
 	// keep the weights they were judged under.
 	rejudgeSnapshot := buildScoreSnapshot(problemRevision.TypeCode, testdata)
-	job, err := buildJob(ctx, objects, storage, stored, problemRevision, testdata, revision, stored.source, stored.partnerSource)
+	problemDetail, _ := s.problems.Problem(actor, stored.ProblemSlug)
+	_, languageOptions := resolveLanguageOptions(problemDetail.Languages, stored.Language)
+	job, err := buildJob(ctx, objects, storage, stored, problemRevision, testdata, revision, stored.source, stored.partnerSource, languageOptions)
 	if err != nil {
 		s.mu.Unlock()
 		return SubmissionView{}, err
@@ -1004,7 +990,7 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 // interactor.cpp, harness, headers and wrap fragments — is materialized into
 // the object store and referenced by uuid in the file table; nothing is
 // written to the API host's filesystem.
-func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint, stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source, partnerSource string) (Job, error) {
+func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint, stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source, partnerSource, languageOptions string) (Job, error) {
 	language, ok := WireLanguage(stored.Language)
 	if !ok {
 		return Job{}, ErrInvalidSubmission
@@ -1018,8 +1004,10 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	job := Job{
 		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(),
 		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
-		ProblemType: problemRevision.TypeCode, Language: language,
+		ProblemType:     problemRevision.TypeCode,
+		Language:        language,
 		LanguageVersion: problem.WireLanguageVersion(stored.Language),
+		LanguageOptions: languageOptions,
 		Storage:         storage,
 		Limits: Limits{
 			CPUMs: int64(problemRevision.TimeLimitMS), WallMs: int64(problemRevision.TimeLimitMS * 2),
@@ -1259,24 +1247,9 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	if err != nil {
 		return "", "", ErrSubmissionForbidden
 	}
-	if len(detail.AllowedLanguages) > 0 {
-		ref := language
-		if i := strings.IndexByte(ref, '/'); i < 0 {
-			switch ref {
-			case "cpp17":
-				ref = "cpp/17"
-			case "python3":
-				ref = "python/3"
-			}
-		}
-		allowed := false
-		for _, entry := range detail.AllowedLanguages {
-			if strings.EqualFold(entry, ref) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
+	if len(detail.Languages) > 0 {
+		ref := normalizeLanguageRef(language)
+		if _, pinned := problem.FindProblemLanguage(detail.Languages, ref); !pinned {
 			return "", "", ErrInvalidSubmission
 		}
 	}
@@ -1299,6 +1272,8 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 		},
 	}
 	job.Tests = []Test{{CaseID: caseID}}
+	_, sampleOptions := resolveLanguageOptions(detail.Languages, language)
+	job.LanguageOptions = sampleOptions
 	m := newMaterializer(objects, req.Actor, req.ProblemSlug)
 	mainID, err := m.text(ctx, req.Source, "source", "text/plain; charset=utf-8")
 	if err != nil {
@@ -1363,6 +1338,34 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 
 // validSubmissionLanguage accepts every registered language/version ref
 // (bare "go" or "cpp/11"); per-problem allow-lists gate further in Create.
+// resolveLanguageOptions finds the pinned compile options for a stored
+// language ref ("cpp/11" or legacy "cpp17").
+func resolveLanguageOptions(languages []problem.ProblemLanguage, stored string) (problem.ProblemLanguage, string) {
+	entry, ok := problem.FindProblemLanguage(languages, normalizeLanguageRef(stored))
+	if !ok {
+		return ProblemLanguageZero, ""
+	}
+	return entry, entry.Options
+}
+
+// ProblemLanguageZero avoids importing a zero-value literal at call sites.
+var ProblemLanguageZero = problem.ProblemLanguage{}
+
+// normalizeLanguageRef maps legacy slugs onto "language/version" refs so
+// old clients keep submitting against pinned lists.
+func normalizeLanguageRef(raw string) string {
+	ref := strings.ToLower(strings.TrimSpace(raw))
+	if strings.IndexByte(ref, '/') < 0 {
+		switch ref {
+		case "cpp17":
+			ref = "cpp/17"
+		case "python3":
+			ref = "python/3"
+		}
+	}
+	return ref
+}
+
 func validSubmissionLanguage(language string) bool {
 	if problem.ValidLanguageRef(language) {
 		return true

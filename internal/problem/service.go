@@ -122,10 +122,10 @@ type Problem struct {
 	// "no tags" from an old build.
 	Tags       []string   `json:"tags"`
 	Difficulty Difficulty `json:"difficulty,omitempty"`
-	// AllowedLanguages pins the exact "language/version" refs the problem
-	// accepts (TopCoder-class problems list all supported versions);
-	// empty keeps the legacy default set.
-	AllowedLanguages []string `json:"allowedLanguages,omitempty"`
+	// Languages pins the exact executors the problem accepts, each with
+	// optional compile options and a starter template (templates are
+	// served on the detail view; list summaries strip them).
+	Languages []ProblemLanguage `json:"languages,omitempty"`
 	// Stats and the caller's solve state are filled by the API layer.
 	Stats     *ProblemStats `json:"stats,omitempty"`
 	MyStatus  string        `json:"myStatus,omitempty"`
@@ -167,24 +167,24 @@ type ProblemInput struct {
 	Constraints   string             `json:"constraints,omitempty"`
 	Sections      []StatementSection `json:"sections,omitempty"`
 
-	Locales          []LocalizedContent `json:"locales,omitempty"`
-	Slug             string             `json:"slug"`
-	BankID           *uuid.UUID         `json:"bankId,omitempty"`
-	DomainID         uuid.UUID          `json:"domainId,omitempty"`
-	Locale           string             `json:"locale"`
-	Title            string             `json:"title"`
-	Statement        string             `json:"statement,omitempty"`
-	InputSpec        string             `json:"inputSpec,omitempty"`
-	OutputSpec       string             `json:"outputSpec,omitempty"`
-	TypeCode         string             `json:"typeCode"`
-	TypeConfig       map[string]any     `json:"typeConfig,omitempty"`
-	Visibility       Visibility         `json:"visibility"`
-	Tags             []string           `json:"tags,omitempty"`
-	Difficulty       *Difficulty        `json:"difficulty,omitempty"`
-	AllowedLanguages []string           `json:"allowedLanguages,omitempty"`
-	TimeLimitMS      int                `json:"timeLimitMs"`
-	MemoryLimitKB    int                `json:"memoryLimitKb"`
-	Reason           string             `json:"reason,omitempty"`
+	Locales       []LocalizedContent `json:"locales,omitempty"`
+	Slug          string             `json:"slug"`
+	BankID        *uuid.UUID         `json:"bankId,omitempty"`
+	DomainID      uuid.UUID          `json:"domainId,omitempty"`
+	Locale        string             `json:"locale"`
+	Title         string             `json:"title"`
+	Statement     string             `json:"statement,omitempty"`
+	InputSpec     string             `json:"inputSpec,omitempty"`
+	OutputSpec    string             `json:"outputSpec,omitempty"`
+	TypeCode      string             `json:"typeCode"`
+	TypeConfig    map[string]any     `json:"typeConfig,omitempty"`
+	Visibility    Visibility         `json:"visibility"`
+	Tags          []string           `json:"tags,omitempty"`
+	Difficulty    *Difficulty        `json:"difficulty,omitempty"`
+	Languages     []ProblemLanguage  `json:"languages,omitempty"`
+	TimeLimitMS   int                `json:"timeLimitMs"`
+	MemoryLimitKB int                `json:"memoryLimitKb"`
+	Reason        string             `json:"reason,omitempty"`
 }
 
 type ProblemUpdate struct {
@@ -610,13 +610,8 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if input.Difficulty != nil && !validDifficulty(*input.Difficulty) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	allowed := make([]string, 0, len(input.AllowedLanguages))
-	for _, ref := range input.AllowedLanguages {
-		l, v, ok := SplitLanguageRef(ref)
-		if !ok {
-			return ProblemDetail{}, ErrInvalidInput
-		}
-		allowed = append(allowed, l+"/"+v)
+	if err := ValidateProblemLanguages(input.Languages); err != nil {
+		return ProblemDetail{}, ErrInvalidInput
 	}
 	localized := input.Locales
 	if localized == nil {
@@ -643,8 +638,8 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if input.Difficulty != nil {
 		p.meta.Difficulty = *input.Difficulty
 	}
-	if len(allowed) > 0 {
-		p.AllowedLanguages = allowed
+	if len(input.Languages) > 0 {
+		p.Languages = append([]ProblemLanguage(nil), input.Languages...)
 	}
 	revision := Revision{
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
@@ -1187,15 +1182,31 @@ func (p *storedProblem) revisionByID(id uuid.UUID) (Revision, bool) {
 }
 
 func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
+	return s.summaryOptionsLocked(p, false)
+}
+
+// summaryOptionsLocked builds the summary; includeTemplates controls
+// whether per-language starter templates ride along (detail view yes —
+// the editor pre-fills from them — list summaries stay lean).
+func (s *Service) summaryOptionsLocked(p *storedProblem, includeTemplates bool) ProblemSummary {
 	summary := ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
 	summary.Tags, summary.Difficulty = s.viewMetaLocked(p)
+	if len(summary.Languages) > 0 {
+		summary.Languages = append([]ProblemLanguage(nil), summary.Languages...)
+	}
+	if !includeTemplates {
+		for i := range summary.Languages {
+			summary.Languages[i].Template = ""
+		}
+	}
 	return summary
 }
 
 func (s *Service) detailLocked(p *storedProblem) ProblemDetail {
 	return ProblemDetail{
-		ProblemSummary: s.summaryLocked(p), Revisions: cloneRevisionsDescending(p.revisions),
-		Grants: append(make([]Grant, 0, len(p.grants)), p.grants...),
+		ProblemSummary: s.summaryOptionsLocked(p, true),
+		Revisions:      cloneRevisionsDescending(p.revisions),
+		Grants:         append(make([]Grant, 0, len(p.grants)), p.grants...),
 	}
 }
 

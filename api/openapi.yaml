@@ -3279,6 +3279,13 @@ components:
               type: string
               enum: [unrated, easy, medium, hard]
               description: Setter-chosen difficulty (defaults to unrated).
+            languages:
+              type: array
+              description: |
+                The problem's pinned executor list — submissions and IDE runs
+                must use one of these entries. Templates are served on the
+                detail view only; list summaries strip them.
+              items: {$ref: '#/components/schemas/ProblemLanguage'}
             stats:
               $ref: '#/components/schemas/ProblemStats'
             myStatus:
@@ -3319,6 +3326,22 @@ components:
         data: {$ref: '#/components/schemas/ProblemSummaryList'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ProblemLanguage:
+      type: object
+      required: [language, version]
+      properties:
+        language: {type: string, enum: [cpp, java, pascal, python, go, c]}
+        version: {type: string, description: '"11".."23" for cpp, "8".."25" for java, "fpc" for pascal, "3" for python; empty for go/c.'}
+        options:
+          type: string
+          maxLength: 256
+          description: Server-pinned compile flags appended to the build command (e.g. "-O2 -march=native"); not user-editable.
+        template:
+          type: string
+          description: |
+            Starter code pre-fill for this language (TopCoder class skeleton
+            with the parsed method signature). Detail view only — list
+            summaries omit it.
     ProblemStats:
       type: object
       required: [submissionCount, acceptedCount]
@@ -3910,8 +3933,8 @@ components:
           description: |
             Executor reference: bare slug (python3|go|cpp17, legacy) or
             "language/version" (cpp/11..23, java/8..25, pascal/fpc,
-            python/3) — must be in the problem's allowedLanguages when it
-            pins a list (TopCoder-class problems do).
+            python/3) — must be in the problem's languages list when it
+            pins one (TopCoder-class problems do).
         source: {type: string, minLength: 1, maxLength: 1048576}
         partnerSource:
           type: string

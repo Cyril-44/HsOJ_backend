@@ -369,3 +369,82 @@ func TestProblemBankFilter(t *testing.T) {
 		t.Fatalf("invalid bankId: %d", record.Code)
 	}
 }
+
+// Per-problem language pinning: entries with options/templates gate
+// submissions, templates ride the detail view only, and bad entries are
+// rejected at create time.
+func TestProblemLanguagePinning(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "langpin-owner@hsoj.local")
+	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "langpin-task", Locale: "en-US", Title: "LangPin", TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Languages: []problem.ProblemLanguage{
+			{Language: "cpp", Version: "17", Options: "-O2 -march=native", Template: "class X {};"},
+			{Language: "java", Version: "17"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	detail := doJSON(t, s, http.MethodGet, "/problems/langpin-task", ownerToken, "")
+	body := detail.Body.String()
+	if !strings.Contains(body, `"template":"class X {};"`) || !strings.Contains(body, `-O2 -march=native`) {
+		t.Fatalf("detail must carry template+options: %s", body)
+	}
+	list := doJSON(t, s, http.MethodGet, "/problems", ownerToken, "")
+	listBody := list.Body.String()
+	if strings.Contains(listBody, "class X {};") {
+		t.Fatal("list leaked templates")
+	}
+	if !strings.Contains(listBody, `-O2 -march=native`) {
+		t.Fatal("list lost options")
+	}
+
+	// Publish the problem revision, then test data, so submissions reach
+	// the language gate.
+	detail0, err := s.problemService.Problem(ownerID, "langpin-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(ownerID, "langpin-task", detail0.CurrentRevision.ID, "publish langpin fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishTestdataDraft(ownerID, "langpin-task", problem.DraftInput{
+		TypeCode: "traditional", SubtaskMode: false,
+		Groups: []problem.DraftGroup{{
+			Name: "g", ScoringType: "sum", ScoreWeight: 100,
+			Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+		}},
+		Reason: "publish langpin fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gating: pinned refs pass, unpinned refs are rejected outright.
+	for lang, ok := range map[string]bool{"cpp/17": true, "java/17": true, "cpp17": true, "cpp/20": false, "python/3": false} {
+		payload, _ := json.Marshal(map[string]string{
+			"problemSlug": "langpin-task", "language": lang, "source": "int main(){}",
+		})
+		record := doJSON(t, s, http.MethodPost, "/submissions", ownerToken, string(payload))
+		passed := record.Code == http.StatusAccepted
+		if passed != ok {
+			t.Fatalf("language %s: accepted=%v want %v (%d %s)", lang, passed, ok, record.Code, record.Body.String())
+		}
+	}
+
+	// Invalid entries rejected at create: duplicate ref, bad options, unknown language.
+	for name, langs := range map[string][]problem.ProblemLanguage{
+		"duplicate":   {{Language: "cpp", Version: "17"}, {Language: "cpp", Version: "17"}},
+		"bad options": {{Language: "cpp", Version: "17", Options: "-O2; rm -rf /"}},
+		"unknown":     {{Language: "rust", Version: ""}},
+	} {
+		if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+			Slug: "langpin-bad-" + name, Locale: "en-US", Title: "Bad", TypeCode: "traditional",
+			Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+			Languages: langs,
+		}); err == nil {
+			t.Fatalf("%s languages must be rejected", name)
+		}
+	}
+}
