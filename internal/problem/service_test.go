@@ -25,7 +25,7 @@ func TestProblemTypeAndBankModel(t *testing.T) {
 		t.Fatalf("primary local bank not seeded: %#v", banks)
 	}
 	types := service.Types()
-	want := []string{"traditional", "interactive", "communication", "output_only"}
+	want := []string{"traditional", "interactive", "communication", "output_only", "tc_class"}
 	if len(types) != len(want) {
 		t.Fatalf("unexpected problem types: %#v", types)
 	}

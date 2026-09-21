@@ -30,6 +30,7 @@ import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -210,8 +211,26 @@ class HsOJClient:
         req.add_header("Content-Type", "application/json")
         if idempotency_key:
             req.add_header("Idempotency-Key", idempotency_key)
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = resp.read()
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            code, message = "", detail[:300]
+            try:
+                parsed = json.loads(detail)
+                code = parsed.get("error", {}).get("code", "")
+                message = parsed.get("error", {}).get("message", detail[:300])
+            except (ValueError, AttributeError):
+                pass
+            hint = ""
+            if code.startswith("recaptcha"):
+                hint = (" — the server enforces reCAPTCHA on this route; "
+                        "temporarily disable it (recaptcha.enabled=false or "
+                        "RECAPTCHA_ENABLED=false) and restart the API for the import")
+            raise RuntimeError(
+                f"{method} {path} -> HTTP {exc.code} [{code or 'no-code'}]: {message}{hint}"
+            ) from None
         return json.loads(body) if body else {}
 
     def login(self, email, password):
@@ -410,6 +429,25 @@ def import_problem(client, entry, dry_run=False):
             "examples": len(parsed["examples"]), "samples": len(draft["groups"][0]["cases"])}
 
 
+def preflight(client):
+    """Fail fast with an actionable message when the running backend is
+    older than the TopCoder support (tc_class type, allowedLanguages)."""
+    try:
+        result = client.request("GET", "/problem-types")
+    except RuntimeError as exc:
+        raise SystemExit(f"preflight failed: {exc}")
+    types = {item.get("code") for item in result.get("data", {}).get("items", [])}
+    if "tc_class" not in types:
+        raise SystemExit(
+            "this backend does not support the tc_class problem type — it is "
+            "running a build from before the TopCoder support landed. "
+            "Rebuild and restart the API (go build -o bin/api ./cmd/api && "
+            "restart), then rerun this script; failed problems are not "
+            "recorded in the state file, so everything retries from the top."
+        )
+    print("preflight ok: tc_class supported")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -433,6 +471,7 @@ def main():
 
     client = HsOJClient(args.base, token="")
     client.login(args.email, args.password)
+    preflight(client)
 
     ok = failed = skipped = 0
     for entry in entries:
