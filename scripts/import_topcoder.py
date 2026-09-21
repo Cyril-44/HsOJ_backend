@@ -339,7 +339,7 @@ class HsOJClient:
 
 def slugify(name, round_name, statement_id):
     """统一题号：tc + TopCoder statement id（如 tc18239）；题目名保留在
-    标题与信息板块里。"""
+    title and the Info section's original-problem link."""
     return f"tc{statement_id}"
 
 
@@ -479,22 +479,23 @@ def build_languages(parsed, cpp_options="-O2"):
 
 
 def build_sections(problem, parsed):
-    """Custom-mode sections: 信息 / 描述 / 定义 / 约定 (markdown blocks)."""
+    """Custom-mode sections: Info / Statement / Definition / Constraints
+    (markdown blocks)."""
     base = "https://archive.topcoder.com"
-    info = [f"- 原题：[{problem['name']}]({base}/ProblemStatement/pm/{problem['statement_id']})"]
+    info = [f"- Original problem: [{problem['name']}]({base}/ProblemStatement/pm/{problem['statement_id']})"]
     if problem.get("round_id"):
-        info.append(f"- 比赛：[{problem['round']}]({base}/RoundOverview/rd/{problem['round_id']})"
-                    f" · [数据与统计]({base}/ProblemDetail/rd/{problem['round_id']}/pm/{problem['statement_id']})")
+        info.append(f"- Round: [{problem['round']}]({base}/RoundOverview/rd/{problem['round_id']})"
+                    f" · [Statistics]({base}/ProblemDetail/rd/{problem['round_id']}/pm/{problem['statement_id']})")
     else:
-        info.append(f"- 比赛：{problem['round']}")
-    info.append(f"- 作者：{problem['writer']} · 日期：{problem['date'][:10]}")
+        info.append(f"- Round: {problem['round']}")
+    info.append(f"- Writer: {problem['writer']} · Date: {problem['date'][:10]}")
     level = display_difficulty(problem)
     if level != "unrated":
-        info.append(f"- 难度：{level}")
+        info.append(f"- Difficulty: {level}")
     if problem["categories"]:
-        info.append(f"- 分类：{', '.join(problem['categories'])}")
-    sections = [{"type": "markdown", "title": "信息", "markdown": "\n".join(info)}]
-    sections.append({"type": "markdown", "title": "描述",
+        info.append(f"- Categories: {', '.join(problem['categories'])}")
+    sections = [{"type": "markdown", "title": "Info", "markdown": "\n".join(info)}]
+    sections.append({"type": "markdown", "title": "Statement",
                      "markdown": html_to_markdown(parsed["statement"])})
 
     definition = parsed.get("definition") or {}
@@ -503,7 +504,7 @@ def build_sections(problem, parsed):
         if key in definition:
             value = re.sub(r"\s+", " ", definition[key]).strip().strip("`")
             def_lines.append(f"- **{key}**: `{value}`")
-    sections.append({"type": "markdown", "title": "定义", "markdown": "\n".join(def_lines)})
+    sections.append({"type": "markdown", "title": "Definition", "markdown": "\n".join(def_lines)})
 
     convention = []
     if parsed["notes"]:
@@ -515,7 +516,7 @@ def build_sections(problem, parsed):
         convention.append("### Constraints\n")
         convention.extend(f"- {constraint}" for constraint in parsed["constraints"])
     if convention:
-        sections.append({"type": "markdown", "title": "约定", "markdown": "\n".join(convention)})
+        sections.append({"type": "markdown", "title": "Constraints", "markdown": "\n".join(convention)})
     return sections
 
 
@@ -524,7 +525,7 @@ def sample_sections(examples):
     sections = []
     for i, example in enumerate(examples, 1):
         sections.append({
-            "type": "sample", "title": f"样例 #{i}",
+            "type": "sample", "title": f"Sample #{i}",
             "sample": {
                 "input": "\n".join(example["input"]) + "\n",
                 "output": example["expected"] + "\n",
@@ -579,7 +580,8 @@ def import_problem(client, entry, bank_id, dry_run=False):
         return {"slug": slug, "status": "skipped",
                 "reason": "missing class definition or examples"}
 
-    # 题面样例 = 前 min(n/2, 5) 个 + 所有带解释的；测试数据 = 全部样例。
+    # Statement samples = first min(n/2, 5) + every explained one;
+    # test data = the full example set.
     samples = sample_selection(parsed["examples"])
 
     if dry_run:
@@ -604,7 +606,7 @@ def import_problem(client, entry, bank_id, dry_run=False):
     }
     detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")
 
-    # 测试数据全量入库：每个题面样例都是一个测试点。
+    # All examples become test data cases.
     file_ids = {}
     for i, example in enumerate(parsed["examples"], 1):
         key = f"{statement_id}-ex{i}"
