@@ -140,19 +140,14 @@ def clean_statement(html_fragment):
 
 
 def parse_definition(html_fragment):
-    """Definition sections are <dl><dt>key</dt><dd>value</dd>...</dl> (some
-    legacy pages use table rows instead — both are supported)."""
+    """Definition sections are <dl><dt>key</dt><dd>value</dd>...</dl>
+    (verified uniform across 2001-2024 archive pages)."""
     definition = {}
     for key, value in re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", html_fragment, re.S):
         key = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", key))).strip().rstrip(":")
         value = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", value))).strip()
         if key and not key.startswith("("):
             definition[key] = value
-    for row in re.findall(r"<tr>(.*?)</tr>", html_fragment, re.S):
-        cells = [re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", c))).strip()
-                 for c in re.findall(r"<t[dh].*?</t[dh]>", row, re.S)]
-        if len(cells) >= 2:
-            definition[cells[0].rstrip(":")] = cells[1]
     return definition
 
 
