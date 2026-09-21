@@ -1214,6 +1214,7 @@ paths:
       parameters:
         - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}
         - {name: ownerId, in: query, schema: {type: string, format: uuid}}
+        - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
       responses:
         "200":
           description: Visible problem summaries

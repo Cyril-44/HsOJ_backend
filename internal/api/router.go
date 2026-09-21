@@ -981,6 +981,14 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.OwnerID = ownerID
 	}
+	if raw := r.URL.Query().Get("bankId"); raw != "" {
+		bankID, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid bankId", map[string]any{"field": "bankId", "reason": "format"})
+			return
+		}
+		filter.BankID = bankID
+	}
 	items := s.problemService.ListProblems(u.ID, filter)
 	s.fillProblemStats(u.ID, items)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})

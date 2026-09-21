@@ -315,3 +315,57 @@ func TestPublicUserDirectory(t *testing.T) {
 	}
 	_ = secondToken
 }
+
+// Problems can be filtered by their problem bank (e.g. the TopCoder
+// archive bank); the importer pins bankId on every create.
+func TestProblemBankFilter(t *testing.T) {
+	s := fixServer(t)
+	sinkBootstrapAdmin(t, s)
+	adminID, adminToken := fixUser(t, s, "bankfilter-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	_, ownerToken := fixUser(t, s, "bankfilter-owner@hsoj.local")
+
+	created := doJSON(t, s, http.MethodPost, "/problem-banks", adminToken,
+		`{"slug":"topcoder","displayName":"TopCoder","kind":"local","adapter":"builtin"}`)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create bank: %d %s", created.Code, created.Body.String())
+	}
+	var bank struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &bank); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ slug, bankID string }{
+		{"banked-task", bank.Data.ID},
+		{"loose-task", ""},
+	} {
+		body := `{"slug":"` + tc.slug + `","locale":"en-US","title":"` + tc.slug + `","typeCode":"traditional",
+			"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144`
+		if tc.bankID != "" {
+			body += `,"bankId":"` + tc.bankID + `"`
+		}
+		body += `}`
+		if record := doJSON(t, s, http.MethodPost, "/problems", ownerToken, body); record.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", tc.slug, record.Code, record.Body.String())
+		}
+	}
+
+	list := doJSON(t, s, http.MethodGet, "/problems?bankId="+bank.Data.ID, ownerToken, "")
+	if list.Code != http.StatusOK {
+		t.Fatalf("bankId list: %d %s", list.Code, list.Body.String())
+	}
+	body := list.Body.String()
+	if !strings.Contains(body, "banked-task") || strings.Contains(body, "loose-task") {
+		t.Fatalf("bankId filter: %s", body)
+	}
+	// Bad uuid → 400 with field detail.
+	if record := doJSON(t, s, http.MethodGet, "/problems?bankId=nope", ownerToken, ""); record.Code != http.StatusBadRequest {
+		t.Fatalf("invalid bankId: %d", record.Code)
+	}
+}

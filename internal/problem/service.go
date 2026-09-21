@@ -491,6 +491,7 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 type ListFilter struct {
 	DomainID *uuid.UUID
 	OwnerID  uuid.UUID
+	BankID   uuid.UUID
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
@@ -509,6 +510,9 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 			continue
 		}
 		if f.OwnerID != uuid.Nil && p.OwnerID != f.OwnerID {
+			continue
+		}
+		if f.BankID != uuid.Nil && p.BankID != f.BankID {
 			continue
 		}
 		// Same visibility predicate as the detail endpoint (canReadLocked:

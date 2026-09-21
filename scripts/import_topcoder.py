@@ -375,7 +375,7 @@ def build_draft(examples, file_ids, statement_id):
 # Main
 
 
-def import_problem(client, entry, dry_run=False):
+def import_problem(client, entry, bank_id, dry_run=False):
     statement_id = entry["statement_id"]
     slug = slugify(entry["name"], entry["round"], statement_id)
     raw = http_get(STATEMENT_URL.format(statement_id)).decode("utf-8", "replace")
@@ -392,6 +392,7 @@ def import_problem(client, entry, dry_run=False):
                 "samples": len(samples)}
 
     create_payload = {
+        "bankId": bank_id,
         "slug": slug,
         "locale": "en-US",
         "title": f"{entry['name']} ({entry['round']})",
@@ -427,6 +428,23 @@ def import_problem(client, entry, dry_run=False):
                             key=f"tc-publish-{statement_id}")
     return {"slug": slug, "status": "imported",
             "examples": len(parsed["examples"]), "samples": len(draft["groups"][0]["cases"])}
+
+
+def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
+    """Create (or reuse) the TopCoder problem bank; imported problems land
+    there instead of the default main bank."""
+    result = client.request("GET", "/problem-banks")
+    for bank in result.get("data", {}).get("items", []):
+        if bank.get("slug") == slug:
+            return bank["id"]
+    created = client.request("POST", "/problem-banks", {
+        "slug": slug, "displayName": display_name,
+        "kind": "local", "adapter": "builtin",
+    })
+    if created.get("error"):
+        raise RuntimeError(f"create problem bank: {created['error']}")
+    print(f"created problem bank {display_name!r} ({created['data']['id']})")
+    return created["data"]["id"]
 
 
 def preflight(client):
@@ -472,6 +490,7 @@ def main():
     client = HsOJClient(args.base, token="")
     client.login(args.email, args.password)
     preflight(client)
+    bank_id = ensure_topcoder_bank(client)
 
     ok = failed = skipped = 0
     for entry in entries:
@@ -481,7 +500,7 @@ def main():
         if statement_id in state["imported"]:
             continue
         try:
-            outcome = import_problem(client, entry, dry_run=args.dry_run)
+            outcome = import_problem(client, entry, bank_id, dry_run=args.dry_run)
             print(f"[{ok + failed + skipped + 1}] {entry['name']} ({entry['round']}): {outcome}")
             if outcome["status"] in ("imported", "dry-run"):
                 ok += 1

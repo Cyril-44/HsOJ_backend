@@ -1,0 +1,172 @@
+{
+ "imported": {
+  "18239": {
+   "slug": "candybowlgame-18239",
+   "status": "imported",
+   "examples": 56,
+   "samples": 5
+  },
+  "18236": {
+   "slug": "minesweeperstrings-18236",
+   "status": "imported",
+   "examples": 32,
+   "samples": 5
+  },
+  "18235": {
+   "slug": "numreverseeasy-18235",
+   "status": "imported",
+   "examples": 11,
+   "samples": 5
+  },
+  "18240": {
+   "slug": "numreversehard-18240",
+   "status": "imported",
+   "examples": 148,
+   "samples": 6
+  },
+  "18237": {
+   "slug": "surroundarea-18237",
+   "status": "imported",
+   "examples": 196,
+   "samples": 5
+  },
+  "18173": {
+   "slug": "besttestpattern-18173",
+   "status": "imported",
+   "examples": 118,
+   "samples": 5
+  },
+  "18172": {
+   "slug": "collectboxes-18172",
+   "status": "imported",
+   "examples": 94,
+   "samples": 5
+  },
+  "18171": {
+   "slug": "equalizebags-18171",
+   "status": "imported",
+   "examples": 107,
+   "samples": 5
+  },
+  "18234": {
+   "slug": "newcardtrick-18234",
+   "status": "imported",
+   "examples": 72,
+   "samples": 6
+  },
+  "18152": {
+   "slug": "similarnumberpairs-18152",
+   "status": "imported",
+   "examples": 109,
+   "samples": 6
+  },
+  "18169": {
+   "slug": "collecttrash-18169",
+   "status": "imported",
+   "examples": 205,
+   "samples": 5
+  },
+  "18167": {
+   "slug": "frequentsubstring-18167",
+   "status": "imported",
+   "examples": 90,
+   "samples": 5
+  },
+  "18165": {
+   "slug": "skyscraperelevator-18165",
+   "status": "imported",
+   "examples": 98,
+   "samples": 5
+  },
+  "18168": {
+   "slug": "substringcoverage-18168",
+   "status": "imported",
+   "examples": 97,
+   "samples": 5
+  },
+  "18170": {
+   "slug": "weddingdancefloor-18170",
+   "status": "imported",
+   "examples": 269,
+   "samples": 6
+  },
+  "18149": {
+   "slug": "adventcalendar-18149",
+   "status": "imported",
+   "examples": 67,
+   "samples": 5
+  },
+  "18151": {
+   "slug": "examversions-18151",
+   "status": "imported",
+   "examples": 21,
+   "samples": 5
+  },
+  "18150": {
+   "slug": "mergingnumbers-18150",
+   "status": "imported",
+   "examples": 91,
+   "samples": 7
+  },
+  "18153": {
+   "slug": "randomizedparking-18153",
+   "status": "imported",
+   "examples": 23,
+   "samples": 5
+  },
+  "18164": {
+   "slug": "repeatedapplication-18164",
+   "status": "imported",
+   "examples": 84,
+   "samples": 5
+  },
+  "18145": {
+   "slug": "anewfence-18145",
+   "status": "imported",
+   "examples": 93,
+   "samples": 5
+  },
+  "18147": {
+   "slug": "based-18147",
+   "status": "imported",
+   "examples": 150,
+   "samples": 5
+  },
+  "18146": {
+   "slug": "bustravel-18146",
+   "status": "imported",
+   "examples": 113,
+   "samples": 6
+  },
+  "18148": {
+   "slug": "formtriples-18148",
+   "status": "imported",
+   "examples": 49,
+   "samples": 5
+  },
+  "18144": {
+   "slug": "nextguess-18144",
+   "status": "imported",
+   "examples": 59,
+   "samples": 5
+  },
+  "18124": {
+   "slug": "beautifulbanknotes-18124",
+   "status": "imported",
+   "examples": 41,
+   "samples": 5
+  },
+  "18102": {
+   "slug": "binaryconway-18102",
+   "status": "imported",
+   "examples": 15,
+   "samples": 7
+  },
+  "17994": {
+   "slug": "enclosedarea-17994",
+   "status": "imported",
+   "examples": 70,
+   "samples": 5
+  }
+ }
+}
