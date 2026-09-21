@@ -88,8 +88,10 @@ def parse_archive(data):
         statement = re.search(r"/ProblemStatement/pm/(\d+)", cell_hrefs[0] or "")
         if not statement:
             continue
+        round_id = re.search(r"/RoundOverview/rd/(\d+)", cell_hrefs[1] or "")
         yield {
             "statement_id": statement.group(1),
+            "round_id": round_id.group(1) if round_id else "",
             "name": cell_text[0],
             "round": cell_text[1],
             "date": cell_text[2],
@@ -124,7 +126,7 @@ def parse_statement(data):
         r"<h3>\s*Examples.*?</h3>(.*?)(?=<h3>|$)", body, re.S | re.I)
 
     result = {
-        "statement": clean_statement(statement_html),
+        "statement": html_to_markdown(statement_html),
         "definition": parse_definition(definition_html),
         "notes": strip_tags(notes_html),
         "constraints": strip_tags(constraints_html),
@@ -134,10 +136,66 @@ def parse_statement(data):
     return result
 
 
-def clean_statement(html_fragment):
-    text = html.unescape(re.sub(r"<[^>]+>", "\n", html_fragment))
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    return "\n".join(lines)
+IMAGE_HOST_FALLBACK = "https://community.topcoder.com"
+
+
+def rewrite_image_url(src):
+    """Archive pages point images at hosts that 301 into nowhere; the
+    community host serves the originals."""
+    if src.startswith("//"):
+        return "https:" + src
+    if src.startswith("http://www.topcoder.com/"):
+        return src.replace("http://www.topcoder.com", IMAGE_HOST_FALLBACK)
+    if src.startswith("/contest/problem/"):
+        return IMAGE_HOST_FALLBACK + src
+    if src.startswith("http://www.topcoder.com/"):
+        return src.replace("http://www.topcoder.com", IMAGE_HOST_FALLBACK)
+    if src.startswith("/"):
+        return IMAGE_HOST_FALLBACK + src
+    return src
+
+
+def html_to_markdown(html_fragment):
+    """Convert a TopCoder statement fragment to Markdown: bold/italic,
+    preformatted blocks, lists, links and images survive; the rest is
+    taken verbatim (no paraphrasing)."""
+    text = html_fragment
+    # Images first (with host fallback), before tag stripping.
+    def image_tag(match):
+        src = rewrite_image_url(html.unescape(match.group(1)))
+        return f"\n![statement image]({src})\n"
+    text = re.sub(r'<img[^>]+src="([^"]+)"[^>]*>', image_tag, text)
+    # Preformatted blocks: park them so inline rewriting cannot touch them.
+    pre_blocks = []
+
+    def park_pre(match):
+        inner = html.unescape(re.sub(r"<[^>]+>", "", match.group(1)))
+        pre_blocks.append(inner.strip("\n"))
+        return f"\n\x00PRE{len(pre_blocks) - 1}\x00\n"
+    text = re.sub(r"<pre>(.*?)</pre>", park_pre, text, flags=re.S)
+    # Inline formatting.
+    text = re.sub(r"<(?:b|strong)>(.*?)</(?:b|strong)>", r"**\1**", text, flags=re.S)
+    text = re.sub(r"<(?:i|em)>(.*?)</(?:i|em)>", r"*\1*", text, flags=re.S)
+    text = re.sub(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                  lambda m: f"[{m.group(2)}]({html.unescape(m.group(1))})",
+                  text, flags=re.S)
+    # Lists and paragraphs.
+    text = re.sub(r"<li[^>]*>", "\n- ", text)
+    text = re.sub(r"</(?:li|p|div|h\d|ul|ol)>", "\n", text)
+    text = re.sub(r"<br\s*/?>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    # Restore pre blocks as fenced code.
+    for i, block in enumerate(pre_blocks):
+        text = text.replace(f"\x00PRE{i}\x00", "\n```\n" + block + "\n```\n")
+    # Tidy whitespace: collapse blank runs, trim lines.
+    lines = [line.rstrip() for line in text.split("\n")]
+    out = []
+    for line in lines:
+        if line.strip() == "" and (not out or out[-1] == ""):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 def parse_definition(html_fragment):
@@ -301,42 +359,60 @@ def display_difficulty(entry):
     return "unrated"
 
 
-def statement_markdown(problem, parsed):
-    """Render the statement as markdown, embedding community-host images."""
-    parts = []
-    division = display_difficulty(problem)
-    parts.append(f"> Used in **{problem['round']}** ({problem['date'][:10]}) · "
-                 f"Writer: {problem['writer']} · Difficulty: {division} · "
-                 f"Categories: {', '.join(problem['categories']) or '—'}\n")
-    parts.append(parsed["statement"])
-    if parsed["definition"]:
-        definition = parsed["definition"]
-        parts.append("\n## Definition\n")
-        parts.append(f"- Class: `{definition.get('Class', '')}`")
-        parts.append(f"- Method: `{definition.get('Method', '')}`")
-        parts.append(f"- Parameters: {definition.get('Parameters', '')}")
-        parts.append(f"- Returns: {definition.get('Returns', '')}")
-        signature = definition.get("Method signature", "")
-        if signature:
-            parts.append(f"- Method signature: `{signature}`")
+def build_sections(problem, parsed):
+    """Custom-mode sections: 信息 / 描述 / 定义 / 约定 (markdown blocks)."""
+    base = "https://archive.topcoder.com"
+    info = [f"- 原题：[{problem['name']}]({base}/ProblemStatement/pm/{problem['statement_id']})"]
+    if problem.get("round_id"):
+        info.append(f"- 比赛：[{problem['round']}]({base}/RoundOverview/rd/{problem['round_id']})"
+                    f" · [数据与统计]({base}/ProblemDetail/rd/{problem['round_id']}/pm/{problem['statement_id']})")
+    else:
+        info.append(f"- 比赛：{problem['round']}")
+    info.append(f"- 作者：{problem['writer']} · 日期：{problem['date'][:10]}")
+    level = display_difficulty(problem)
+    if level != "unrated":
+        info.append(f"- 难度：{level}")
+    if problem["categories"]:
+        info.append(f"- 分类：{', '.join(problem['categories'])}")
+    sections = [{"type": "markdown", "title": "信息", "markdown": "\n".join(info)}]
+    sections.append({"type": "markdown", "title": "描述",
+                     "markdown": html_to_markdown(parsed["statement"])})
+
+    definition = parsed.get("definition") or {}
+    def_lines = []
+    for key in ("Class", "Method", "Parameters", "Returns", "Method signature"):
+        if key in definition:
+            value = re.sub(r"\s+", " ", definition[key]).strip().strip("`")
+            def_lines.append(f"- **{key}**: `{value}`")
+    sections.append({"type": "markdown", "title": "定义", "markdown": "\n".join(def_lines)})
+
+    convention = []
     if parsed["notes"]:
-        parts.append("\n## Notes\n")
-        for note in parsed["notes"]:
-            parts.append(f"- {note}")
+        convention.append("### Notes\n")
+        convention.extend(f"- {note}" for note in parsed["notes"])
     if parsed["constraints"]:
-        parts.append("\n## Constraints\n")
-        for constraint in parsed["constraints"]:
-            parts.append(f"- {constraint}")
-    if parsed["examples"]:
-        parts.append("\n## Examples\n")
-        for i, example in enumerate(parsed["examples"], 1):
-            parts.append(f"### Example {i}\n")
-            for line in example["input"]:
-                parts.append(f"```\n{line}\n```")
-            parts.append(f"Returns: `{example['expected']}`\n")
-            if example["explanation"]:
-                parts.append(example["explanation"] + "\n")
-    return "\n".join(parts)
+        if convention:
+            convention.append("")
+        convention.append("### Constraints\n")
+        convention.extend(f"- {constraint}" for constraint in parsed["constraints"])
+    if convention:
+        sections.append({"type": "markdown", "title": "约定", "markdown": "\n".join(convention)})
+    return sections
+
+
+def sample_sections(examples):
+    """One existing-template sample section per selected example."""
+    sections = []
+    for i, example in enumerate(examples, 1):
+        sections.append({
+            "type": "sample", "title": f"样例 #{i}",
+            "sample": {
+                "input": "\n".join(example["input"]) + "\n",
+                "output": example["expected"] + "\n",
+                **({"explanation": example["explanation"]} if example["explanation"] else {}),
+            },
+        })
+    return sections
 
 
 def sample_selection(examples):
@@ -367,7 +443,7 @@ def build_draft(examples, file_ids, statement_id):
         "typeCode": "tc_class", "subtaskMode": False,
         "groups": [{"name": "samples", "scoringType": "sum",
                     "scoreWeight": 100, "cases": cases}],
-        "reason": "TopCoder archive import: sample tests",
+        "reason": "TopCoder archive import: full example set as test data",
     }
 
 
@@ -384,20 +460,21 @@ def import_problem(client, entry, bank_id, dry_run=False):
         return {"slug": slug, "status": "skipped",
                 "reason": "missing class definition or examples"}
 
-    markdown = statement_markdown(entry, parsed)
+    # 题面样例 = 前 min(n/2, 5) 个 + 所有带解释的；测试数据 = 全部样例。
     samples = sample_selection(parsed["examples"])
 
     if dry_run:
         return {"slug": slug, "status": "dry-run", "examples": len(parsed["examples"]),
                 "samples": len(samples)}
 
+    sections = build_sections(entry, parsed) + sample_sections(samples)
     create_payload = {
         "bankId": bank_id,
         "slug": slug,
         "locale": "en-US",
         "title": f"{entry['name']} ({entry['round']})",
-        "statementMode": "markdown",
-        "statement": markdown,
+        "statementMode": "custom",
+        "sections": sections,
         "typeCode": "tc_class",
         "typeConfig": {},
         "visibility": "public",
@@ -412,22 +489,21 @@ def import_problem(client, entry, bank_id, dry_run=False):
     }
     detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")
 
+    # 测试数据全量入库：每个题面样例都是一个测试点。
     file_ids = {}
-    for offset, index in enumerate(
-            [i for i, ex in enumerate(parsed["examples"]) if ex in samples], 1):
-        example = parsed["examples"][index]
-        key = f"{statement_id}-ex{index + 1}"
+    for i, example in enumerate(parsed["examples"], 1):
+        key = f"{statement_id}-ex{i}"
         file_ids[key] = {
             "input": client.upload_testdata(slug, "\n".join(example["input"]) + "\n"),
             "answer": client.upload_testdata(slug, example["expected"] + "\n"),
         }
-    draft = build_draft(samples, file_ids, statement_id)
+    draft = build_draft(parsed["examples"], file_ids, statement_id)
     client.publish_testdata(slug, draft, key=f"tc-testdata-{statement_id}")
     client.publish_revision(slug, detail["currentRevision"]["id"],
                             f"TopCoder archive import ({entry['round']})",
                             key=f"tc-publish-{statement_id}")
     return {"slug": slug, "status": "imported",
-            "examples": len(parsed["examples"]), "samples": len(draft["groups"][0]["cases"])}
+            "examples": len(parsed["examples"]), "samples": len(samples)}
 
 
 def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
