@@ -362,6 +362,11 @@
         },
         "storage": {
           "$ref": "#/definitions/storage"
+        },
+        "language_options": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Problem-pinned compile flags; the worker appends them split on whitespace to its compile argv."
         }
       }
     },
