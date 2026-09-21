@@ -232,3 +232,55 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 		t.Fatalf("download-policy must be bearer-only: %d %s", policyRec.Code, policyRec.Body.String())
 	}
 }
+
+// Wrong credentials on login / email change / password change return the
+// dedicated invalid_credentials code (distinct from session-expiry
+// unauthorized) with the offending field in details.
+func TestInvalidCredentialsErrorCode(t *testing.T) {
+	s := fixServer(t)
+	user, _, err := s.auth.Register("cred-user@hsoj.local", "password1234", "Cred")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token := fixUser(t, s, "cred-other@hsoj.local")
+
+	// Login with a wrong password.
+	record := doJSON(t, s, http.MethodPost, "/auth/login", "",
+		`{"email":"cred-user@hsoj.local","password":"wrong-password"}`)
+	if record.Code != http.StatusUnauthorized || !strings.Contains(record.Body.String(), `"code":"invalid_credentials"`) {
+		t.Fatalf("login: %d %s", record.Code, record.Body.String())
+	}
+	if !strings.Contains(record.Body.String(), `"field":"password"`) {
+		t.Fatalf("login details: %s", record.Body.String())
+	}
+	// Unknown email is the same code (no account enumeration).
+	record = doJSON(t, s, http.MethodPost, "/auth/login", "",
+		`{"email":"nobody@hsoj.local","password":"wrong-password"}`)
+	if record.Code != http.StatusUnauthorized || !strings.Contains(record.Body.String(), `"code":"invalid_credentials"`) {
+		t.Fatalf("unknown email: %d %s", record.Code, record.Body.String())
+	}
+
+	// currentPassword wrong on email change.
+	record = doJSON(t, s, http.MethodPatch, "/auth/email", token,
+		`{"currentPassword":"wrong-password","newEmail":"cred-new@hsoj.local"}`)
+	if record.Code != http.StatusUnauthorized || !strings.Contains(record.Body.String(), `"code":"invalid_credentials"`) ||
+		!strings.Contains(record.Body.String(), `"field":"password"`) {
+		t.Fatalf("email change: %d %s", record.Code, record.Body.String())
+	}
+
+	// currentPassword wrong on password change.
+	record = doJSON(t, s, http.MethodPatch, "/auth/password", token,
+		`{"currentPassword":"wrong-password","newPassword":"password56789012"}`)
+	if record.Code != http.StatusUnauthorized || !strings.Contains(record.Body.String(), `"code":"invalid_credentials"`) ||
+		!strings.Contains(record.Body.String(), `"field":"password"`) {
+		t.Fatalf("password change: %d %s", record.Code, record.Body.String())
+	}
+
+	// Session-expiry unauthorized keeps the generic code (refresh without
+	// a valid cookie).
+	record = doJSON(t, s, http.MethodPost, "/auth/refresh", "", `{}`)
+	if record.Code != http.StatusUnauthorized || strings.Contains(record.Body.String(), "invalid_credentials") {
+		t.Fatalf("refresh must stay generic unauthorized: %d %s", record.Code, record.Body.String())
+	}
+	_ = user
+}

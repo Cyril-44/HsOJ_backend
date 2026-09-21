@@ -27,6 +27,7 @@
 
 | code | HTTP | 场景 |
 | --- | --- | --- |
+| `invalid_credentials` | 401 | 登录邮箱/密码错误，或 currentPassword 不正确（details.field=password） |
 | `email_exists` | 409 | 注册邮箱已存在 |
 | `rate_limited` | 429 | 验证码失败次数过多，稍后重试 |
 | `recaptcha_required` | 403 | 缺少 X-Recaptcha-Token |

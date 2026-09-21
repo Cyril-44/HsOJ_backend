@@ -622,7 +622,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	u, t, e := s.auth.Login(x.Email, x.Password)
 	if e != nil {
-		httpx.Fail(w, r, 401, "unauthorized", "invalid credentials", nil)
+		httpx.Fail(w, r, 401, "invalid_credentials", "email or password is incorrect", map[string]any{"field": "password"})
 		return
 	}
 	s.setRefreshCookie(w, u)
@@ -925,7 +925,7 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.auth.ChangeEmail(u.ID, x.CurrentPassword, x.NewEmail)
 	if err == auth.ErrUnauthorized {
-		httpx.Fail(w, r, 401, "unauthorized", "current password is incorrect", nil)
+		httpx.Fail(w, r, 401, "invalid_credentials", "currentPassword is incorrect", map[string]any{"field": "password"})
 		return
 	}
 	if err == auth.ErrEmailExists {
@@ -951,7 +951,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.auth.ChangePassword(u.ID, x.CurrentPassword, x.NewPassword)
 	if err == auth.ErrUnauthorized {
-		httpx.Fail(w, r, 401, "unauthorized", "current password is incorrect", nil)
+		httpx.Fail(w, r, 401, "invalid_credentials", "currentPassword is incorrect", map[string]any{"field": "password"})
 		return
 	}
 	if err != nil {
