@@ -7,9 +7,11 @@ Reproducible end-to-end pipeline:
   3. For each problem: fetch the statement page, parse statement text,
      Definition (class/method/signature), constraints and Examples
      (input lines + Returns + optional explanation).
-  4. Import into HsOJ as a `tc_class` problem in the `topcoder` domain with
-     per-problem language pinning, sample testdata (visible), examples with
-     explanations flagged, and TopCoder categories as tags.
+  4. Import into HsOJ as a traditional problem: custom statement sections,
+     the full example set as test data, a generated grader in the user-code
+     prepend area (never shown to users), C++ starter templates, and
+     TopCoder categories as tags.  Problems land in the script-created
+     TopCoder bank.
 
 Sample-test selection rule (user-specified):
   take the first min(n/2, 5) examples, extended with every example that
@@ -31,6 +33,7 @@ between problems.  Only the current API/database contract is supported.
 
 import argparse
 import html
+import tc_grader
 import json
 import re
 import sys
@@ -40,6 +43,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
 
 BASE = "https://archive.topcoder.com"
 ARCHIVE_URL = BASE + "/ProblemArchive"
@@ -362,124 +367,6 @@ def display_difficulty(entry):
     return "unrated"
 
 
-# ---------------------------------------------------------------------------
-# Per-language starter templates generated from the Definition signature.
-
-TC_TYPE_MAP = {
-    "int":      {"cpp": "int",            "java": "int",       "pascal": "longint"},
-    "int[]":    {"cpp": "vector<int>",    "java": "int[]",     "pascal": "array of longint"},
-    "long":     {"cpp": "long long",      "java": "long",      "long": "long"},
-    "long[]":   {"cpp": "vector<long long>", "java": "long[]", "pascal": "array of int64"},
-    "String":   {"cpp": "string",         "java": "String",    "pascal": "AnsiString"},
-    "String[]": {"cpp": "vector<string>", "java": "String[]",  "pascal": "array of AnsiString"},
-    "double":   {"cpp": "double",         "java": "double",    "pascal": "double"},
-    "double[]": {"cpp": "vector<double>", "java": "double[]",  "pascal": "array of double"},
-    "bool":     {"cpp": "bool",           "java": "boolean",   "pascal": "boolean"},
-    "char":     {"cpp": "char",           "java": "char",      "pascal": "char"},
-}
-
-SIGNATURE_PATTERN = re.compile(
-    r"\s*([A-Za-z0-9_\[\]]+)\s+([A-Za-z0-9_]+)\s*\((.*)\)\s*$", re.S)
-
-DEFAULT_RETURNS = {
-    "int": "0", "long": "0", "long long": "0", "double": "0",
-    "String": '""', "bool": "false", "char": "'\\0'",
-}
-
-
-def parse_signature(signature):
-    """Return (return_type, method_name, [(type, name), ...])."""
-    match = SIGNATURE_PATTERN.match(signature or "")
-    if not match:
-        return None
-    ret, method, params_text = match.group(1), match.group(2), match.group(3).strip()
-    params = []
-    if params_text:
-        for i, chunk in enumerate(params_text.split(",")):
-            chunk = chunk.strip()
-            if not chunk:
-                continue
-            parts = chunk.rsplit(" ", 1)
-            if len(parts) == 2:
-                params.append((parts[0].strip(), parts[1].strip()))
-            else:
-                params.append((chunk, f"param{i}"))
-    return ret, method, params
-
-
-def mapped(tc_type, language):
-    return TC_TYPE_MAP.get(tc_type, {}).get(language, tc_type)
-
-
-def default_return(ret_type, language):
-    cpp_type = TC_TYPE_MAP.get(ret_type, {}).get("cpp", ret_type)
-    if cpp_type.startswith("vector"):
-        return "{}"
-    return DEFAULT_RETURNS.get(ret_type, DEFAULT_RETURNS.get(cpp_type, ""))
-
-
-def cpp_template(class_name, ret, method, params):
-    rendered = ", ".join(f"{mapped(t, 'cpp')} {n}" for t, n in params)
-    body = default_return(ret, "cpp")
-    return (
-        "#include <bits/stdc++.h>\nusing namespace std;\n\n"
-        f"class {class_name} {{\n  public:\n"
-        f"    {mapped(ret, 'cpp')} {method}({rendered}) {{\n"
-        f"        // TODO: solve\n        return {body};\n    }}\n}};\n"
-    )
-
-
-def java_template(class_name, ret, method, params):
-    rendered = ", ".join(f"{mapped(t, 'java')} {n}" for t, n in params)
-    body = default_return(ret, "java")
-    if mapped(ret, "java") == "String":
-        body = '""'
-    if mapped(ret, "java") == "boolean":
-        body = "false"
-    if mapped(ret, "java") == "boolean":
-        body = "false"
-    return (
-        "import java.util.*;\n\n"
-        f"public class {class_name} {{\n"
-        f"    public {mapped(ret, 'java')} {method}({rendered}) {{\n"
-        f"        // TODO: solve\n        return {body};\n    }}\n}}\n"
-    )
-
-
-def pascal_template(class_name, ret, method, params):
-    # Pascal separates parameter groups with semicolons.
-    rendered = "; ".join(f"{n}: {mapped(t, 'pascal')}" for t, n in params)
-    unit_ret = mapped(ret, "pascal")
-    return (
-        "{$mode objfpc}{$H+}\nuses SysUtils, Math;\n\n"
-        f"type\n  T{class_name} = class\n"
-        f"    function {method}({rendered}): {unit_ret};\n  end;\n\n"
-        f"function T{class_name}.{method}({rendered}): {unit_ret};\nbegin\n"
-        f"  Result := {default_return(ret, 'pascal') or '0'};\nend;\n\n"
-        "begin\nend.\n"
-    )
-
-
-def build_languages(parsed, cpp_options="-O2"):
-    """The pinned TopCoder language list: C++ 11-23 / Java 8-25 /
-    Free Pascal, each carrying a starter template generated from the
-    Definition signature."""
-    definition = parsed.get("definition") or {}
-    signature = definition.get("Method signature", "")
-    class_name = definition.get("Class", "Solution")
-    parsed_signature = parse_signature(signature)
-    languages = []
-    cpp = cpp_template(class_name, *(parsed_signature[0], parsed_signature[1], parsed_signature[2])) if parsed_signature else ""
-    java = java_template(class_name, *parsed_signature[0:3]) if parsed_signature else ""
-    pascal = pascal_template(class_name, *parsed_signature[0:3]) if parsed_signature else ""
-    for version in ("11", "14", "17", "20", "23"):
-        languages.append({"language": "cpp", "version": version, "options": cpp_options, "template": cpp})
-    for version in ("8", "11", "17", "21", "25"):
-        languages.append({"language": "java", "version": version, "template": java})
-    languages.append({"language": "pascal", "version": "fpc", "template": pascal})
-    return languages
-
-
 def build_sections(problem, parsed):
     """Custom-mode sections: Info / Statement / Definition / Constraints
     (markdown blocks)."""
@@ -557,13 +444,13 @@ def build_draft(examples, file_ids, statement_id, expected_version):
         if key not in file_ids:
             continue
         cases.append({
-            "type": "tc_class", "weight": 1,
+            "type": "traditional", "weight": 1,
             "input": {"fileId": file_ids[key]["input"]},
             "expectedOutput": {"fileId": file_ids[key]["answer"]},
         })
     return {
         "expectedVersion": expected_version,
-        "typeCode": "tc_class", "subtaskMode": False,
+        "typeCode": "traditional", "subtaskMode": False,
         "groups": [{"name": "samples", "scoringType": "sum",
                     "scoreWeight": 100, "cases": cases}],
         "reason": "TopCoder archive import: full example set as test data",
@@ -607,12 +494,12 @@ def create_problem(client, entry, bank_id, slug, parsed, samples, existing=None)
         "title": f"{entry['name']} ({entry['round']})",
         "statementMode": "custom",
         "sections": build_sections(entry, parsed) + sample_sections(samples),
-        "typeCode": "tc_class",
-        "typeConfig": {},
+        "typeCode": "traditional",
+        "typeConfig": tc_grader.build_grader_wrap(parsed) or {},
         "visibility": "public",
         "tags": entry["categories"],
         "difficulty": difficulty_of(entry),
-        "languages": build_languages(parsed),
+        "languages": tc_grader.build_languages(parsed),
         "reason": f"TopCoder archive import ({entry['round']}, {statement_id})",
     }
     try:
@@ -708,22 +595,12 @@ def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
 
 
 def preflight(client):
-    """Fail fast with an actionable message when the running backend is
-    older than the TopCoder support (tc_class type, allowedLanguages)."""
+    """Fail fast when the backend is unreachable or broken."""
     try:
-        result = client.request("GET", "/problem-types")
+        client.request("GET", "/problem-types")
     except RuntimeError as exc:
         raise SystemExit(f"preflight failed: {exc}")
-    types = {item.get("code") for item in result.get("data", {}).get("items", [])}
-    if "tc_class" not in types:
-        raise SystemExit(
-            "this backend does not support the tc_class problem type — it is "
-            "running a build from before the TopCoder support landed. "
-            "Rebuild and restart the API (go build -o bin/api ./cmd/api && "
-            "restart), then rerun this script; failed problems are not "
-            "recorded in the state file, so everything retries from the top."
-        )
-    print("preflight ok: tc_class supported")
+    print("preflight ok")
 
 
 def main():
@@ -737,7 +614,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--concurrency", type=int, default=4,
                         help="parallel import workers (1 = sequential)")
-    parser.add_argument("--sleep", type=float, default=0.1,
+    parser.add_argument("--sleep", type=float, default=0.01,
                         help="seconds a worker pauses after each problem")
     parser.add_argument("--force", action="store_true",
                         help="overwrite previously imported problems instead of skipping them")

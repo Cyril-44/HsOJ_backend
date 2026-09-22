@@ -79,7 +79,6 @@ var ProblemTypes = map[string]bool{
 var FileKinds = map[string]bool{
 	"source": true, "input": true, "answer": true, "checker": true,
 	"interactor": true, "harness": true, "header": true, "wrap": true,
-	"grader": true,
 }
 
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -175,8 +174,6 @@ type JobConfig struct {
 	Communication *CommunicationConfig `json:"communication,omitempty"`
 	Headers       []HeaderFile         `json:"headers,omitempty"`
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
-	// Grader is the tc_class harness file (owns main, invokes the solution).
-	Grader *FileRef `json:"grader,omitempty"`
 }
 
 // Job is the judge.job payload (schema_version 3).  It marshals to exactly
@@ -475,11 +472,6 @@ func (j Job) validateConfig(table map[string]File) error {
 			return err
 		}
 		if err := validFileRef(table, j.Config.Wrap.Append, "wrap", "config.wrap.append"); err != nil {
-			return err
-		}
-	}
-	if j.Config.Grader != nil {
-		if err := validFileRef(table, j.Config.Grader, "grader", "config.grader"); err != nil {
 			return err
 		}
 	}

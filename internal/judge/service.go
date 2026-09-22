@@ -1062,15 +1062,6 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 // wire config, uploading or reusing assets as needed.
 func applyJobConfig(ctx context.Context, m *materializer, job *Job, config problem.JudgeConfig) error {
 	switch job.ProblemType {
-	case "tc_class":
-		if config.Grader.NonEmpty() {
-			graderID, err := m.judgeAsset(ctx, *config.Grader, "grader", "text/x-c++src")
-			if err != nil {
-				return err
-			}
-			job.Config.Grader = &FileRef{FileID: graderID}
-		}
-		job.Config.Checker = &CheckerConfig{Kind: "default"}
 	case "traditional", "output_only":
 		checker := &CheckerConfig{Kind: "default"}
 		if config.Checker != nil && config.Checker.Kind != "" {

@@ -370,7 +370,6 @@ func NewService(identities ...IdentityDirectory) *Service {
 		"interactive":   {Code: "interactive", DisplayName: "Interactive", ExecutorKind: "interactive", ConfigurationSchema: map[string]any{"interactor": map[string]any{"type": "object"}}, IsEnabled: true},
 		"communication": {Code: "communication", DisplayName: "Communication", ExecutorKind: "communication", ConfigurationSchema: map[string]any{"participants": map[string]any{"type": "integer", "minimum": 2}}, IsEnabled: true},
 		"output_only":   {Code: "output_only", DisplayName: "Output only", ExecutorKind: "output_only", ConfigurationSchema: map[string]any{}, IsEnabled: true},
-		"tc_class":      {Code: "tc_class", DisplayName: "TopCoder class", ExecutorKind: "tc_class", ConfigurationSchema: map[string]any{"grader": map[string]any{"type": "object"}}, IsEnabled: true},
 	}
 	var identity IdentityDirectory
 	if len(identities) != 0 {
@@ -378,7 +377,7 @@ func NewService(identities ...IdentityDirectory) *Service {
 	}
 	return &Service{
 		banks: map[uuid.UUID]Bank{mainBank.ID: mainBank}, banksBySlug: map[string]uuid.UUID{mainBank.Slug: mainBank.ID},
-		types: types, typeOrder: []string{"traditional", "interactive", "communication", "output_only", "tc_class"},
+		types: types, typeOrder: []string{"traditional", "interactive", "communication", "output_only"},
 		problems: map[uuid.UUID]*storedProblem{}, problemsBySlug: map[string]uuid.UUID{},
 		testdata: map[uuid.UUID]TestDataRevision{}, problemTestData: map[uuid.UUID][]uuid.UUID{},
 		tagsByKey:  map[string]Tag{},
