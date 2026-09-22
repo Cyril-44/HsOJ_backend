@@ -197,7 +197,7 @@ def build_languages(parsed, cpp_options="-O2"):
     template = user_template(class_name, parsed_signature) if parsed_signature else ""
     return [{"language": "cpp", "version": version,
              "options": cpp_options, "template": template}
-            for version in ("11", "14", "17", "20", "23")]
+            for version in ("17", "20", "23")]
 
 
 def build_grader_wrap(parsed):
