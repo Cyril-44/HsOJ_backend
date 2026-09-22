@@ -1273,6 +1273,13 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	}
 	job.Tests = []Test{{CaseID: caseID}}
 	_, sampleOptions := resolveLanguageOptions(detail.Languages, language)
+	// The worker language table is keyed by bare slug ("cpp"); the user-facing
+	// reference ("cpp/11") must be wired down before Validate.
+	wireLanguage, ok := WireLanguage(language)
+	if !ok {
+		return "", "", ErrInvalidSubmission
+	}
+	job.Language = wireLanguage
 	job.LanguageOptions = sampleOptions
 	m := newMaterializer(objects, req.Actor, req.ProblemSlug)
 	mainID, err := m.text(ctx, req.Source, "source", "text/plain; charset=utf-8")

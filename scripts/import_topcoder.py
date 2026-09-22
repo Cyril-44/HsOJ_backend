@@ -17,11 +17,16 @@ Sample-test selection rule (user-specified):
 
 Usage:
   python3 scripts/import_topcoder.py --base http://127.0.0.1:8080 \
-      --email admin@example.com --password ... \
-      --limit 100 [--domain topcoder] [--state import-state.json]
+      --email admin@example.com --password ... [--limit 100] \
+      [--concurrency 4] [--sleep 0.1] [--force] [--state import-state.json]
 
-State file makes reruns resumable: already-imported statement ids are
-skipped (delete the file to force a full re-import).
+Resumable via the state file (keyed by statement id): by default
+already-imported problems are skipped; with --force they are refreshed
+in place (statement sections, tags/difficulty and the full test-data
+set are republished as new revisions; history is preserved, and a
+problem the server no longer knows is recreated).  --concurrency N
+runs N import workers in parallel; --sleep throttles each worker
+between problems.  Only the current API/database contract is supported.
 """
 
 import argparse
@@ -29,19 +34,16 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 BASE = "https://archive.topcoder.com"
 ARCHIVE_URL = BASE + "/ProblemArchive"
 STATEMENT_URL = BASE + "/ProblemStatement/pm/{}"
-IMAGE_FALLBACK_HOSTS = [
-    "https://community.topcoder.com/contest/problem/{dir}/{file}",
-    "http://www.topcoder.com/contest/problem/{dir}/{file}",
-]
-
 DIFFICULTY_BY_LEVEL = {
     ("1", "1"): "hard", ("1", "2"): "medium", ("1", "3"): "hard",
     ("2", "1"): "easy", ("2", "2"): "easy", ("2", "3"): "medium",
@@ -547,8 +549,8 @@ def sample_selection(examples):
     return selected
 
 
-def build_draft(examples, file_ids, statement_id):
-    """Visible sample testdata draft from the selected examples."""
+def build_draft(examples, file_ids, statement_id, expected_version):
+    """Test-data publish payload carrying the full example set."""
     cases = []
     for i, example in enumerate(examples, 1):
         key = f"{statement_id}-ex{i}"
@@ -560,6 +562,7 @@ def build_draft(examples, file_ids, statement_id):
             "expectedOutput": {"fileId": file_ids[key]["answer"]},
         })
     return {
+        "expectedVersion": expected_version,
         "typeCode": "tc_class", "subtaskMode": False,
         "groups": [{"name": "samples", "scoringType": "sum",
                     "scoreWeight": 100, "cases": cases}],
@@ -571,7 +574,9 @@ def build_draft(examples, file_ids, statement_id):
 # Main
 
 
-def import_problem(client, entry, bank_id, dry_run=False):
+def import_problem(client, entry, bank_id, force=False, existing=None, dry_run=False):
+    """Fetch, parse and import (or, with force + existing state, overwrite)
+    one archive problem.  The slug is deterministic: tc<statement_id>."""
     statement_id = entry["statement_id"]
     slug = slugify(entry["name"], entry["round"], statement_id)
     raw = http_get(STATEMENT_URL.format(statement_id)).decode("utf-8", "replace")
@@ -588,14 +593,20 @@ def import_problem(client, entry, bank_id, dry_run=False):
         return {"slug": slug, "status": "dry-run", "examples": len(parsed["examples"]),
                 "samples": len(samples)}
 
-    sections = build_sections(entry, parsed) + sample_sections(samples)
+    if force and existing:
+        return overwrite_problem(client, entry, slug, parsed, samples, existing)
+    return create_problem(client, entry, bank_id, slug, parsed, samples, existing=existing)
+
+
+def create_problem(client, entry, bank_id, slug, parsed, samples, existing=None):
+    statement_id = entry["statement_id"]
     create_payload = {
         "bankId": bank_id,
         "slug": slug,
         "locale": "en-US",
         "title": f"{entry['name']} ({entry['round']})",
         "statementMode": "custom",
-        "sections": sections,
+        "sections": build_sections(entry, parsed) + sample_sections(samples),
         "typeCode": "tc_class",
         "typeConfig": {},
         "visibility": "public",
@@ -604,9 +615,66 @@ def import_problem(client, entry, bank_id, dry_run=False):
         "languages": build_languages(parsed),
         "reason": f"TopCoder archive import ({entry['round']}, {statement_id})",
     }
-    detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")
+    try:
+        detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")
+    except RuntimeError as exc:
+        if "409" not in str(exc):
+            raise
+        # The problem already exists server-side (a previous run was
+        # interrupted before it could record the state file): refresh it
+        # in place instead of failing the batch.
+        outcome = overwrite_problem(client, entry, slug, parsed, samples, existing)
+        outcome["status"] = "updated"
+        return outcome
+    publish_full_testdata(client, entry, slug, parsed)
+    client.publish_revision(slug, detail["currentRevision"]["id"],
+                            f"TopCoder archive import ({entry['round']})",
+                            key=f"tc-publish-{statement_id}")
+    return {"slug": slug, "status": "imported",
+            "examples": len(parsed["examples"]), "samples": len(samples)}
 
-    # All examples become test data cases.
+
+def overwrite_problem(client, entry, slug, parsed, samples, existing):
+    """--force path: refresh statement sections, tags/difficulty and the
+    full test-data set on the existing problem (new revisions, history
+    preserved).  Falls back to create when the server no longer knows the
+    problem (e.g. the database was rebuilt)."""
+    statement_id = entry["statement_id"]
+    locale = {
+        "locale": "en-US",
+        "title": f"{entry['name']} ({entry['round']})",
+        "statementMode": "custom",
+        "sections": build_sections(entry, parsed) + sample_sections(samples),
+    }
+    try:
+        client.request("PATCH", f"/problems/{slug}",
+                       {"locales": [locale],
+                        "reason": f"TopCoder archive re-import ({entry['round']}, {statement_id})"},
+                       idempotency_key=f"tc-refresh-{statement_id}")
+        client.request("PATCH", f"/problems/{slug}/meta",
+                       {"tags": entry["categories"], "difficulty": difficulty_of(entry)},
+                       idempotency_key=f"tc-meta-{statement_id}")
+        publish_full_testdata(client, entry, slug, parsed)
+        return {"slug": slug, "status": "updated",
+                "examples": len(parsed["examples"]), "samples": len(samples)}
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+        # Server lost the problem: recreate from scratch.
+        outcome = create_problem(client, entry, bank_id_from_state(existing), slug, parsed, samples)
+        outcome["status"] = "recreated"
+        return outcome
+
+
+def bank_id_from_state(existing):
+    bank_id = existing.get("bankId") if isinstance(existing, dict) else None
+    if not bank_id:
+        raise RuntimeError("recreate requires bankId in the state entry")
+    return bank_id
+
+
+def publish_full_testdata(client, entry, slug, parsed):
+    statement_id = entry["statement_id"]
     file_ids = {}
     for i, example in enumerate(parsed["examples"], 1):
         key = f"{statement_id}-ex{i}"
@@ -614,13 +682,12 @@ def import_problem(client, entry, bank_id, dry_run=False):
             "input": client.upload_testdata(slug, "\n".join(example["input"]) + "\n"),
             "answer": client.upload_testdata(slug, example["expected"] + "\n"),
         }
-    draft = build_draft(parsed["examples"], file_ids, statement_id)
-    client.publish_testdata(slug, draft, key=f"tc-testdata-{statement_id}")
-    client.publish_revision(slug, detail["currentRevision"]["id"],
-                            f"TopCoder archive import ({entry['round']})",
-                            key=f"tc-publish-{statement_id}")
-    return {"slug": slug, "status": "imported",
-            "examples": len(parsed["examples"]), "samples": len(samples)}
+    current = client.request("GET", f"/problems/{slug}/testdata/draft")
+    version = current["data"]["version"]
+    draft = build_draft(parsed["examples"], file_ids, statement_id, expected_version=version)
+    # Key includes the target version so repeated --force runs never
+    # collide with earlier publish attempts.
+    client.publish_testdata(slug, draft, key=f"tc-testdata-{statement_id}-v{version}")
 
 
 def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
@@ -665,13 +732,18 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--email", required=True)
     parser.add_argument("--password", required=True)
-    parser.add_argument("--limit", type=int, default=0, help="max problems to import (0 = all)")
+    parser.add_argument("--limit", type=int, default=0, help="max problems to process (0 = all)")
     parser.add_argument("--state", default="import-state.json")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--sleep", type=float, default=0.35, help="seconds between fetches")
+    parser.add_argument("--concurrency", type=int, default=4,
+                        help="parallel import workers (1 = sequential)")
+    parser.add_argument("--sleep", type=float, default=0.1,
+                        help="seconds a worker pauses after each problem")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite previously imported problems instead of skipping them")
     args = parser.parse_args()
 
-    archive = http_get(ARCHIVE_URL).decode("utf-8", "replace")
+    archive = http_get(ARCHIVE_URL, timeout=120).decode("utf-8", "replace")
     entries = list(parse_archive(archive))
     print(f"archive rows parsed: {len(entries)}")
 
@@ -685,34 +757,57 @@ def main():
     preflight(client)
     bank_id = ensure_topcoder_bank(client)
 
-    ok = failed = skipped = 0
+    # Task list: skip imported problems unless --force; cap by --limit.
+    tasks = []
     for entry in entries:
-        if args.limit and ok >= args.limit:
-            break
-        statement_id = entry["statement_id"]
-        if statement_id in state["imported"]:
+        existing = state["imported"].get(entry["statement_id"])
+        if not args.force and existing:
             continue
-        try:
-            outcome = import_problem(client, entry, bank_id, dry_run=args.dry_run)
-            print(f"[{ok + failed + skipped + 1}] {entry['name']} ({entry['round']}): {outcome}")
-            if outcome["status"] in ("imported", "dry-run"):
-                ok += 1
-                state["imported"][statement_id] = outcome
-                json.dump(state, open(args.state, "w", encoding="utf-8"),
-                          ensure_ascii=False, indent=1)
-            else:
-                skipped += 1
-                state["imported"][statement_id] = outcome
-                json.dump(state, open(args.state, "w", encoding="utf-8"),
-                          ensure_ascii=False, indent=1)
-        except Exception as exc:  # noqa: BLE001 - keep the batch alive
-            failed += 1
-            print(f"[!] {entry['name']} ({entry['round']}, id {statement_id}) FAILED: {exc}",
-                  file=sys.stderr)
-        time.sleep(args.sleep)
+        tasks.append((entry, existing))
+    if args.limit:
+        tasks = tasks[:args.limit]
+    print(f"tasks: {len(tasks)} (force={args.force}, concurrency={args.concurrency})")
 
-    print(f"done: imported={ok} skipped={skipped} failed={failed}")
-    return 1 if failed else 0
+    lock = threading.Lock()
+    counters = {"ok": 0, "failed": 0, "skipped": 0, "done": 0}
+
+    def worker(task):
+        entry, existing = task
+        try:
+            outcome = import_problem(client, entry, bank_id,
+                                     force=args.force, existing=existing,
+                                     dry_run=args.dry_run)
+            with lock:
+                counters["done"] += 1
+                seq = counters["done"]
+                print(f"[{seq}] {entry['name']} ({entry['round']}): {outcome}")
+                if outcome["status"] in ("imported", "updated", "recreated", "dry-run"):
+                    counters["ok"] += 1
+                    outcome["bankId"] = bank_id
+                    state["imported"][entry["statement_id"]] = outcome
+                    json.dump(state, open(args.state, "w", encoding="utf-8"),
+                              ensure_ascii=False, indent=1)
+                else:
+                    counters["skipped"] += 1
+                    state["imported"][entry["statement_id"]] = outcome
+                    json.dump(state, open(args.state, "w", encoding="utf-8"),
+                              ensure_ascii=False, indent=1)
+        except Exception as exc:  # noqa: BLE001 - keep the batch alive
+            with lock:
+                counters["done"] += 1
+                counters["failed"] += 1
+                print(f"[!] {entry['name']} ({entry['round']}, id {entry['statement_id']}) FAILED: {exc}",
+                      file=sys.stderr)
+        finally:
+            if args.sleep > 0:
+                time.sleep(args.sleep)
+
+    with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+        for _ in pool.map(worker, tasks):
+            pass
+
+    print(f"done: imported={counters['ok']} skipped={counters['skipped']} failed={counters['failed']}")
+    return 1 if counters["failed"] else 0
 
 
 if __name__ == "__main__":

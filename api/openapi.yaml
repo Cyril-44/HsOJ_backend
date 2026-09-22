@@ -1201,6 +1201,20 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/TagListEnvelope'}
+  /languages:
+    get:
+      summary: Language catalog for the two-level selector (designed)
+      description: |
+        Every executor language/version pair the platform can run, in stable
+        order. Problems pin a subset via their `languages` list; the problem
+        editor uses this catalog to render the available choices.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Language/version catalog
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LanguageCatalogEnvelope'}
   /problems:
     get:
       summary: List visible problems with domain/owner filters
@@ -3362,6 +3376,15 @@ components:
         difficulty:
           type: string
           enum: [unrated, easy, medium, hard]
+        languages:
+          type: array
+          items: {$ref: '#/components/schemas/ProblemLanguage'}
+          description: |
+            Full replacement of the problem's pinned executor list. Every
+            entry must name a catalog language/version (`GET /languages`);
+            duplicates collapse; `options` is capped at 256 chars and
+            `template` at 64 KiB. Omitted = unchanged; empty array = clear
+            the pin and fall back to the legacy language set.
     Tag:
       type: object
       required: [name, usageCount]
@@ -3369,6 +3392,28 @@ components:
         id: {type: string, format: uuid}
         name: {type: string, maxLength: 32}
         usageCount: {type: integer, format: int64, description: Number of problems referencing the tag.}
+    LanguageCatalogEntry:
+      type: object
+      required: [language, version, displayName]
+      description: One executor language/version pair the platform can run.
+      properties:
+        language: {type: string, enum: [cpp, java, pascal, python, go, c]}
+        version: {type: string}
+        displayName: {type: string, description: '"C++ 17", "Java 8", "Free Pascal"…'}
+    LanguageCatalog:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LanguageCatalogEntry'}
+    LanguageCatalogEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/LanguageCatalog'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     TagList:
       type: object
       required: [items]

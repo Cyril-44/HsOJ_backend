@@ -233,6 +233,516 @@
    "status": "imported",
    "examples": 77,
    "samples": 5
+  },
+  "18087": {
+   "slug": "tc18087",
+   "status": "imported",
+   "examples": 175,
+   "samples": 5
+  },
+  "18054": {
+   "slug": "tc18054",
+   "status": "imported",
+   "examples": 58,
+   "samples": 5
+  },
+  "18055": {
+   "slug": "tc18055",
+   "status": "imported",
+   "examples": 30,
+   "samples": 5
+  },
+  "18056": {
+   "slug": "tc18056",
+   "status": "imported",
+   "examples": 153,
+   "samples": 5
+  },
+  "18057": {
+   "slug": "tc18057",
+   "status": "imported",
+   "examples": 96,
+   "samples": 6
+  },
+  "18058": {
+   "slug": "tc18058",
+   "status": "imported",
+   "examples": 24,
+   "samples": 5
+  },
+  "18026": {
+   "slug": "tc18026",
+   "status": "imported",
+   "examples": 104,
+   "samples": 12
+  },
+  "18025": {
+   "slug": "tc18025",
+   "status": "imported",
+   "examples": 122,
+   "samples": 6
+  },
+  "18015": {
+   "slug": "tc18015",
+   "status": "imported",
+   "examples": 112,
+   "samples": 5
+  },
+  "18014": {
+   "slug": "tc18014",
+   "status": "imported",
+   "examples": 86,
+   "samples": 6
+  },
+  "18024": {
+   "slug": "tc18024",
+   "status": "imported",
+   "examples": 46,
+   "samples": 5
+  },
+  "18003": {
+   "slug": "tc18003",
+   "status": "imported",
+   "examples": 7,
+   "samples": 5
+  },
+  "18004": {
+   "slug": "tc18004",
+   "status": "imported",
+   "examples": 8,
+   "samples": 4
+  },
+  "18005": {
+   "slug": "tc18005",
+   "status": "imported",
+   "examples": 5,
+   "samples": 3
+  },
+  "17996": {
+   "slug": "tc17996",
+   "status": "imported",
+   "examples": 164,
+   "samples": 5
+  },
+  "17997": {
+   "slug": "tc17997",
+   "status": "imported",
+   "examples": 67,
+   "samples": 5
+  },
+  "18002": {
+   "slug": "tc18002",
+   "status": "imported",
+   "examples": 113,
+   "samples": 6
+  },
+  "18001": {
+   "slug": "tc18001",
+   "status": "imported",
+   "examples": 35,
+   "samples": 5
+  },
+  "18000": {
+   "slug": "tc18000",
+   "status": "imported",
+   "examples": 67,
+   "samples": 6
+  },
+  "17801": {
+   "slug": "tc17801",
+   "status": "imported",
+   "examples": 113,
+   "samples": 5
+  },
+  "17957": {
+   "slug": "tc17957",
+   "status": "imported",
+   "examples": 73,
+   "samples": 5
+  },
+  "17956": {
+   "slug": "tc17956",
+   "status": "imported",
+   "examples": 50,
+   "samples": 5
+  },
+  "17946": {
+   "slug": "tc17946",
+   "status": "imported",
+   "examples": 132,
+   "samples": 10
+  },
+  "17974": {
+   "slug": "tc17974",
+   "status": "imported",
+   "examples": 41,
+   "samples": 5
+  },
+  "17948": {
+   "slug": "tc17948",
+   "status": "imported",
+   "examples": 56,
+   "samples": 5
+  },
+  "17947": {
+   "slug": "tc17947",
+   "status": "imported",
+   "examples": 142,
+   "samples": 5
+  },
+  "17954": {
+   "slug": "tc17954",
+   "status": "imported",
+   "examples": 32,
+   "samples": 5
+  },
+  "17944": {
+   "slug": "tc17944",
+   "status": "imported",
+   "examples": 194,
+   "samples": 10
+  },
+  "17955": {
+   "slug": "tc17955",
+   "status": "imported",
+   "examples": 112,
+   "samples": 6
+  },
+  "17921": {
+   "slug": "tc17921",
+   "status": "imported",
+   "examples": 97,
+   "samples": 5
+  },
+  "17919": {
+   "slug": "tc17919",
+   "status": "imported",
+   "examples": 81,
+   "samples": 7
+  },
+  "17923": {
+   "slug": "tc17923",
+   "status": "imported",
+   "examples": 195,
+   "samples": 7
+  },
+  "17920": {
+   "slug": "tc17920",
+   "status": "imported",
+   "examples": 83,
+   "samples": 5
+  },
+  "17918": {
+   "slug": "tc17918",
+   "status": "imported",
+   "examples": 43,
+   "samples": 5
+  },
+  "17914": {
+   "slug": "tc17914",
+   "status": "imported",
+   "examples": 126,
+   "samples": 5
+  },
+  "17855": {
+   "slug": "tc17855",
+   "status": "imported",
+   "examples": 108,
+   "samples": 6
+  },
+  "17916": {
+   "slug": "tc17916",
+   "status": "imported",
+   "examples": 137,
+   "samples": 5
+  },
+  "17917": {
+   "slug": "tc17917",
+   "status": "imported",
+   "examples": 100,
+   "samples": 5
+  },
+  "17904": {
+   "slug": "tc17904",
+   "status": "imported",
+   "examples": 57,
+   "samples": 6
+  },
+  "17905": {
+   "slug": "tc17905",
+   "status": "imported",
+   "examples": 174,
+   "samples": 5
+  },
+  "17907": {
+   "slug": "tc17907",
+   "status": "imported",
+   "examples": 24,
+   "samples": 6
+  },
+  "17860": {
+   "slug": "tc17860",
+   "status": "imported",
+   "examples": 90,
+   "samples": 5
+  },
+  "17915": {
+   "slug": "tc17915",
+   "status": "imported",
+   "examples": 105,
+   "samples": 5
+  },
+  "17879": {
+   "slug": "tc17879",
+   "status": "imported",
+   "examples": 134,
+   "samples": 6
+  },
+  "17882": {
+   "slug": "tc17882",
+   "status": "imported",
+   "examples": 79,
+   "samples": 6
+  },
+  "17817": {
+   "slug": "tc17817",
+   "status": "imported",
+   "examples": 102,
+   "samples": 6
+  },
+  "17881": {
+   "slug": "tc17881",
+   "status": "imported",
+   "examples": 102,
+   "samples": 5
+  },
+  "17883": {
+   "slug": "tc17883",
+   "status": "imported",
+   "examples": 118,
+   "samples": 5
+  },
+  "17878": {
+   "slug": "tc17878",
+   "status": "imported",
+   "examples": 124,
+   "samples": 6
+  },
+  "17782": {
+   "slug": "tc17782",
+   "status": "imported",
+   "examples": 168,
+   "samples": 5
+  },
+  "17877": {
+   "slug": "tc17877",
+   "status": "imported",
+   "examples": 141,
+   "samples": 5
+  },
+  "17876": {
+   "slug": "tc17876",
+   "status": "imported",
+   "examples": 116,
+   "samples": 7
+  },
+  "17875": {
+   "slug": "tc17875",
+   "status": "imported",
+   "examples": 73,
+   "samples": 5
+  },
+  "17862": {
+   "slug": "tc17862",
+   "status": "imported",
+   "examples": 9,
+   "samples": 4
+  },
+  "17874": {
+   "slug": "tc17874",
+   "status": "imported",
+   "examples": 6,
+   "samples": 3
+  },
+  "17863": {
+   "slug": "tc17863",
+   "status": "imported",
+   "examples": 7,
+   "samples": 5
+  },
+  "17854": {
+   "slug": "tc17854",
+   "status": "imported",
+   "examples": 164,
+   "samples": 6
+  },
+  "17861": {
+   "slug": "tc17861",
+   "status": "imported",
+   "examples": 91,
+   "samples": 6
+  },
+  "17858": {
+   "slug": "tc17858",
+   "status": "imported",
+   "examples": 46,
+   "samples": 5
+  },
+  "17859": {
+   "slug": "tc17859",
+   "status": "imported",
+   "examples": 69,
+   "samples": 5
+  },
+  "17856": {
+   "slug": "tc17856",
+   "status": "imported",
+   "examples": 12,
+   "samples": 5
+  },
+  "17821": {
+   "slug": "tc17821",
+   "status": "imported",
+   "examples": 5,
+   "samples": 3
+  },
+  "17823": {
+   "slug": "tc17823",
+   "status": "imported",
+   "examples": 6,
+   "samples": 3
+  },
+  "17822": {
+   "slug": "tc17822",
+   "status": "imported",
+   "examples": 8,
+   "samples": 5
+  },
+  "17819": {
+   "slug": "tc17819",
+   "status": "imported",
+   "examples": 73,
+   "samples": 6
+  },
+  "17820": {
+   "slug": "tc17820",
+   "status": "imported",
+   "examples": 54,
+   "samples": 5
+  },
+  "17815": {
+   "slug": "tc17815",
+   "status": "imported",
+   "examples": 125,
+   "samples": 6
+  },
+  "17818": {
+   "slug": "tc17818",
+   "status": "imported",
+   "examples": 110,
+   "samples": 5
+  },
+  "17798": {
+   "slug": "tc17798",
+   "status": "imported",
+   "examples": 163,
+   "samples": 5
+  },
+  "17794": {
+   "slug": "tc17794",
+   "status": "imported",
+   "examples": 161,
+   "samples": 5
+  },
+  "17795": {
+   "slug": "tc17795",
+   "status": "imported",
+   "examples": 84,
+   "samples": 6
+  },
+  "17501": {
+   "slug": "tc17501",
+   "status": "imported",
+   "examples": 240,
+   "samples": 6
+  },
+  "17428": {
+   "slug": "tc17428",
+   "status": "imported",
+   "examples": 26,
+   "samples": 5
+  },
+  "17427": {
+   "slug": "tc17427",
+   "status": "imported",
+   "examples": 112,
+   "samples": 6
+  },
+  "17426": {
+   "slug": "tc17426",
+   "status": "imported",
+   "examples": 114,
+   "samples": 5
+  },
+  "17402": {
+   "slug": "tc17402",
+   "status": "imported",
+   "examples": 17,
+   "samples": 5
+  },
+  "17429": {
+   "slug": "tc17429",
+   "status": "imported",
+   "examples": 81,
+   "samples": 5
+  },
+  "17415": {
+   "slug": "tc17415",
+   "status": "imported",
+   "examples": 87,
+   "samples": 5
+  },
+  "17401": {
+   "slug": "tc17401",
+   "status": "imported",
+   "examples": 18,
+   "samples": 6
+  },
+  "17414": {
+   "slug": "tc17414",
+   "status": "imported",
+   "examples": 109,
+   "samples": 5
+  },
+  "17403": {
+   "slug": "tc17403",
+   "status": "imported",
+   "examples": 128,
+   "samples": 5
+  },
+  "17399": {
+   "slug": "tc17399",
+   "status": "imported",
+   "examples": 69,
+   "samples": 6
+  },
+  "13735": {
+   "slug": "tc13735",
+   "status": "imported",
+   "examples": 100,
+   "samples": 5
+  },
+  "13933": {
+   "slug": "tc13933",
+   "status": "imported",
+   "examples": 112,
+   "samples": 5
+  },
+  "17398": {
+   "slug": "tc17398",
+   "status": "imported",
+   "examples": 6,
+   "samples": 3
   }
  }
 }

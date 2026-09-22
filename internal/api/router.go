@@ -1766,6 +1766,7 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 	case errors.Is(err, judge.ErrJudgeUnavailable):
 		httpx.Fail(w, r, http.StatusServiceUnavailable, "judge_unavailable", "judge queue is unavailable", nil)
 	default:
+		slog.Error("submission operation failed", "requestId", httpx.RequestID(r), "err", err)
 		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "submission operation failed", nil)
 	}
 }

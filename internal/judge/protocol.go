@@ -70,7 +70,8 @@ func WireLanguageVersion(internal string) string {
 
 // Problem types understood by the worker.
 var ProblemTypes = map[string]bool{
-	"traditional": true, "interactive": true, "communication": true, "output_only": true,
+	"traditional": true, "interactive": true, "communication": true,
+	"output_only": true, "tc_class": true,
 }
 
 // File kinds: every entry of the job's file table is tagged so config
