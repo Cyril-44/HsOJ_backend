@@ -355,7 +355,7 @@ type Service struct {
 	testdata        map[uuid.UUID]TestDataRevision
 	problemTestData map[uuid.UUID][]uuid.UUID
 	tagsByKey       map[string]Tag
-	dirtyEntities  map[string]struct{}
+	dirtyEntities   map[string]struct{}
 	identities      IdentityDirectory
 	domains         DomainPermissions
 }

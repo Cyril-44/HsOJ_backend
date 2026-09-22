@@ -3776,7 +3776,7 @@ components:
       enum:
         [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded,
          output_limit_exceeded, runtime_error, compile_error, system_error,
-         skipped, pending]
+         uke, dependency_failed, skipped, pending]
     SubmissionArtifact:
       type: object
       description: |

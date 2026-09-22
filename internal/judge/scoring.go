@@ -29,6 +29,8 @@ func VerdictCode(verdict string) string {
 		return "runtime_error"
 	case "compile_error", "ce":
 		return "compile_error"
+	case "uke", "unknown_error":
+		return "uke"
 	case "system_error", "judgement_failed", "skipped":
 		if strings.ToLower(strings.TrimSpace(verdict)) == "skipped" {
 			return "skipped"

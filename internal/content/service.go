@@ -8,10 +8,10 @@
 package content
 
 import (
-	"hsoj/internal/store"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hsoj/internal/store"
 	"regexp"
 	"sort"
 	"strconv"
@@ -228,7 +228,7 @@ type PostInput struct {
 // floors in memory, mirroring the SQL model.  All exported methods are safe
 // for concurrent use.
 type Service struct {
-	mu        store.CheckpointMutex
+	mu          store.CheckpointMutex
 	permissions Permissions
 	names       Names
 	operations  []Operation

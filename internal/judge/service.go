@@ -1381,7 +1381,7 @@ func validRevisionReason(reason string) bool {
 
 func statusFromVerdict(verdict string) SubmissionStatus {
 	switch normalizeVerdict(verdict) {
-	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded", "runtime_error", "compile_error":
+	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded", "runtime_error", "compile_error", "uke", "unknown_error":
 		return SubmissionStatusDone
 	case "system_error":
 		return SubmissionStatusFailed
@@ -1478,7 +1478,7 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 func validVerdict(verdict string) bool {
 	switch normalizeVerdict(verdict) {
 	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded",
-		"runtime_error", "compile_error", "system_error":
+		"runtime_error", "compile_error", "system_error", "uke", "unknown_error":
 		return true
 	default:
 		return false

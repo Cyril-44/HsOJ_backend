@@ -16,8 +16,8 @@ func (m *CheckpointMutex) Lock() {
 	m.dirty = true
 }
 
-func (m *CheckpointMutex) Unlock() { m.mu.Unlock() }
-func (m *CheckpointMutex) RLock()  { m.mu.RLock() }
+func (m *CheckpointMutex) Unlock()  { m.mu.Unlock() }
+func (m *CheckpointMutex) RLock()   { m.mu.RLock() }
 func (m *CheckpointMutex) RUnlock() { m.mu.RUnlock() }
 
 // SwapDirty reports whether the service changed since the last swap and

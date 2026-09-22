@@ -76,3 +76,27 @@
 - 复用 [docs/error-codes.md](./error-codes.md) 的 code 本地化；
   `invalid_input` 的 `details.field/fields/reason` 拼在文案后。
 - IDE 503（评测队列不可用/超时）：提示"评测服务暂时不可用，请稍后重试"。
+
+## 6. 评测结果徽标映射（verdictCode）
+
+`verdictCode` 枚举见 openapi `SubmissionVerdict`。推荐展示：
+
+| verdictCode | 文案（zh-CN） | 徽标色 |
+| --- | --- | --- |
+| accepted | 通过 | 绿 |
+| wrong_answer | 答案错误 | 红 |
+| time_limit_exceeded | 超出时间限制 | 黄 |
+| memory_limit_exceeded | 超出内存限制 | 黄 |
+| output_limit_exceeded | 超出输出限制 | 黄 |
+| runtime_error | 运行时错误 | 紫 |
+| compile_error | 编译错误 | 灰（附 compileOutput 面板） |
+| system_error | 系统错误 | 深灰（提示联系管理员） |
+| **uke** | 未知错误（Unknown Error） | 黄（评测机无法判定的异常结果，建议重测） |
+| **dependency_failed** | 依赖子任务未通过 | 橙（子任务依赖门控，见题目依赖配置） |
+| skipped | 已跳过 | 灰 |
+| pending | 评测中 / 排队中 | 蓝（轮询或 SSE 刷新） |
+
+- 历史 worker 的自由文本 verdict 前端做归一化兼容（如 TLE→time_limit_exceeded），
+  新枚举以后端返回为准。
+- UKE（uke）与 system_error 的区别：uke 表示评测机完成了评测但结果未知/异常，
+  system_error 表示评测基础设施故障。两者都建议提供"重新评测"入口（有权限时）。

@@ -19,4 +19,3 @@ type judgeSnapshot struct {
 	NextSubID   int64             `json:"nextSubId"`
 	Artifacts   map[string]string `json:"artifacts"` // fileID -> content (fallback store)
 }
-

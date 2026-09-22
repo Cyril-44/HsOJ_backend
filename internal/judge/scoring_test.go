@@ -485,3 +485,40 @@ func TestSubtaskDependencyGating(t *testing.T) {
 		}
 	}
 }
+
+// UKE (unknown error) is a terminal worker verdict: recognized, persisted
+// as verdictCode "uke", and counted as a finished (done) submission.
+func TestUKEVerdictRecognized(t *testing.T) {
+	if code := VerdictCode("UKE"); code != "uke" {
+		t.Fatalf("VerdictCode(UKE) = %q", code)
+	}
+	if code := VerdictCode("unknown_error"); code != "uke" {
+		t.Fatalf("VerdictCode(unknown_error) = %q", code)
+	}
+	if !validVerdict("UKE") || !validVerdict("unknown_error") {
+		t.Fatal("validVerdict must accept uke/unknown_error")
+	}
+	if statusFromVerdict("UKE") != SubmissionStatusDone {
+		t.Fatalf("UKE must be terminal-done, got %v", statusFromVerdict("UKE"))
+	}
+
+	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "UKE", Score: 0, CaseCount: 1,
+		CaseResults: []CaseResult{{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+			CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "UKE", Score: 0,
+			TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+		}},
+	}); err != nil {
+		t.Fatalf("UKE result rejected: %v", err)
+	}
+	finished, err := service.View(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.CurrentRevision.VerdictCode != "uke" || finished.CurrentRevision.Status != SubmissionStatusDone {
+		t.Fatalf("UKE not persisted: %+v", finished.CurrentRevision)
+	}
+}

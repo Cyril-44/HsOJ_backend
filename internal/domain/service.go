@@ -6,8 +6,8 @@
 package domain
 
 import (
-	"hsoj/internal/store"
 	"errors"
+	"hsoj/internal/store"
 	"net/url"
 	"sort"
 	"strings"
@@ -216,7 +216,7 @@ type personalProfile struct {
 }
 
 type Service struct {
-	mu            store.CheckpointMutex
+	mu         store.CheckpointMutex
 	identities IdentitySource
 
 	domains      map[uuid.UUID]*Domain

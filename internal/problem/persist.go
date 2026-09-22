@@ -17,10 +17,10 @@ import (
 // service lock as the mutation; TakeDirtyEntities swaps the set out.
 
 type catalogDoc struct {
-	Banks []Bank                 `json:"banks"`
-	Types []TypeDefinition       `json:"types"`
-	Tags  map[string]Tag         `json:"tags"`
-	Order []string               `json:"typeOrder"`
+	Banks []Bank           `json:"banks"`
+	Types []TypeDefinition `json:"types"`
+	Tags  map[string]Tag   `json:"tags"`
+	Order []string         `json:"typeOrder"`
 }
 
 const catalogID = "catalog"
@@ -80,13 +80,13 @@ func (s *Service) exportCatalogLocked() catalogDoc {
 }
 
 type problemDoc struct {
-	Problem      Problem           `json:"problem"`
-	Revisions    []Revision        `json:"revisions"`
-	Current      uuid.UUID         `json:"currentRevisionId"`
-	Exposed      bool              `json:"isGloballyExposed"`
-	Meta         problemMeta       `json:"meta"`
-	DraftHistory []storedDraft     `json:"draftHistory,omitempty"`
-	Grants       []Grant           `json:"grants"`
+	Problem      Problem       `json:"problem"`
+	Revisions    []Revision    `json:"revisions"`
+	Current      uuid.UUID     `json:"currentRevisionId"`
+	Exposed      bool          `json:"isGloballyExposed"`
+	Meta         problemMeta   `json:"meta"`
+	DraftHistory []storedDraft `json:"draftHistory,omitempty"`
+	Grants       []Grant       `json:"grants"`
 }
 
 func (s *Service) exportProblemLocked(p *storedProblem) problemDoc {

@@ -91,7 +91,7 @@ type account struct {
 	revisions []ProfileRevision
 }
 type Service struct {
-	mu              store.CheckpointMutex
+	mu                          store.CheckpointMutex
 	users                       map[string]*account
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration
