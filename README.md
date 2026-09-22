@@ -77,3 +77,4 @@ redis-cli -n 0 --scan --pattern "oj:idempotency:*" | xargs -r redis-cli -n 0 DEL
 - [评测机实现提示词](./docs/judge-backend-prompt.md)
 - [错误码目录（前端本地化用）](./docs/error-codes.md)
 - [前端语言列表与在线 IDE 更新提示词](./docs/frontend-ide-languages-prompt.md)
+- [前端高级搜索与翻译更新提示词](./docs/frontend-translation-search-prompt.md)
