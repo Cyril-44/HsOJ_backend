@@ -266,6 +266,13 @@ func (s *Server) checkpoint(r *http.Request) {
 		r.Method != http.MethodPut && r.Method != http.MethodDelete) {
 		return
 	}
+	// Storage-only mutations already persist their rows directly (MinIO +
+	// the storage tables) and the in-memory registry rebuilds from the DB
+	// on restart; snapshotting every service per upload would make file
+	// handling pay O(total state) for nothing.
+	if strings.HasPrefix(r.URL.Path, "/files") || strings.HasPrefix(r.URL.Path, "/drives") {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	s.syncAuthUsers(ctx)

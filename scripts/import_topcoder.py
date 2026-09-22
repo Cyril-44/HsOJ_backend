@@ -612,7 +612,7 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="max problems to process (0 = all)")
     parser.add_argument("--state", default="import-state.json")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--concurrency", type=int, default=4,
+    parser.add_argument("--concurrency", type=int, default=8,
                         help="parallel import workers (1 = sequential)")
     parser.add_argument("--sleep", type=float, default=0.01,
                         help="seconds a worker pauses after each problem")

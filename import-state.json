@@ -820,6 +820,454 @@
    "examples": 60,
    "samples": 5,
    "bankId": "3f219379-30fa-4ab8-8441-574750e6e56b"
+  },
+  "17756": {
+   "slug": "tc17756",
+   "status": "imported",
+   "examples": 222,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17754": {
+   "slug": "tc17754",
+   "status": "imported",
+   "examples": 249,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17701": {
+   "slug": "tc17701",
+   "status": "imported",
+   "examples": 268,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17777": {
+   "slug": "tc17777",
+   "status": "imported",
+   "examples": 254,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17700": {
+   "slug": "tc17700",
+   "status": "imported",
+   "examples": 124,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17696": {
+   "slug": "tc17696",
+   "status": "imported",
+   "examples": 130,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17697": {
+   "slug": "tc17697",
+   "status": "imported",
+   "examples": 34,
+   "samples": 7,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17695": {
+   "slug": "tc17695",
+   "status": "imported",
+   "examples": 93,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17699": {
+   "slug": "tc17699",
+   "status": "imported",
+   "examples": 86,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "1703": {
+   "slug": "tc1703",
+   "status": "imported",
+   "examples": 67,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17672": {
+   "slug": "tc17672",
+   "status": "imported",
+   "examples": 6,
+   "samples": 4,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "562": {
+   "slug": "tc562",
+   "status": "imported",
+   "examples": 81,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17668": {
+   "slug": "tc17668",
+   "status": "imported",
+   "examples": 14,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17669": {
+   "slug": "tc17669",
+   "status": "imported",
+   "examples": 41,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17667": {
+   "slug": "tc17667",
+   "status": "imported",
+   "examples": 60,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17670": {
+   "slug": "tc17670",
+   "status": "imported",
+   "examples": 66,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17671": {
+   "slug": "tc17671",
+   "status": "imported",
+   "examples": 68,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17698": {
+   "slug": "tc17698",
+   "status": "imported",
+   "examples": 82,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "2328": {
+   "slug": "tc2328",
+   "status": "imported",
+   "examples": 29,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "1710": {
+   "slug": "tc1710",
+   "status": "imported",
+   "examples": 70,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17627": {
+   "slug": "tc17627",
+   "status": "imported",
+   "examples": 34,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "6438": {
+   "slug": "tc6438",
+   "status": "imported",
+   "examples": 202,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17626": {
+   "slug": "tc17626",
+   "status": "imported",
+   "examples": 109,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17602": {
+   "slug": "tc17602",
+   "status": "imported",
+   "examples": 36,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17603": {
+   "slug": "tc17603",
+   "status": "imported",
+   "examples": 125,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17624": {
+   "slug": "tc17624",
+   "status": "imported",
+   "examples": 127,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17598": {
+   "slug": "tc17598",
+   "status": "imported",
+   "examples": 16,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17595": {
+   "slug": "tc17595",
+   "status": "imported",
+   "examples": 17,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "334": {
+   "slug": "tc334",
+   "status": "imported",
+   "examples": 27,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17599": {
+   "slug": "tc17599",
+   "status": "imported",
+   "examples": 113,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "13651": {
+   "slug": "tc13651",
+   "status": "imported",
+   "examples": 44,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "6246": {
+   "slug": "tc6246",
+   "status": "imported",
+   "examples": 72,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17600": {
+   "slug": "tc17600",
+   "status": "imported",
+   "examples": 175,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17596": {
+   "slug": "tc17596",
+   "status": "imported",
+   "examples": 153,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17586": {
+   "slug": "tc17586",
+   "status": "imported",
+   "examples": 73,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17589": {
+   "slug": "tc17589",
+   "status": "imported",
+   "examples": 101,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17590": {
+   "slug": "tc17590",
+   "status": "imported",
+   "examples": 73,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17563": {
+   "slug": "tc17563",
+   "status": "imported",
+   "examples": 13,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17591": {
+   "slug": "tc17591",
+   "status": "imported",
+   "examples": 76,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17562": {
+   "slug": "tc17562",
+   "status": "imported",
+   "examples": 114,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17558": {
+   "slug": "tc17558",
+   "status": "imported",
+   "examples": 248,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17559": {
+   "slug": "tc17559",
+   "status": "imported",
+   "examples": 84,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17561": {
+   "slug": "tc17561",
+   "status": "imported",
+   "examples": 112,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17597": {
+   "slug": "tc17597",
+   "status": "updated",
+   "examples": 105,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17560": {
+   "slug": "tc17560",
+   "status": "imported",
+   "examples": 79,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17601": {
+   "slug": "tc17601",
+   "status": "updated",
+   "examples": 196,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17763": {
+   "slug": "tc17763",
+   "status": "imported",
+   "examples": 66,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17126": {
+   "slug": "tc17126",
+   "status": "updated",
+   "examples": 29,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17760": {
+   "slug": "tc17760",
+   "status": "updated",
+   "examples": 45,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17774": {
+   "slug": "tc17774",
+   "status": "imported",
+   "examples": 160,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17694": {
+   "slug": "tc17694",
+   "status": "updated",
+   "examples": 149,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17762": {
+   "slug": "tc17762",
+   "status": "imported",
+   "examples": 251,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17703": {
+   "slug": "tc17703",
+   "status": "imported",
+   "examples": 224,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17587": {
+   "slug": "tc17587",
+   "status": "updated",
+   "examples": 127,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17761": {
+   "slug": "tc17761",
+   "status": "updated",
+   "examples": 101,
+   "samples": 7,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17755": {
+   "slug": "tc17755",
+   "status": "updated",
+   "examples": 81,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17557": {
+   "slug": "tc17557",
+   "status": "updated",
+   "examples": 69,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17556": {
+   "slug": "tc17556",
+   "status": "updated",
+   "examples": 96,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17593": {
+   "slug": "tc17593",
+   "status": "updated",
+   "examples": 246,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17555": {
+   "slug": "tc17555",
+   "status": "updated",
+   "examples": 89,
+   "samples": 6,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17585": {
+   "slug": "tc17585",
+   "status": "updated",
+   "examples": 109,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17592": {
+   "slug": "tc17592",
+   "status": "updated",
+   "examples": 128,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17625": {
+   "slug": "tc17625",
+   "status": "updated",
+   "examples": 151,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
+  },
+  "17673": {
+   "slug": "tc17673",
+   "status": "updated",
+   "examples": 21,
+   "samples": 5,
+   "bankId": "f4de99e8-9173-427a-ac2d-400dd40f8b8a"
   }
  }
 }
