@@ -1229,6 +1229,9 @@ paths:
         - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}
         - {name: ownerId, in: query, schema: {type: string, format: uuid}}
         - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any locale title and tag names.}
+        - {name: difficulty, in: query, schema: {type: string, enum: [unrated, easy, medium, hard]}}
+        - {name: tags, in: query, schema: {type: string}, description: Comma-separated tag names; every requested tag must be present (AND).}
       responses:
         "200":
           description: Visible problem summaries
@@ -1468,6 +1471,80 @@ paths:
               schema: {$ref: '#/components/schemas/IdeRunResultEnvelope'}
         "400": {description: Invalid language/source or not in the allow-list}
         "503": {description: Judge unavailable or timed out}
+  /problems/{slug}/translate:
+    post:
+      summary: Queue an LLM translation of a missing (or, with overwrite, an existing) locale
+      description: |
+        Any logged-in user may queue; the operating user becomes the author
+        of the revision the translation produces. Requires the provider to
+        be configured under /admin/llm (503 otherwise). targetLocale must be
+        zh-CN or en-US; without `overwrite` an existing target locale is a
+        409. Tasks run on a background queue — poll
+        GET /translate/tasks/{taskId}.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetLocale]
+              additionalProperties: false
+              properties:
+                targetLocale: {type: string, enum: [zh-CN, en-US]}
+                overwrite:
+                  type: boolean
+                  default: false
+                  description: Replace an existing target locale.
+      responses:
+        "202":
+          description: Task queued
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TranslationTaskEnvelope'}
+        "403": {description: Translation provider not configured (also 503)}
+        "409": {description: Target locale exists without overwrite}
+  /translate/tasks/{taskId}:
+    get:
+      summary: Poll one translation task
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: taskId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Task status (pending/running/done/failed + error)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TranslationTaskEnvelope'}
+        "404": {description: Unknown task}
+  /admin/llm:
+    get:
+      summary: Read the LLM provider configuration (platform admins; API key masked)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Masked configuration
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LLMConfig'}
+    put:
+      summary: Install the LLM provider configuration (platform admins)
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LLMConfig'}
+      responses:
+        "200":
+          description: Masked configuration stored
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LLMConfig'}
+        "400": {description: baseUrl, model and apiKey are all required}
+        "403": {description: Platform administrator required}
   /problems/{slug}/locales:
     parameters:
       - name: slug
@@ -3356,6 +3433,36 @@ components:
             Starter code pre-fill for this language (TopCoder class skeleton
             with the parsed method signature). Detail view only — list
             summaries omit it.
+    TranslationTask:
+      type: object
+      required: [id, problemSlug, targetLocale, actor, status, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        problemSlug: {type: string}
+        targetLocale: {type: string, enum: [zh-CN, en-US]}
+        actor: {type: string, format: uuid, description: The operating user; the produced revision records them as author.}
+        status: {type: string, enum: [pending, running, done, failed]}
+        error: {type: string}
+        createdAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time, nullable: true}
+    TranslationTaskEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/TranslationTask'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    LLMConfig:
+      type: object
+      required: [provider, baseUrl, model, apiKey]
+      description: |
+        OpenAI-compatible provider settings used by the translation queue.
+        GET returns the API key masked; PUT stores it (platform admins only).
+      properties:
+        provider: {type: string, description: Informational label.}
+        baseUrl: {type: string, description: OpenAI-compatible API root, e.g. https://api.openai.com/v1.}
+        model: {type: string}
+        apiKey: {type: string, writeOnly: true}
     ProblemStats:
       type: object
       required: [submissionCount, acceptedCount]

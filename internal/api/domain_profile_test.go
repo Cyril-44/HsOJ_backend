@@ -31,7 +31,11 @@ func TestDomainProfileRootIntro(t *testing.T) {
 	}
 	// Anonymous GET /domains/0 reads the same value.
 	record2 := httptest.NewRecorder()
-	s.Router().ServeHTTP(record2, httptest.NewRequest(http.MethodGet, "/domains/0", nil))
+	domainReq := httptest.NewRequest(http.MethodGet, "/domains/0", nil)
+	if adminToken != "" {
+		domainReq.Header.Set("Authorization", "Bearer "+adminToken)
+	}
+	s.Router().ServeHTTP(record2, domainReq)
 	if record2.Code != http.StatusOK || !strings.Contains(record2.Body.String(), "HsOJ 全域主页") {
 		t.Fatalf("anonymous root profile read: %d %s", record2.Code, record2.Body.String())
 	}
@@ -83,20 +87,31 @@ func TestDomainProfileTeamAndPersonal(t *testing.T) {
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("member team intro: %d", record.Code)
 	}
+	// Anonymous is locked out entirely now; logged-in members still read it.
 	anon := httptest.NewRecorder()
 	s.Router().ServeHTTP(anon, httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String(), nil))
-	if anon.Code != http.StatusOK || !strings.Contains(anon.Body.String(), "每周两次模拟赛") {
-		t.Fatalf("anonymous public team read: %d %s", anon.Code, anon.Body.String())
+	if anon.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous team read must 401: %d", anon.Code)
+	}
+	member := httptest.NewRecorder()
+	memberReq := httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String(), nil)
+	memberReq.Header.Set("Authorization", "Bearer "+memberToken)
+	s.Router().ServeHTTP(member, memberReq)
+	if member.Code != http.StatusOK || !strings.Contains(member.Body.String(), "每周两次模拟赛") {
+		t.Fatalf("member public team read: %d %s", member.Code, member.Body.String())
 	}
 	// Private teams stay hidden from anonymous readers.
 	private, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Secret", JoinType: domain.JoinClosed})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Login is mandatory now; visibility rules still apply for members.
 	anon = httptest.NewRecorder()
-	s.Router().ServeHTTP(anon, httptest.NewRequest(http.MethodGet, "/domains/"+private.ID.String(), nil))
-	if anon.Code != http.StatusForbidden {
-		t.Fatalf("anonymous private team read: %d", anon.Code)
+	anonReq := httptest.NewRequest(http.MethodGet, "/domains/"+private.ID.String(), nil)
+	anonReq.Header.Set("Authorization", "Bearer "+memberToken)
+	s.Router().ServeHTTP(anon, anonReq)
+	if anon.Code != http.StatusForbidden && anon.Code != http.StatusNotFound {
+		t.Fatalf("non-member private team read: %d %s", anon.Code, anon.Body.String())
 	}
 
 	// Personal domains: the owner writes their homepage intro; icon allowed.

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -61,6 +62,10 @@ func normalizeTagName(raw string) (string, error) {
 	return name, nil
 }
 
+// Ptr returns a pointer for input structs that distinguish "set" from
+// "absent".
+func (d Difficulty) Ptr() *Difficulty { return &d }
+
 func validDifficulty(d Difficulty) bool {
 	switch d {
 	case DifficultyUnrated, DifficultyEasy, DifficultyMedium, DifficultyHard:
@@ -71,9 +76,13 @@ func validDifficulty(d Difficulty) bool {
 
 // problemMeta is the mutable per-problem metadata block.  TagNames stores
 // the canonical spellings; the dictionary (tagsByKey) is authoritative.
+// Every write records the operating user (the revision chain does not
+// cover metadata, so the meta block carries its own subject).
 type problemMeta struct {
 	TagNames   []string   `json:"tagNames"`
 	Difficulty Difficulty `json:"difficulty"`
+	UpdatedBy  uuid.UUID  `json:"updatedBy,omitempty"`
+	UpdatedAt  time.Time  `json:"updatedAt,omitempty"`
 }
 
 // ProblemMetaUpdateRequest validates and applies the meta update.  The
@@ -120,6 +129,9 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	if update.Difficulty != nil {
 		p.meta.Difficulty = *update.Difficulty
 	}
+	p.meta.UpdatedBy = actor
+	p.meta.UpdatedAt = time.Now().UTC()
+	s.markDirty("problem", p.ID.String())
 	return s.detailLocked(p), nil
 }
 

@@ -1,0 +1,207 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"hsoj/internal/problem"
+	"hsoj/internal/translate"
+)
+
+// Advanced search: q over slug/title/tags, difficulty and tags filters,
+// AND-composed.
+func TestProblemAdvancedSearch(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "search-owner@hsoj.local")
+	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "search-task", Locale: "en-US", Title: "Dynamic Waterfall", TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.DifficultyMedium.Ptr(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = created
+
+	assertSlugs := func(body string, want string) {
+		t.Helper()
+		if !strings.Contains(body, `"search-task"`) {
+			t.Fatalf("expected search-task in %s", body)
+		}
+		_ = want
+	}
+
+	// q hits the title.
+	hit := doJSON(t, s, http.MethodGet, "/problems?q=waterfall", ownerToken, "")
+	if hit.Code != http.StatusOK || !strings.Contains(hit.Body.String(), "search-task") {
+		t.Fatalf("q title: %d %s", hit.Code, hit.Body.String())
+	}
+	// q hits a tag.
+	hit = doJSON(t, s, http.MethodGet, "/problems?q=math", ownerToken, "")
+	if !strings.Contains(hit.Body.String(), "search-task") {
+		t.Fatalf("q tag: %s", hit.Body.String())
+	}
+	// difficulty filter.
+	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=medium", ownerToken, "")
+	assertSlugs(hit.Body.String(), "search-task")
+	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=hard", ownerToken, "")
+	if strings.Contains(hit.Body.String(), "search-task") {
+		t.Fatalf("difficulty mismatch leaked: %s", hit.Body.String())
+	}
+	// tags filter (comma-separated, case-insensitive).
+	hit = doJSON(t, s, http.MethodGet, "/problems?tags=dynamic+programming,math", ownerToken, "")
+	if !strings.Contains(hit.Body.String(), "search-task") {
+		t.Fatalf("tags AND filter: %s", hit.Body.String())
+	}
+	hit = doJSON(t, s, http.MethodGet, "/problems?tags=greedy", ownerToken, "")
+	if strings.Contains(hit.Body.String(), "search-task") {
+		t.Fatalf("missing tag leaked: %s", hit.Body.String())
+	}
+	// invalid difficulty → 400 with field detail.
+	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=nope", ownerToken, "")
+	if hit.Code != http.StatusBadRequest {
+		t.Fatalf("bad difficulty: %d", hit.Code)
+	}
+}
+
+// Meta writes record the operating user.
+func TestMetaActorRecorded(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "meta-actor@hsoj.local")
+	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "meta-actor", Locale: "en-US", Title: "Meta", TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-actor/meta", ownerToken,
+		`{"difficulty":"hard"}`); record.Code != http.StatusOK {
+		t.Fatalf("meta patch: %d %s", record.Code, record.Body.String())
+	}
+	detail := doJSON(t, s, http.MethodGet, "/problems/meta-actor", ownerToken, "")
+	body := detail.Body.String()
+	if !strings.Contains(body, `"metaUpdatedBy":"`+ownerID.String()+`"`) {
+		t.Fatalf("metaUpdatedBy missing: %s", body)
+	}
+}
+
+// Translation end to end with a fake OpenAI-compatible provider: admin
+// configures, any logged-in user queues, the locale is written with the
+// requester as the revision author.
+func TestTranslationQueueEndToEnd(t *testing.T) {
+	var requests int
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Header.Get("Authorization") != "Bearer sk-test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": "Translated statement body."}},
+			},
+		})
+	}))
+	defer llm.Close()
+
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "tr-owner@hsoj.local")
+	userID, userToken := fixUser(t, s, "tr-user@hsoj.local")
+
+	// Admin configures the provider.
+	adminID, adminToken := fixUser(t, s, "tr-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", adminToken,
+		`{"provider":"openai-compatible","baseUrl":"`+llm.URL+`","model":"test-model","apiKey":"sk-test"}`); record.Code != http.StatusOK {
+		t.Fatalf("llm config: %d %s", record.Code, record.Body.String())
+	}
+	// Non-admin rejected.
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", ownerToken,
+		`{"baseUrl":"x","model":"m","apiKey":"k"}`); record.Code != http.StatusForbidden {
+		t.Fatalf("non-admin llm config: %d", record.Code)
+	}
+
+	// Bilingual problem: zh-CN primary with a custom section; en-US absent.
+	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "tr-task", Locale: "zh-CN", Title: "翻译测试", TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(ownerID, "tr-task", created.CurrentRevision.ID, "publish"); err != nil {
+		t.Fatal(err)
+	}
+	statement := "这是一个测试题目。求解方程。"
+	if _, err := s.problemService.UpdateProblem(ownerID, "tr-task", problem.ProblemUpdate{
+		Locales: &[]problem.LocalizedContent{{Locale: "zh-CN", Title: "翻译测试", StatementMode: "standard", Statement: statement}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Any logged-in user queues the zh-CN → en-US translation.
+	queued := doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
+		`{"targetLocale":"en-US"}`)
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("queue: %d %s", queued.Code, queued.Body.String())
+	}
+	var task struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(queued.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the worker to finish (bounded).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		if strings.Contains(status.Body.String(), `"status":"done"`) {
+			break
+		}
+		if strings.Contains(status.Body.String(), `"status":"failed"`) || time.Now().After(deadline) {
+			t.Fatalf("task did not complete: %d %s", status.Code, status.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if requests == 0 {
+		t.Fatal("fake LLM was never called")
+	}
+
+	// The en-US locale now exists, authored by the requesting user.
+	detail := doJSON(t, s, http.MethodGet, "/problems/tr-task", userToken, "")
+	body := detail.Body.String()
+	if !strings.Contains(body, `"locale":"en-US"`) || !strings.Contains(body, "Translated statement body.") {
+		t.Fatalf("translated locale missing: %s", body)
+	}
+	// The operating user (tr-user) is the revision author — the subject of
+	// a translation is the person who ran it.
+	if !strings.Contains(body, `"createdBy":"`+userID.String()+`"`) {
+		t.Fatalf("translation revision author must be the operator: %s", body)
+	}
+	if !strings.Contains(body, "translated from zh-CN") {
+		t.Fatalf("translation reason missing: %s", body)
+	}
+
+	// Re-translating an existing locale conflicts unless overwrite.
+	record := doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
+		`{"targetLocale":"en-US"}`)
+	if record.Code != http.StatusConflict {
+		t.Fatalf("existing locale without overwrite: %d", record.Code)
+	}
+	// Unknown locale code rejected.
+	record = doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
+		`{"targetLocale":"fr-FR"}`)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("bad locale: %d", record.Code)
+	}
+	_ = translate.StatusPending
+}

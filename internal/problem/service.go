@@ -119,9 +119,12 @@ type Problem struct {
 	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
 	// Curation metadata (mutable, never part of a revision).  Tags
 	// serialize explicitly (possibly empty) so clients can distinguish
-	// "no tags" from an old build.
-	Tags       []string   `json:"tags"`
-	Difficulty Difficulty `json:"difficulty,omitempty"`
+	// "no tags" from an old build.  MetaUpdatedBy records the operating
+	// user (the revision chain does not cover metadata).
+	Tags          []string   `json:"tags"`
+	Difficulty    Difficulty `json:"difficulty,omitempty"`
+	MetaUpdatedBy uuid.UUID  `json:"metaUpdatedBy,omitempty"`
+	MetaUpdatedAt time.Time  `json:"metaUpdatedAt,omitempty"`
 	// Languages pins the exact executors the problem accepts, each with
 	// optional compile options and a starter template (templates are
 	// served on the detail view; list summaries strip them).
@@ -493,6 +496,13 @@ type ListFilter struct {
 	DomainID *uuid.UUID
 	OwnerID  uuid.UUID
 	BankID   uuid.UUID
+	// Advanced-search filters (all optional, AND-composed): q matches the
+	// slug, any locale title, and tag names case-insensitively; difficulty
+	// and tags narrow the curation metadata exactly (tags: every requested
+	// tag must be present).
+	Q          string
+	Difficulty Difficulty
+	Tags       []string
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
@@ -514,6 +524,9 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 			continue
 		}
 		if f.BankID != uuid.Nil && p.BankID != f.BankID {
+			continue
+		}
+		if !problemMatchesSearch(p, f) {
 			continue
 		}
 		// Same visibility predicate as the detail endpoint (canReadLocked:
@@ -1193,6 +1206,7 @@ func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
 func (s *Service) summaryOptionsLocked(p *storedProblem, includeTemplates bool) ProblemSummary {
 	summary := ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
 	summary.Tags, summary.Difficulty = s.viewMetaLocked(p)
+	summary.MetaUpdatedBy, summary.MetaUpdatedAt = p.meta.UpdatedBy, p.meta.UpdatedAt
 	if len(summary.Languages) > 0 {
 		summary.Languages = append([]ProblemLanguage(nil), summary.Languages...)
 	}
@@ -1224,6 +1238,95 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 	p.UpdatedAt = revision.CreatedAt
 	s.markDirty("problem", p.ID.String())
 	return s.detailLocked(p), nil
+}
+
+// problemMatchesSearch applies the advanced-search filters: q is a
+// case-insensitive substring over slug, any locale title and tag names;
+// difficulty must match exactly; every requested tag must be present.
+func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
+	if f.Difficulty != "" && p.meta.Difficulty != f.Difficulty {
+		return false
+	}
+	if len(f.Tags) > 0 {
+		have := map[string]bool{}
+		for _, name := range p.meta.TagNames {
+			have[strings.ToLower(name)] = true
+		}
+		for _, want := range f.Tags {
+			if !have[strings.ToLower(strings.TrimSpace(want))] {
+				return false
+			}
+		}
+	}
+	q := strings.ToLower(strings.TrimSpace(f.Q))
+	if q == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(p.Slug), q) {
+		return true
+	}
+	for _, name := range p.meta.TagNames {
+		if strings.Contains(strings.ToLower(name), q) {
+			return true
+		}
+	}
+	for _, locale := range p.revisions {
+		if locale.ID != p.CurrentRevisionID {
+			continue
+		}
+		for _, content := range locale.Locales {
+			if strings.Contains(strings.ToLower(content.Title), q) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ApplyTranslatedLocale commits a translated locale authored by actor.
+// Translation is deliberately open to any logged-in user (not only the
+// problem's editors): the new revision records them as the author and the
+// reason marks the write as a machine-assisted translation.  overwrite
+// replaces an existing target locale; without it a present locale is a
+// conflict.
+func (s *Service) ApplyTranslatedLocale(actor uuid.UUID, slug string, content LocalizedContent, overwrite bool, reason string) (ProblemDetail, error) {
+	content.Locale = canonicalLocale(content.Locale)
+	if actor == uuid.Nil || !validLocale(content.Locale) || strings.TrimSpace(content.Title) == "" {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	if !validRevisionReason(reason) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
+	if p == nil || p.DeletedAt != nil {
+		return ProblemDetail{}, ErrNotFound
+	}
+	current, ok := p.currentRevision()
+	if !ok {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	for _, locale := range current.Locales {
+		if locale.Locale == content.Locale && !overwrite {
+			return ProblemDetail{}, ErrSlugExists
+		}
+	}
+	if err := s.validateStatement(content); err != nil {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	locales := cloneLocales(current.Locales)
+	replaced := false
+	for i := range locales {
+		if locales[i].Locale == content.Locale {
+			locales[i] = content
+			replaced = true
+		}
+	}
+	if !replaced {
+		locales = append(locales, content)
+	}
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &locales, Reason: reason})
 }
 
 // problemInDomainScope: root scope (zero UUID) covers home-owned root
@@ -1417,6 +1520,19 @@ func validVisibility(v Visibility) bool {
 
 func validLimits(timeLimit, memoryLimit int) bool {
 	return timeLimit >= 100 && timeLimit <= 60000 && memoryLimit >= 1024 && memoryLimit <= 8*1024*1024
+}
+
+// canonicalLocale normalizes user input to the stored locale codes
+// ("en-us" → "en-US"); unknown codes return unchanged and fail validation.
+func canonicalLocale(locale string) string {
+	locale = strings.ToLower(strings.TrimSpace(locale))
+	switch locale {
+	case "zh-cn":
+		return "zh-CN"
+	case "en-us":
+		return "en-US"
+	}
+	return locale
 }
 
 func validLocale(locale string) bool {

@@ -27,6 +27,8 @@ import (
 	"hsoj/internal/store"
 	"net"
 	"net/http"
+
+	"hsoj/internal/translate"
 	"net/url"
 	"strconv"
 	"strings"
@@ -44,6 +46,7 @@ type Server struct {
 	contentService *content.Service
 	storageService *storage.Service
 	hub            *ws.Hub
+	translator     *translate.Translator
 	redis          *redis.Client
 	idempotency    *idempotencyCache
 	captchaMu      sync.Mutex
@@ -180,7 +183,6 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
 	})
 	if stateStore != nil {
-		slog.Info("PostgreSQL persistence enabled (entity rows + service documents)")
 		if err := restoreAll(stateStore, "auth", authService); err != nil {
 			return nil, err
 		}
@@ -223,6 +225,73 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 			})
 		}
 	}
+	// Translation subsystem: any logged-in user queues; a small worker pool
+	// calls the admin-configured OpenAI-compatible provider and applies the
+	// result as a new locale authored by the requesting user.
+	translator := translate.New(2,
+		func(ctx context.Context, job translate.Job) error {
+			sections := make([]problem.StatementSection, 0, len(job.Sections))
+			for _, section := range job.Sections {
+				if !section.Sample {
+					sections = append(sections, problem.StatementSection{
+						Type: "markdown", Title: section.Title, Markdown: section.Markdown,
+					})
+					continue
+				}
+				sections = append(sections, problem.StatementSection{
+					Type: "sample", Title: section.Title,
+					Sample: &problem.StatementSample{
+						Input:       ptrString(section.Input),
+						Output:      ptrString(section.Output),
+						Explanation: section.Explanation,
+					},
+				})
+			}
+			content := problem.LocalizedContent{
+				Locale:        job.TargetLocale,
+				Title:         job.Title,
+				StatementMode: "custom",
+				Sections:      sections,
+			}
+			_, err := problemService.ApplyTranslatedLocale(job.Actor, job.ProblemSlug, content,
+				job.Overwrite, fmt.Sprintf("translated from %s (task %s)", job.SourceLocale, job.TaskID))
+			return err
+		},
+		func(ctx context.Context, task *translate.Task) (translate.Job, error) {
+			detail, err := problemService.Problem(uuid.Nil, task.ProblemSlug)
+			if err != nil {
+				return translate.Job{}, fmt.Errorf("problem not found")
+			}
+			return newTranslationJob(detail, task)
+		},
+		func(ctx context.Context, records []store.EntityRecord) error {
+			if stateStore == nil {
+				return nil // memory-only runs keep task state in process
+			}
+			return stateStore.SaveEntities(ctx, "translate", records)
+		})
+	go func() {
+		if stateStore != nil {
+			// Reload config + task records persisted from previous runs.
+			if rows, err := stateStore.LoadEntities(context.Background(), "llm"); err == nil {
+				for _, row := range rows {
+					if row.Type == "config" {
+						var config translate.Config
+						if err := json.Unmarshal(row.Raw, &config); err == nil {
+							translator.SetConfig(config)
+						}
+					}
+				}
+			}
+			if rows, err := stateStore.LoadEntities(context.Background(), "translate"); err == nil {
+				for _, row := range rows {
+					_ = translator.RestoreEntity(row.Type, row.ID, row.Raw)
+				}
+				_ = translator.RestoreFinalize()
+			}
+		}
+	}()
+
 	if stateStore != nil {
 		if err := restoreEntities(stateStore, "judge", judgeService); err != nil {
 			return nil, err
@@ -242,6 +311,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		domainService:  domainService,
 		contentService: contentService,
 		storageService: storageService,
+		translator:     translator,
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 		stateStore: stateStore,
@@ -359,12 +429,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/auth/register", s.register)
 			r.Post("/auth/login", s.login)
 		})
-		r.Get("/users/{id}/profile", s.publicProfile)
-		// Public read-only user directory (no email/preference data ever).
-		r.Get("/users", s.users)
 		// Domain homepage profiles are publicly readable (root + public
 		// teams); the service enforces visibility for private teams.
-		r.Get("/domains/{domainId}", s.domainProfile)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
 		r.Group(func(r chi.Router) {
@@ -399,11 +465,18 @@ func (s *Server) Router() http.Handler {
 					r.Delete("/teams/{teamId}/blacklist/{userId}", s.removeBlacklist)
 				})
 			})
+			// Anonymous surface is deliberately minimal: health/ops, i18n
+			// bootstrap and the homepage problem listing. Everything else —
+			// including the user directory and domain profiles — requires
+			// login.
 			r.Get("/problems", s.problems)
 			r.Get("/problems/{slug}", s.problem)
-			r.Get("/tags", s.tags)
 			r.Get("/problem-banks", s.problemBanks)
 			r.Get("/problem-types", s.problemTypes)
+			r.Get("/tags", s.tags)
+			r.Get("/users", s.users)
+			r.Get("/users/{id}/profile", s.publicProfile)
+			r.Get("/domains/{domainId}", s.domainProfile)
 			r.Get("/problems/{slug}/revisions", s.problemRevisions)
 			r.Get("/problems/{slug}/locales", s.problemLocales)
 			r.Get("/problems/{slug}/grants", s.problemGrants)
@@ -468,8 +541,17 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/problems/trash", s.adminProblemTrash)
 			})
+			// LLM provider configuration: platform admins only, bearer-only.
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/llm", s.adminGetLLMConfig)
+				r.Put("/admin/llm", s.adminPutLLMConfig)
+			})
 			// Online IDE: compile-and-run one sample input synchronously.
 			r.Post("/problems/{slug}/ide/run", s.ideRun)
+			// Translation: any logged-in user may queue; task status polling.
+			r.Post("/problems/{slug}/translate", s.translateProblem)
+			r.Get("/translate/tasks/{taskId}", s.translateTaskStatus)
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -1018,6 +1100,18 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.BankID = bankID
+	}
+	// Advanced search: q (slug/title/tag substring), difficulty, tags.
+	filter.Q = r.URL.Query().Get("q")
+	filter.Difficulty = problem.Difficulty(r.URL.Query().Get("difficulty"))
+	switch filter.Difficulty {
+	case "", problem.DifficultyUnrated, problem.DifficultyEasy, problem.DifficultyMedium, problem.DifficultyHard:
+	default:
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "difficulty must be one of unrated/easy/medium/hard", map[string]any{"field": "difficulty", "reason": "pattern"})
+		return
+	}
+	if raw := r.URL.Query().Get("tags"); raw != "" {
+		filter.Tags = strings.Split(raw, ",")
 	}
 	items := s.problemService.ListProblems(u.ID, filter)
 	s.fillProblemStats(u.ID, items)
@@ -1829,6 +1923,162 @@ func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) er
 		return err
 	}
 }
+
+// --- LLM provider configuration (platform admins) ---
+
+func (s *Server) adminGetLLMConfig(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, s.translator.Config())
+}
+
+func (s *Server) adminPutLLMConfig(w http.ResponseWriter, r *http.Request) {
+	var input translate.Config
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
+			"body must be an object with provider, baseUrl, model and apiKey", map[string]any{"reason": "format"})
+		return
+	}
+	if strings.TrimSpace(input.BaseURL) == "" || strings.TrimSpace(input.Model) == "" || strings.TrimSpace(input.APIKey) == "" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
+			"baseUrl, model and apiKey are all required", map[string]any{"fields": []string{"baseUrl", "model", "apiKey"}, "reason": "format"})
+		return
+	}
+	s.translator.SetConfig(input)
+	if s.stateStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.stateStore.SaveEntities(ctx, "llm", []store.EntityRecord{
+			{Type: "config", ID: "active", Data: input},
+		}); err != nil {
+			slog.Error("llm config checkpoint failed", "error", err)
+		}
+	}
+	httpx.Write(w, r, http.StatusOK, s.translator.Config())
+}
+
+// --- Translation tasks ---
+
+func canonicalTargetLocale(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "zh-cn" {
+		return "zh-CN"
+	}
+	if normalized == "en-us" {
+		return "en-US"
+	}
+	return normalized
+}
+
+func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		TargetLocale string `json:"targetLocale"`
+		Overwrite    bool   `json:"overwrite"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "targetLocale is required",
+			map[string]any{"field": "targetLocale", "reason": "format"})
+		return
+	}
+	targetLocale := canonicalTargetLocale(input.TargetLocale)
+	if targetLocale != "zh-CN" && targetLocale != "en-US" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "targetLocale must be zh-CN or en-US",
+			map[string]any{"field": "targetLocale", "reason": "pattern"})
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
+	detail, err := s.problemService.Problem(u.ID, slug)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	exists := false
+	for _, locale := range detail.CurrentRevision.Locales {
+		if strings.EqualFold(locale.Locale, input.TargetLocale) {
+			exists = true
+		}
+	}
+	task, err := s.translator.Enqueue(slug, canonicalTargetLocale(input.TargetLocale), u.ID, exists && !input.Overwrite)
+	if err != nil {
+		code := http.StatusConflict
+		if errors.Is(err, translate.ErrLLMNotConfigured) {
+			code = http.StatusServiceUnavailable
+		} else if !exists {
+			code = http.StatusBadRequest
+		}
+		httpx.Fail(w, r, code, "translation_rejected", err.Error(), nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusAccepted, task)
+}
+
+func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	_ = u
+	id, err := uuid.Parse(chi.URLParam(r, "taskId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid task id", map[string]any{"field": "taskId", "reason": "format"})
+		return
+	}
+	task, ok := s.translator.Task(id)
+	if !ok {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "translation task not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, task)
+}
+
+// newTranslationJob assembles the translation work for one problem: the
+// source locale is the problem's primary titled locale; only prose pieces
+// (markdown bodies and sample explanations) are translated — sample
+// inputs/outputs are data and stay verbatim.
+func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (translate.Job, error) {
+	current := detail.CurrentRevision.Locales
+	var source *problem.LocalizedContent
+	for i := range current {
+		if current[i].Locale != task.TargetLocale && strings.TrimSpace(current[i].Title) != "" {
+			source = &current[i]
+			break
+		}
+	}
+	if source == nil {
+		return translate.Job{}, fmt.Errorf("no source locale to translate from")
+	}
+	job := translate.Job{
+		TaskID: task.ID, ProblemSlug: task.ProblemSlug, Actor: task.Actor,
+		SourceLocale: source.Locale, TargetLocale: task.TargetLocale,
+		Title: source.Title,
+	}
+	for _, section := range source.Sections {
+		switch section.Type {
+		case "markdown":
+			job.Sections = append(job.Sections, translate.Section{
+				Title: section.Title, Markdown: section.Markdown,
+			})
+		case "sample":
+			explanation, input, output := "", "", ""
+			if section.Sample != nil {
+				explanation = section.Sample.Explanation
+				if section.Sample.Input != nil {
+					input = *section.Sample.Input
+				}
+				if section.Sample.Output != nil {
+					output = *section.Sample.Output
+				}
+			}
+			job.Sections = append(job.Sections, translate.Section{
+				Title: section.Title, Explanation: explanation,
+				Sample: true, Input: input, Output: output,
+			})
+		}
+	}
+	// Standard-template fields ride as one synthetic markdown section.
+	if source.StatementMode == "standard" || source.Statement != "" {
+		job.Sections = append([]translate.Section{{Title: "Statement", Markdown: source.Statement}}, job.Sections...)
+	}
+	return job, nil
+}
+
+func ptrString(v string) *string { return &v }
 
 // entityPersistable is the per-entity persistence contract for the
 // services that scale with problems and submissions: mutations mark

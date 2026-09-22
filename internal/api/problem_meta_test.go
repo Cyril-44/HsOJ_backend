@@ -259,12 +259,16 @@ func TestPublicUserDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Anonymous access works and never leaks emails.
+	// Login is required (anonymous surface is the homepage only).
 	anon := doJSON(t, s, http.MethodGet, "/users", "", "")
-	if anon.Code != http.StatusOK {
-		t.Fatalf("anonymous directory: %d %s", anon.Code, anon.Body.String())
+	if anon.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous directory must 401: %d", anon.Code)
 	}
-	body := anon.Body.String()
+	authed := doJSON(t, s, http.MethodGet, "/users", secondToken, "")
+	if authed.Code != http.StatusOK {
+		t.Fatalf("directory: %d %s", authed.Code, authed.Body.String())
+	}
+	body := authed.Body.String()
 	if strings.Contains(body, "@hsoj.local") || strings.Contains(body, "email") {
 		t.Fatalf("directory leaked account data: %s", body)
 	}
@@ -280,7 +284,7 @@ func TestPublicUserDirectory(t *testing.T) {
 			NextCursor *string `json:"nextCursor"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(anon.Body.Bytes(), &page); err != nil {
+	if err := json.Unmarshal(authed.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
 	if len(page.Data.Items) < 2 || page.Data.Items[0].DisplayName != "Fixer" {
@@ -288,13 +292,13 @@ func TestPublicUserDirectory(t *testing.T) {
 	}
 
 	// q filter on signature.
-	filtered := doJSON(t, s, http.MethodGet, "/users?q=rust", "", "")
+	filtered := doJSON(t, s, http.MethodGet, "/users?q=rust", secondToken, "")
 	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), "DirFirst") || strings.Contains(filtered.Body.String(), "Fixer") {
 		t.Fatalf("signature filter: %d %s", filtered.Code, filtered.Body.String())
 	}
 
 	// limit + cursor pagination.
-	page1 := doJSON(t, s, http.MethodGet, "/users?limit=1", "", "")
+	page1 := doJSON(t, s, http.MethodGet, "/users?limit=1", secondToken, "")
 	var p1 struct {
 		Data struct {
 			Items []struct {
@@ -309,7 +313,7 @@ func TestPublicUserDirectory(t *testing.T) {
 	if len(p1.Data.Items) != 1 || p1.Data.NextCursor == nil {
 		t.Fatalf("paged directory: %s", page1.Body.String())
 	}
-	page2 := doJSON(t, s, http.MethodGet, "/users?limit=1&cursor="+*p1.Data.NextCursor, "", "")
+	page2 := doJSON(t, s, http.MethodGet, "/users?limit=1&cursor="+*p1.Data.NextCursor, secondToken, "")
 	if page2.Code != http.StatusOK || strings.Contains(page2.Body.String(), p1.Data.Items[0].ID) {
 		t.Fatalf("second page repeats the first entry: %s", page2.Body.String())
 	}

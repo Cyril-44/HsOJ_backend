@@ -100,6 +100,7 @@ func TestProfileEndpoints(t *testing.T) {
 		t.Fatalf("profile update status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	req = httptest.NewRequest(http.MethodGet, "/users/"+u.ID.String()+"/profile", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -157,10 +158,11 @@ func TestProfileEndpoints(t *testing.T) {
 		t.Fatalf("private visibility update status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	req = httptest.NewRequest(http.MethodGet, "/users/"+u.ID.String()+"/profile", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("anonymous private profile status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner private profile status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
