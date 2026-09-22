@@ -355,6 +355,7 @@ type Service struct {
 	testdata        map[uuid.UUID]TestDataRevision
 	problemTestData map[uuid.UUID][]uuid.UUID
 	tagsByKey       map[string]Tag
+	dirtyEntities  map[string]struct{}
 	identities      IdentityDirectory
 	domains         DomainPermissions
 }
@@ -446,6 +447,7 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 	}
 	s.banks[bank.ID] = bank
 	s.banksBySlug[bank.Slug] = bank.ID
+	s.markDirty("catalog", catalogID)
 	return bank, nil
 }
 
@@ -651,6 +653,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	p.CurrentRevisionID = revision.ID
 	s.problems[p.ID] = p
 	s.problemsBySlug[p.Slug] = p.ID
+	s.markDirty("problem", p.ID.String())
 	return s.detailLocked(p), nil
 }
 
@@ -1219,6 +1222,7 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	p.UpdatedAt = revision.CreatedAt
+	s.markDirty("problem", p.ID.String())
 	return s.detailLocked(p), nil
 }
 
@@ -1265,6 +1269,7 @@ func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, 
 	}
 	p.IsGloballyExposed = exposed
 	p.UpdatedAt = time.Now().UTC()
+	s.markDirty("problem", p.ID.String())
 	return s.detailLocked(p), nil
 }
 

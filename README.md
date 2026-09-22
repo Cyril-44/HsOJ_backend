@@ -51,6 +51,18 @@ go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.27.0
 sqlc generate
 ```
 
+清 SQL + RedisStream 重建：
+
+```bash
+sudo -u postgres dropdb hsoj
+sudo -u postgres createdb hsoj
+sudo -u postgres psql hsoj -f db/schema.sql > /dev/null
+sudo -u postgres psql hsoj -f db/seed.sql > /dev/null
+sudo pkill -x judge-worker
+redis-cli -n 0 DEL oj:judge:jobs oj:judge:results oj:judge:dead
+redis-cli -n 0 --scan --pattern "oj:idempotency:*" | xargs -r redis-cli -n 0 DEL
+```
+
 ## 文档
 
 - [架构与接口约定](./docs/structure.md)

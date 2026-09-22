@@ -133,6 +133,7 @@ func (s *Service) ensureTagLocked(name string) string {
 		return existing.Name
 	}
 	s.tagsByKey[key] = Tag{ID: uuid.New(), Name: name}
+	s.markDirty("catalog", catalogID)
 	return name
 }
 

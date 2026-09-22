@@ -64,20 +64,43 @@ func TestServiceSnapshotsRoundTrip(t *testing.T) {
 	}
 	_ = view
 
-	// Fresh server: restore each service from the seeded server's export.
+	// Fresh server: checkpoint each service (entity rows for problem/judge,
+	// whole-document for the low-volume services) and restore into it.
 	stateStore := &store.MemStore{}
+	for name, svc := range map[string]entityPersistable{"problem": s.problemService, "judge": s.judgeService} {
+		records := svc.TakeDirtyEntities()
+		if err := stateStore.SaveEntities(t.Context(), name, records); err != nil {
+			t.Fatalf("save %s entities: %v", name, err)
+		}
+	}
 	for name, service := range map[string]statefulService{
-		"auth": s.auth, "domain": s.domainService, "problem": s.problemService,
-		"judge": s.judgeService, "content": s.contentService,
+		"auth": s.auth, "domain": s.domainService, "content": s.contentService,
 	} {
-		if err := stateStore.SaveState(t.Context(), name, service.ExportState()); err != nil {
+		doc, dirty := service.(interface{ TakeDirtyDoc() (any, bool) }).TakeDirtyDoc()
+		if !dirty {
+			t.Fatalf("%s must be dirty after seeding", name)
+		}
+		if err := stateStore.SaveState(t.Context(), name, doc); err != nil {
 			t.Fatalf("save %s: %v", name, err)
 		}
 	}
 	restored := New(cfg)
+	for name, svc := range map[string]entityPersistable{"problem": restored.problemService, "judge": restored.judgeService} {
+		rows, err := stateStore.LoadEntities(t.Context(), name)
+		if err != nil {
+			t.Fatalf("load %s entities: %v", name, err)
+		}
+		for _, row := range rows {
+			if err := svc.RestoreEntity(row.Type, row.ID, row.Raw); err != nil {
+				t.Fatalf("restore %s %s/%s: %v", name, row.Type, row.ID, err)
+			}
+		}
+		if err := svc.RestoreFinalize(); err != nil {
+			t.Fatalf("finalize %s: %v", name, err)
+		}
+	}
 	for name, service := range map[string]statefulService{
-		"auth": restored.auth, "domain": restored.domainService, "problem": restored.problemService,
-		"judge": restored.judgeService, "content": restored.contentService,
+		"auth": restored.auth, "domain": restored.domainService, "content": restored.contentService,
 	} {
 		if _, err := stateStore.LoadStateInto(t.Context(), name, service); err != nil {
 			t.Fatalf("restore %s: %v", name, err)

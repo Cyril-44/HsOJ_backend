@@ -203,6 +203,7 @@ func (s *Service) saveDraftAppendLocked(actor uuid.UUID, slug string, input Draf
 		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
 	}
 	p.draftHistory = append(p.draftHistory, entry)
+	s.markDirty("problem", p.ID.String())
 	return storedDraftView(len(p.draftHistory), entry), len(p.draftHistory), nil
 }
 
@@ -351,10 +352,12 @@ func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input Draft
 		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
 	}
 	p.draftHistory = append(p.draftHistory, entry)
+	s.markDirty("problem", p.ID.String())
 	// Immutable published revision becomes the current testdata.
 	revision := s.publishedRevisionFromDraftLocked(p, problemRevision.ID, input.SubtaskMode, normalized)
 	s.testdata[revision.ID] = revision
 	s.problemTestData[p.ID] = append(s.problemTestData[p.ID], revision.ID)
+	s.markDirty("testdata", revision.ID.String())
 	return PublishResult{Draft: storedDraftView(len(p.draftHistory), entry), PublishedRevisionID: revision.ID}, nil
 }
 

@@ -180,14 +180,14 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
 	})
 	if stateStore != nil {
-		slog.Info("PostgreSQL checkpoints enabled")
+		slog.Info("PostgreSQL persistence enabled (entity rows + service documents)")
 		if err := restoreAll(stateStore, "auth", authService); err != nil {
 			return nil, err
 		}
 		if err := restoreAll(stateStore, "domain", domainService); err != nil {
 			return nil, err
 		}
-		if err := restoreAll(stateStore, "problem", problemService); err != nil {
+		if err := restoreEntities(stateStore, "problem", problemService); err != nil {
 			return nil, err
 		}
 	} else {
@@ -224,7 +224,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		}
 	}
 	if stateStore != nil {
-		if err := restoreAll(stateStore, "judge", judgeService); err != nil {
+		if err := restoreEntities(stateStore, "judge", judgeService); err != nil {
 			return nil, err
 		}
 		if err := restoreAll(stateStore, "content", contentService); err != nil {
@@ -275,14 +275,37 @@ func (s *Server) checkpoint(r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.syncAuthUsers(ctx)
-	for name, service := range map[string]statefulService{
-		"auth": s.auth, "domain": s.domainService, "problem": s.problemService,
-		"judge": s.judgeService, "content": s.contentService,
+
+	// Entity-backed services: persist only what the mutation touched.
+	for name, svc := range map[string]entityPersistable{
+		"problem": s.problemService, "judge": s.judgeService,
 	} {
-		if err := s.stateStore.SaveState(ctx, name, service.ExportState()); err != nil {
+		records := svc.TakeDirtyEntities()
+		if len(records) == 0 {
+			continue
+		}
+		if err := s.stateStore.SaveEntities(ctx, name, records); err != nil {
+			slog.Error("entity checkpoint failed", "service", name, "entities", len(records), "error", err)
+		}
+	}
+
+	// Document-backed low-volume services: persist the whole document only
+	// when something changed.  Auth changes also re-sync the real user
+	// rows the foreign keys point at.
+	for name, service := range map[string]statefulService{
+		"auth": s.auth, "domain": s.domainService, "content": s.contentService,
+	} {
+		doc, dirty := service.(interface {
+			TakeDirtyDoc() (any, bool)
+		}).TakeDirtyDoc()
+		if !dirty {
+			continue
+		}
+		if name == "auth" {
+			s.syncAuthUsers(ctx)
+		}
+		if err := s.stateStore.SaveState(ctx, name, doc); err != nil {
 			slog.Error("state checkpoint failed", "service", name, "error", err)
-			return
 		}
 	}
 }
@@ -1805,4 +1828,33 @@ func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) er
 	default:
 		return err
 	}
+}
+
+// entityPersistable is the per-entity persistence contract for the
+// services that scale with problems and submissions: mutations mark
+// entities dirty under their own locks; the checkpoint flush persists
+// only those.
+type entityPersistable interface {
+	TakeDirtyEntities() []store.EntityRecord
+	RestoreEntity(kind, id string, raw json.RawMessage) error
+	RestoreFinalize() error
+}
+
+func restoreEntities(stateStore *store.Store, name string, service entityPersistable) error {
+	rows, err := stateStore.LoadEntities(context.Background(), name)
+	if err != nil {
+		return fmt.Errorf("restore PostgreSQL entities %s: %w", name, err)
+	}
+	for _, row := range rows {
+		if err := service.RestoreEntity(row.Type, row.ID, row.Raw); err != nil {
+			return fmt.Errorf("restore %s entity %s/%s: %w", name, row.Type, row.ID, err)
+		}
+	}
+	if err := service.RestoreFinalize(); err != nil {
+		return fmt.Errorf("restore %s finalize: %w", name, err)
+	}
+	if len(rows) > 0 {
+		slog.Info("entities restored", "service", name, "count", len(rows))
+	}
+	return nil
 }

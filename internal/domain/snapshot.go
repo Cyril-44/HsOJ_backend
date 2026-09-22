@@ -27,6 +27,15 @@ func key(m map[uuid.UUID]struct{}) []string {
 	return out
 }
 
+// TakeDirtyDoc returns the whole-service document when anything changed
+// since the last swap.
+func (s *Service) TakeDirtyDoc() (any, bool) {
+	if !s.mu.SwapDirty() {
+		return nil, false
+	}
+	return s.ExportState(), true
+}
+
 func (s *Service) ExportState() any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -1,8 +1,12 @@
-// Package store owns the durable PostgreSQL foundation: connection setup
-// and the service-state checkpoint table (store.service_state).  Every API
-// service checkpoints its aggregate state as one JSONB document after each
-// mutating request and reloads it at boot, making PostgreSQL the system of
-// record while the in-memory maps stay the hot working set.
+// Package store owns the durable PostgreSQL foundation: connection setup,
+// the per-service document checkpoint table (store.service_state, for the
+// low-volume services) and the per-entity table (state.entities, for the
+// services that scale with problems and submissions).  Mutations persist
+// only what changed — O(changed entities), never O(total state) — and
+// every service reloads its rows from PostgreSQL at boot, making the
+// database the system of record while the in-memory maps stay the hot
+// working set.  All statements are parameterized; identifiers are
+// compile-time constants.
 package store
 
 import (
@@ -11,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -159,10 +164,72 @@ func (s *Store) LoadFileRegistry(ctx context.Context) (map[string]FileRow, error
 	return out, rows.Err()
 }
 
+// EntityRecord is one durable entity row: the service namespace, the
+// entity type and id within it, and the entity document.
+type EntityRecord struct {
+	Type string
+	ID   string
+	Data any
+}
+
+// EntityRow is one loaded entity: the document stays raw JSON; decoding is
+// the owning service's job.
+type EntityRow struct {
+	Type string
+	ID   string
+	Raw  json.RawMessage
+}
+
+// SaveEntities upserts a batch of entity rows for one service in a single
+// transaction.  Every value is a query parameter ($n placeholders) —
+// identifiers never enter the SQL text.
+func (s *Store) SaveEntities(ctx context.Context, service string, records []EntityRecord) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, record := range records {
+		raw, err := json.Marshal(record.Data)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO state.entities (service, entity_type, entity_id, data, updated_at)
+			VALUES ($1, $2, $3, $4, now())
+			ON CONFLICT (service, entity_type, entity_id)
+			  DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+			service, record.Type, record.ID, raw); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// LoadEntities returns every entity row of one service (unordered).
+func (s *Store) LoadEntities(ctx context.Context, service string) ([]EntityRow, error) {
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT entity_type, entity_id, data FROM state.entities WHERE service = $1`, service)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []EntityRow{}
+	for rows.Next() {
+		var row EntityRow
+		if err := rows.Scan(&row.Type, &row.ID, &row.Raw); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 // MemStore is an in-memory Store substitute for tests (same checkpoint
 // semantics without PostgreSQL).
 type MemStore struct {
-	docs map[string][]byte
+	docs     map[string][]byte
+	entities map[string]map[string]json.RawMessage
 }
 
 func (m *MemStore) SaveState(_ context.Context, service string, payload any) error {
@@ -175,6 +242,37 @@ func (m *MemStore) SaveState(_ context.Context, service string, payload any) err
 	}
 	m.docs[service] = raw
 	return nil
+}
+
+// SaveEntities stores entity rows in memory (tests).
+func (m *MemStore) SaveEntities(_ context.Context, service string, records []EntityRecord) error {
+	if m.entities == nil {
+		m.entities = map[string]map[string]json.RawMessage{}
+	}
+	if m.entities[service] == nil {
+		m.entities[service] = map[string]json.RawMessage{}
+	}
+	for _, record := range records {
+		raw, err := json.Marshal(record.Data)
+		if err != nil {
+			return err
+		}
+		m.entities[service][record.Type+":"+record.ID] = raw
+	}
+	return nil
+}
+
+// LoadEntities returns entity rows in memory (tests).
+func (m *MemStore) LoadEntities(_ context.Context, service string) ([]EntityRow, error) {
+	out := []EntityRow{}
+	for key, raw := range m.entities[service] {
+		parts := strings.SplitN(key, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		out = append(out, EntityRow{Type: parts[0], ID: parts[1], Raw: raw})
+	}
+	return out, nil
 }
 
 func (m *MemStore) LoadStateInto(_ context.Context, service string, importer interface {
@@ -215,12 +313,18 @@ type AuthUserRow struct {
 
 func (s *Store) SyncAuthUsers(ctx context.Context, users []AuthUserRow) error {
 	for _, u := range users {
+		// Username derives from the email local part: unique (emails are
+		// unique) and immune to display-name length rules.
+		username := u.Email
+		if i := strings.IndexByte(username, '@'); i > 0 {
+			username = username[:i]
+		}
 		_, err := s.DB.ExecContext(ctx, `
 			INSERT INTO auth.users (id, email, username, display_name, password_hash, role, is_active, preferred_locale, default_code_open)
-			VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8)
-			ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email,
 			  display_name = EXCLUDED.display_name, role = EXCLUDED.role, is_active = EXCLUDED.is_active`,
-			u.ID, u.Email, u.DisplayName, u.PasswordHash, u.Role, u.IsActive, u.PreferredLocale, u.DefaultCodeOpen)
+			u.ID, u.Email, username, u.DisplayName, u.PasswordHash, u.Role, u.IsActive, u.PreferredLocale, u.DefaultCodeOpen)
 		if err != nil {
 			return err
 		}

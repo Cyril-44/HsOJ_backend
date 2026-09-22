@@ -6,11 +6,11 @@
 package domain
 
 import (
+	"hsoj/internal/store"
 	"errors"
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -216,7 +216,7 @@ type personalProfile struct {
 }
 
 type Service struct {
-	mu         sync.RWMutex
+	mu            store.CheckpointMutex
 	identities IdentitySource
 
 	domains      map[uuid.UUID]*Domain

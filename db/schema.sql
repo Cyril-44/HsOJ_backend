@@ -933,10 +933,23 @@ ALTER TABLE community.discussion_posts ADD COLUMN IF NOT EXISTS floor_no integer
 CREATE UNIQUE INDEX IF NOT EXISTS uq_discussion_post_floor ON community.discussion_posts(discussion_id, floor_no) WHERE floor_no > 0;
 
 -- Durable service state.  Each API service checkpoints its full aggregate
--- state as one JSONB document after every mutating request; startup loads
--- the checkpoints back.  Files/blobs live in MinIO (bucket hsoj-files) with
--- only their uuids referenced here, so restoring a checkpoint snapshot plus
--- the object store rolls the whole platform back coherently.
+-- durable state.  Two granularities:
+--   state.entities  — one row per entity for the services that scale with
+--                     problems/submissions (problem, judge); a mutation
+--                     upserts only the entities it touched.
+--   store.service_state — one JSONB document per low-volume service
+--                     (auth, domain, content), written only when dirty.
+-- Rows are parameterized writes; the API reads them back at boot.
+CREATE SCHEMA IF NOT EXISTS state;
+CREATE TABLE IF NOT EXISTS state.entities (
+ service text NOT NULL,
+ entity_type text NOT NULL,
+ entity_id text NOT NULL,
+ data jsonb NOT NULL,
+ updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (service, entity_type, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entities_service ON state.entities(service);
 CREATE TABLE IF NOT EXISTS store.service_state (
  service text PRIMARY KEY,
  data jsonb NOT NULL,

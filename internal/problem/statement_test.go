@@ -136,12 +136,23 @@ func TestStatementHistoryAndCheckpointAreDeepCopies(t *testing.T) {
 	}
 	*reordered[0].Sections[2].Sample.Input = "late edit"
 	checkpoint := &store.MemStore{}
-	if err := checkpoint.SaveState(context.Background(), "problem", s.ExportState()); err != nil {
+	if records := s.TakeDirtyEntities(); len(records) == 0 {
+		t.Fatal("no dirty entities to checkpoint")
+	} else if err := checkpoint.SaveEntities(context.Background(), "problem", records); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewService()
-	if ok, err := checkpoint.LoadStateInto(context.Background(), "problem", restarted); err != nil || !ok {
-		t.Fatalf("checkpoint restore: %v", err)
+	rows, err := checkpoint.LoadEntities(context.Background(), "problem")
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("load entities: %v (%d rows)", err, len(rows))
+	}
+	for _, row := range rows {
+		if err := restarted.RestoreEntity(row.Type, row.ID, row.Raw); err != nil {
+			t.Fatalf("restore %s/%s: %v", row.Type, row.ID, err)
+		}
+	}
+	if err := restarted.RestoreFinalize(); err != nil {
+		t.Fatal(err)
 	}
 	restored, err := restarted.RestoreRevision(owner, created.Slug, firstID, "restore original layout")
 	if err != nil {

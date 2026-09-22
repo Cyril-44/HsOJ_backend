@@ -9,12 +9,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"hsoj/internal/store"
 	"net/mail"
 	"net/url"
 )
@@ -91,7 +91,7 @@ type account struct {
 	revisions []ProfileRevision
 }
 type Service struct {
-	mu                          sync.RWMutex
+	mu              store.CheckpointMutex
 	users                       map[string]*account
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration

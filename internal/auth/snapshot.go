@@ -23,6 +23,15 @@ type authSnapshot struct {
 	CaptchaLog  []CaptchaVerification `json:"captchaLog,omitempty"`
 }
 
+// TakeDirtyDoc returns the whole-service document when anything changed
+// since the last swap.
+func (s *Service) TakeDirtyDoc() (any, bool) {
+	if !s.mu.SwapDirty() {
+		return nil, false
+	}
+	return s.ExportState(), true
+}
+
 // ExportState returns the durable document.
 func (s *Service) ExportState() any {
 	s.mu.RLock()

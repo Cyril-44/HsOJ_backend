@@ -550,6 +550,24 @@ func DecodeResult(values map[string]any) (JobResult, error) {
 	return result, nil
 }
 
+// jobXAddValues builds the exact XADD field set for one judge.job: the
+// three stream fields are the envelope and the payload is the Job object
+// itself — never a nested envelope.
+func jobXAddValues(job Job) (map[string]any, error) {
+	payload, err := json.Marshal(job)
+	if err != nil {
+		return nil, err
+	}
+	// Self-check: the payload must survive the worker's strict parser.
+	var roundTrip Job
+	if err := decodeStrict(string(payload), &roundTrip); err != nil {
+		return nil, fmt.Errorf("job payload is not protocol-clean: %w", err)
+	}
+	return map[string]any{
+		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
+	}, nil
+}
+
 // PublishJob XADDs one judge.job message.  The Job object is the payload
 // itself; schema_version/message_type ride as XADD fields.
 func PublishJob(ctx context.Context, client *redis.Client, stream string, job Job) (string, error) {
@@ -559,18 +577,11 @@ func PublishJob(ctx context.Context, client *redis.Client, stream string, job Jo
 	if err := job.Validate(); err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(job)
+	values, err := jobXAddValues(job)
 	if err != nil {
 		return "", err
 	}
-	// Self-check: the payload must survive the worker's strict parser.
-	var roundTrip Job
-	if err := decodeStrict(string(payload), &roundTrip); err != nil {
-		return "", fmt.Errorf("job payload is not protocol-clean: %w", err)
-	}
-	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
-	}}).Result()
+	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: values}).Result()
 }
 
 // PublishResult XADDs one judge.job_result message (same envelope rules).

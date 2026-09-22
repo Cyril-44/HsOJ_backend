@@ -166,6 +166,7 @@ type Service struct {
 	storageInfo       *StorageEndpoint
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
+	dirtyEntities     map[string]struct{}
 	subscribers       map[uuid.UUID]map[int64]subscriber
 	sampleResults     map[uuid.UUID]JobResult
 	idempotency       map[string]idempotencyRecord
@@ -308,6 +309,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	s.items[id] = stored
 	s.byJob[jobID] = id
+	s.markDirty("submission", id.String())
 	s.nextSubID++
 	if idempotencyKey != "" {
 		s.idempotency[idempotencyKey] = idempotencyRecord{Fingerprint: fingerprint, Response: view}
@@ -626,6 +628,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	stored.UpdatedAt = now
 	stored.jobs[jobID] = stored.ID
 	s.byJob[jobID] = stored.ID
+	s.markDirty("submission", stored.ID.String())
 	view, err := s.viewLocked(actor, stored)
 	s.mu.Unlock()
 	if err != nil {
@@ -781,6 +784,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 		}
 		stored.revisions[i].FinishedAt = &now
 		stored.UpdatedAt = now
+		s.markDirty("submission", stored.ID.String())
 		break
 	}
 	s.mu.Unlock()
