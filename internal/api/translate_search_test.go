@@ -182,6 +182,11 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	if !strings.Contains(body, `"locale":"en-US"`) || !strings.Contains(body, "Translated statement body.") {
 		t.Fatalf("translated locale missing: %s", body)
 	}
+	// Section titles are translated as well (the fake LLM rewrites every
+	// input to the same text, so the original "Statement" title must be gone).
+	if strings.Contains(body, `"title":"Statement"`) {
+		t.Fatalf("section title was not translated: %s", body)
+	}
 	// The operating user (tr-user) is the revision author — the subject of
 	// a translation is the person who ran it.
 	if !strings.Contains(body, `"createdBy":"`+userID.String()+`"`) {

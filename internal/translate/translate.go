@@ -385,8 +385,24 @@ func (t *Translator) buildJob(ctx context.Context, task *Task, config Config) (J
 			"Chinese/English problem-statement fragments into %s. Preserve Markdown "+
 			"formatting, fenced code blocks, math and identifiers exactly; translate "+
 			"prose only. Output only the translation.", task.TargetLocale)
+	// The locale title is translated too, so the target locale reads natively.
+	if strings.TrimSpace(job.Title) != "" {
+		translated, err := t.translateText(ctx, config, system, job.Title)
+		if err != nil {
+			return Job{}, err
+		}
+		job.Title = translated
+	}
 	for i := range job.Sections {
 		section := &job.Sections[i]
+		// Section titles are user-visible; translate them as well.
+		if strings.TrimSpace(section.Title) != "" {
+			translated, err := t.translateText(ctx, config, system, section.Title)
+			if err != nil {
+				return Job{}, err
+			}
+			section.Title = translated
+		}
 		if strings.TrimSpace(section.Markdown) != "" {
 			translated, err := t.translateText(ctx, config, system, section.Markdown)
 			if err != nil {
