@@ -451,7 +451,7 @@ func (t *Translator) translateText(ctx context.Context, config Config, system, u
 		if result.Error != nil {
 			message = result.Error.Message
 		}
-		return "", fmt.Errorf("LLM provider error (HTTP %d): %s", resp.StatusCode, message)
+		return "", fmt.Errorf("LLM provider error (HTTP %d, model %s): %s", resp.StatusCode, config.Model, message)
 	}
 	if len(result.Choices) == 0 {
 		return "", errors.New("LLM provider returned no choices")
