@@ -15,11 +15,11 @@
 
 UI 建议：搜索框旁加"高级"展开面板（难度下拉 + 标签多选）；`q` 仍可单独使用。结果为空时显示"无匹配题目"。
 
-## 2. 题目翻译（任意登录用户可用）
+## 2. 题目翻译（任意登录用户可用，双向）
 
-题目页对**缺失语言**提供"翻译此语言"按钮（题目编辑器里对已存在语言也可用，需带 `overwrite`）：
+题目页对**缺失语言**提供"翻译此语言"按钮（题目编辑器里对已存在语言也可用，需带 `overwrite`）。**方向任意**：只要源语言标题非空、目标语言缺失即可——en-US → zh-CN 和 zh-CN → en-US 都支持，源语言自动选择。
 
-1. 发起：`POST /problems/{slug}/translate`，body `{"targetLocale": "en-US", "overwrite": false}`。
+1. 发起：`POST /problems/{slug}/translate`，body `{"targetLocale": "zh-CN", "overwrite": false}`。
    - 202 返回任务对象 `{id, status: "pending", actor, ...}`；
    - 409：目标语言已存在（提示改用 overwrite 或直接编辑）；
    - 503：翻译服务未配置（仅管理员可见配置入口时提示联系管理员）。

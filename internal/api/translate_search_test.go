@@ -205,3 +205,72 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	}
 	_ = translate.StatusPending
 }
+
+// Reverse direction: en-US exists, zh-CN missing — any titled source can
+// drive any missing target, both ways.
+func TestTranslationReverseDirection(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": "这是翻译后的中文描述。"}},
+			},
+		})
+	}))
+	defer llm.Close()
+
+	s := fixServer(t)
+	adminID, adminToken := fixUser(t, s, "rev-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", adminToken,
+		`{"provider":"openai-compatible","baseUrl":"`+llm.URL+`","model":"m","apiKey":"sk-test"}`); record.Code != http.StatusOK {
+		t.Fatalf("llm config: %d %s", record.Code, record.Body.String())
+	}
+	userID, userToken := fixUser(t, s, "rev-user@hsoj.local")
+	created, err := s.problemService.CreateProblem(userID, problem.ProblemInput{
+		Slug: "rev-task", Locale: "en-US", Title: "English Only", TypeCode: "traditional",
+		StatementMode: "standard", Statement: "English statement body.",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(userID, "rev-task", created.CurrentRevision.ID, "publish"); err != nil {
+		t.Fatal(err)
+	}
+
+	queued := doJSON(t, s, http.MethodPost, "/problems/rev-task/translate", userToken,
+		`{"targetLocale":"zh-CN"}`)
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("queue reverse: %d %s", queued.Code, queued.Body.String())
+	}
+	var task struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(queued.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		if strings.Contains(status.Body.String(), `"status":"done"`) {
+			break
+		}
+		if strings.Contains(status.Body.String(), `"status":"failed"`) || time.Now().After(deadline) {
+			t.Fatalf("reverse task did not complete: %d %s", status.Code, status.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	detail := doJSON(t, s, http.MethodGet, "/problems/rev-task", userToken, "")
+	body := detail.Body.String()
+	if !strings.Contains(body, `"locale":"zh-CN"`) || !strings.Contains(body, "这是翻译后的中文描述。") {
+		t.Fatalf("zh-CN locale missing: %s", body)
+	}
+	// The revision records the operating user as its author.
+	if !strings.Contains(body, `"createdBy":"`+userID.String()+`"`) {
+		t.Fatalf("reverse translation author: %s", body)
+	}
+}

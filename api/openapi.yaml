@@ -1478,9 +1478,11 @@ paths:
         Any logged-in user may queue; the operating user becomes the author
         of the revision the translation produces. Requires the provider to
         be configured under /admin/llm (503 otherwise). targetLocale must be
-        zh-CN or en-US; without `overwrite` an existing target locale is a
-        409. Tasks run on a background queue — poll
-        GET /translate/tasks/{taskId}.
+        zh-CN or en-US. Direction is arbitrary: any existing locale with a
+        non-empty title drives any missing locale (en-US → zh-CN and
+        zh-CN → en-US alike); the source is picked automatically. Without
+        `overwrite` an existing target locale is a 409. Tasks run on a
+        background queue — poll GET /translate/tasks/{taskId}.
       security: [{bearerAuth: []}]
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -3370,6 +3372,13 @@ components:
               type: string
               enum: [unrated, easy, medium, hard]
               description: Setter-chosen difficulty (defaults to unrated).
+            metaUpdatedBy:
+              type: string
+              format: uuid
+              description: Operating user of the last metadata change (tags/difficulty/languages); metadata never creates revisions.
+            metaUpdatedAt:
+              type: string
+              format: date-time
             languages:
               type: array
               description: |
