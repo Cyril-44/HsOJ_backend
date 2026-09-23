@@ -1244,7 +1244,7 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 // case-insensitive substring over slug, any locale title and tag names;
 // difficulty must match exactly; every requested tag must be present.
 func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
-	if f.Difficulty != "" && p.meta.Difficulty != f.Difficulty {
+	if f.Difficulty != 0 && p.meta.Difficulty != f.Difficulty {
 		return false
 	}
 	if len(f.Tags) > 0 {

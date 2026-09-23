@@ -20,7 +20,7 @@ func TestProblemAdvancedSearch(t *testing.T) {
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "search-task", Locale: "en-US", Title: "Dynamic Waterfall", TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
-		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.DifficultyMedium.Ptr(),
+		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.Difficulty(2).Ptr(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,9 +46,9 @@ func TestProblemAdvancedSearch(t *testing.T) {
 		t.Fatalf("q tag: %s", hit.Body.String())
 	}
 	// difficulty filter.
-	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=medium", ownerToken, "")
+	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=2", ownerToken, "")
 	assertSlugs(hit.Body.String(), "search-task")
-	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=hard", ownerToken, "")
+	hit = doJSON(t, s, http.MethodGet, "/problems?difficulty=4", ownerToken, "")
 	if strings.Contains(hit.Body.String(), "search-task") {
 		t.Fatalf("difficulty mismatch leaked: %s", hit.Body.String())
 	}
@@ -79,7 +79,7 @@ func TestMetaActorRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-actor/meta", ownerToken,
-		`{"difficulty":"hard"}`); record.Code != http.StatusOK {
+		`{"difficulty":4}`); record.Code != http.StatusOK {
 		t.Fatalf("meta patch: %d %s", record.Code, record.Body.String())
 	}
 	detail := doJSON(t, s, http.MethodGet, "/problems/meta-actor", ownerToken, "")

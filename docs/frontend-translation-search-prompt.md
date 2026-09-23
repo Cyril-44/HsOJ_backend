@@ -9,7 +9,7 @@
 | 参数 | 说明 |
 | --- | --- |
 | `q` | 大小写不敏感子串：匹配 slug、任意语言标题、标签名 |
-| `difficulty` | `unrated / easy / medium / hard` 精确匹配；非法值 400（details.field=difficulty） |
+| `difficulty` | **整数评级，越大越难**；`0` = 未评级（缺省）。非法/负值 400（details.field=difficulty） |
 | `tags` | 逗号分隔标签名，全部命中才显示（AND），大小写不敏感 |
 | `domainId` / `ownerId` / `bankId` | 既有过滤，保持不变 |
 
@@ -63,3 +63,14 @@ UI：设置页新增"翻译服务"卡片：Base URL（如 `https://api.openai.co
 - 其余页面本来就需要登录。
 
 前端路由守卫相应调整：上述页面在未登录时进入登录流程，登录后回跳原页。
+
+## 7. 题目难度改为整数（破坏性变更）
+
+`difficulty` 从字符串枚举改为**整数，越大越难**；`0` 表示未评级（缺省，创建时可不传）。
+
+- TopCoder 题库约定：**1 = Div2 1（最简），2 = Div2 2，3 = Div2 3（= Div1 1），4 = Div1 2，5 = Div1 3（最难）**；
+  导入器已按此写入。
+- 展示：题目页/列表直接显示数字徽标（如"难度 4"），可自行映射文案与配色；
+  0 或缺省显示"未评级"。
+- 编辑：`PATCH /problems/{slug}/meta` 与创建题目的 `difficulty` 均为整数，
+  负数 400；不再接受 easy/medium/hard 字符串（旧字符串提交会 400）。

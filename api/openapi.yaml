@@ -1230,7 +1230,7 @@ paths:
         - {name: ownerId, in: query, schema: {type: string, format: uuid}}
         - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any locale title and tag names.}
-        - {name: difficulty, in: query, schema: {type: string, enum: [unrated, easy, medium, hard]}}
+        - {name: difficulty, in: query, schema: {type: integer, minimum: 0}, description: Integer rating filter — bigger = harder; 0 = unrated.}
         - {name: tags, in: query, schema: {type: string}, description: Comma-separated tag names; every requested tag must be present (AND).}
       responses:
         "200":
@@ -3398,9 +3398,12 @@ components:
               maxItems: 16
               description: Curated tag names referenced by this problem (mutable metadata, not revision content).
             difficulty:
-              type: string
-              enum: [unrated, easy, medium, hard]
-              description: Setter-chosen difficulty (defaults to unrated).
+              type: integer
+              minimum: 0
+              description: |
+                Integer difficulty rating — the bigger, the harder; 0 = unrated
+                (the default). TopCoder archive problems use 1..5: Div2 1, Div2 2,
+                Div2 3 (= Div1 1), Div1 2, Div1 3.
             metaUpdatedBy:
               type: string
               format: uuid
@@ -3519,8 +3522,8 @@ components:
           maxItems: 16
           description: Full replacement of the problem's tag names; unknown names are created in the dictionary on the fly.
         difficulty:
-          type: string
-          enum: [unrated, easy, medium, hard]
+          type: integer
+          minimum: 0
         languages:
           type: array
           items: {$ref: '#/components/schemas/ProblemLanguage'}
@@ -3639,8 +3642,8 @@ components:
           maxItems: 16
           description: Initial tag names; unknown names are created in the dictionary on the fly.
         difficulty:
-          type: string
-          enum: [unrated, easy, medium, hard]
+          type: integer
+          minimum: 0
           description: Initial difficulty; defaults to unrated.
         typeCode: {type: string}
         typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}

@@ -23,14 +23,13 @@ const (
 	maxTagNameBytes   = 32
 )
 
-type Difficulty string
+// Difficulty is an integer rating: the bigger, the harder.  0 means
+// unrated (the default).  The convention for TopCoder archive problems is
+// 1..5 mapping Div2 1, Div2 2, Div2 3 (= Div1 1), Div1 2, Div1 3 —
+// easiest to hardest.
+type Difficulty int
 
-const (
-	DifficultyUnrated Difficulty = "unrated"
-	DifficultyEasy    Difficulty = "easy"
-	DifficultyMedium  Difficulty = "medium"
-	DifficultyHard    Difficulty = "hard"
-)
+const DifficultyUnrated Difficulty = 0
 
 // Tag is one dictionary entry; usageCount is the number of problems
 // referencing it.
@@ -67,11 +66,7 @@ func normalizeTagName(raw string) (string, error) {
 func (d Difficulty) Ptr() *Difficulty { return &d }
 
 func validDifficulty(d Difficulty) bool {
-	switch d {
-	case DifficultyUnrated, DifficultyEasy, DifficultyMedium, DifficultyHard:
-		return true
-	}
-	return false
+	return d >= 0
 }
 
 // problemMeta is the mutable per-problem metadata block.  TagNames stores
@@ -202,7 +197,7 @@ func (s *Service) viewMetaLocked(p *storedProblem) ([]string, Difficulty) {
 		}
 	}
 	difficulty := p.meta.Difficulty
-	if difficulty == "" {
+	if difficulty < 0 {
 		difficulty = DifficultyUnrated
 	}
 	return names, difficulty

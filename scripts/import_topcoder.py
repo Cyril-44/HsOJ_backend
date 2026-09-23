@@ -351,11 +351,13 @@ def slugify(name, round_name, statement_id):
 
 
 def difficulty_of(entry):
+    """Integer rating, bigger = harder.  TopCoder convention:
+    1 = Div2 1, 2 = Div2 2, 3 = Div2 3 (= Div1 1), 4 = Div1 2, 5 = Div1 3."""
     if entry["div1_level"]:
-        return {"1": "hard", "2": "medium", "3": "hard"}[entry["div1_level"]]
+        return {"1": 3, "2": 4, "3": 5}[entry["div1_level"]]
     if entry["div2_level"]:
-        return {"1": "easy", "2": "easy", "3": "medium"}[entry["div2_level"]]
-    return "unrated"
+        return {"1": 1, "2": 2, "3": 3}[entry["div2_level"]]
+    return 0
 
 
 def display_difficulty(entry):

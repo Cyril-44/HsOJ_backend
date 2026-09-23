@@ -23,7 +23,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	created := doJSON(t, s, http.MethodPost, "/problems", ownerToken, `{
 		"slug":"meta-task","locale":"zh-CN","title":"元数据题","typeCode":"traditional",
 		"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144,
-		"tags":["  动态  规划 ","动态规划","DP"],"difficulty":"easy"
+		"tags":["  动态  规划 ","动态规划","DP"],"difficulty":2
 	}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", created.Code, created.Body.String())
@@ -31,7 +31,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	var parsed struct {
 		Data struct {
 			Tags       []string `json:"tags"`
-			Difficulty string   `json:"difficulty"`
+			Difficulty int      `json:"difficulty"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(created.Body.Bytes(), &parsed); err != nil {
@@ -42,8 +42,8 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	if len(parsed.Data.Tags) != 3 || parsed.Data.Tags[0] != "动态 规划" || parsed.Data.Tags[2] != "DP" {
 		t.Fatalf("normalized tags: %#v", parsed.Data.Tags)
 	}
-	if parsed.Data.Difficulty != "easy" {
-		t.Fatalf("difficulty: %q", parsed.Data.Difficulty)
+	if parsed.Data.Difficulty != 2 {
+		t.Fatalf("difficulty: %v", parsed.Data.Difficulty)
 	}
 
 	// Validation: over-limit count, empty name, bad difficulty.
@@ -51,7 +51,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 		"too many tags":  `{"tags":["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q"]}`,
 		"empty tag":      `{"tags":["   "]}`,
 		"long tag":       `{"tags":["` + strings.Repeat("x", 33) + `"]}`,
-		"bad difficulty": `{"difficulty":"impossible"}`,
+		"bad difficulty": `{"difficulty":-1}`,
 		"empty body":     `{}`,
 		"unknown field":  `{"topic":"x"}`,
 	} {
@@ -62,11 +62,11 @@ func TestTagsAndProblemMeta(t *testing.T) {
 
 	// Full replacement: set both, then clear tags with difficulty kept.
 	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", ownerToken,
-		`{"tags":["greedy","math"],"difficulty":"hard"}`); record.Code != http.StatusOK {
+		`{"tags":["greedy","math"],"difficulty":4}`); record.Code != http.StatusOK {
 		t.Fatalf("meta update: %d %s", record.Code, record.Body.String())
 	}
 	if record := doJSON(t, s, http.MethodGet, "/problems/meta-task", ownerToken, ""); record.Code != http.StatusOK ||
-		!strings.Contains(record.Body.String(), `"difficulty":"hard"`) ||
+		!strings.Contains(record.Body.String(), `"difficulty":4`) ||
 		strings.Contains(record.Body.String(), "动态") {
 		t.Fatalf("replacement failed: %s", record.Body.String())
 	}
@@ -78,7 +78,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	}
 
 	// Non-editors cannot patch meta.
-	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", otherToken, `{"difficulty":"easy"}`); record.Code != http.StatusNotFound {
+	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", otherToken, `{"difficulty":2}`); record.Code != http.StatusNotFound {
 		t.Fatalf("non-editor meta patch: %d", record.Code)
 	}
 

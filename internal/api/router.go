@@ -1102,14 +1102,17 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.BankID = bankID
 	}
-	// Advanced search: q (slug/title/tag substring), difficulty, tags.
+	// Advanced search: q (slug/title/tag substring), difficulty (integer,
+	// bigger = harder; 0/unset = unrated), tags.
 	filter.Q = r.URL.Query().Get("q")
-	filter.Difficulty = problem.Difficulty(r.URL.Query().Get("difficulty"))
-	switch filter.Difficulty {
-	case "", problem.DifficultyUnrated, problem.DifficultyEasy, problem.DifficultyMedium, problem.DifficultyHard:
-	default:
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "difficulty must be one of unrated/easy/medium/hard", map[string]any{"field": "difficulty", "reason": "pattern"})
-		return
+	if raw := r.URL.Query().Get("difficulty"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "difficulty must be a non-negative integer (bigger = harder)",
+				map[string]any{"field": "difficulty", "reason": "range"})
+			return
+		}
+		filter.Difficulty = problem.Difficulty(parsed)
 	}
 	if raw := r.URL.Query().Get("tags"); raw != "" {
 		filter.Tags = strings.Split(raw, ",")
@@ -1211,7 +1214,7 @@ func (s *Server) problemMetaPatch(w http.ResponseWriter, r *http.Request) {
 	var input problem.ProblemMetaUpdate
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
-			"body must be an object with at least one of tags (string array, full replacement) or difficulty (unrated/easy/medium/hard)",
+			"body must be an object with at least one of tags (string array, full replacement) or difficulty (non-negative integer, bigger = harder)",
 			map[string]any{"reason": "format"})
 		return
 	}
