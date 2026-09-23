@@ -148,12 +148,41 @@ func (t *Translator) Close() {
 }
 
 // SetConfig installs the provider configuration (platform admins only;
-// the handler enforces that) and marks it for persistence.
+// the handler enforces that) and marks it for persistence.  A masked API
+// key — one echoed back by the GET endpoint and blindly re-saved by a
+// client — never overwrites the stored real key.
 func (t *Translator) SetConfig(config Config) {
+	config.Provider = strings.TrimSpace(config.Provider)
+	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	config.Model = strings.TrimSpace(config.Model)
+	config.APIKey = strings.TrimSpace(config.APIKey)
 	t.mu.Lock()
+	if strings.Contains(config.APIKey, "****") && t.config.APIKey != "" {
+		config.APIKey = t.config.APIKey
+	}
 	t.config = config
 	t.configDirty = true
 	t.mu.Unlock()
+}
+
+// TestConnection performs a minimal chat completion against the configured
+// provider so admins can tell a bad key (401) from a bad model (4xx with
+// provider message) from success.
+func (t *Translator) TestConnection(ctx context.Context) error {
+	t.mu.Lock()
+	config := t.config
+	t.mu.Unlock()
+	if !t.hasConfigLocked(config) {
+		return ErrLLMNotConfigured
+	}
+	_, err := t.translateText(ctx, config,
+		"You are a connectivity probe. Reply with the single word: ok.",
+		"Reply with: ok")
+	return err
+}
+
+func (t *Translator) hasConfigLocked(config Config) bool {
+	return config.APIKey != "" && config.BaseURL != "" && config.Model != ""
 }
 
 // Config returns the current configuration with the API key masked.

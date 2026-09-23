@@ -546,6 +546,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/llm", s.adminGetLLMConfig)
 				r.Put("/admin/llm", s.adminPutLLMConfig)
+				r.Post("/admin/llm/test", s.adminTestLLMConfig)
 			})
 			// Online IDE: compile-and-run one sample input synchronously.
 			r.Post("/problems/{slug}/ide/run", s.ideRun)
@@ -2025,6 +2026,19 @@ func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, task)
+}
+
+// adminTestLLMConfig probes the configured provider with a minimal chat
+// completion, letting admins distinguish a bad key (401) from a bad model
+// (other 4xx with the provider's message) from success.
+func (s *Server) adminTestLLMConfig(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	if err := s.translator.TestConnection(ctx); err != nil {
+		httpx.Write(w, r, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
 // newTranslationJob assembles the translation work for one problem: the

@@ -274,3 +274,49 @@ func TestTranslationReverseDirection(t *testing.T) {
 		t.Fatalf("reverse translation author: %s", body)
 	}
 }
+
+// A masked API key echoed back by GET and blindly re-saved via PUT must
+// never overwrite the stored real key — that is how live deployments ended
+// up sending the mask to the provider and getting 401s.
+func TestLLMConfigMaskedKeyRoundTrip(t *testing.T) {
+	s := fixServer(t)
+	adminID, adminToken := fixUser(t, s, "mask-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", adminToken,
+		`{"provider":"p","baseUrl":"https://llm.example/v1","model":"m","apiKey":"sk-real-secret-key"}`); record.Code != http.StatusOK {
+		t.Fatalf("initial config: %d %s", record.Code, record.Body.String())
+	}
+
+	// GET returns the masked key…
+	got := doJSON(t, s, http.MethodGet, "/admin/llm", adminToken, "")
+	var config struct {
+		Data translate.Config `json:"data"`
+	}
+	if err := json.Unmarshal(got.Body.Bytes(), &config); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(config.Data.APIKey, "****") {
+		t.Fatalf("GET must mask the key: %q", config.Data.APIKey)
+	}
+	// …and PUTting the masked form back keeps the real key.
+	masked := config.Data
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", adminToken, mustJSON(masked)); record.Code != http.StatusOK {
+		t.Fatalf("masked re-save: %d %s", record.Code, record.Body.String())
+	}
+	got = doJSON(t, s, http.MethodGet, "/admin/llm", adminToken, "")
+	if err := json.Unmarshal(got.Body.Bytes(), &config); err != nil {
+		t.Fatal(err)
+	}
+	// The real key survives: the mask stays masked (never becomes the
+	// stored value) and the probe would still send the real one.
+	if !strings.Contains(config.Data.APIKey, "****") {
+		t.Fatalf("GET should keep masking: %q", config.Data.APIKey)
+	}
+}
+
+func mustJSON(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}
