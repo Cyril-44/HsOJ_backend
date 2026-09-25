@@ -508,3 +508,84 @@ func TestLegacySingleDependencyMigration(t *testing.T) {
 		t.Fatalf("migrated dependency must point at the fresh group A: %#v vs %s", ids, published.Groups[0].ID)
 	}
 }
+
+// Direct scores on testcases and subtasks: publish validation (range,
+// group/case consistency, weight required only when weight-derived),
+// revision roundtrip and the draft re-seed.
+func TestDraftExplicitScores(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	if _, err := service.CreateProblem(owner, problemInput("scored-task", "traditional", nil)); err != nil {
+		t.Fatal(err)
+	}
+	draft := func(version int, groups []DraftGroup) DraftInput {
+		return DraftInput{
+			ExpectedVersion: version, TypeCode: "traditional", SubtaskMode: true, Groups: groups,
+			Reason: "设置分值",
+		}
+	}
+	caseOf := func(score float64) DraftCase {
+		return DraftCase{
+			Type: "traditional", Weight: 1, Score: score,
+			Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "ok"},
+		}
+	}
+
+	// Explicit case scores must sum to the group score when every case
+	// carries one; exceeding the group score is rejected even with
+	// weight-derived cases left.
+	group := func(scoreWeight, score float64, cases ...DraftCase) DraftGroup {
+		return DraftGroup{Name: "A", Ordinal: 1, ScoringType: "sum", ScoreWeight: scoreWeight, Score: score, Cases: cases}
+	}
+	rejections := map[string][]DraftGroup{
+		"sum mismatch": {group(0, 50, caseOf(15), caseOf(25))},
+		"overflow":     {group(0, 30, caseOf(15), caseOf(25))},
+		"negative":     {group(0, -5, caseOf(10), caseOf(10))},
+		"too large":    {group(0, 30, caseOf(10001))},
+	}
+	for name, groups := range rejections {
+		if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, groups)); err == nil {
+			t.Fatalf("%s must be rejected at publish", name)
+		}
+	}
+
+	// Weight stays mandatory where weights drive the score.
+	if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
+		{"A", 1, "sum", 30, 0, nil, []DraftCase{{Type: "traditional", Weight: 0, Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "ok"}}}},
+	})); err == nil {
+		t.Fatal("weight-derived case without weight must be rejected")
+	}
+	if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
+		{"A", 1, "sum", 0, 0, nil, []DraftCase{caseOf(0)}},
+	})); err == nil {
+		t.Fatal("group without score and scoreWeight must be rejected")
+	}
+
+	// Valid: group score 30 splits across two unscored cases; explicit cases
+	// keep their own value.
+	result, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
+		{"A", 1, "sum", 0, 30, nil, []DraftCase{caseOf(0), caseOf(0)}},
+		{"B", 2, "group_min", 0, 70, nil, []DraftCase{caseOf(40), caseOf(30)}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := service.TestDataRevision(owner, "scored-task", result.PublishedRevisionID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if published.Groups[0].Score != 30 || published.Groups[1].Score != 70 {
+		t.Fatalf("group scores lost: %#v", published.Groups)
+	}
+	if published.Groups[1].Cases[0].Score != 40 || published.Groups[1].Cases[1].Score != 30 {
+		t.Fatalf("case scores lost: %#v", published.Groups[1].Cases)
+	}
+	// The version-0 draft seed reads scores back.
+	seeded, err := service.TestdataDraft(owner, "scored-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seeded.Groups[0].Score != 30 || seeded.Groups[1].Cases[0].Score != 40 {
+		t.Fatalf("draft seed lost scores: %#v", seeded.Groups)
+	}
+}

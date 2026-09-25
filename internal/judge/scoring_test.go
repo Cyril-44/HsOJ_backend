@@ -522,3 +522,124 @@ func TestUKEVerdictRecognized(t *testing.T) {
 		t.Fatalf("UKE not persisted: %+v", finished.CurrentRevision)
 	}
 }
+
+// Direct testcase/subtask scores override the weight model: explicit case
+// scores are exact points, a group score splits across unscored cases by
+// weight, and the submission headline score/maxScore follow the snapshot
+// total instead of assuming 100.
+func TestExplicitScoreScoring(t *testing.T) {
+	scored := func(score float64) problem.DraftCase {
+		return problem.DraftCase{
+			Type: "traditional", Weight: 1, Score: score,
+			Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"},
+		}
+	}
+	plain := func() problem.DraftCase { return scored(0) }
+	groups := []problem.DraftGroup{
+		{Name: "A", Ordinal: 1, ScoringType: "sum", Score: 40, Cases: []problem.DraftCase{scored(15), scored(25)}},
+		{Name: "B", Ordinal: 2, ScoringType: "group_min", Score: 60, Cases: []problem.DraftCase{plain(), plain(), plain()}},
+	}
+	service, _, view, caseIDs := scoredFixture(t, "traditional", groups)
+
+	accept := func(caseID string, caseNo int, percent float64) CaseResult {
+		return CaseResult{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+			CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: "accepted", Score: percent,
+			TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+		}
+	}
+	apply := func(casePercents ...float64) SubmissionView {
+		t.Helper()
+		results := make([]CaseResult, 0, len(casePercents))
+		caseNo := 0
+		for _, ids := range caseIDs {
+			for _, caseID := range ids {
+				caseNo++
+				results = append(results, accept(caseID, caseNo, casePercents[caseNo-1]))
+			}
+		}
+		if err := service.ApplyResult(JobResult{
+			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+			Verdict: "accepted", Score: 100, CaseCount: len(results), CaseResults: results,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		finished, err := service.View(view.UserID, view.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return finished
+	}
+
+	// Full acceptance: A earns 15+25, B is all-or-nothing 60 → headline 100.
+	full := apply(100, 100, 100, 100, 100)
+	revision := full.CurrentRevision
+	if revision.MaxScore == nil || *revision.MaxScore != 100 {
+		t.Fatalf("maxScore must be Σ subtask scores: %v", revision.MaxScore)
+	}
+	if revision.Score != 100 {
+		t.Fatalf("headline score must be Σ subtask points, got %v", revision.Score)
+	}
+	a, b := revision.SubtaskResults[0], revision.SubtaskResults[1]
+	if a.MaxScore != 40 || a.Score != 40 || b.MaxScore != 60 || b.Score != 60 {
+		t.Fatalf("subtask maxes/scores: A %+v B %+v", a, b)
+	}
+	if revision.CaseResults[0].Score != 15 || revision.CaseResults[1].Score != 25 {
+		t.Fatalf("explicit case points: %+v %+v", revision.CaseResults[0], revision.CaseResults[1])
+	}
+	if revision.CaseResults[2].Score != 20 || revision.CaseResults[3].Score != 20 || revision.CaseResults[4].Score != 20 {
+		t.Fatalf("group-split case points: %+v", revision.CaseResults[2:])
+	}
+
+	// Partial: A's first case only → 15 points headline; B's group_min
+	// collapses to its weakest case (0).
+	partial := apply(100, 0, 0, 50, 100)
+	if partial.CurrentRevision.Score != 15 || partial.CurrentRevision.SubtaskResults[1].Score != 0 {
+		t.Fatalf("partial aggregation: score=%v subtasks=%+v",
+			partial.CurrentRevision.Score, partial.CurrentRevision.SubtaskResults)
+	}
+}
+
+// Mixed mode: a directly scored group keeps its points while weight-only
+// groups fill the remaining 100-point total by weight (100 − 40 = 60 here).
+func TestMixedExplicitAndWeightScoring(t *testing.T) {
+	groups := []problem.DraftGroup{
+		{Name: "scored", Ordinal: 1, ScoringType: "sum", Score: 40, Cases: []problem.DraftCase{
+			{Type: "traditional", Weight: 1, Score: 40, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+		}},
+		{Name: "weighted", Ordinal: 2, ScoringType: "sum", ScoreWeight: 1, Cases: []problem.DraftCase{
+			{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+		}},
+	}
+	service, _, view, caseIDs := scoredFixture(t, "traditional", groups)
+	var results []CaseResult
+	caseNo := 0
+	for _, ids := range caseIDs {
+		for _, caseID := range ids {
+			caseNo++
+			results = append(results, CaseResult{
+				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: "accepted", Score: 100,
+				TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+			})
+		}
+	}
+	if err := service.ApplyResult(JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+		Verdict: "accepted", Score: 90, CaseCount: len(results), CaseResults: results,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := service.View(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := finished.CurrentRevision
+	if revision.MaxScore == nil || *revision.MaxScore != 100 || revision.Score != 100 {
+		t.Fatalf("mixed total: max=%v score=%v", revision.MaxScore, revision.Score)
+	}
+	scored, weighted := revision.SubtaskResults[0], revision.SubtaskResults[1]
+	if scored.MaxScore != 40 || weighted.MaxScore != 60 {
+		t.Fatalf("mixed subtask maxes (weighted fills the remainder): %+v %+v", scored, weighted)
+	}
+}

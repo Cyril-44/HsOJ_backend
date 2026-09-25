@@ -765,7 +765,17 @@ func (s *Service) ApplyResult(result JobResult) error {
 				casePoints[record.CaseID] = record.Score
 				caseVerdicts[record.CaseID] = record.VerdictCode
 			}
-			stored.revisions[i].SubtaskResults = aggregateSubtasks(snapshot, casePoints, caseVerdicts)
+			subtasks := aggregateSubtasks(snapshot, casePoints, caseVerdicts)
+			stored.revisions[i].SubtaskResults = subtasks
+			// Headline score: Σ subtask points under the pinned snapshot,
+			// so score and maxScore stay self-consistent even for custom
+			// (non-100) score totals.  The worker's percentage total is
+			// otherwise equivalent whenever the full score is 100.
+			score := 0.0
+			for _, subtask := range subtasks {
+				score += subtask.Score
+			}
+			stored.revisions[i].Score = score
 		}
 		if stored.revisions[i].VerdictCode == "compile_error" {
 			// Preference order: the worker's dedicated compile_error log,

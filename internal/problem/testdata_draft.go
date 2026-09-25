@@ -33,20 +33,25 @@ func (e *DraftValidationError) Error() string { return e.Message }
 
 // DraftCase is one testcase of the working draft.  Assets are authored as
 // {fileId} (this problem's testdata) or {text} (materialized on save);
-// incomplete cases (empty assets) are legal draft states.
+// incomplete cases (empty assets) are legal draft states.  Score is the
+// direct point value; 0 = unset (weight-derived scoring applies).
 type DraftCase struct {
 	Type           string  `json:"type"`
 	Weight         float64 `json:"weight"`
+	Score          float64 `json:"score,omitempty"`
 	Input          Asset   `json:"input,omitempty"`
 	ExpectedOutput Asset   `json:"expectedOutput,omitempty"`
 }
 
 // DraftGroup keeps the user's array order; ordinal mirrors the position.
+// Score is the direct subtask score; when set, cases without their own
+// score split it by weight.  ScoreWeight only applies when Score is unset.
 type DraftGroup struct {
 	Name        string  `json:"name"`
 	Ordinal     int     `json:"ordinal"`
 	ScoringType string  `json:"scoringType"`
 	ScoreWeight float64 `json:"scoreWeight"`
+	Score       float64 `json:"score,omitempty"`
 	// DependencyGroupNames lists subtasks that must all be fully accepted
 	// before this group scores.  Empty = no dependencies; every name must
 	// exist in this revision, self-dependencies and cycles are rejected.
@@ -222,10 +227,11 @@ func (s *Service) normalizeDraftAssetsLocked(actor uuid.UUID, slug, typeCode str
 		out[gi] = DraftGroup{
 			Name: group.Name, Ordinal: group.Ordinal,
 			ScoringType: group.ScoringType, ScoreWeight: group.ScoreWeight,
+			Score:                group.Score,
 			DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
 		}
 		for _, draftCase := range group.Cases {
-			normalized := DraftCase{Type: draftCase.Type, Weight: draftCase.Weight}
+			normalized := DraftCase{Type: draftCase.Type, Weight: draftCase.Weight, Score: draftCase.Score}
 			for _, slot := range []*Asset{&draftCase.Input, &draftCase.ExpectedOutput} {
 				asset := *slot
 				if asset.FileID == uuid.Nil && strings.TrimSpace(asset.Text) == "" {
@@ -361,9 +367,21 @@ func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input Draft
 	return PublishResult{Draft: storedDraftView(len(p.draftHistory), entry), PublishedRevisionID: revision.ID}, nil
 }
 
+// scoreEpsilon tolerates float accumulation when comparing score sums.
+const scoreEpsilon = 1e-6
+
+// maxExplicitScore caps direct score values on groups and cases.
+const maxExplicitScore = 10000.0
+
+func validExplicitScore(score float64) bool {
+	return score == 0 || (score > 0 && score <= maxExplicitScore)
+}
+
 // validateDraftForPublishLocked enforces the completeness gate: useful cases,
 // the page type everywhere, per-type asset requirements, positive weights
-// and — in subtask mode — named groups with valid scoring types.
+// where weights drive the score, direct scores within range and consistent
+// with their group, and — in subtask mode — named groups with valid scoring
+// types.
 func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode string, subtaskMode bool, groups []DraftGroup) error {
 	if !s.typeExists(typeCode) {
 		return &DraftValidationError{Message: fmt.Sprintf("unknown typeCode %q", typeCode)}
@@ -386,20 +404,34 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 				return fmt.Errorf("分组名 %q 重复", name)
 			}
 			seenNames[name] = true
-			if group.ScoreWeight <= 0 {
-				return fmt.Errorf("分组 %q 的分值必须为正数", name)
+			if group.ScoreWeight <= 0 && group.Score <= 0 {
+				return fmt.Errorf("分组 %q 的分值必须为正数（score 或 scoreWeight 至少设置一项）", name)
 			}
 			if group.ScoringType != "sum" && group.ScoringType != "group_min" {
 				return fmt.Errorf("分组 %q 的计分类型必须是 sum 或 group_min", name)
 			}
 		}
+		if !validExplicitScore(group.Score) {
+			return fmt.Errorf("分组 %q 的分值必须在 0 到 %g 之间", group.Name, maxExplicitScore)
+		}
+		explicitSum, allExplicit := 0.0, len(group.Cases) > 0
 		for ci, draftCase := range group.Cases {
 			caseCount++
 			if draftCase.Type != typeCode {
 				return &DraftValidationError{Message: fmt.Errorf(draftCaseTypeMismatch, typeCode, ci+1, group.Name, draftCase.Type).Error()}
 			}
-			if draftCase.Weight <= 0 {
-				return fmt.Errorf("分组 %q 用例 #%d 的权重必须为正数", group.Name, ci+1)
+			if !validExplicitScore(draftCase.Score) {
+				return fmt.Errorf("分组 %q 用例 #%d 的分值必须在 0 到 %g 之间", group.Name, ci+1, maxExplicitScore)
+			}
+			if draftCase.Score > 0 {
+				explicitSum += draftCase.Score
+			} else {
+				allExplicit = false
+				// Weight drives this case's score (group split or legacy
+				// share), so it must be a usable positive number.
+				if draftCase.Weight <= 0 {
+					return fmt.Errorf("分组 %q 用例 #%d 的权重必须为正数", group.Name, ci+1)
+				}
 			}
 			hasInput, hasAnswer := draftAssetPresent(draftCase.Input), draftAssetPresent(draftCase.ExpectedOutput)
 			switch typeCode {
@@ -412,6 +444,14 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 					return fmt.Errorf("分组 %q 用例 #%d 只允许 expectedOutput", group.Name, ci+1)
 				}
 			}
+		}
+		if group.Score > 0 && allExplicit {
+			if diff := explicitSum - group.Score; diff > scoreEpsilon || diff < -scoreEpsilon {
+				return fmt.Errorf("分组 %q 的分值 (%g) 与用例分值之和 (%g) 不一致", group.Name, group.Score, explicitSum)
+			}
+		}
+		if group.Score > 0 && !allExplicit && explicitSum > group.Score+scoreEpsilon {
+			return fmt.Errorf("分组 %q 的用例分值之和 (%g) 超过了分组分值 (%g)", group.Name, explicitSum, group.Score)
 		}
 	}
 	if caseCount == 0 {
@@ -457,12 +497,13 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 			effective = "sum"
 		}
 		weight := group.ScoreWeight
-		if weight <= 0 {
+		if weight <= 0 && group.Score <= 0 {
 			weight = 100
 		}
 		stored := Group{
 			ID: groupIDs[gi], TestdataID: revision.ID, Name: group.Name,
 			Ordinal: gi + 1, ScoreWeight: weight, ScoringType: effective,
+			Score: group.Score,
 		}
 		if subtaskMode {
 			stored.DependencyGroupIDs = dependencyIDs(group.DependencyGroupNames)
@@ -475,7 +516,7 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 			stored.Cases = append(stored.Cases, Case{
 				ID: uuid.New(), TestdataID: revision.ID, GroupID: stored.ID, Ordinal: ci + 1,
 				Type: draftCase.Type, Input: draftCase.Input, ExpectedOutput: draftCase.ExpectedOutput,
-				Weight: caseWeight,
+				Weight: caseWeight, Score: draftCase.Score,
 			})
 		}
 		revision.Groups = append(revision.Groups, stored)
@@ -493,6 +534,7 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 	for gi, group := range revision.Groups {
 		draft := DraftGroup{
 			Name: group.Name, Ordinal: gi + 1, ScoreWeight: group.ScoreWeight,
+			Score: group.Score,
 		}
 		if group.ScoringType == "group_min" {
 			draft.ScoringType = "group_min"
@@ -506,7 +548,7 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 		}
 		for _, testCase := range group.Cases {
 			draft.Cases = append(draft.Cases, DraftCase{
-				Type: testCase.Type, Weight: testCase.Weight,
+				Type: testCase.Type, Weight: testCase.Weight, Score: testCase.Score,
 				Input: testCase.Input, ExpectedOutput: testCase.ExpectedOutput,
 			})
 		}

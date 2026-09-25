@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS judge.testcase_groups (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), testdata_revision_id uuid NOT NULL REFERENCES judge.testdata_revisions(id) ON DELETE CASCADE,
  name text NOT NULL, position integer NOT NULL DEFAULT 0 CHECK (position >= 0),
  score_weight numeric(8,3) NOT NULL DEFAULT 1 CHECK (score_weight > 0),
+ score numeric(8,3) NOT NULL DEFAULT 0,  -- direct subtask score in points; 0 = weight model
  dependency_group_id uuid REFERENCES judge.testcase_groups(id) ON DELETE SET NULL,
  checker_config jsonb NOT NULL DEFAULT '{}'::jsonb,
  UNIQUE (testdata_revision_id, name)
@@ -301,6 +302,7 @@ CREATE TABLE IF NOT EXISTS judge.testcases (
  input_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
  expected_output_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
  input_text text, expected_output text, weight numeric(8,3) NOT NULL DEFAULT 1 CHECK (weight > 0),
+ score numeric(8,3) NOT NULL DEFAULT 0,  -- direct testcase score in points; 0 = weight-derived
  CHECK (input_text IS NOT NULL OR input_file_id IS NOT NULL OR case_type IN ('interactive','communication')),
  CHECK (expected_output IS NOT NULL OR expected_output_file_id IS NOT NULL OR case_type IN ('interactive','communication')),
  CHECK (
@@ -318,7 +320,7 @@ CREATE TABLE IF NOT EXISTS judge.submissions (
  source_file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
  source_text text, source_sha256 char(64), is_open_source boolean NOT NULL DEFAULT false,
  status judge.submission_status NOT NULL DEFAULT 'queued', verdict judge.verdict NOT NULL DEFAULT 'queued',
- score numeric(5,2) NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
+ score numeric(9,3) NOT NULL DEFAULT 0 CHECK (score >= 0),  -- Σ subtask scores; maxScore (Σ subtask maxima) may exceed 100 with direct testdata scores
  created_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
  CHECK (source_text IS NOT NULL OR source_file_id IS NOT NULL),
  CHECK (source_text IS NULL OR source_sha256 IS NOT NULL)
@@ -611,7 +613,7 @@ CREATE TABLE IF NOT EXISTS judge.submission_revisions (
  testdata_revision_id uuid REFERENCES judge.testdata_revisions(id) ON DELETE RESTRICT,
  source_text text NOT NULL, source_sha256 char(64) NOT NULL, is_open_source boolean NOT NULL DEFAULT false,
  status judge.submission_status NOT NULL DEFAULT 'queued', verdict judge.verdict NOT NULL DEFAULT 'queued',
- score numeric(5,2) NOT NULL DEFAULT 0 CHECK (score BETWEEN 0 AND 100),
+ score numeric(9,3) NOT NULL DEFAULT 0 CHECK (score >= 0),  -- Σ subtask scores; maxScore (Σ subtask maxima) may exceed 100 with direct testdata scores
  total_time_ms bigint NOT NULL DEFAULT 0 CHECK (total_time_ms >= 0),
  peak_memory_kb bigint NOT NULL DEFAULT 0 CHECK (peak_memory_kb >= 0),
  requested_by uuid REFERENCES auth.users(id) ON DELETE SET NULL, state audit.revision_state NOT NULL DEFAULT 'active',

@@ -121,65 +121,103 @@ type scoreSnapshot struct {
 	Groups      []scoreGroupMeta
 }
 
-// buildScoreSnapshot derives per-case and per-subtask full scores from the
-// testdata groups' score weights and case weights: a case's maxScore is the
-// submission full score (100) times its share of the total weight — e.g.
-// 10 evenly weighted cases give 10 points each.
+// buildScoreSnapshot derives per-case and per-subtask full scores.  Score
+// resolution is explicit-first: a case with a direct score is worth exactly
+// that many points; otherwise a group with a direct score splits its
+// remainder (group score minus explicit case scores) across its unscored
+// cases by relative weight.  Cases without any direct score keep the weight
+// model: they share the remainder of the 100-point total (100 − Σ explicitly
+// scored points; the whole 100 when nothing is explicit) proportionally to
+// groupWeight x caseWeight — identical to the legacy model whenever no
+// direct scores exist.  The submission's maxScore is the sum of the subtask
+// maxima.
 func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *scoreSnapshot {
 	snapshot := &scoreSnapshot{
 		ProblemType: problemType,
 		TotalMax:    submissionFullScore,
 		Cases:       map[string]scoreCaseMeta{},
 	}
-	totalWeight := 0.0
-	for _, group := range testdata.Groups {
-		groupWeight := group.ScoreWeight
-		if groupWeight <= 0 {
-			groupWeight = 1
-		}
-		for _, testCase := range group.Cases {
-			weight := testCase.Weight
-			if weight <= 0 {
-				weight = 1
-			}
-			totalWeight += groupWeight * weight
-		}
-	}
-	if totalWeight <= 0 {
-		totalWeight = 1
-	}
 	idsToName := map[uuid.UUID]string{}
 	for _, group := range testdata.Groups {
 		idsToName[group.ID] = group.Name
 	}
+	// Pass 1: per-group residual splits (explicit cases keep their value,
+	// the rest split the remainder) plus the legacy bookkeeping — the weight
+	// mass of weight-driven cases and the points already claimed by direct
+	// scores.
+	type groupPlan struct {
+		meta                 scoreGroupMeta
+		residual, residualWt float64
+	}
+	plans := make([]groupPlan, 0, len(testdata.Groups))
+	legacyWeight, deducted := 0.0, 0.0
 	for _, group := range testdata.Groups {
-		groupWeight := group.ScoreWeight
-		if groupWeight <= 0 {
-			groupWeight = 1
-		}
-		scoringType := group.ScoringType
-		if scoringType != "group_min" {
-			scoringType = "sum"
-		}
-		groupMeta := scoreGroupMeta{
-			Name: group.Name, Ordinal: group.Ordinal, ScoringType: scoringType,
+		plan := groupPlan{meta: scoreGroupMeta{
+			Name: group.Name, Ordinal: group.Ordinal, ScoringType: "sum",
+		}}
+		if group.ScoringType == "group_min" {
+			plan.meta.ScoringType = "group_min"
 		}
 		for _, id := range group.DependencyGroupIDs {
 			if name, ok := idsToName[id]; ok {
-				groupMeta.DependencyNames = append(groupMeta.DependencyNames, name)
+				plan.meta.DependencyNames = append(plan.meta.DependencyNames, name)
 			}
 		}
-		for _, testCase := range group.Cases {
-			weight := testCase.Weight
-			if weight <= 0 {
-				weight = 1
+		if group.Score > 0 {
+			plan.residual = group.Score
+			for _, testCase := range group.Cases {
+				if testCase.Score > 0 {
+					plan.residual -= testCase.Score
+					continue
+				}
+				weight := max(testCase.Weight, 1)
+				plan.residualWt += weight
 			}
-			share := groupWeight * weight / totalWeight
+			if plan.residual < 0 {
+				plan.residual = 0
+			}
+		}
+		groupWeight := max(group.ScoreWeight, 1)
+		for _, testCase := range group.Cases {
+			weight := max(testCase.Weight, 1)
+			switch {
+			case testCase.Score > 0:
+				deducted += testCase.Score
+			case group.Score > 0:
+				deducted += plan.residual * weight / plan.residualWt
+			default:
+				legacyWeight += groupWeight * weight
+			}
+		}
+		plans = append(plans, plan)
+	}
+	legacyPool := submissionFullScore - deducted
+	if legacyPool < 0 {
+		legacyPool = 0
+	}
+	// Pass 2: materialize the pinned case metadata with the resolved maxima.
+	total := 0.0
+	for gi, group := range testdata.Groups {
+		plan := &plans[gi]
+		groupWeight := max(group.ScoreWeight, 1)
+		for _, testCase := range group.Cases {
+			weight := max(testCase.Weight, 1)
 			caseID := testCase.ID.String()
+			var maxScore float64
+			switch {
+			case testCase.Score > 0:
+				maxScore = testCase.Score
+			case group.Score > 0:
+				maxScore = plan.residual * weight / plan.residualWt
+			default:
+				if legacyWeight > 0 {
+					maxScore = legacyPool * (groupWeight * weight) / legacyWeight
+				}
+			}
 			snapshot.Cases[caseID] = scoreCaseMeta{
 				GroupName:    group.Name,
 				GroupOrdinal: group.Ordinal,
-				MaxScore:     submissionFullScore * share,
+				MaxScore:     maxScore,
 				InputText:    testCase.Input.Text,
 				InputFileID:  testCase.Input.FileID,
 				AnswerFileID: testCase.ExpectedOutput.FileID,
@@ -195,10 +233,14 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 				meta.AnswerText = ""
 			}
 			snapshot.Cases[caseID] = meta
-			groupMeta.CaseIDs = append(groupMeta.CaseIDs, caseID)
-			groupMeta.MaxScore += submissionFullScore * share
+			plan.meta.CaseIDs = append(plan.meta.CaseIDs, caseID)
+			plan.meta.MaxScore += maxScore
 		}
-		snapshot.Groups = append(snapshot.Groups, groupMeta)
+		snapshot.Groups = append(snapshot.Groups, plan.meta)
+		total += plan.meta.MaxScore
+	}
+	if deducted > 0 {
+		snapshot.TotalMax = total
 	}
 	return snapshot
 }
@@ -309,8 +351,9 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 }
 
 // aggregateSubtasks rolls case points up per group.  Worker case scores are
-// percentages (0-100); casePoints converts them into the case's share of the
-// submission's full score.
+// percentages (0-100); casePoints carries the points they convert to under
+// the pinned snapshot.  group_min is all-or-nothing: the subtask earns
+// maxScore × the weakest case's percentage (0 unless every case passes).
 func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, caseVerdicts map[string]string) []SubtaskResult {
 	if snapshot == nil {
 		return nil
@@ -318,19 +361,23 @@ func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, c
 	out := make([]SubtaskResult, 0, len(snapshot.Groups))
 	for _, group := range snapshot.Groups {
 		result := SubtaskResult{Name: group.Name, Ordinal: group.Ordinal, MaxScore: group.MaxScore, VerdictCode: "accepted"}
-		minScore := -1.0
+		minPercent := -1.0
 		for _, caseID := range group.CaseIDs {
 			points := caseScores[caseID]
 			result.Score += points
-			if minScore < 0 || points < minScore {
-				minScore = points
+			percent := 100.0 // zero-score cases never gate the group
+			if max := snapshot.Cases[caseID].MaxScore; max > 0 {
+				percent = points / max * 100
+			}
+			if minPercent < 0 || percent < minPercent {
+				minPercent = percent
 			}
 			if verdict := caseVerdicts[caseID]; verdict != "" && verdict != "accepted" && result.VerdictCode == "accepted" {
 				result.VerdictCode = verdict
 			}
 		}
 		if group.ScoringType == "group_min" {
-			result.Score = minScore
+			result.Score = group.MaxScore * minPercent / 100
 			if result.Score < 0 {
 				result.Score = 0
 			}

@@ -208,15 +208,18 @@ type Asset struct {
 func (a Asset) present() bool { return strings.TrimSpace(a.Text) != "" || a.FileID != uuid.Nil }
 
 type Case struct {
-	ID             uuid.UUID      `json:"id"`
-	TestdataID     uuid.UUID      `json:"testdataRevisionId"`
-	GroupID        uuid.UUID      `json:"groupId"`
-	Ordinal        int            `json:"ordinal"`
-	Type           string         `json:"type"`
-	Input          Asset          `json:"input,omitempty"`
-	ExpectedOutput Asset          `json:"expectedOutput,omitempty"`
-	Weight         float64        `json:"weight"`
-	Config         map[string]any `json:"config,omitempty"`
+	ID             uuid.UUID `json:"id"`
+	TestdataID     uuid.UUID `json:"testdataRevisionId"`
+	GroupID        uuid.UUID `json:"groupId"`
+	Ordinal        int       `json:"ordinal"`
+	Type           string    `json:"type"`
+	Input          Asset     `json:"input,omitempty"`
+	ExpectedOutput Asset     `json:"expectedOutput,omitempty"`
+	Weight         float64   `json:"weight"`
+	// Score is the direct point value pinned by the draft; 0 = unset
+	// (weight-derived scoring applies).
+	Score  float64        `json:"score,omitempty"`
+	Config map[string]any `json:"config,omitempty"`
 }
 
 type Group struct {
@@ -225,9 +228,13 @@ type Group struct {
 	Name        string    `json:"name"`
 	Ordinal     int       `json:"ordinal"`
 	ScoreWeight float64   `json:"scoreWeight"`
+	// Score is the direct subtask score; when set, cases without their own
+	// score split it by weight.  ScoreWeight only applies when Score is 0.
+	Score float64 `json:"score,omitempty"`
 	// ScoringType aggregates case scores into the subtask score: sum adds
-	// every case, group_min takes the minimum (all-or-nothing for binary
-	// per-case scores).  Empty defaults to sum.
+	// every case, group_min is all-or-nothing (maxScore × the weakest
+	// case's percentage — 0 unless every case passes).  Empty defaults
+	// to sum.
 	ScoringType string `json:"scoringType,omitempty"`
 	// DependencyGroupIDs lists the subtasks that must all be fully accepted
 	// before this group scores.  Legacy single-dependency snapshots (the
