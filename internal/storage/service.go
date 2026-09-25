@@ -91,7 +91,6 @@ type Service struct {
 	db     *sql.DB
 	// beforeInsert checkpoints dependent state (auth users) before the
 	// first drive row lands, keeping the owner foreign key valid.
-	beforeInsert func(context.Context)
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
@@ -309,41 +308,18 @@ func (s *Service) SoftDelete(ctx context.Context, fileID string) error {
 // ---------------------------------------------------------------------------
 // Cloud drive
 
-// BeforeDriveInsert lets the API checkpoint dependent state (auth users)
-// before the first drive row lands, keeping the owner foreign key valid.
-func (s *Service) BeforeDriveInsert(hook func(context.Context)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.beforeInsert = hook
-}
-
 // EnsureUserDrive lazily provisions the caller's personal drive.
 func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displayName string) (Drive, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if id, ok := s.ownerDrives[ownerID.String()]; ok {
 		drive := *s.drives[id]
-		s.mu.Unlock()
 		return drive, nil
 	}
-	hook := s.beforeInsert
-	needsDB := s.db != nil
-	s.mu.Unlock()
-	if hook != nil && needsDB {
-		hook(ctx)
-		s.mu.Lock()
-		if id, ok := s.ownerDrives[ownerID.String()]; ok {
-			drive := *s.drives[id]
-			s.mu.Unlock()
-			return drive, nil
-		}
-		s.mu.Unlock()
-	}
-	s.mu.Lock()
 	drive := Drive{ID: uuid.NewString(), OwnerID: ownerID.String(),
 		Name: displayName + "'s drive", CreatedAt: time.Now().UTC()}
 	s.drives[drive.ID] = &drive
 	s.ownerDrives[ownerID.String()] = drive.ID
-	s.mu.Unlock()
 	if s.db != nil {
 		_, err := s.db.ExecContext(ctx, `
 			INSERT INTO storage.drives (id, workspace_id, name, bucket, is_private, owner_id, created_at)

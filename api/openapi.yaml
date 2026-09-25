@@ -105,7 +105,13 @@ paths:
               schema: {$ref: '#/components/schemas/DriveNodeListEnvelope'}
     post:
       summary: Upload a file (or a new version when nodeId is given)
-      description: Content is UTF-8 text or base64 binary in JSON; bytes land at userdata/{uuid} in the configured MinIO bucket; file ownership and immutable versions are persisted.
+      description: |
+        Content is UTF-8 text or base64 binary in JSON; bytes land at
+        userdata/{uuid} in the configured MinIO bucket; file ownership and
+        immutable versions are persisted.  Alternatively pass url: an https
+        direct link on a vetted temp-file host — the server pulls it (same
+        allowlist, 200 MiB bound and import_* error codes as /files/import)
+        and stores the fetched bytes as the node/version.
       security: [{bearerAuth: [], recaptchaToken: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
@@ -1918,6 +1924,95 @@ paths:
         "400": {description: Invalid category or content encoding}
         "401": {description: Login required}
         "403": {description: Problem management permission or CAPTCHA verification failed}
+  /files/upload:
+    post:
+      summary: Stream a file upload as multipart/form-data (no 2 MiB JSON cap)
+      description: |
+        Requires login. Semantics identical to POST /files — same categories
+        (testdata | assets), testdata management permission on problemSlug,
+        CAPTCHA rules (testdata: reCAPTCHA v3 file_write; assets exempt) and
+        the same registry record — but the payload arrives as
+        multipart/form-data so the browser streams the bytes directly
+        (same-origin: never a CORS problem) up to the shared 200 MiB bound.
+        Fields: category, problemSlug (testdata), name (optional filename
+        hint), contentType (optional override) and the required file part.
+        Not idempotency-cached (bodies exceed the idempotency body cap);
+        do not send Idempotency-Key.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [category, file]
+              properties:
+                category: {type: string, enum: [testdata, assets]}
+                problemSlug: {type: string}
+                name: {type: string, maxLength: 200}
+                contentType: {type: string}
+                file: {type: string, format: binary}
+      responses:
+        "201": {description: Immutable file registry record (same shape as POST /files)}
+        "400": {description: invalid_input — missing file part or bad category}
+        "401": {description: Login required}
+        "403": {description: Problem management permission or CAPTCHA verification failed}
+        "413": {description: request_too_large — file exceeds the 200 MiB limit}
+  /files/import:
+    post:
+      summary: Import a file from a supported free temp-file host by link
+      description: |
+        Requires login.  The caller uploads the file to one of the supported
+        hosts (0x0.st, pixeldrain.com, file.io, s.ee, tmpfile.link — including
+        their download CDNs) and hands the backend the https link; the server
+        downloads it and stores it exactly like POST /files would (same
+        categories, registry record, MinIO bucket, testdata download policy).
+        Pixeldrain viewer links (/u/{id}, /l/{id}) are resolved to the direct
+        API URL automatically; other links must already be direct downloads —
+        a link that answers with an HTML page is rejected with
+        import_html_page.  Only https links to the allowlisted hosts are
+        fetched and redirects must stay inside the allowlist; every download
+        failure is surfaced with a dedicated import_* error code (see
+        docs/error-codes.md).  Same CAPTCHA rules as POST /files: testdata
+        requires reCAPTCHA v3 file_write, assets are exempt.  Supports the
+        Idempotency-Key header.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category, url]
+              additionalProperties: false
+              properties:
+                category: {type: string, enum: [testdata, assets]}
+                problemSlug: {type: string, description: Required for testdata; caller must manage this problem.}
+                url:
+                  type: string
+                  format: uri
+                  description: https direct link on an allowlisted host (max size 200 MiB; one-time-download hosts like file.io are consumed by this import).
+                name:
+                  type: string
+                  maxLength: 200
+                  description: Optional filename hint used for content-type sniffing when the provider sends none.
+                contentType: {type: string, description: Overrides the sniffed content type.}
+      responses:
+        "201":
+          description: Immutable file registry record (identical shape to POST /files)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StoredFileEnvelope'}
+        "400": {description: invalid_input (missing category/url) or import_invalid_url / import_html_page}
+        "401": {description: Login required}
+        "403": {description: import_forbidden (provider refused), problem management permission or CAPTCHA verification failed}
+        "404": {description: import_not_found — provider link expired or missing}
+        "413": {description: import_too_large — file exceeds the 200 MiB import limit}
+        "429": {description: import_rate_limited — provider rate-limited the download}
+        "502": {description: import_unreachable / import_upstream_error — provider unreachable or failed}
   /files/{id}/download-policy:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3742,7 +3837,7 @@ components:
         typeCode: {type: string, enum: [traditional, interactive, communication, output_only]}
         subtaskMode:
           type: boolean
-          description: false = one default sum group with independent per-case scoring; true = groups are ordered subtasks (name/scoreWeight/scoringType).
+          description: false = one default sum group with independent per-case scoring; true = groups are ordered subtasks (name/score/scoreWeight/scoringType).
         groups:
           type: array
           items: {$ref: '#/components/schemas/TestdataDraftGroup'}
@@ -3756,7 +3851,20 @@ components:
         name: {type: string}
         ordinal: {type: integer, description: Readonly convenience mirroring array order.}
         scoringType: {type: string, enum: [sum, group_min]}
-        scoreWeight: {type: number}
+        scoreWeight:
+          type: number
+          description: |
+            Relative weight for the legacy 100-point share model.  Only used
+            when score is unset (0); in subtask mode one of score/scoreWeight
+            must be positive at publish.
+        score:
+          type: number
+          description: |
+            Direct subtask score in points (0 = unset, max 10000).  When set,
+            the subtask is worth exactly this many points: cases with their
+            own score keep it, the remaining cases split the remainder
+            (score − Σ explicit case scores) by relative weight.  When every
+            case carries an explicit score, it must equal their sum.
         dependencyGroupNames:
           type: array
           description: |
@@ -3776,7 +3884,15 @@ components:
       required: [type]
       properties:
         type: {type: string, description: Must equal the page typeCode.}
-        weight: {type: number, description: Positive at publish.}
+        weight:
+          type: number
+          description: |
+            Positive when this case's score is weight-derived (no explicit
+            case score and no group score, or splitting a group score
+            remainder).  Ignored when score is set.
+        score:
+          type: number
+          description: Direct testcase score in points (0 = unset, max 10000); overrides the weight-derived value.
         input: {$ref: '#/components/schemas/TestdataDraftAsset'}
         expectedOutput: {$ref: '#/components/schemas/TestdataDraftAsset'}
     TestdataDraftAsset:
@@ -3969,7 +4085,7 @@ components:
         verdict: {type: string}
         verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number}
-        maxScore: {type: number, description: Full score of this case from the linked testdata weights (group scoreWeight x case weight share of the 100-point total).}
+        maxScore: {type: number, description: Full score of this case per the linked testdata revision (explicit testcase/subtask scores, else the legacy group scoreWeight x case weight share of the 100-point total).}
         groupName: {type: string, description: Subtask (test group) name for grouping and subtask scores.}
         groupOrdinal: {type: integer}
         timeMs: {type: integer, format: int64}
@@ -3998,17 +4114,20 @@ components:
         status: {$ref: '#/components/schemas/SubmissionStatus'}
         verdict: {type: string}
         verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
-        score: {type: number, minimum: 0, maximum: 100}
-        maxScore: {type: number, description: Full score of the submission per the problem's testdata weights (100 unless configured otherwise).}
+        score: {type: number, minimum: 0, description: Total score in points (Σ subtask scores under the pinned testdata snapshot).}
+        maxScore: {type: number, description: Full score of the submission (Σ subtask maxima; 100 unless the problem configures direct testdata scores).}
         subtaskResults:
           type: array
           description: |
             Subtask (test-group) score aggregation computed server-side from
-            the group scoring type (sum adds every case; group_min takes the
-            minimum, i.e. all-or-nothing for binary case scores).  case score
-            and maxScore are in points of the submission's full score.  The
-            aggregation is pinned to the testdata revision the submission was
-            judged under; later testdata edits never rewrite history.
+            the group scoring type (sum adds every case; group_min is
+            all-or-nothing: maxScore x the weakest case's percentage — 0
+            unless every case reaches full marks).  score and
+            maxScore are in points of the submission's maxScore (Σ subtask
+            maxima — 100 in the legacy weight model, or the direct scores
+            configured on the testdata draft).  The aggregation is pinned to
+            the testdata revision the submission was judged under; later
+            testdata edits never rewrite history.
           items:
             type: object
             required: [name, score, maxScore]
@@ -5110,12 +5229,14 @@ components:
       oneOf:
         - required: [content]
         - required: [contentBase64]
+        - required: [url]
       additionalProperties: false
       properties:
         name: {type: string, minLength: 1, maxLength: 255}
         contentType: {type: string, default: application/octet-stream}
         content: {type: string, description: UTF-8 text content stored in MinIO}
         contentBase64: {type: string, format: byte, description: Binary content; mutually exclusive with content.}
+        url: {type: string, format: uri, description: External-link import — an https direct link on a vetted temp-file host (same allowlist/bounds/import_* errors as /files/import); mutually exclusive with content/contentBase64. The server pulls the bytes and stores them as the new node/version.}
         nodeId: {type: string, format: uuid, description: Given, uploads a new version of that node instead}
     DriveVersion:
       type: object

@@ -63,6 +63,17 @@ func (s *Service) TakeDirtyEntities() []store.EntityRecord {
 	return records
 }
 
+// RequeueEntities re-marks records dirty after a failed flush so the next
+// checkpoint retries them instead of silently dropping the update (the
+// dirty set was already cleared by TakeDirtyEntities).
+func (s *Service) RequeueEntities(records []store.EntityRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, record := range records {
+		s.markDirty(record.Type, record.ID)
+	}
+}
+
 func (s *Service) exportCatalogLocked() catalogDoc {
 	banks := make([]Bank, 0, len(s.banks))
 	for _, bank := range s.banks {

@@ -43,6 +43,26 @@
 | `idempotency_key_reused` | 409 | 同 key 不同请求体 |
 | `idempotency_in_progress` | 409 | 同 key 请求仍在处理中 |
 
+## 外链导入（POST /files/import）
+
+用户把文件先传到免费临时文件站（0x0.st、pixeldrain、file.io、s.ee、tmpfile.link），
+再把链接交给后端拉取转存。下载环节的每种失败都有专属错误码，`details` 里带
+`field=url`、`host`（上游域名）、`status`（上游 HTTP 状态码）等定位信息：
+
+| code | HTTP | 场景 | 前端提示（建议文案） |
+| --- | --- | --- | --- |
+| `import_invalid_url` | 400 | 不是 https、域名不在白名单、或服务商重定向到白名单外（details.reason=redirect） | 仅支持 https 直链，且必须是受支持的文件站 |
+| `import_html_page` | 400 | 链接返回的是网页而非文件（粘贴了分享页而非直链） | 请粘贴文件的直接下载链接，而不是网页地址 |
+| `import_not_found` | 404 | 上游 404/410，链接已过期或不存在 | 链接已失效，请重新上传并生成新链接 |
+| `import_forbidden` | 403 | 上游 401/403 拒绝下载 | 文件站拒绝了这个链接（可能需要权限或已被删除） |
+| `import_rate_limited` | 429 | 上游 429 限流 | 文件站限流，请稍后重试 |
+| `import_too_large` | 413 | 文件超过导入上限（200 MiB，details.limit） | 文件超过了 200 MB 的导入上限 |
+| `import_unreachable` | 502 | DNS/连接/超时/下载中断 | 无法连接到文件站，请检查链接或稍后重试 |
+| `import_upstream_error` | 502 | 上游 5xx 或其他非 200 响应 | 文件站服务异常，请稍后重试 |
+
+注意：file.io 等一次性下载服务，导入成功后原链接即被消费；
+pixeldrain 的 /u/{id}、/l/{id} 分享页链接会被自动解析为直链，无需用户转换。
+
 ## 题目/测试数据
 
 | code | HTTP | 场景 |

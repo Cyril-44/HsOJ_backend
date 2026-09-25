@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -113,16 +114,46 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 		ContentType   string  `json:"contentType"`
 		Content       *string `json:"content"`
 		ContentBase64 *string `json:"contentBase64"`
+		URL           string  `json:"url,omitempty"`
 		NodeID        string  `json:"nodeId,omitempty"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid upload request", nil)
 		return
 	}
-	content, err := fileContent(input.Content, input.ContentBase64)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
+	content := ""
+	if input.URL != "" {
+		// External-link import: pull from a vetted temp-file host (same
+		// allowlist, bounds and import_* error codes as /files/import) and
+		// store the bytes as a drive node / new node version.
+		if input.Content != nil || input.ContentBase64 != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "url is mutually exclusive with content/contentBase64", nil)
+			return
+		}
+		fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
+		if err != nil {
+			var imp *importError
+			if errors.As(err, &imp) {
+				httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+				return
+			}
+			s.writeStorageError(w, r, err)
+			return
+		}
+		content = fetched.Content
+		if input.ContentType == "" {
+			input.ContentType = fetched.ContentType
+		}
+		if input.Name == "" {
+			input.Name = fetched.Name
+		}
+	} else {
+		var err error
+		content, err = fileContent(input.Content, input.ContentBase64)
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
 	}
 	if input.NodeID != "" {
 		nodeID, err := uuid.Parse(input.NodeID)

@@ -51,6 +51,12 @@ type Server struct {
 	idempotency    *idempotencyCache
 	captchaMu      sync.Mutex
 	captchaFailed  map[string][]time.Time
+	// importTransport overrides the external temp-host fetcher's transport
+	// in tests; the allowlist-enforcing redirect policy always stays.
+	importTransport http.RoundTripper
+	// entityFlush nudges the background entity checkpoint flusher (see
+	// startEntityFlusher); capacity 1 coalesces bursts into one flush.
+	entityFlush chan struct{}
 
 	// stateStore is the durable PostgreSQL checkpoint store (nil in tests /
 	// offline mode).  services implement ExportState/ImportState.
@@ -173,9 +179,6 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if stateStore != nil {
-			(&Server{auth: authService, stateStore: stateStore}).syncAuthUsers(ctx)
-		}
 		record, err := storageService.Put(ctx, storage.TestData, actor, slug, asset.Text, "text/plain; charset=utf-8")
 		if err != nil {
 			return problem.Asset{}, err
@@ -186,6 +189,10 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		if err := restoreAll(stateStore, "auth", authService); err != nil {
 			return nil, err
 		}
+		// Mirror the restored user directory into real auth.users rows once
+		// at startup so relational foreign keys (file owners, grants) hold;
+		// later user mutations re-sync through the auth document checkpoint.
+		(&Server{auth: authService, stateStore: stateStore}).syncAuthUsers(context.Background())
 		if err := restoreAll(stateStore, "domain", domainService); err != nil {
 			return nil, err
 		}
@@ -218,12 +225,6 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 			storageBucket = "hsoj-files"
 		}
 		judgeService.SetStorageInfo(storageEndpoint, storageBucket, cfg.MinIOUseSSL)
-		if stateStore != nil {
-			storageService.BeforeDriveInsert(func(ctx context.Context) {
-				s := &Server{auth: authService, stateStore: stateStore}
-				s.syncAuthUsers(ctx)
-			})
-		}
 	}
 	// Translation subsystem: any logged-in user queues; a small worker pool
 	// calls the admin-configured OpenAI-compatible provider and applies the
@@ -305,7 +306,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 	} else {
 		slog.Warn("MinIO not configured; file bytes are memory-only")
 	}
-	return &Server{
+	server = &Server{
 		cfg: cfg, auth: authService, problemService: problemService,
 		judgeService:   judgeService,
 		domainService:  domainService,
@@ -314,8 +315,13 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		translator:     translator,
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
-		stateStore: stateStore,
-	}, nil
+		stateStore:  stateStore,
+		entityFlush: make(chan struct{}, 1),
+	}
+	if stateStore != nil {
+		server.startEntityFlusher()
+	}
+	return server, nil
 }
 func restoreAll(stateStore *store.Store, name string, service statefulService) error {
 	found, err := stateStore.LoadStateInto(context.Background(), name, service)
@@ -329,8 +335,14 @@ func restoreAll(stateStore *store.Store, name string, service statefulService) e
 }
 
 // checkpoint persists every service state after a successful mutating
-// request.  Failures are logged but never fail the request: durability is
-// best-effort per request, monotonic per service document.
+// request.  Entity-backed services (problem, judge) flush through the
+// single background writer started by startEntityFlusher — the request
+// only nudges it, so a flush never sits on the request path (large
+// imports showed per-request synchronous flushes contending on the
+// shared catalog row and blowing the request latency budget).  The
+// low-volume document services (auth, domain, content) still checkpoint
+// synchronously: they are small and rarely dirty.  Failures are logged
+// but never fail the request.
 func (s *Server) checkpoint(r *http.Request) {
 	if s.stateStore == nil || (r.Method != http.MethodPost && r.Method != http.MethodPatch &&
 		r.Method != http.MethodPut && r.Method != http.MethodDelete) {
@@ -338,26 +350,18 @@ func (s *Server) checkpoint(r *http.Request) {
 	}
 	// Storage-only mutations already persist their rows directly (MinIO +
 	// the storage tables) and the in-memory registry rebuilds from the DB
-	// on restart; snapshotting every service per upload would make file
-	// handling pay O(total state) for nothing.
+	// on restart; entity dirt left by other requests is picked up by the
+	// flusher's ticker regardless.
 	if strings.HasPrefix(r.URL.Path, "/files") || strings.HasPrefix(r.URL.Path, "/drives") {
 		return
 	}
+	// Nudge the background flusher (non-blocking; bursts coalesce).
+	select {
+	case s.entityFlush <- struct{}{}:
+	default:
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	// Entity-backed services: persist only what the mutation touched.
-	for name, svc := range map[string]entityPersistable{
-		"problem": s.problemService, "judge": s.judgeService,
-	} {
-		records := svc.TakeDirtyEntities()
-		if len(records) == 0 {
-			continue
-		}
-		if err := s.stateStore.SaveEntities(ctx, name, records); err != nil {
-			slog.Error("entity checkpoint failed", "service", name, "entities", len(records), "error", err)
-		}
-	}
 
 	// Document-backed low-volume services: persist the whole document only
 	// when something changed.  Auth changes also re-sync the real user
@@ -378,6 +382,40 @@ func (s *Server) checkpoint(r *http.Request) {
 			slog.Error("state checkpoint failed", "service", name, "error", err)
 		}
 	}
+}
+
+// startEntityFlusher runs the single background writer for entity-backed
+// services.  One serialized flusher means no concurrent checkpoint
+// transactions contending on the same rows, mutations stop paying flush
+// latency, and failed flushes requeue their entities (TakeDirtyEntities
+// already cleared the dirty set) so the next tick retries them instead of
+// dropping the update.
+func (s *Server) startEntityFlusher() {
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.entityFlush:
+			case <-ticker.C:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			for name, svc := range map[string]entityPersistable{
+				"problem": s.problemService, "judge": s.judgeService,
+			} {
+				records := svc.TakeDirtyEntities()
+				if len(records) == 0 {
+					continue
+				}
+				if err := s.stateStore.SaveEntities(ctx, name, records); err != nil {
+					slog.Error("entity checkpoint failed", "service", name,
+						"entities", len(records), "error", err)
+					svc.RequeueEntities(records)
+				}
+			}
+			cancel()
+		}
+	}()
 }
 
 // syncAuthUsers mirrors the in-memory directory into real auth.users rows
@@ -510,9 +548,14 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Get("/workspaces", s.workspaces)
 			r.With(s.authorizeFileDownload).Get("/files/{id}/download-url", s.downloadURL)
+			// Streaming multipart upload: same rules as POST /files but without
+			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
+			// it deliberately sits outside the withIdempotency group.
+			r.Post("/files/upload", s.uploadFileMultipart)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Post("/files", s.uploadFile)
+				r.Post("/files/import", s.importFile)
 				r.With(s.requireRecaptcha("file_write", true)).Patch("/files/{id}/download-policy", s.updateDownloadPolicy)
 			})
 			r.Get("/files/{id}/download-policy", s.downloadPolicy)
@@ -2103,6 +2146,8 @@ func ptrString(v string) *string { return &v }
 // only those.
 type entityPersistable interface {
 	TakeDirtyEntities() []store.EntityRecord
+	// RequeueEntities re-marks failed-flush records for the next retry.
+	RequeueEntities(records []store.EntityRecord)
 	RestoreEntity(kind, id string, raw json.RawMessage) error
 	RestoreFinalize() error
 }
