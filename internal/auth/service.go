@@ -317,6 +317,24 @@ func (s *Service) IsActiveUser(id uuid.UUID) bool {
 	return ok
 }
 
+// SearchUserIDsByName returns the IDs of every user whose display name
+// contains the needle case-insensitively (submission-list user search).
+func (s *Service) SearchUserIDsByName(needle string) []uuid.UUID {
+	needle = strings.ToLower(strings.TrimSpace(needle))
+	if needle == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]uuid.UUID, 0)
+	for _, account := range s.users {
+		if strings.Contains(strings.ToLower(account.user.DisplayName), needle) {
+			ids = append(ids, account.user.ID)
+		}
+	}
+	return ids
+}
+
 // DisplayName resolves a display name for scoreboard rendering.
 func (s *Service) DisplayName(id uuid.UUID) string {
 	u, ok := s.UserByID(id)
@@ -435,6 +453,90 @@ type PublicUserSummary struct {
 type PublicUserPage struct {
 	Items      []PublicUserSummary `json:"items"`
 	NextCursor string              `json:"nextCursor,omitempty"`
+}
+
+// UserSearchHit is one global user-search result for permission pickers.
+// Email is set only when the hit came from the exact-email rule — the
+// searcher already knew it — so display-name matches never leak addresses.
+type UserSearchHit struct {
+	ID          uuid.UUID `json:"id"`
+	DisplayName string    `json:"displayName"`
+	Signature   string    `json:"signature,omitempty"`
+	Role        string    `json:"role,omitempty"`
+	Email       string    `json:"email,omitempty"`
+}
+
+// SearchUsers is the site-wide lookup behind permission-grant dialogs
+// (domain admins, team managers, contest inviters).  Matching rules keep
+// the directory unenumerable: display-name matching is a plain substring;
+// email participates only as an exact match against the whole query, so a
+// query containing "@" confirms at most the users whose address you
+// already hold.  Ordering: exact-email hits first, then display-name
+// prefix hits, then substring hits — each by registration time desc.
+func (s *Service) SearchUsers(q string, limit int) []UserSearchHit {
+	needle := strings.TrimSpace(q)
+	if needle == "" {
+		return []UserSearchHit{}
+	}
+	emails := strings.Contains(needle, "@")
+	look := strings.ToLower(needle)
+	type ranked struct {
+		hit      UserSearchHit
+		rank     int
+		joinedAt time.Time
+	}
+	joined := func(x *account) time.Time {
+		if len(x.revisions) > 0 {
+			return x.revisions[0].CreatedAt
+		}
+		return x.profile.UpdatedAt
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	found := make([]ranked, 0, limit)
+	for _, x := range s.users {
+		emailMatch := emails && strings.EqualFold(x.user.Email, needle)
+		name := strings.ToLower(x.profile.DisplayName)
+		rank := 0
+		switch {
+		case emailMatch:
+			rank = 0
+		case strings.HasPrefix(name, look):
+			rank = 1
+		case strings.Contains(name, look):
+			rank = 2
+		default:
+			continue
+		}
+		hit := UserSearchHit{
+			ID: x.user.ID, DisplayName: x.profile.DisplayName,
+			Signature: x.profile.Signature, Role: x.user.Role,
+		}
+		if emailMatch {
+			hit.Email = x.user.Email
+		}
+		found = append(found, ranked{hit: hit, rank: rank, joinedAt: joined(x)})
+	}
+	// The account map iterates randomly, so ordering must be explicit:
+	// exact-email hits, then name-prefix, then substring — registration
+	// time desc, id asc as the final deterministic tie-break.
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].rank != found[j].rank {
+			return found[i].rank < found[j].rank
+		}
+		if !found[i].joinedAt.Equal(found[j].joinedAt) {
+			return found[i].joinedAt.After(found[j].joinedAt)
+		}
+		return found[i].hit.ID.String() < found[j].hit.ID.String()
+	})
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	out := make([]UserSearchHit, 0, len(found))
+	for _, entry := range found {
+		out = append(out, entry.hit)
+	}
+	return out
 }
 
 // PublicUsers lists the directory ordered by createdAt descending (cursor

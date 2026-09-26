@@ -513,6 +513,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problem-types", s.problemTypes)
 			r.Get("/tags", s.tags)
 			r.Get("/users", s.users)
+			r.Get("/users/search", s.userSearch)
 			r.Get("/users/{id}/profile", s.publicProfile)
 			r.Get("/domains/{domainId}", s.domainProfile)
 			r.Get("/problems/{slug}/revisions", s.problemRevisions)
@@ -1145,6 +1146,19 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.BankID = bankID
 	}
+	// bankIds: comma-separated multi-bank form (matches ANY listed bank).
+	for _, raw := range strings.Split(r.URL.Query().Get("bankIds"), ",") {
+		if raw = strings.TrimSpace(raw); raw == "" {
+			continue
+		}
+		bankID, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid bankIds entry", map[string]any{"field": "bankIds", "reason": "format"})
+			return
+		}
+		filter.BankIDs = append(filter.BankIDs, bankID)
+	}
+	filter.Visibility = r.URL.Query().Get("visibility")
 	// Advanced search: q (slug/title/tag substring), difficulty (integer,
 	// bigger = harder; 0/unset = unrated), tags.
 	filter.Q = r.URL.Query().Get("q")
@@ -1160,9 +1174,44 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("tags"); raw != "" {
 		filter.Tags = strings.Split(raw, ",")
 	}
+	// Offset pagination: one page per request (the catalog is growing into
+	// the thousands; the client no longer pulls the whole list).
+	page, pageSize := parsePageParams(r, 50, 100)
 	items := s.problemService.ListProblems(u.ID, filter)
-	s.fillProblemStats(u.ID, items)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})
+	total := len(items)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	pageItems := items[start:end]
+	s.fillProblemStats(u.ID, pageItems)
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"items": pageItems, "total": total, "page": page, "pageSize": pageSize,
+	})
+}
+
+// parsePageParams reads 1-based page + pageSize with defaults and bounds.
+func parsePageParams(r *http.Request, defaultSize, max int) (int, int) {
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 {
+			page = parsed
+		}
+	}
+	size := defaultSize
+	if raw := r.URL.Query().Get("pageSize"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 {
+			size = parsed
+			if size > max {
+				size = max
+			}
+		}
+	}
+	return page, size
 }
 func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -1257,7 +1306,7 @@ func (s *Server) problemMetaPatch(w http.ResponseWriter, r *http.Request) {
 	var input problem.ProblemMetaUpdate
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
-			"body must be an object with at least one of tags (string array, full replacement) or difficulty (non-negative integer, bigger = harder)",
+			"body must be an object with at least one of tags (string array, full replacement), difficulty (non-negative integer, bigger = harder) or languages (pinned language list, full replacement)",
 			map[string]any{"reason": "format"})
 		return
 	}
@@ -1683,6 +1732,33 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		query.Limit = limit
+	}
+	// Substring search: q matches problem slug / submission id; user matches
+	// a submitter by display name (or a verbatim submitter UUID).
+	query.Q = r.URL.Query().Get("q")
+	if raw := strings.TrimSpace(r.URL.Query().Get("user")); raw != "" {
+		if id, err := uuid.Parse(raw); err == nil {
+			query.UserIDs = []uuid.UUID{id}
+		} else {
+			query.UserIDs = s.auth.SearchUserIDsByName(raw)
+			if len(query.UserIDs) == 0 {
+				// Unknown name: no match instead of an unfiltered listing.
+				query.UserIDs = []uuid.UUID{uuid.New()}
+			}
+		}
+	}
+	if raw := r.URL.Query().Get("page"); raw != "" || r.URL.Query().Get("pageSize") != "" {
+		page, pageSize := parsePageParams(r, 50, 100)
+		query.Page, query.PageSize = page, pageSize
+		items, total, err := s.judgeService.ListPaged(u.ID, query)
+		if err != nil {
+			s.writeJudgeError(w, r, err)
+			return
+		}
+		httpx.Write(w, r, http.StatusOK, map[string]any{
+			"items": items, "total": total, "page": page, "pageSize": pageSize,
+		})
+		return
 	}
 	items, next, err := s.judgeService.ListPage(u.ID, query)
 	if err != nil {

@@ -562,6 +562,32 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/PublicUserListEnvelope'}
+  /users/search:
+    get:
+      summary: Global user search for permission-grant pickers
+      description: |
+        Site-wide user lookup behind member/permission dialogs (domain
+        admins, team managers, contest inviters).  Requires login.
+        Privacy model keeps the directory unenumerable: display-name
+        matching is a case-insensitive substring; an email participates
+        only when the whole query is that exact address (confirming at
+        most users whose address the caller already holds).  A hit's
+        email field is returned only for exact-email matches —
+        display-name hits never leak addresses.  Ordering: exact-email
+        hits first, then display-name prefix, then substring, each by
+        registration time desc.  Top-N dropdown semantics: no cursor.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 128}, description: Display-name substring, or one exact email address.}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 20, default: 10}}
+      responses:
+        "200":
+          description: Search hits (may be empty)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserSearchListEnvelope'}
+        "400": {description: q longer than 128 chars or limit outside 1..20}
+        "401": {description: Login required}
   /users/{id}/profile:
     get:
       summary: Visibility-aware personal-homepage profile and signature
@@ -1235,15 +1261,26 @@ paths:
         - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}
         - {name: ownerId, in: query, schema: {type: string, format: uuid}}
         - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
+        - {name: bankIds, in: query, schema: {type: string}, description: Comma-separated bank UUIDs; a problem matches ANY listed bank.}
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any locale title and tag names.}
         - {name: difficulty, in: query, schema: {type: integer, minimum: 0}, description: Integer rating filter — bigger = harder; 0 = unrated.}
         - {name: tags, in: query, schema: {type: string}, description: Comma-separated tag names; every requested tag must be present (AND).}
+        - {name: visibility, in: query, schema: {type: string, enum: [public, unlisted, private, archived]}, description: Exact visibility of the current revision.}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: 1-based page number for server-side pagination.}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}, description: Page size (capped at 100).}
       responses:
         "200":
-          description: Visible problem summaries
+          description: One page of visible problem summaries plus the match total
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ProblemSummaryListEnvelope'}
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ProblemSummaryListEnvelope'
+                  - type: object
+                    properties:
+                      total: {type: integer, description: Total matching problems across all pages.}
+                      page: {type: integer}
+                      pageSize: {type: integer}
     post:
       summary: Create a problem and its first immutable draft revision
       security: [{bearerAuth: [], recaptchaToken: []}]
@@ -2154,12 +2191,27 @@ paths:
         - {name: teamId, in: query, schema: {type: string, format: uuid}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over the problem slug or the submission UUID prefix.}
+        - {name: user, in: query, schema: {type: string}, description: Submitter filter — a display-name substring (case-insensitive) or a verbatim user UUID.}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: 1-based page; presence of page/pageSize switches the endpoint from cursor mode to random-access pages.}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
         "200":
-          description: Authorized submission history; closed records are filtered
+          description: |
+            Authorized submission history; closed records are filtered. In
+            page mode (page/pageSize given) the envelope carries one
+            random-access page plus total/page/pageSize instead of
+            nextCursor.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SubmissionListEnvelope'
+                  - type: object
+                    properties:
+                      total: {type: integer}
+                      page: {type: integer}
+                      pageSize: {type: integer}
         "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
       summary: Submit code and create immutable submission revision 1
@@ -3063,6 +3115,29 @@ components:
           type: array
           items: {$ref: '#/components/schemas/PublicUserSummary'}
         nextCursor: {type: string, description: Omitted when the final page is reached.}
+    UserSearchListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/UserSearchHit'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    UserSearchHit:
+      type: object
+      required: [id, displayName]
+      description: One global-search hit; email appears only on exact-email matches.
+      properties:
+        id: {type: string, format: uuid}
+        displayName: {type: string}
+        signature: {type: string}
+        role: {type: string}
+        email: {type: string, format: email}
     PublicUserListEnvelope:
       type: object
       required: [data, meta]
