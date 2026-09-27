@@ -52,27 +52,41 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/backup_common.sh"
 export_db_env
 echo "[restore] 目标库：$PGDATABASE @ $PGHOST:$PGPORT"
-load() { # name schema table conflict-target(空=裸 DO NOTHING) fk-col(可选)
-  local name="$1" schema="$2" table="$3" target="$4" fkcol="${5:-}"
+load() { # name schema table conflict-target(空=裸 DO NOTHING) fk-col...(可选,多个)
+  local name="$1" schema="$2" table="$3" target="$4"; shift 4
   local cols
   cols="$(cat "$HERE/$name.columns")"
   gunzip -fk "$HERE/$name.tsv.gz"
   # fk-col 宽容：目标库没有这个用户时置 NULL（跨安装恢复只丢上传者归属，
   # 不让恢复失败）。users 表用裸 DO NOTHING：id 或 email 任一唯一键冲突都
   # 表示该账号在目标库已存在（例如重建库后 seed 过 admin）。
-  local select_expr="$cols"
-  if [ -n "$fkcol" ]; then
-    select_expr="${cols//$fkcol/CASE WHEN s.$fkcol IS NULL OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = s.$fkcol) THEN s.$fkcol ELSE NULL END}"
-  fi
+  local select_expr="$cols" fkcol
+  for fkcol in "$@"; do
+    select_expr="${select_expr//$fkcol/CASE WHEN s.$fkcol IS NULL OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = s.$fkcol) THEN s.$fkcol ELSE NULL END}"
+  done
   local conflict="ON CONFLICT DO NOTHING"
   [ -n "$target" ] && conflict="ON CONFLICT ($target) DO NOTHING"
+  # catalog 实体以备份为准（DO UPDATE）：恢复的题目引用备份里的题库/标签，
+  # 若目标库已有一个最小 catalog，保留它会让题目找不到所属题库。其余实体
+  # 一律 DO NOTHING，绝不覆盖目标库已有行。
+  local extra=""
+  if [ "$name" = "entities" ]; then
+    extra="; WITH restored AS (
+  UPDATE state.entities e SET data = s.data, updated_at = s.updated_at
+    FROM stage_entities s
+    WHERE e.service='problem' AND e.entity_type='catalog' AND e.entity_id=s.entity_id
+      AND s.entity_type='catalog' RETURNING e.entity_id)
+INSERT INTO state.entities (service, entity_type, entity_id, data, updated_at)
+  SELECT s.service, s.entity_type, s.entity_id, s.data, s.updated_at FROM stage_entities s
+  WHERE s.entity_type='catalog' AND NOT EXISTS (SELECT 1 FROM restored r WHERE r.entity_id=s.entity_id)"
+  fi
   psql -v ON_ERROR_STOP=1 <<SQL
 BEGIN;
 CREATE TEMP TABLE stage_$name (LIKE $schema.$table INCLUDING DEFAULTS);
 \copy stage_$name ($cols) FROM '$HERE/$name.tsv'
 INSERT INTO $schema.$table ($cols)
   SELECT $select_expr FROM stage_$name AS s
-  $conflict;
+  $conflict$extra;
 DROP TABLE stage_$name;
 COMMIT;
 SQL
@@ -81,7 +95,7 @@ SQL
 # 顺序：users（外键目标）→ 实体 → 文件 → 策略
 load users auth users "" ""
 load entities state entities "service, entity_type, entity_id"
-load files storage files id created_by
+load files storage files id owner_id created_by
 load policies storage testdata_download_policies "file_id, revision_no" changed_by
 echo "[restore] 完成。MinIO 对象请按 MINIO-RESTORE.txt / object-keys.txt 同步回桶。"
 EOS
