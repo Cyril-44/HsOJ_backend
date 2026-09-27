@@ -52,28 +52,37 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/backup_common.sh"
 export_db_env
 echo "[restore] 目标库：$PGDATABASE @ $PGHOST:$PGPORT"
-load() { # name schema table pk
-  local name="$1" schema="$2" table="$3" pk="$4"
+load() { # name schema table conflict-target(空=裸 DO NOTHING) fk-col(可选)
+  local name="$1" schema="$2" table="$3" target="$4" fkcol="${5:-}"
   local cols
   cols="$(cat "$HERE/$name.columns")"
   gunzip -fk "$HERE/$name.tsv.gz"
+  # fk-col 宽容：目标库没有这个用户时置 NULL（跨安装恢复只丢上传者归属，
+  # 不让恢复失败）。users 表用裸 DO NOTHING：id 或 email 任一唯一键冲突都
+  # 表示该账号在目标库已存在（例如重建库后 seed 过 admin）。
+  local select_expr="$cols"
+  if [ -n "$fkcol" ]; then
+    select_expr="${cols//$fkcol/CASE WHEN s.$fkcol IS NULL OR EXISTS (SELECT 1 FROM auth.users u WHERE u.id = s.$fkcol) THEN s.$fkcol ELSE NULL END}"
+  fi
+  local conflict="ON CONFLICT DO NOTHING"
+  [ -n "$target" ] && conflict="ON CONFLICT ($target) DO NOTHING"
   psql -v ON_ERROR_STOP=1 <<SQL
 BEGIN;
 CREATE TEMP TABLE stage_$name (LIKE $schema.$table INCLUDING DEFAULTS);
 \copy stage_$name ($cols) FROM '$HERE/$name.tsv'
 INSERT INTO $schema.$table ($cols)
-  SELECT $cols FROM stage_$name
-  ON CONFLICT ($pk) DO NOTHING;
+  SELECT $select_expr FROM stage_$name AS s
+  $conflict;
 DROP TABLE stage_$name;
 COMMIT;
 SQL
   rm -f "$HERE/$name.tsv"
 }
-# 外键顺序：users（被 storage.files.created_by 引用）→ 实体 → 文件 → 策略
-load users auth users id
+# 顺序：users（外键目标）→ 实体 → 文件 → 策略
+load users auth users "" ""
 load entities state entities "service, entity_type, entity_id"
-load files storage files id
-load policies storage testdata_download_policies "file_id, revision_no"
+load files storage files id created_by
+load policies storage testdata_download_policies "file_id, revision_no" changed_by
 echo "[restore] 完成。MinIO 对象请按 MINIO-RESTORE.txt / object-keys.txt 同步回桶。"
 EOS
 chmod +x "$OUT/restore.sh"

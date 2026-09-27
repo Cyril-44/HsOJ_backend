@@ -3,9 +3,28 @@
 # 优先级：环境变量 > config.yaml（gitignored，含密钥）> 内置默认。
 # 供 backup_problems.sh / backup_full.sh source，不直接执行。
 
-# 仓库根（脚本位于 db/ 下）
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[1]}")/.." && pwd)"
-CONFIG_FILE="${CONFIG_FILE:-$REPO_ROOT/config.yaml}"
+# 定位 config.yaml：从调用脚本所在目录逐级向上找（脚本可能在 db/ 下，
+# 也可能随备份目录被复制到 backups/problems-*/ 里，深度不同）。
+find_config() {
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd)"
+  for _ in 1 2 3 4 5; do
+    if [ -f "$dir/config.yaml" ]; then
+      printf '%s' "$dir/config.yaml"
+      return 0
+    fi
+    [ "$dir" = "/" ] && break
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+CONFIG_FILE="${CONFIG_FILE:-$(find_config || true)}"
+# 仓库根 = config.yaml 所在目录；找不到 config 时退回脚本上两级。
+if [ -n "$CONFIG_FILE" ]; then
+  REPO_ROOT="$(cd "$(dirname "$CONFIG_FILE")" && pwd)"
+else
+  REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+fi
 
 db_url_from_config() {
   [ -f "$CONFIG_FILE" ] || return 1
