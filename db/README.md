@@ -1,5 +1,8 @@
 # Database
 
+架构中文版见 [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md)（含运行时数据流、
+备份恢复矩阵）。备份：`./backup_problems.sh`（仅题目）、`./backup_full.sh`（全量）。
+
 HsOJ uses PostgreSQL and separates tables into `auth`, `i18n`, `iam`, `domain`,
 `workspace`, `storage`, `problem`, `judge`, `contest`, `content`, `community`,
 `chat`, `clipboard`, and `audit` schemas.

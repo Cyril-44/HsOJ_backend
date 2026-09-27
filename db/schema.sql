@@ -54,7 +54,11 @@ CREATE TABLE IF NOT EXISTS auth.users (
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
  preferred_locale text NOT NULL DEFAULT 'en-US', created_at timestamptz NOT NULL DEFAULT now(),
- updated_at timestamptz NOT NULL DEFAULT now(), default_code_open boolean NOT NULL DEFAULT false
+ updated_at timestamptz NOT NULL DEFAULT now(), default_code_open boolean NOT NULL DEFAULT false,
+ bio text NOT NULL DEFAULT '', signature text NOT NULL DEFAULT '',
+ profile_visibility text NOT NULL DEFAULT 'public'
+   CHECK (profile_visibility IN ('public','registered','private')),
+ avatar_file_id uuid
 );
 CREATE TABLE IF NOT EXISTS auth.sessions (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -126,13 +130,15 @@ CREATE TABLE IF NOT EXISTS storage.drives (
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (workspace_id, name)
 );
 CREATE TABLE IF NOT EXISTS storage.files (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE CASCADE,
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid REFERENCES storage.drives(id) ON DELETE CASCADE,
  parent_id uuid REFERENCES storage.files(id) ON DELETE CASCADE, kind storage.file_kind NOT NULL DEFAULT 'file',
  category text NOT NULL CHECK (category IN ('testdata','userdata','assets')),
  owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, problem_slug text NOT NULL DEFAULT '',
  path text NOT NULL, object_key text NOT NULL, content_type text NOT NULL DEFAULT 'application/octet-stream',
- size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), checksum text, created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), checksum text, checksum_sha256 text,
+ created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ deleted_at timestamptz,
  UNIQUE (drive_id, path), UNIQUE (drive_id, object_key)
 );
 CREATE TABLE IF NOT EXISTS storage.file_versions (
@@ -561,6 +567,9 @@ CREATE TABLE IF NOT EXISTS auth.profile_revisions (
  change_reason text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (user_id, revision_no)
 );
 ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS current_profile_revision_id uuid REFERENCES auth.profile_revisions(id) ON DELETE SET NULL;
+ALTER TABLE auth.users DROP CONSTRAINT IF EXISTS users_avatar_file_id_fkey;
+ALTER TABLE auth.users ADD CONSTRAINT users_avatar_file_id_fkey
+  FOREIGN KEY (avatar_file_id) REFERENCES storage.files(id) ON DELETE SET NULL;
 
 -- MinIO objects are only materialized after a verified upload.  Multipart state
 -- is ephemeral, while file versions are retained for restore.
