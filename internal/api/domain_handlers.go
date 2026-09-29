@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"hsoj/internal/audit"
 	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
@@ -191,6 +192,12 @@ func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourcePermissions, "permissions_update", u.ID, "domain", domainID.String(),
+		"修改用户权限覆盖", input.Reason, map[string]any{
+			"count":  len(views),
+			"scope":  input.Scope,
+			"domain": domainID.String(),
+		})
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": views})
 }
 

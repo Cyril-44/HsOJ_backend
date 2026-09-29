@@ -3,9 +3,11 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	auth0 "hsoj/internal/auth"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
@@ -450,5 +452,45 @@ func TestProblemLanguagePinning(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("%s languages must be rejected", name)
 		}
+	}
+}
+
+func TestProblemMetaPatchLanguages(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "meta-lang-owner@hsoj.local")
+	mustCreateProblem(t, s, ownerID, "meta-lang", uuid.Nil, problem.VisibilityPublic, false)
+
+	patch := func(body string) (int, []problem.ProblemLanguage) {
+		request := httptest.NewRequest(http.MethodPatch, "/problems/meta-lang/meta", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+ownerToken)
+		record := httptest.NewRecorder()
+		s.Router().ServeHTTP(record, request)
+		var response struct {
+			Data struct {
+				Languages []problem.ProblemLanguage `json:"languages"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(record.Body.Bytes(), &response)
+		return record.Code, response.Data.Languages
+	}
+
+	// Full replacement with pinned C++17 + Python 3 (with options/template).
+	code, langs := patch(`{"languages":[{"language":"cpp","version":"17","options":"-O2"},{"language":"python","version":"3","template":"print(1)"}]}`)
+	if code != http.StatusOK || len(langs) != 2 || langs[0].Ref() != "cpp/17" || langs[0].Options != "-O2" || langs[1].Template != "print(1)" {
+		t.Fatalf("pin languages: %d %v", code, langs)
+	}
+
+	// Unknown refs and bad options are rejected before any write.
+	if code, _ = patch(`{"languages":[{"language":"rust","version":"1"}]}`); code != http.StatusBadRequest {
+		t.Fatalf("unknown language: %d", code)
+	}
+	if code, _ = patch(`{"languages":[{"language":"cpp","version":"17","options":"; rm -rf"}]}`); code != http.StatusBadRequest {
+		t.Fatalf("unsafe options: %d", code)
+	}
+
+	// Empty array clears the pin (back to legacy any-language semantics).
+	if code, langs = patch(`{"languages":[]}`); code != http.StatusOK || len(langs) != 0 {
+		t.Fatalf("clear languages: %d %v", code, langs)
 	}
 }

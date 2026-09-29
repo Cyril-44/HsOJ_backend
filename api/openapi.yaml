@@ -42,6 +42,50 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/DeletedProblemListEnvelope'}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/logs:
+    get:
+      summary: Site-wide audit log (platform administrators)
+      description: |
+        Immutable audit rows for security-relevant mutations, newest first.
+        Sources: user (account security changes — password/email), permissions
+        (permission-override batches), admin (role changes and suspensions),
+        problem (problem lifecycle — meta/delete/restore/expose).
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: sources, in: query, schema: {type: string}, description: Comma-separated source filter; empty = all sources.}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        "200":
+          description: One page of audit events plus the match total
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: {type: string, format: uuid}
+                            source: {type: string, enum: [user, permissions, admin, problem]}
+                            action: {type: string}
+                            actorId: {type: string, format: uuid}
+                            targetType: {type: string}
+                            targetId: {type: string}
+                            summary: {type: string, description: Short human-readable zh line.}
+                            reason: {type: string}
+                            detail: {type: object, additionalProperties: true}
+                            occurredAt: {type: string, format: date-time}
+                      availableSources: {type: array, items: {type: string}}
+                  - type: object
+                    properties:
+                      total: {type: integer}
+                      page: {type: integer}
+                      pageSize: {type: integer}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /admin/users:
     get:
       summary: List the user directory (platform administrators)
@@ -1171,6 +1215,33 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
         "404": {description: Contest not found in this domain, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /languages:
+    get:
+      summary: Pinned-language catalog for the two-level picker
+      description: |
+        Every executor version the judge workers support (language/version/
+        displayName). Problems pin subsets of this list; the editor and the
+        online IDE render the two-level picker from it.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Language versions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            language: {type: string}
+                            version: {type: string}
+                            displayName: {type: string}
   /problem-banks:
     get:
       security: [{bearerAuth: []}]

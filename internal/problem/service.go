@@ -503,13 +503,18 @@ type ListFilter struct {
 	DomainID *uuid.UUID
 	OwnerID  uuid.UUID
 	BankID   uuid.UUID
+	// BankIDs is the multi-bank form of BankID (a problem matches when it
+	// belongs to ANY of the listed banks); both compose with an OR.
+	BankIDs []uuid.UUID
 	// Advanced-search filters (all optional, AND-composed): q matches the
 	// slug, any locale title, and tag names case-insensitively; difficulty
 	// and tags narrow the curation metadata exactly (tags: every requested
-	// tag must be present).
+	// tag must be present); visibility narrows the current revision's
+	// visibility exactly (public/unlisted/private/archived).
 	Q          string
 	Difficulty Difficulty
 	Tags       []string
+	Visibility string
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
@@ -530,7 +535,22 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 		if f.OwnerID != uuid.Nil && p.OwnerID != f.OwnerID {
 			continue
 		}
-		if f.BankID != uuid.Nil && p.BankID != f.BankID {
+		if f.BankID != uuid.Nil && len(f.BankIDs) == 0 && p.BankID != f.BankID {
+			continue
+		}
+		if len(f.BankIDs) > 0 {
+			hit := false
+			for _, bank := range f.BankIDs {
+				if p.BankID == bank {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		if f.Visibility != "" && string(p.Current().Visibility) != f.Visibility {
 			continue
 		}
 		if !problemMatchesSearch(p, f) {

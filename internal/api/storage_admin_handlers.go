@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"hsoj/internal/audit"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/storage"
 )
@@ -35,6 +36,18 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	users := s.auth.ListAdminUsers(r.URL.Query().Get("q"), r.URL.Query().Get("role"), active)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": users})
+}
+
+// adminLogs serves the site-wide audit log: one random-access page plus the
+// total, optionally filtered to a comma-separated source list.
+func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
+	sources := strings.Split(r.URL.Query().Get("sources"), ",")
+	page, pageSize := parsePageParams(r, 50, 100)
+	items, total := s.auditLog.Query(sources, page, pageSize)
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"items": items, "total": total, "page": page, "pageSize": pageSize,
+		"availableSources": audit.Sources,
+	})
 }
 
 func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
@@ -66,12 +79,20 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "role must be user, moderator or admin", nil)
 			return
 		}
+		s.auditLog.Record(audit.SourceAdmin, "role_change", actor.ID, "user", targetID.String(),
+			"调整用户角色为 "+*input.Role, input.Reason, map[string]any{"role": *input.Role})
 		slog.Info("admin role changed", "target", targetID, "role", *input.Role, "actor", actor.ID, "reason", input.Reason)
 	} else {
 		if err := s.auth.SetActive(targetID, *input.IsActive); err != nil {
 			httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
 			return
 		}
+		state := "解封用户"
+		if !*input.IsActive {
+			state = "封禁用户"
+		}
+		s.auditLog.Record(audit.SourceAdmin, "account_state", actor.ID, "user", targetID.String(),
+			state, input.Reason, map[string]any{"isActive": *input.IsActive})
 		slog.Info("admin account state changed", "target", targetID, "active", *input.IsActive, "actor", actor.ID, "reason", input.Reason)
 	}
 	users := s.auth.ListAdminUsers("", "", nil)

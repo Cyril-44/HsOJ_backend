@@ -337,6 +337,15 @@ type SubmissionQuery struct {
 	TeamID      uuid.UUID
 	Limit       int
 	Cursor      string
+	// Q is a substring search over the problem slug and the submission id
+	// (case-insensitive); UserIDs narrows to submissions authored by any of
+	// the listed users (the API layer resolves name searches into IDs).
+	Q       string
+	UserIDs []uuid.UUID
+	// Offset pagination (1-based): when PageSize > 0 the caller gets a
+	// random-access page plus the match total instead of a cursor run.
+	Page     int
+	PageSize int
 }
 
 // ContestVisibilitySource tells the judge service which contests feed the
@@ -420,11 +429,78 @@ func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]Submission
 	return out, next, nil
 }
 
+// ListPaged returns one random-access page (1-based) of visible
+// submissions plus the total match count, newest first.
+func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if query.Scope == "team" {
+		if query.TeamID == uuid.Nil {
+			return nil, 0, ErrInvalidSubmission
+		}
+		if s.teamAccess == nil || !s.teamAccess.MayViewTeamSubmissions(query.TeamID, actor) {
+			return nil, 0, ErrSubmissionForbidden
+		}
+	}
+	items := make([]StoredSubmission, 0, len(s.items))
+	for _, item := range s.items {
+		items = append(items, *item)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+	out := make([]SubmissionView, 0)
+	for i := range items {
+		if !s.matchesQueryLocked(actor, &items[i], query) {
+			continue
+		}
+		if view, err := s.viewLocked(actor, &items[i]); err == nil {
+			// Lists report whether source is readable but never dump it.
+			view.Source = nil
+			out = append(out, view)
+		}
+	}
+	total := len(out)
+	page, size := query.Page, query.PageSize
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 50
+	}
+	start := (page - 1) * size
+	if start > total {
+		start = total
+	}
+	end := start + size
+	if end > total {
+		end = total
+	}
+	return out[start:end], total, nil
+}
+
 // matchesQueryLocked applies the listing filters before the regular
 // per-viewer visibility check (which always runs in viewLocked).
 func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
 	if query.ProblemSlug != "" && stored.ProblemSlug != strings.ToLower(strings.TrimSpace(query.ProblemSlug)) {
 		return false
+	}
+	if query.Q != "" {
+		needle := strings.ToLower(strings.TrimSpace(query.Q))
+		if !strings.Contains(strings.ToLower(stored.ProblemSlug), needle) &&
+			!strings.HasPrefix(strings.ToLower(stored.ID.String()), needle) {
+			return false
+		}
+	}
+	if len(query.UserIDs) > 0 {
+		hit := false
+		for _, id := range query.UserIDs {
+			if stored.UserID == id {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
 	}
 	if query.ContestID != uuid.Nil && stored.ContestID != query.ContestID {
 		return false

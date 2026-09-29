@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"hsoj/internal/audit"
 	"hsoj/internal/auth"
 	"hsoj/internal/content"
 	"hsoj/internal/domain"
@@ -40,6 +41,7 @@ import (
 type Server struct {
 	cfg            config.Config
 	auth           *auth.Service
+	auditLog       *audit.Service
 	problemService *problem.Service
 	judgeService   *judge.Service
 	domainService  *domain.Service
@@ -185,7 +187,11 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		}
 		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
 	})
+	auditService := audit.New()
 	if stateStore != nil {
+		if err := restoreAll(stateStore, "audit", auditService); err != nil {
+			return nil, err
+		}
 		if err := restoreAll(stateStore, "auth", authService); err != nil {
 			return nil, err
 		}
@@ -307,7 +313,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		slog.Warn("MinIO not configured; file bytes are memory-only")
 	}
 	server = &Server{
-		cfg: cfg, auth: authService, problemService: problemService,
+		cfg: cfg, auth: authService, auditLog: auditService, problemService: problemService,
 		judgeService:   judgeService,
 		domainService:  domainService,
 		contentService: contentService,
@@ -368,6 +374,7 @@ func (s *Server) checkpoint(r *http.Request) {
 	// rows the foreign keys point at.
 	for name, service := range map[string]statefulService{
 		"auth": s.auth, "domain": s.domainService, "content": s.contentService,
+		"audit": s.auditLog,
 	} {
 		doc, dirty := service.(interface {
 			TakeDirtyDoc() (any, bool)
@@ -512,6 +519,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problem-banks", s.problemBanks)
 			r.Get("/problem-types", s.problemTypes)
 			r.Get("/tags", s.tags)
+			r.Get("/languages", s.languages)
 			r.Get("/users", s.users)
 			r.Get("/users/search", s.userSearch)
 			r.Get("/users/{id}/profile", s.publicProfile)
@@ -579,6 +587,8 @@ func (s *Server) Router() http.Handler {
 				r.Get("/admin/users", s.adminListUsers)
 				r.Patch("/admin/users/{userId}", s.adminPatchUser)
 			})
+			// Site-wide audit log viewer: platform admin read, bearer-only.
+			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
 			// Problem recycle bin: platform admin read, bearer-only (no
 			// captcha, no idempotency per the OpenAPI contract).
 			r.Group(func(r chi.Router) {
@@ -1093,6 +1103,8 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid email", nil)
 		return
 	}
+	s.auditLog.Record(audit.SourceUser, "email_change", u.ID, "user", u.ID.String(),
+		"修改了账号邮箱", "", map[string]any{"newEmail": x.NewEmail})
 	s.setRefreshCookie(w, updated)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"user": updated, "accessToken": s.auth.Refresh(updated)})
 }
@@ -1115,6 +1127,8 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "password must contain at least 12 characters", nil)
 		return
 	}
+	s.auditLog.Record(audit.SourceUser, "password_change", u.ID, "user", u.ID.String(),
+		"修改了账号密码", "", nil)
 	s.setRefreshCookie(w, u)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": s.auth.Refresh(u), "passwordChanged": true})
 }
@@ -1315,8 +1329,26 @@ func (s *Server) problemMetaPatch(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	changed := make([]string, 0, 3)
+	if input.Tags != nil {
+		changed = append(changed, "tags")
+	}
+	if input.Difficulty != nil {
+		changed = append(changed, "difficulty")
+	}
+	if input.Languages != nil {
+		changed = append(changed, "languages")
+	}
+	s.auditLog.Record(audit.SourceProblem, "meta_update", u.ID, "problem", detail.Slug,
+		"更新题目元数据（"+strings.Join(changed, ", ")+"）", "", nil)
 	httpx.Write(w, r, http.StatusOK, detail)
 }
+
+// languages serves the pinned-language catalog (two-level picker model).
+func (s *Server) languages(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": problem.LanguageVersions()})
+}
+
 func (s *Server) problemBanks(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.Banks()})
 }
@@ -1364,6 +1396,8 @@ func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceProblem, "delete", u.ID, "problem", chi.URLParam(r, "slug"),
+		"删除题目（进入回收站）", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
 func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
@@ -1380,6 +1414,8 @@ func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceProblem, "restore", u.ID, "problem", restored.Slug,
+		"从回收站恢复题目", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, restored)
 }
 func (s *Server) problemRevisions(w http.ResponseWriter, r *http.Request) {

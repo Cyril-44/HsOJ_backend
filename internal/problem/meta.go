@@ -40,10 +40,11 @@ type Tag struct {
 }
 
 // ProblemMetaUpdate is the PATCH /problems/{slug}/meta body: at least one
-// field required, tags are a full replacement.
+// field required, tags and languages are full replacements.
 type ProblemMetaUpdate struct {
-	Tags       *[]string   `json:"tags,omitempty"`
-	Difficulty *Difficulty `json:"difficulty,omitempty"`
+	Tags       *[]string          `json:"tags,omitempty"`
+	Difficulty *Difficulty        `json:"difficulty,omitempty"`
+	Languages  *[]ProblemLanguage `json:"languages,omitempty"`
 }
 
 var tagNameWhitespace = regexp.MustCompile(`\s+`)
@@ -83,11 +84,19 @@ type problemMeta struct {
 // ProblemMetaUpdateRequest validates and applies the meta update.  The
 // returned ProblemDetail carries the refreshed tags/difficulty.
 func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update ProblemMetaUpdate) (ProblemDetail, error) {
-	if update.Tags == nil && update.Difficulty == nil {
+	if update.Tags == nil && update.Difficulty == nil && update.Languages == nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	if update.Difficulty != nil && !validDifficulty(*update.Difficulty) {
 		return ProblemDetail{}, ErrInvalidInput
+	}
+	if update.Languages != nil {
+		// Pinned language list: known refs, shell-safe options, bounded
+		// templates (same rules as problem create). Empty array reverts the
+		// problem to the legacy "any known language" semantics.
+		if err := ValidateProblemLanguages(*update.Languages); err != nil {
+			return ProblemDetail{}, ErrInvalidInput
+		}
 	}
 	var names []string
 	if update.Tags != nil {
@@ -123,6 +132,9 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	}
 	if update.Difficulty != nil {
 		p.meta.Difficulty = *update.Difficulty
+	}
+	if update.Languages != nil {
+		p.Languages = append([]ProblemLanguage(nil), *update.Languages...)
 	}
 	p.meta.UpdatedBy = actor
 	p.meta.UpdatedAt = time.Now().UTC()
