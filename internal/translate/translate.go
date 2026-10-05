@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,9 +57,13 @@ const (
 
 // Task is one translation request and its outcome.  Actor records the
 // operating user — the revision written on success is authored by them.
+// SourceBranch is the branch the translation was requested from (the branch
+// the user had open); it may equal the target language — the LLM handles
+// same-language refinement.
 type Task struct {
 	ID           uuid.UUID  `json:"id"`
 	ProblemSlug  string     `json:"problemSlug"`
+	SourceBranch string     `json:"sourceBranch,omitempty"`
 	TargetLocale string     `json:"targetLocale"`
 	Actor        uuid.UUID  `json:"actor"`
 	Status       Status     `json:"status"`
@@ -67,18 +72,26 @@ type Task struct {
 	FinishedAt   *time.Time `json:"finishedAt,omitempty"`
 }
 
+// TaskView is one task plus its live queue position (pending tasks only;
+// 0 for tasks that are not waiting).
+type TaskView struct {
+	Task
+	QueuePosition int `json:"queuePosition,omitempty"`
+}
+
 // Job is what the problem service hands the translator: the source content
 // to translate plus a callback that applies the result as a new locale
 // authored by the requesting user.
 type Job struct {
-	TaskID       uuid.UUID
-	ProblemSlug  string
-	Actor        uuid.UUID
-	SourceBranch string
+	TaskID         uuid.UUID
+	ProblemSlug    string
+	Actor          uuid.UUID
+	SourceBranch   string
+	SourceLanguage string
 	TargetLanguage string
-	CreatedDay   string
-	Title        string
-	Overwrite    bool
+	CreatedDay     string
+	Title          string
+	Overwrite      bool
 	// Sections is the source-locale statement content (markdown bodies and
 	// sample explanations — data fields like sample inputs are skipped).
 	Sections []Section
@@ -253,20 +266,25 @@ func (t *Translator) RestoreFinalize() error {
 	return nil
 }
 
-// Enqueue validates and queues a translation for actor.  The output lands
-// in an auto-named AI branch (AI-中译英-YYYYMMDD), so re-translating the
-// same direction on the same day overwrites in place — no conflicts.
-func (t *Translator) Enqueue(slug, targetLocale string, actor uuid.UUID) (Task, error) {
+// Enqueue validates and queues a translation for actor.  sourceBranch is
+// the branch to translate from (the one the user had open); empty falls
+// back to automatic source selection.  The output lands in an auto-named
+// AI branch (AI-中译英-YYYYMMDD), so re-translating the same direction on
+// the same day overwrites in place — no conflicts, and re-translation is
+// always allowed.
+func (t *Translator) Enqueue(slug, sourceBranch, targetLocale string, actor uuid.UUID) (Task, error) {
 	if !t.hasConfig() {
 		return Task{}, ErrLLMNotConfigured
 	}
-	task := Task{
+	task := &Task{
 		ID: uuid.New(), ProblemSlug: strings.ToLower(strings.TrimSpace(slug)),
+		SourceBranch: strings.TrimSpace(sourceBranch),
 		TargetLocale: targetLocale, Actor: actor,
 		Status: StatusPending, CreatedAt: time.Now().UTC(),
 	}
 	t.mu.Lock()
-	t.tasks[task.ID] = &task
+	t.tasks[task.ID] = task
+	snapshot := *task
 	t.mu.Unlock()
 	t.markDirty(task.ID.String())
 	select {
@@ -275,10 +293,57 @@ func (t *Translator) Enqueue(slug, targetLocale string, actor uuid.UUID) (Task, 
 		t.mu.Lock()
 		task.Status = StatusFailed
 		task.Error = "translation queue is full"
+		snapshot = *task
 		t.mu.Unlock()
-		return task, errors.New("translation queue is full")
+		return snapshot, errors.New("translation queue is full")
 	}
-	return task, nil
+	return snapshot, nil
+}
+
+// CountRecentByActor counts the tasks actor started within window — the
+// per-user rate limit for non-admin users.
+func (t *Translator) CountRecentByActor(actor uuid.UUID, window time.Duration) int {
+	since := time.Now().UTC().Add(-window)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := 0
+	for _, task := range t.tasks {
+		if task.Actor == actor && !task.CreatedAt.Before(since) {
+			count++
+		}
+	}
+	return count
+}
+
+// Snapshot lists every task newest-first with live queue positions for the
+// pending ones (position 1 = next to run).  The admin queue view.
+func (t *Translator) Snapshot() []TaskView {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]TaskView, 0, len(t.tasks))
+	for _, task := range t.tasks {
+		out = append(out, TaskView{Task: *task})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	position := 0
+	// Walk oldest-first to assign positions, newest-first output order.
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Status == StatusPending {
+			position++
+			out[i].QueuePosition = position
+		}
+	}
+	return out
+}
+
+// TaskWithPosition returns one task plus its pending-queue position.
+func (t *Translator) TaskWithPosition(id uuid.UUID) (TaskView, bool) {
+	for _, view := range t.Snapshot() {
+		if view.ID == id {
+			return view, true
+		}
+	}
+	return TaskView{}, false
 }
 
 // Task returns one task record.

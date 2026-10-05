@@ -1,0 +1,177 @@
+package translate
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// blocked gates worker progress so pending-queue positions are observable.
+type blocked struct {
+	release chan struct{}
+	started chan struct{}
+	applied atomic.Int32
+}
+
+// newTranslatorWithGate builds a one-worker translator whose LLM calls hit a
+// local stub server (buildJob performs real HTTP otherwise) and whose apply
+// callback blocks on the gate until the test releases it.
+func newTranslatorWithGate(t *testing.T) (*Translator, *blocked) {
+	t.Helper()
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"译"}}]}`))
+	}))
+	t.Cleanup(llm.Close)
+	gate := &blocked{release: make(chan struct{}), started: make(chan struct{}, 16)}
+	tr := New(1,
+		func(ctx context.Context, job Job) error {
+			gate.started <- struct{}{}
+			<-gate.release
+			gate.applied.Add(1)
+			return nil
+		},
+		func(ctx context.Context, task *Task) (Job, error) {
+			return Job{Title: "t", Sections: []Section{{Title: "s", Markdown: "m"}}}, nil
+		},
+		nil,
+	)
+	t.Cleanup(tr.Close)
+	tr.SetConfig(Config{Provider: "openai", BaseURL: llm.URL, Model: "m", APIKey: "k"})
+	return tr, gate
+}
+
+func TestEnqueueUsesSourceBranchAndAllowsRetranslation(t *testing.T) {
+	tr, gate := newTranslatorWithGate(t)
+	defer close(gate.release)
+
+	first, err := tr.Enqueue("p1", "中文", "en-US", uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.SourceBranch != "中文" {
+		t.Fatalf("source branch not recorded: %+v", first)
+	}
+	// Re-translation is unrestricted: same direction, same source, again.
+	if _, err := tr.Enqueue("p1", "中文", "en-US", first.Actor); err != nil {
+		t.Fatalf("re-translation rejected: %v", err)
+	}
+	// Same-language refinement is equally legal.
+	if _, err := tr.Enqueue("p1", "中文", "zh-CN", first.Actor); err != nil {
+		t.Fatalf("same-language translation rejected: %v", err)
+	}
+}
+
+func TestCountRecentByActorWindow(t *testing.T) {
+	tr, gate := newTranslatorWithGate(t)
+	defer close(gate.release)
+	actor := uuid.New()
+
+	// Park one running task so nothing finishes and timestamps stay put.
+	if _, err := tr.Enqueue("p1", "", "en-US", actor); err != nil {
+		t.Fatal(err)
+	}
+	<-gate.started
+
+	for i := 0; i < 2; i++ {
+		if _, err := tr.Enqueue("p2", "", "en-US", actor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := tr.CountRecentByActor(actor, time.Hour); got != 3 {
+		t.Fatalf("recent count = %d, want 3", got)
+	}
+	if got := tr.CountRecentByActor(uuid.New(), time.Hour); got != 0 {
+		t.Fatalf("other actor count = %d, want 0", got)
+	}
+
+	// Age everything beyond the window by backdating creation.
+	tr.mu.Lock()
+	for _, task := range tr.tasks {
+		task.CreatedAt = task.CreatedAt.Add(-2 * time.Hour)
+	}
+	tr.mu.Unlock()
+	if got := tr.CountRecentByActor(actor, time.Hour); got != 0 {
+		t.Fatalf("windowed count = %d, want 0", got)
+	}
+}
+
+func TestSnapshotQueuePositions(t *testing.T) {
+	tr, gate := newTranslatorWithGate(t)
+	defer close(gate.release)
+	actor := uuid.New()
+
+	first, _ := tr.Enqueue("p1", "", "en-US", actor)
+	<-gate.started // first is running; the rest pile up behind it
+	second, _ := tr.Enqueue("p2", "", "en-US", actor)
+	third, _ := tr.Enqueue("p3", "", "en-US", actor)
+
+	snapshot := tr.Snapshot()
+	byID := map[uuid.UUID]TaskView{}
+	for _, view := range snapshot {
+		byID[view.ID] = view
+	}
+	if byID[first.ID].Status != StatusRunning || byID[first.ID].QueuePosition != 0 {
+		t.Fatalf("running task has queue data: %+v", byID[first.ID])
+	}
+	if byID[second.ID].QueuePosition != 1 || byID[third.ID].QueuePosition != 2 {
+		t.Fatalf("queue positions wrong: second=%d third=%d",
+			byID[second.ID].QueuePosition, byID[third.ID].QueuePosition)
+	}
+	// Newest first.
+	if snapshot[0].ID != third.ID {
+		t.Fatalf("snapshot not newest-first: %+v", snapshot[0].Task)
+	}
+}
+
+func TestConcurrentWorkersBoundedByThree(t *testing.T) {
+	var running, maxRunning atomic.Int32
+	var mu sync.Mutex
+	started := make(chan struct{}, 16)
+	release := make(chan struct{})
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"译"}}]}`))
+	}))
+	t.Cleanup(llm.Close)
+	tr := New(3,
+		func(ctx context.Context, job Job) error {
+			current := running.Add(1)
+			mu.Lock()
+			if current > maxRunning.Load() {
+				maxRunning.Store(current)
+			}
+			mu.Unlock()
+			started <- struct{}{}
+			<-release
+			running.Add(-1)
+			return nil
+		},
+		func(ctx context.Context, task *Task) (Job, error) {
+			return Job{Title: "t"}, nil
+		},
+		nil,
+	)
+	defer tr.Close()
+	tr.SetConfig(Config{Provider: "openai", BaseURL: llm.URL, Model: "m", APIKey: "k"})
+
+	for i := 0; i < 6; i++ {
+		if _, err := tr.Enqueue("p", "", "en-US", uuid.New()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		<-started
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := maxRunning.Load(); got > 3 {
+		t.Fatalf("concurrency exceeded the pool: %d", got)
+	}
+	close(release)
+}

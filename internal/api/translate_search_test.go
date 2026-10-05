@@ -328,3 +328,110 @@ func mustJSON(v any) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
 }
+
+// Source-branch selection, same-language refinement, the per-user hourly
+// rate limit and the admin queue view.
+func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": "润色后的题面。"}},
+			},
+		})
+	}))
+	defer llm.Close()
+
+	s := fixServer(t)
+	adminID, adminToken := fixUser(t, s, "src-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPut, "/admin/llm", adminToken,
+		`{"provider":"openai-compatible","baseUrl":"`+llm.URL+`","model":"m","apiKey":"sk-test"}`); record.Code != http.StatusOK {
+		t.Fatalf("llm config: %d %s", record.Code, record.Body.String())
+	}
+	_, userToken := fixUser(t, s, "src-user@hsoj.local")
+
+	// Bilingual problem: translating en-US → en-US (same-language polish)
+	// must be accepted with the explicitly requested source branch.
+	created, err := s.problemService.CreateProblem(adminID, problem.ProblemInput{
+		Slug: "src-task", Branches: []problem.LocalizedContent{
+			{Branch: "zh-CN", Language: "zh-CN", Title: "双语题", StatementMode: "standard", Statement: "中文题面。"},
+			{Branch: "en-US", Language: "en-US", Title: "Bilingual", StatementMode: "standard", Statement: "English body."},
+		}, TypeCode: "traditional",
+		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(adminID, "src-task", created.CurrentRevision.ID, "publish"); err != nil {
+		t.Fatal(err)
+	}
+
+	queued := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", userToken,
+		`{"targetLocale":"en-US","sourceBranch":"en-US"}`)
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("same-language translation rejected: %d %s", queued.Code, queued.Body.String())
+	}
+	var task struct {
+		Data struct {
+			ID           string `json:"id"`
+			SourceBranch string `json:"sourceBranch"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(queued.Body.Bytes(), &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Data.SourceBranch != "en-US" {
+		t.Fatalf("source branch not echoed: %s", queued.Body.String())
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		if strings.Contains(status.Body.String(), `"status":"done"`) {
+			break
+		}
+		if strings.Contains(status.Body.String(), `"status":"failed"`) || time.Now().After(deadline) {
+			t.Fatalf("same-language task did not complete: %d %s", status.Code, status.Body.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	detail := doJSON(t, s, http.MethodGet, "/problems/src-task", userToken, "")
+	if body := detail.Body.String(); !strings.Contains(body, "AI-英润色-") {
+		t.Fatalf("same-language polish branch missing: %s", body)
+	}
+
+	// Unknown source branch is rejected.
+	if record := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", userToken,
+		`{"targetLocale":"zh-CN","sourceBranch":"nope"}`); record.Code != http.StatusBadRequest {
+		t.Fatalf("unknown source branch: %d %s", record.Code, record.Body.String())
+	}
+
+	// Non-admin rate limit: 1 task used, 2 more pass, the 4th within the
+	// hour is rejected.  Admins are unlimited.
+	for i := 0; i < 2; i++ {
+		if record := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", userToken,
+			`{"targetLocale":"zh-CN","sourceBranch":"zh-CN"}`); record.Code != http.StatusAccepted {
+			t.Fatalf("within limit task %d: %d %s", i+2, record.Code, record.Body.String())
+		}
+	}
+	if record := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", userToken,
+		`{"targetLocale":"zh-CN","sourceBranch":"zh-CN"}`); record.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th task within the hour must be rate limited: %d %s", record.Code, record.Body.String())
+	}
+	for i := 0; i < 4; i++ {
+		if record := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", adminToken,
+			`{"targetLocale":"zh-CN","sourceBranch":"zh-CN"}`); record.Code != http.StatusAccepted {
+			t.Fatalf("admin task %d must be unlimited: %d %s", i+1, record.Code, record.Body.String())
+		}
+	}
+
+	// Admin queue view lists the tasks; non-admins cannot see it.
+	view := doJSON(t, s, http.MethodGet, "/admin/translate/tasks", adminToken, "")
+	if view.Code != http.StatusOK || !strings.Contains(view.Body.String(), `"sourceBranch":"en-US"`) {
+		t.Fatalf("admin queue view: %d %s", view.Code, view.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/admin/translate/tasks", userToken, ""); record.Code != http.StatusForbidden {
+		t.Fatalf("non-admin queue view: %d", record.Code)
+	}
+}

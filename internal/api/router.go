@@ -235,10 +235,11 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		}
 		judgeService.SetStorageInfo(storageEndpoint, storageBucket, cfg.MinIOUseSSL)
 	}
-	// Translation subsystem: any logged-in user queues; a small worker pool
-	// calls the admin-configured OpenAI-compatible provider and applies the
-	// result as a new locale authored by the requesting user.
-	translator := translate.New(2,
+	// Translation subsystem: any logged-in user queues (rate-limited for
+	// non-admins); a 3-worker pool calls the admin-configured
+	// OpenAI-compatible provider and applies the result as a new locale
+	// authored by the requesting user.
+	translator := translate.New(3,
 		func(ctx context.Context, job translate.Job) error {
 			sections := make([]problem.StatementSection, 0, len(job.Sections))
 			for _, section := range job.Sections {
@@ -258,7 +259,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 				})
 			}
 			content := problem.LocalizedContent{
-				Branch:        aiBranchName(job.TargetLanguage, job.CreatedDay),
+				Branch:        aiBranchName(job.SourceLanguage, job.TargetLanguage, job.CreatedDay),
 				Language:      job.TargetLanguage,
 				Title:         job.Title,
 				StatementMode: "custom",
@@ -599,6 +600,7 @@ func (s *Server) Router() http.Handler {
 			})
 			// Site-wide audit log viewer: platform admin read, bearer-only.
 			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
+			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
 			// Problem recycle bin: platform admin read, bearer-only (no
 			// captcha, no idempotency per the OpenAPI contract).
 			r.Group(func(r chi.Router) {
@@ -2140,18 +2142,35 @@ func canonicalTargetLocale(raw string) string {
 	return normalized
 }
 
-// aiBranchName 命名翻译产物分支：AI-中译英-YYYYMMDD / AI-英译中-YYYYMMDD。
-func aiBranchName(targetLanguage, day string) string {
-	if targetLanguage == "zh-CN" {
-		return fmt.Sprintf("AI-英译中-%s", day)
+// aiBranchLabel shortens a locale for branch naming (中/英).
+func aiBranchLabel(locale string) string {
+	switch locale {
+	case "zh-CN":
+		return "中"
+	case "en-US":
+		return "英"
 	}
-	return fmt.Sprintf("AI-中译英-%s", day)
+	return locale
 }
+
+// aiBranchName 命名翻译产物分支：AI-中译英-YYYYMMDD / AI-英译中-YYYYMMDD；
+// 同语言（润色）时为 AI-中润色-YYYYMMDD。同日重译覆盖同名分支。
+func aiBranchName(sourceLanguage, targetLanguage, day string) string {
+	source, target := aiBranchLabel(sourceLanguage), aiBranchLabel(targetLanguage)
+	if source == target {
+		return fmt.Sprintf("AI-%s润色-%s", source, day)
+	}
+	return fmt.Sprintf("AI-%s译%s-%s", source, target, day)
+}
+
+// translationRateLimit caps non-admin users at 3 problems per hour.
+const translationRateLimit = 3
 
 func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		TargetLocale string `json:"targetLocale"`
+		SourceBranch string `json:"sourceBranch"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "targetLocale is required",
@@ -2164,19 +2183,30 @@ func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"field": "targetLocale", "reason": "pattern"})
 		return
 	}
+	if !s.auth.IsAdmin(u.ID) && s.translator.CountRecentByActor(u.ID, time.Hour) >= translationRateLimit {
+		httpx.Fail(w, r, http.StatusTooManyRequests, "translation_rate_limited",
+			"non-admin users may translate at most 3 problems per hour", nil)
+		return
+	}
 	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
 	detail, err := s.problemService.Problem(u.ID, slug)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	if translationSourceBranch(detail.CurrentRevision.Branches, targetLocale) == nil {
+	// 源分支 = 请求指定的分支（用户当前打开的分支）；缺省回落自动挑选。
+	// 同语言翻译（润色）与对已有翻译的重译均允许，全部交给 LLM 处理。
+	sourceBranch := strings.TrimSpace(input.SourceBranch)
+	if sourceBranch != "" {
+		if translationBranchByName(detail.CurrentRevision.Branches, sourceBranch) == nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "translation_rejected", "source branch not found", nil)
+			return
+		}
+	} else if translationSourceBranch(detail.CurrentRevision.Branches, targetLocale) == nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "translation_rejected", "no non-AI branch with a title to translate from", nil)
 		return
 	}
-	// 译入语言以 AI 分支落盘（AI-中译英-YYYYMMDD）：同日重译覆盖同名分支，
-	// 不再与现有分支冲突。
-	task, err := s.translator.Enqueue(slug, targetLocale, u.ID)
+	task, err := s.translator.Enqueue(slug, sourceBranch, targetLocale, u.ID)
 	if err != nil {
 		httpx.Fail(w, r, http.StatusServiceUnavailable, "translation_rejected", err.Error(), nil)
 		return
@@ -2185,19 +2215,23 @@ func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	_ = u
 	id, err := uuid.Parse(chi.URLParam(r, "taskId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid task id", map[string]any{"field": "taskId", "reason": "format"})
 		return
 	}
-	task, ok := s.translator.Task(id)
+	task, ok := s.translator.TaskWithPosition(id)
 	if !ok {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "translation task not found", nil)
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, task)
+}
+
+// adminTranslateTasks serves GET /admin/translate/tasks: the live
+// translation queue (pending with positions) plus recent history.
+func (s *Server) adminTranslateTasks(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.translator.Snapshot()})
 }
 
 // adminTestLLMConfig probes the configured provider with a minimal chat
@@ -2217,9 +2251,21 @@ func (s *Server) adminTestLLMConfig(w http.ResponseWriter, r *http.Request) {
 // source locale is the problem's primary titled locale; only prose pieces
 // (markdown bodies and sample explanations) are translated — sample
 // inputs/outputs are data and stay verbatim.
-// translationSourceBranch picks the branch to translate FROM: prefer a
-// titled non-AI branch whose language hint differs from the target; fall
-// back to any titled non-AI branch (unhinted Default-style branches).
+// translationBranchByName returns the titled branch with the exact name —
+// the user-requested translation source (AI branches included: refining an
+// AI translation is legitimate).
+func translationBranchByName(branches []problem.LocalizedContent, name string) *problem.LocalizedContent {
+	for i := range branches {
+		if branches[i].Branch == name && strings.TrimSpace(branches[i].Title) != "" {
+			return &branches[i]
+		}
+	}
+	return nil
+}
+
+// translationSourceBranch picks the branch to translate FROM when the
+// request did not name one: prefer a titled non-AI branch whose language
+// hint differs from the target; fall back to any titled non-AI branch.
 func translationSourceBranch(branches []problem.LocalizedContent, target string) *problem.LocalizedContent {
 	var fallback *problem.LocalizedContent
 	for i := range branches {
@@ -2237,16 +2283,29 @@ func translationSourceBranch(branches []problem.LocalizedContent, target string)
 }
 
 func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (translate.Job, error) {
-	source := translationSourceBranch(detail.CurrentRevision.Branches, task.TargetLocale)
+	source := translationBranchByName(detail.CurrentRevision.Branches, task.SourceBranch)
+	if source == nil {
+		source = translationSourceBranch(detail.CurrentRevision.Branches, task.TargetLocale)
+	}
 	if source == nil {
 		return translate.Job{}, fmt.Errorf("no source branch to translate from")
+	}
+	sourceLanguage := source.Language
+	if sourceLanguage == "" {
+		// Unhinted branch: assume the other side of the pair for naming.
+		if task.TargetLocale == "zh-CN" {
+			sourceLanguage = "en-US"
+		} else {
+			sourceLanguage = "zh-CN"
+		}
 	}
 	day := time.Now().Format("20060102")
 	job := translate.Job{
 		TaskID: task.ID, ProblemSlug: task.ProblemSlug, Actor: task.Actor,
-		SourceBranch: source.Branch, TargetLanguage: task.TargetLocale,
-		CreatedDay: day,
-		Title:      source.Title,
+		SourceBranch: source.Branch, SourceLanguage: sourceLanguage,
+		TargetLanguage: task.TargetLocale,
+		CreatedDay:     day,
+		Title:          source.Title,
 	}
 	for _, section := range source.Sections {
 		switch section.Type {
