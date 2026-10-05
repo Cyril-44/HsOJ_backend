@@ -115,17 +115,6 @@ var permissionCodes = map[string]Permission{
 	"domain.manage": PermDomainManage,
 }
 
-// PermissionCodes returns the catalogue in stable bit order; the admin UI
-// renders overrides grouped by these codes.
-func PermissionCodes() []string {
-	codes := make([]string, 0, len(permissionCodes))
-	for code := range permissionCodes {
-		codes = append(codes, code)
-	}
-	sort.Strings(codes)
-	return codes
-}
-
 func ParsePermission(code string) (Permission, bool) {
 	permission, ok := permissionCodes[strings.TrimSpace(code)]
 	return permission, ok
@@ -337,18 +326,6 @@ func (s *Service) Domain(id uuid.UUID) (Domain, bool) {
 		return Domain{}, false
 	}
 	return *d, true
-}
-
-// TeamByUUID resolves the unguessable handle of a team domain; private teams
-// are only reachable through this lookup, never through listings.
-func (s *Service) TeamByUUID(id uuid.UUID) (Domain, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	d, ok := s.domains[id]
-	if !ok || d.Kind != KindTeam {
-		return Domain{}, ErrNotFound
-	}
-	return *d, nil
 }
 
 func (s *Service) PublicTeams() []Domain {
@@ -855,13 +832,6 @@ func (s *Service) Blacklist(domainID, actor, userID uuid.UUID, reason string) er
 	delete(s.members[domainID], userID)
 	delete(s.joinRequests[domainID], userID)
 	return nil
-}
-
-func (s *Service) IsBlacklisted(domainID, userID uuid.UUID) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, banned := s.blacklists[domainID][userID]
-	return banned
 }
 
 // SetJoinType lets tests and administrators flip join policy; blacklisted

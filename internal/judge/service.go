@@ -205,9 +205,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
-	// Per-problem language pinning: TopCoder-class problems accept exactly
-	// the listed language/version entries; problems without a list keep the
-	// legacy gate.
+	// Per-problem language pinning: problems with a pinned list accept
+	// exactly the listed language/version entries; unpinned problems accept
+	// any canonical "lang/version" reference.
 	if len(detail.Languages) > 0 {
 		ref := normalizeLanguageRef(input.Language)
 		if _, pinned := problem.FindProblemLanguage(detail.Languages, ref); !pinned {
@@ -768,41 +768,6 @@ func (s *Service) objectPipeline() (ObjectStore, StorageEndpoint, error) {
 	return s.objects, *s.storageInfo, nil
 }
 
-// ArtifactDownload is an internal legacy artifact reader. It is not used by
-// HTTP download routes, which require storage ownership and download policies.
-func (s *Service) ArtifactDownload(actor, fileID uuid.UUID) (string, error) {
-	// The judge-side registry is the visibility anchor for every artifact:
-	// object-store-backed ids are registered here too (with empty content),
-	// so downloads always require the owning submission's visibility rules.
-	s.mu.RLock()
-	artifact, registryHit := s.artifacts[fileID]
-	if !registryHit {
-		s.mu.RUnlock()
-		return "", ErrSubmissionNotFound
-	}
-	stored, ok := s.items[artifact.SubmissionID]
-	if !ok {
-		s.mu.RUnlock()
-		return "", ErrSubmissionNotFound
-	}
-	allowed := s.canViewSubmission(actor, stored)
-	s.mu.RUnlock()
-	if !allowed {
-		return "", ErrSubmissionForbidden
-	}
-	if artifact.Content != "" {
-		return artifact.Content, nil
-	}
-	if s.objects != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if content, err := s.objects.Get(ctx, fileID.String()); err == nil {
-			return content, nil
-		}
-	}
-	return "", ErrSubmissionNotFound
-}
-
 func (s *Service) ApplyResult(result JobResult) error {
 	jobID, err := uuid.Parse(result.JobID)
 	if err != nil {
@@ -999,7 +964,7 @@ func (stored *StoredSubmission) currentRevision() SubmissionRevision {
 
 // problemTitle picks the primary-locale title for list rendering.
 func problemTitle(detail problem.ProblemDetail) string {
-	for _, locale := range detail.CurrentRevision.Locales {
+	for _, locale := range detail.CurrentRevision.Branches {
 		if locale.Title != "" {
 			return locale.Title
 		}
@@ -1064,7 +1029,10 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 			return "", ErrInvalidSubmission
 		}
 		object, ok := m.objects.Record(asset.FileID.String())
-		if !ok || object.Category != "testdata" || object.ProblemSlug != m.slug {
+		// 合法来源：本题的 testdata 文件或本题文件空间（problem_file，
+		// 左侧文件树——测试点可引用树内文件）里的文件；其余类别拒绝。
+		if !ok || object.ProblemSlug != m.slug ||
+			(object.Category != "testdata" && object.Category != "problem_file") {
 			return "", ErrInvalidSubmission
 		}
 		if _, err := m.add(object, kind); err != nil {
@@ -1118,9 +1086,36 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 		}
 		job.Sources = append(job.Sources, Source{Role: SourceRolePartner, FileID: partnerID})
 	}
-	for _, group := range testdata.Groups {
+	baseLimits := job.Limits
+	// 组按依赖拓扑序进入 tests：worker 顺序执行即依赖组先出结果，被依赖
+	// 组未全对时其下游组可直接跳过；循环依赖（SCC）成员相邻排列。
+	for _, group := range topoOrderGroups(testdata.Groups) {
+		// 组级时空覆盖（0 = 继承题目修订）；同一组内所有测试点共用。
+		groupLimits := baseLimits
+		if group.TimeLimitMS > 0 {
+			groupLimits.CPUMs = int64(group.TimeLimitMS)
+			groupLimits.WallMs = int64(group.TimeLimitMS * 2)
+		}
+		if group.MemoryLimitKB > 0 {
+			groupLimits.MemoryBytes = int64(group.MemoryLimitKB) * 1024
+		}
+		limitsOverride := group.TimeLimitMS > 0 || group.MemoryLimitKB > 0
+		scoring := "sum"
+		if group.ScoringType == "group_min" {
+			scoring = "min"
+		}
 		for _, testCase := range group.Cases {
-			remoteCase := Test{CaseID: testCase.ID.String()}
+			remoteCase := Test{
+				CaseID: testCase.ID.String(),
+				Group:  group.Ordinal, Scoring: scoring,
+			}
+			if deps := groupDependsOnOrdinals(group, testdata.Groups); len(deps) > 0 {
+				remoteCase.DependsOn = deps
+			}
+			if limitsOverride {
+				override := groupLimits
+				remoteCase.Limits = &override
+			}
 			if assetPresent(testCase.Input) {
 				id, err := m.asset(ctx, testCase.Input, "input", "text/plain; charset=utf-8")
 				if err != nil {
@@ -1146,6 +1141,95 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 		return Job{}, err
 	}
 	return job, nil
+}
+
+// topoOrderGroups 返回按依赖拓扑序排列的组（Kahn）。循环依赖（SCC）
+// 成员会被拆开但保持相邻——执行侧即使逐点跑，环内任何一点失败也会由
+// 计分侧的 fixpoint 门控把整环与下游全部清零。
+func topoOrderGroups(groups []problem.Group) []problem.Group {
+	// i 依赖的组集合（依赖者先跑）。
+	deps := make([][]int, len(groups))
+	for i, group := range groups {
+		seen := map[int]bool{}
+		for _, dep := range group.DependencyGroupIDs {
+			for j, other := range groups {
+				if other.ID == dep && i != j && !seen[j] {
+					seen[j] = true
+					deps[i] = append(deps[i], j)
+					break
+				}
+			}
+		}
+	}
+	children := make([][]int, len(groups))
+	remaining := make([]int, len(groups))
+	for i, js := range deps {
+		remaining[i] = len(js)
+		for _, j := range js {
+			children[j] = append(children[j], i)
+		}
+	}
+	queue := make([]int, 0, len(groups))
+	for i := range groups {
+		if remaining[i] == 0 {
+			queue = append(queue, i)
+		}
+	}
+	sortInts(queue)
+	order := make([]int, 0, len(groups))
+	enqueued := make([]bool, len(groups))
+	for len(queue) > 0 {
+		i := queue[0]
+		queue = queue[1:]
+		order = append(order, i)
+		for _, next := range children[i] {
+			remaining[next]--
+			if remaining[next] == 0 && !enqueued[next] {
+				enqueued[next] = true
+				queue = append(queue, next)
+			}
+		}
+		sortInts(queue)
+	}
+	if len(order) < len(groups) {
+		// 循环依赖：剩余节点（SCC 及其上游）按原序接在尾部。
+		inOrder := map[int]bool{}
+		for _, i := range order {
+			inOrder[i] = true
+		}
+		for i := range groups {
+			if !inOrder[i] {
+				order = append(order, i)
+			}
+		}
+	}
+	out := make([]problem.Group, len(groups))
+	for pos, i := range order {
+		out[pos] = groups[i]
+	}
+	return out
+}
+
+func sortInts(values []int) {
+	for a := 1; a < len(values); a++ {
+		for b := a; b > 0 && values[b] < values[b-1]; b-- {
+			values[b], values[b-1] = values[b-1], values[b]
+		}
+	}
+}
+
+// groupDependsOnOrdinals 把组依赖 ID 解析为被依赖组的 1 起序号列表。
+func groupDependsOnOrdinals(group problem.Group, groups []problem.Group) []int {
+	var out []int
+	for _, dep := range group.DependencyGroupIDs {
+		for _, other := range groups {
+			if other.ID == dep {
+				out = append(out, other.Ordinal)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // applyJobConfig materializes the problem's judge configuration into the
@@ -1442,23 +1526,11 @@ var ProblemLanguageZero = problem.ProblemLanguage{}
 // normalizeLanguageRef maps legacy slugs onto "language/version" refs so
 // old clients keep submitting against pinned lists.
 func normalizeLanguageRef(raw string) string {
-	ref := strings.ToLower(strings.TrimSpace(raw))
-	if strings.IndexByte(ref, '/') < 0 {
-		switch ref {
-		case "cpp17":
-			ref = "cpp/17"
-		case "python3":
-			ref = "python/3"
-		}
-	}
-	return ref
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func validSubmissionLanguage(language string) bool {
-	if problem.ValidLanguageRef(language) {
-		return true
-	}
-	return language == "python3" || language == "go" || language == "cpp17"
+	return problem.ValidLanguageRef(language)
 }
 
 func validRevisionReason(reason string) bool {
@@ -1484,32 +1556,23 @@ func normalizeVerdict(verdict string) string {
 // records under the service lock.  Worker case scores are percentages; with
 // a scoring snapshot they are converted into points of the case's share of
 // the full score, annotated with the subtask group and materialized
-// artifacts (per problem type).  Snapshots predate the contract for older
-// revisions — there the legacy shape (percentage scores, no artifacts) is
-// kept verbatim.
+// artifacts (per problem type).
 func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *scoreSnapshot, results []CaseResult) []CaseRecord {
 	if results == nil {
 		return nil
 	}
 	out := make([]CaseRecord, 0, len(results))
 	for _, result := range results {
-		status := result.Status
-		if status == "" {
-			status = string(statusFromVerdict(result.Verdict))
-		}
-		memory := result.MemoryKB
-		if memory == 0 {
-			memory = result.PeakMemoryKB
-		}
 		message := result.CheckerMessage
 		if message == "" {
 			message = result.Message
 		}
 		record := CaseRecord{
-			CaseID: result.CaseID, CaseNo: result.CaseNo, Status: status,
+			CaseID: result.CaseID, CaseNo: result.CaseNo,
+			Status: string(statusFromVerdict(result.Verdict)),
 			Verdict: normalizeVerdict(result.Verdict), VerdictCode: VerdictCode(result.Verdict),
 			Score:  result.Score,
-			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: memory,
+			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.PeakMemoryKB,
 			ExitCode: result.ExitCode, CheckerMessage: message, Sandbox: result.Sandbox,
 		}
 		if snapshot != nil {
@@ -1543,15 +1606,11 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 		return false
 	}
 	for i, item := range result.CaseResults {
-		// The deployed worker reports verdict per case and omits status
-		// entirely; status is optional and derived from the verdict when
-		// persisted.  Memory may arrive as peak_memory_kb (canonical) or
-		// memory_kb (legacy alias) — both must be sane.
 		if item.JobID != result.JobID || item.RunID != result.RunID ||
 			item.CaseNo != i+1 || item.CaseID != expectedCaseIDs[i] ||
 			!validVerdict(item.Verdict) ||
 			item.Score < 0 || item.Score > 100 || item.TimeMS < 0 ||
-			item.WallTimeMS < 0 || item.MemoryKB < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 {
+			item.WallTimeMS < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 {
 			return false
 		}
 		if len(item.CheckerMessage) > 4096 || len(item.Message) > 4096 || len(item.Sandbox) > 128 {
@@ -1564,7 +1623,7 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 func validVerdict(verdict string) bool {
 	switch normalizeVerdict(verdict) {
 	case "accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit_exceeded",
-		"runtime_error", "compile_error", "system_error", "uke", "unknown_error":
+		"runtime_error", "compile_error", "system_error", "uke", "unknown_error", "skipped":
 		return true
 	default:
 		return false

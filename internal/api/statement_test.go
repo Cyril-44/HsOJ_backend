@@ -25,7 +25,7 @@ func TestProblemStatementAPI(t *testing.T) {
 	if err := json.Unmarshal(upload.Body.Bytes(), &file); err != nil {
 		t.Fatal(err)
 	}
-	create := doJSON(t, s, "POST", "/problems", token, `{"slug":"statement-api","typeCode":"traditional","locales":[{"locale":"zh-CN","title":"PDF 题面","statementMode":"pdf","pdfFileId":"`+file.Data.ID+`"},{"locale":"en-US","title":""}]}`)
+	create := doJSON(t, s, "POST", "/problems", token, `{"slug":"statement-api","typeCode":"traditional","branches":[{"branch":"zh-CN","title":"PDF 题面","statementMode":"pdf","pdfFileId":"`+file.Data.ID+`"},{"branch":"en-US","title":""}]}`)
 	if create.Code != 201 {
 		t.Fatalf("create: %d %s", create.Code, create.Body.String())
 	}
@@ -36,7 +36,7 @@ func TestProblemStatementAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial := detail.Data.CurrentRevision.ID
-	if len(detail.Data.CurrentRevision.Locales) != 1 {
+	if len(detail.Data.CurrentRevision.Branches) != 1 {
 		t.Fatal("blank translation exposed")
 	}
 	pdf := doJSON(t, s, "GET", "/files/"+file.Data.ID+"/raw", token, "")
@@ -46,12 +46,12 @@ func TestProblemStatementAPI(t *testing.T) {
 	if anon := doJSON(t, s, "GET", "/files/"+file.Data.ID+"/raw", "", ""); anon.Code != 401 {
 		t.Fatalf("anonymous PDF: %d", anon.Code)
 	}
-	body := `{"locale":"zh-CN","title":"自定义","statementMode":"custom","sections":[{"type":"markdown","title":"背景","markdown":"before"},{"type":"pdf","pdfFileId":"` + file.Data.ID + `"},{"type":"sample","sample":{"input":"1\n","output":"2\n","explanation":"说明"}},{"type":"markdown","title":"提示","markdown":"after"}]}`
-	patch := doJSON(t, s, "PATCH", "/problems/statement-api/locales/zh-CN", token, body)
+	body := `{"branch":"zh-CN","title":"自定义","statementMode":"custom","sections":[{"type":"markdown","title":"背景","markdown":"before"},{"type":"pdf","pdfFileId":"` + file.Data.ID + `"},{"type":"sample","sample":{"input":"1\n","output":"2\n","explanation":"说明"}},{"type":"markdown","title":"提示","markdown":"after"}]}`
+	patch := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, body)
 	if patch.Code != 200 {
 		t.Fatalf("custom sections: %d %s", patch.Code, patch.Body.String())
 	}
-	languages := doJSON(t, s, "GET", "/problems/statement-api/locales", token, "")
+	languages := doJSON(t, s, "GET", "/problems/statement-api/branches", token, "")
 	if languages.Code != 200 || !strings.Contains(languages.Body.String(), `"sections"`) {
 		t.Fatalf("localized read: %d %s", languages.Code, languages.Body.String())
 	}
@@ -60,7 +60,7 @@ func TestProblemStatementAPI(t *testing.T) {
 		t.Fatalf("restore PDF: %d %s", restore.Code, restore.Body.String())
 	}
 	// Existing single-language create payloads still work, with new fields added.
-	standard := doJSON(t, s, "POST", "/problems", token, `{"slug":"standard-api","typeCode":"traditional","locale":"en-US","title":"Standard","statement":"Text","samples":[{"input":"","output":""},{"input":"a\n","output":"b\n","explanation":"**why**"}],"constraints":"n <= 10"}`)
+	standard := doJSON(t, s, "POST", "/problems", token, `{"slug":"standard-api","typeCode":"traditional","branches":[{"branch":"en-US","title":"Standard","statement":"Text"}],"samples":[{"input":"","output":""},{"input":"a\n","output":"b\n","explanation":"**why**"}],"constraints":"n <= 10"}`)
 	if standard.Code != 201 || !strings.Contains(standard.Body.String(), `"statementMode":"standard"`) {
 		t.Fatalf("standard: %d %s", standard.Code, standard.Body.String())
 	}
@@ -73,7 +73,7 @@ func TestProblemStatementAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/locales/zh-CN", token, `{"locale":"zh-CN","title":"Wrong file","statementMode":"pdf","pdfFileId":"`+f.ID+`"}`)
+		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, `{"branch":"zh-CN","title":"Wrong file","statementMode":"pdf","pdfFileId":"`+f.ID+`"}`)
 		if invalid.Code != 400 {
 			t.Fatalf("wrong PDF category/content-type accepted: %s %d", category, invalid.Code)
 		}
@@ -84,7 +84,7 @@ func TestProblemStatementAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/locales/zh-CN", token, `{"locale":"zh-CN","title":"Missing","statementMode":"pdf","pdfFileId":"`+id+`"}`)
+		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, `{"branch":"zh-CN","title":"Missing","statementMode":"pdf","pdfFileId":"`+id+`"}`)
 		if invalid.Code != http.StatusBadRequest {
 			t.Fatalf("missing/deleted PDF: %d", invalid.Code)
 		}

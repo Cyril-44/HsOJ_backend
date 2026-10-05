@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +23,7 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 	_, viewerToken := fixUser(t, s, "proj-viewer@hsoj.local")
 
 	created := doJSON(t, s, http.MethodPost, "/problems", ownerToken, `{
-		"slug":"projection-task","locale":"zh-CN","title":"投影",
+		"slug":"projection-task","branches":[{"branch":"zh-CN","title":"投影"}],
 		"typeCode":"traditional",
 		"typeConfig":{
 			"checker":{"kind":"testlib","source":{"text":"SECRET-CHECKER"}},
@@ -85,13 +89,13 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "bypass-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "bypass-task", Locale: "en-US", Title: "Bypass", TypeCode: "traditional",
+		Slug: "bypass-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Bypass"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "other-task", Locale: "en-US", Title: "Other", TypeCode: "traditional",
+		Slug: "other-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Other"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
@@ -115,8 +119,19 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 		t.Fatalf("assets-category checker source must 400: %d %s", record.Code, record.Body.String())
 	}
 
-	otherUpload := doJSON(t, s, http.MethodPost, "/files", ownerToken,
-		`{"category":"testdata","problemSlug":"other-task","contentType":"text/x-c++src","content":"OTHERS-CHECKER"}`)
+	otherBody := &bytes.Buffer{}
+	otherForm := multipart.NewWriter(otherBody)
+	otherForm.WriteField("category", "testdata")
+	otherForm.WriteField("problemSlug", "other-task")
+	part, _ := otherForm.CreateFormFile("file", "other-checker.cpp")
+	io.WriteString(part, "OTHERS-CHECKER")
+	otherForm.Close()
+	otherReq := httptest.NewRequest(http.MethodPost, "/files/upload", otherBody)
+	otherReq.Header.Set("Content-Type", otherForm.FormDataContentType())
+	otherReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	otherReq.Header.Set("X-Recaptcha-Token", "file_write-t")
+	otherUpload := httptest.NewRecorder()
+	s.Router().ServeHTTP(otherUpload, otherReq)
 	if otherUpload.Code != http.StatusCreated {
 		t.Fatalf("other testdata upload: %d %s", otherUpload.Code, otherUpload.Body.String())
 	}
@@ -135,8 +150,19 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 
 	// Sanity: the problem's own testdata file is accepted and the stored
 	// config keeps it for the judge pipeline.
-	ownUpload := doJSON(t, s, http.MethodPost, "/files", ownerToken,
-		`{"category":"testdata","problemSlug":"bypass-task","contentType":"text/x-c++src","content":"OWN-CHECKER"}`)
+	ownBody := &bytes.Buffer{}
+	ownForm := multipart.NewWriter(ownBody)
+	ownForm.WriteField("category", "testdata")
+	ownForm.WriteField("problemSlug", "bypass-task")
+	ownPart, _ := ownForm.CreateFormFile("file", "own-checker.cpp")
+	io.WriteString(ownPart, "OWN-CHECKER")
+	ownForm.Close()
+	ownReq := httptest.NewRequest(http.MethodPost, "/files/upload", ownBody)
+	ownReq.Header.Set("Content-Type", ownForm.FormDataContentType())
+	ownReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	ownReq.Header.Set("X-Recaptcha-Token", "file_write-t")
+	ownUpload := httptest.NewRecorder()
+	s.Router().ServeHTTP(ownUpload, ownReq)
 	if ownUpload.Code != http.StatusCreated {
 		t.Fatalf("own testdata upload: %d %s", ownUpload.Code, ownUpload.Body.String())
 	}
@@ -176,7 +202,7 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	// A dual-source communication problem, private in the team domain.
 	domainID := team.ID
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "cfg-contest-task", DomainID: domainID, Locale: "zh-CN", Title: "通信赛题",
+		Slug: "cfg-contest-task", DomainID: domainID, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "通信赛题"}},
 		TypeCode: "communication",
 		TypeConfig: map[string]any{
 			"interactor":    map[string]any{"text": "SECRET-INTERACTOR"},

@@ -142,12 +142,13 @@ type FileRow struct {
 	Checksum    sql.NullString
 	Size        int64
 	Deleted     bool
+	Path        string
 }
 
 func (s *Store) LoadFileRegistry(ctx context.Context) (map[string]FileRow, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT id::text, COALESCE(object_key,''), COALESCE(content_type,'application/octet-stream'),
-		       checksum_sha256, COALESCE(size_bytes,0), deleted_at IS NOT NULL, category, COALESCE(owner_id, '00000000-0000-0000-0000-000000000000'::uuid), problem_slug, created_at
+		       checksum_sha256, COALESCE(size_bytes,0), deleted_at IS NOT NULL, category, COALESCE(owner_id, '00000000-0000-0000-0000-000000000000'::uuid), problem_slug, created_at, path
 		FROM storage.files`)
 	if err != nil {
 		return nil, err
@@ -156,7 +157,7 @@ func (s *Store) LoadFileRegistry(ctx context.Context) (map[string]FileRow, error
 	out := map[string]FileRow{}
 	for rows.Next() {
 		var row FileRow
-		if err := rows.Scan(&row.ID, &row.ObjectKey, &row.ContentType, &row.Checksum, &row.Size, &row.Deleted, &row.Category, &row.OwnerID, &row.ProblemSlug, &row.CreatedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.ObjectKey, &row.ContentType, &row.Checksum, &row.Size, &row.Deleted, &row.Category, &row.OwnerID, &row.ProblemSlug, &row.CreatedAt, &row.Path); err != nil {
 			return nil, err
 		}
 		out[row.ID] = row

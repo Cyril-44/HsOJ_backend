@@ -24,7 +24,7 @@ func scoredFixture(t *testing.T, problemType string, groups []problem.DraftGroup
 		t.Fatal(err)
 	}
 	view, err := service.Create(context.Background(), SubmissionInput{
-		Actor: owner, ProblemSlug: slug, Language: "python3",
+		Actor: owner, ProblemSlug: slug, Language: "python/3",
 		SourceText: "print(2)", IdempotencyKey: "scored-" + uuid.NewString(),
 	}, nil)
 	if err != nil {
@@ -42,7 +42,7 @@ func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, probl
 		TestDataRevision(uuid.UUID, string, string) (problem.TestDataRevision, error)
 	})
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
-		Slug: slug, Locale: "en-US", Title: "Scored " + slug, TypeCode: problemType,
+		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Scored " + slug}}, TypeCode: problemType,
 		TypeConfig: typeConfig, Visibility: problem.VisibilityPublic,
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -78,9 +78,9 @@ func evenGroup(name string, cases int, scoringType string) problem.DraftGroup {
 }
 
 func typedGroup(name string, cases int, scoringType, caseType string) problem.DraftGroup {
-	group := problem.DraftGroup{Name: name, ScoringType: scoringType, ScoreWeight: 1}
+	group := problem.DraftGroup{Name: name, ScoringType: scoringType, Score: 100}
 	for i := 0; i < cases; i++ {
-		draftCase := problem.DraftCase{Type: caseType, Weight: 1}
+		draftCase := problem.DraftCase{Type: caseType}
 		switch caseType {
 		case "traditional":
 			draftCase.Input = problem.Asset{Text: "1"}
@@ -108,8 +108,8 @@ func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
 		}
 		caseResults = append(caseResults, CaseResult{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseID, CaseNo: i + 1, Status: "done", Verdict: verdict, Score: percent,
-			TimeMS: 5, MemoryKB: 1024, Sandbox: "isolate",
+			CaseID: caseID, CaseNo: i + 1, Verdict: verdict, Score: percent,
+			TimeMS: 5, PeakMemoryKB: 1024, Sandbox: "isolate",
 		})
 	}
 	if err := service.ApplyResult(JobResult{
@@ -164,8 +164,8 @@ func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
 			}
 			results = append(results, CaseResult{
 				JobID: view2.CurrentRevision.JobID.String(), RunID: view2.CurrentRevision.RunID,
-				CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: verdict, Score: percent,
-				TimeMS: 1, MemoryKB: 512, Sandbox: "isolate",
+				CaseID: caseID, CaseNo: caseNo, Verdict: verdict, Score: percent,
+				TimeMS: 1, PeakMemoryKB: 512, Sandbox: "isolate",
 			})
 		}
 	}
@@ -183,10 +183,10 @@ func TestScoringSnapshotAndSubtaskAggregation(t *testing.T) {
 		t.Fatalf("two subtasks expected: %+v", result2.CurrentRevision.SubtaskResults)
 	}
 	alpha, beta := result2.CurrentRevision.SubtaskResults[0], result2.CurrentRevision.SubtaskResults[1]
-	if alpha.Score != 10 || alpha.MaxScore != 50 || alpha.VerdictCode != "wrong_answer" {
-		t.Fatalf("alpha sum aggregation (one AC case of five = 10 points): %+v", alpha)
+	if alpha.Score != 20 || alpha.MaxScore != 100 || alpha.VerdictCode != "wrong_answer" {
+		t.Fatalf("alpha sum aggregation (one AC case of five = 20 points): %+v", alpha)
 	}
-	if beta.Score != 0 || beta.MaxScore != 50 {
+	if beta.Score != 0 || beta.MaxScore != 100 {
 		t.Fatalf("beta group_min aggregation: %+v", beta)
 	}
 }
@@ -201,9 +201,9 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseID, CaseNo: 1, Status: "done", Verdict: "wrong_answer",
+			CaseID: caseID, CaseNo: 1, Verdict: "wrong_answer",
 			Output: longOutput, Stderr: "boom", Message: "output differs",
-			TimeMS: 3, MemoryKB: 512, Sandbox: "isolate",
+			TimeMS: 3, PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -232,15 +232,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	if artifacts.Answer.FileID == uuid.Nil || artifacts.Answer.Preview != "2\n" || artifacts.Answer.Bytes != 2 {
 		t.Fatalf("answer artifact preview: %+v", artifacts.Answer)
 	}
-	// Full content downloads through the visibility-checked store.
-	content, err := service.ArtifactDownload(view.UserID, artifacts.Output.FileID)
-	if err != nil || content != longOutput {
-		t.Fatalf("artifact download: %q %v", content[:32], err)
-	}
-	stranger := uuid.New()
-	if _, err := service.ArtifactDownload(stranger, artifacts.Output.FileID); err == nil {
-		t.Fatal("closed-source artifact must not leak to strangers")
-	}
+	// 完整内容的可见性下载走 HTTP /files/{id}/raw（domain_tiers_test 覆盖）。
 
 	// Interactive: feed + output + stderr + checkerOutput, no input/answer.
 	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.DraftGroup{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){}"}})
@@ -249,9 +241,9 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		Verdict: "accepted", Score: 100, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID,
-			CaseID: icaseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted",
+			CaseID: icaseIDs[0][0], CaseNo: 1, Verdict: "accepted",
 			Feed: "> 3 4", Output: "< 7", Stderr: "", Message: "ok",
-			TimeMS: 2, MemoryKB: 256, Sandbox: "isolate",
+			TimeMS: 2, PeakMemoryKB: 256, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -270,9 +262,9 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		Verdict: "accepted", Score: 100, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID,
-			CaseID: oocaseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted",
+			CaseID: oocaseIDs[0][0], CaseNo: 1, Verdict: "accepted",
 			Output: "42\n", Message: "matched",
-			TimeMS: 0, MemoryKB: 0, Sandbox: "isolate",
+			TimeMS: 0, PeakMemoryKB: 0, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -301,8 +293,8 @@ func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
 		Verdict: "time_limit", Score: 0, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "time_limit",
-			TimeMS: 1001, MemoryKB: 512, Sandbox: "isolate",
+			CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "time_limit",
+			TimeMS: 1001, PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -357,11 +349,11 @@ func TestSSEAndResultShareShape(t *testing.T) {
 		Verdict: "accepted", Score: 100, CaseCount: 2,
 		CaseResults: []CaseResult{
 			{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-				CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted", Score: 100,
-				TimeMS: 1, MemoryKB: 256, Sandbox: "isolate"},
+				CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "accepted", Score: 100,
+				TimeMS: 1, PeakMemoryKB: 256, Sandbox: "isolate"},
 			{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-				CaseID: caseIDs[0][1], CaseNo: 2, Status: "done", Verdict: "accepted", Score: 100,
-				TimeMS: 1, MemoryKB: 256, Sandbox: "isolate"},
+				CaseID: caseIDs[0][1], CaseNo: 2, Verdict: "accepted", Score: 100,
+				TimeMS: 1, PeakMemoryKB: 256, Sandbox: "isolate"},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -389,8 +381,8 @@ func TestSSEAndResultShareShape(t *testing.T) {
 		JobID: revision.JobID.String(), RunID: revision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 2,
 		CaseResults: []CaseResult{
-			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "accepted", Score: 100, TimeMS: 1, MemoryKB: 8},
-			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][1], CaseNo: 2, Status: "done", Verdict: "accepted", Score: 100, TimeMS: 1, MemoryKB: 8},
+			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 8},
+			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][1], CaseNo: 2, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 8},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -412,9 +404,9 @@ func TestSSEAndResultShareShape(t *testing.T) {
 func TestSubtaskDependencyGating(t *testing.T) {
 	depGroup := func(name string, deps []string) problem.DraftGroup {
 		return problem.DraftGroup{
-			Name: name, ScoringType: "sum", ScoreWeight: 10, DependencyGroupNames: deps,
+			Name: name, ScoringType: "sum", Score: 25, DependencyGroupNames: deps,
 			Cases: []problem.DraftCase{{
-				Type: "traditional", Weight: 1,
+				Type: "traditional",
 				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
 			}},
 		}
@@ -437,8 +429,8 @@ func TestSubtaskDependencyGating(t *testing.T) {
 			}
 			results = append(results, CaseResult{
 				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Status: "done", Verdict: verdict, Score: percent,
-				TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Verdict: verdict, Score: percent,
+				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 			})
 		}
 		if err := service.ApplyResult(JobResult{
@@ -508,8 +500,8 @@ func TestUKEVerdictRecognized(t *testing.T) {
 		Verdict: "UKE", Score: 0, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseIDs[0][0], CaseNo: 1, Status: "done", Verdict: "UKE", Score: 0,
-			TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+			CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "UKE", Score: 0,
+			TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatalf("UKE result rejected: %v", err)
@@ -523,44 +515,42 @@ func TestUKEVerdictRecognized(t *testing.T) {
 	}
 }
 
-// Direct testcase/subtask scores override the weight model: explicit case
-// scores are exact points, a group score splits across unscored cases by
-// weight, and the submission headline score/maxScore follow the snapshot
-// total instead of assuming 100.
-func TestExplicitScoreScoring(t *testing.T) {
-	scored := func(score float64) problem.DraftCase {
-		return problem.DraftCase{
-			Type: "traditional", Weight: 1, Score: score,
-			Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"},
+// 循环依赖（SCC 缩点语义）：环内一点挂掉 → 整环 dependency_failed，
+// 环外下游级联清零；全对则整环全得分。
+func TestCyclicDependencySCCGating(t *testing.T) {
+	depGroup := func(name string, deps []string) problem.DraftGroup {
+		return problem.DraftGroup{
+			Name: name, ScoringType: "sum", Score: 25, DependencyGroupNames: deps,
+			Cases: []problem.DraftCase{{
+				Type: "traditional",
+				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
+			}},
 		}
 	}
-	plain := func() problem.DraftCase { return scored(0) }
 	groups := []problem.DraftGroup{
-		{Name: "A", Ordinal: 1, ScoringType: "sum", Score: 40, Cases: []problem.DraftCase{scored(15), scored(25)}},
-		{Name: "B", Ordinal: 2, ScoringType: "group_min", Score: 60, Cases: []problem.DraftCase{plain(), plain(), plain()}},
+		depGroup("A", []string{"B"}), // A ↔ B 成环
+		depGroup("B", []string{"A"}),
+		depGroup("C", []string{"A"}), // 环外下游
 	}
 	service, _, view, caseIDs := scoredFixture(t, "traditional", groups)
 
-	accept := func(caseID string, caseNo int, percent float64) CaseResult {
-		return CaseResult{
-			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: "accepted", Score: percent,
-			TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
-		}
-	}
-	apply := func(casePercents ...float64) SubmissionView {
+	apply := func(verdicts ...string) map[string]SubtaskResult {
 		t.Helper()
-		results := make([]CaseResult, 0, len(casePercents))
-		caseNo := 0
-		for _, ids := range caseIDs {
-			for _, caseID := range ids {
-				caseNo++
-				results = append(results, accept(caseID, caseNo, casePercents[caseNo-1]))
+		results := make([]CaseResult, 0, len(verdicts))
+		for gi, verdict := range verdicts {
+			percent := 0.0
+			if verdict == "accepted" {
+				percent = 100
 			}
+			results = append(results, CaseResult{
+				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Verdict: verdict, Score: percent,
+				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
+			})
 		}
 		if err := service.ApplyResult(JobResult{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
-			Verdict: "accepted", Score: 100, CaseCount: len(results), CaseResults: results,
+			Verdict: "wrong_answer", Score: 0, CaseCount: len(results), CaseResults: results,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -568,65 +558,62 @@ func TestExplicitScoreScoring(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return finished
+		out := map[string]SubtaskResult{}
+		for _, sub := range finished.CurrentRevision.SubtaskResults {
+			out[sub.Name] = sub
+		}
+		return out
 	}
 
-	// Full acceptance: A earns 15+25, B is all-or-nothing 60 → headline 100.
-	full := apply(100, 100, 100, 100, 100)
-	revision := full.CurrentRevision
-	if revision.MaxScore == nil || *revision.MaxScore != 100 {
-		t.Fatalf("maxScore must be Σ subtask scores: %v", revision.MaxScore)
-	}
-	if revision.Score != 100 {
-		t.Fatalf("headline score must be Σ subtask points, got %v", revision.Score)
-	}
-	a, b := revision.SubtaskResults[0], revision.SubtaskResults[1]
-	if a.MaxScore != 40 || a.Score != 40 || b.MaxScore != 60 || b.Score != 60 {
-		t.Fatalf("subtask maxes/scores: A %+v B %+v", a, b)
-	}
-	if revision.CaseResults[0].Score != 15 || revision.CaseResults[1].Score != 25 {
-		t.Fatalf("explicit case points: %+v %+v", revision.CaseResults[0], revision.CaseResults[1])
-	}
-	if revision.CaseResults[2].Score != 20 || revision.CaseResults[3].Score != 20 || revision.CaseResults[4].Score != 20 {
-		t.Fatalf("group-split case points: %+v", revision.CaseResults[2:])
+	// B 挂掉：A（环友）与 C（下游）全部 dependency_failed、0 分。
+	gated := apply("accepted", "wrong_answer", "accepted")
+	for _, name := range []string{"A", "C"} {
+		if s := gated[name]; s.Score != 0 || s.VerdictCode != "dependency_failed" {
+			t.Fatalf("%s must be gated with the cycle: %+v", name, s)
+		}
 	}
 
-	// Partial: A's first case only → 15 points headline; B's group_min
-	// collapses to its weakest case (0).
-	partial := apply(100, 0, 0, 50, 100)
-	if partial.CurrentRevision.Score != 15 || partial.CurrentRevision.SubtaskResults[1].Score != 0 {
-		t.Fatalf("partial aggregation: score=%v subtasks=%+v",
-			partial.CurrentRevision.Score, partial.CurrentRevision.SubtaskResults)
+	// 全对：环不受影响，全部得分。
+	all := apply("accepted", "accepted", "accepted")
+	for _, name := range []string{"A", "B", "C"} {
+		if s := all[name]; s.Score != 25 || s.VerdictCode != "accepted" {
+			t.Fatalf("%s must score freely: %+v", name, s)
+		}
 	}
 }
 
-// Mixed mode: a directly scored group keeps its points while weight-only
-// groups fill the remaining 100-point total by weight (100 − 40 = 60 here).
-func TestMixedExplicitAndWeightScoring(t *testing.T) {
+// 无权重模型：组分为 subtask 总分。Sum 平均分摊（每点 = 组分/n），
+// Min = 组分 × 最弱通过率；题目总分 = Σ 组分。
+func TestSumAverageAndMinScoring(t *testing.T) {
 	groups := []problem.DraftGroup{
-		{Name: "scored", Ordinal: 1, ScoringType: "sum", Score: 40, Cases: []problem.DraftCase{
-			{Type: "traditional", Weight: 1, Score: 40, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+		{Name: "A", Ordinal: 1, ScoringType: "sum", Score: 30, Cases: []problem.DraftCase{
+			{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+			{Type: "traditional", Input: problem.Asset{Text: "3"}, ExpectedOutput: problem.Asset{Text: "ok"}},
 		}},
-		{Name: "weighted", Ordinal: 2, ScoringType: "sum", ScoreWeight: 1, Cases: []problem.DraftCase{
-			{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+		{Name: "B", Ordinal: 2, ScoringType: "group_min", Score: 70, Cases: []problem.DraftCase{
+			{Type: "traditional", Input: problem.Asset{Text: "5"}, ExpectedOutput: problem.Asset{Text: "ok"}},
+			{Type: "traditional", Input: problem.Asset{Text: "7"}, ExpectedOutput: problem.Asset{Text: "ok"}},
 		}},
 	}
 	service, _, view, caseIDs := scoredFixture(t, "traditional", groups)
+	verdicts := []string{"accepted", "wrong_answer", "accepted", "wrong_answer"}
 	var results []CaseResult
 	caseNo := 0
 	for _, ids := range caseIDs {
 		for _, caseID := range ids {
-			caseNo++
+			verdict := verdicts[caseNo]
 			results = append(results, CaseResult{
 				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-				CaseID: caseID, CaseNo: caseNo, Status: "done", Verdict: "accepted", Score: 100,
-				TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+				CaseID: caseID, CaseNo: caseNo + 1, Verdict: verdict,
+				Score: map[string]float64{"accepted": 100}[verdict],
+				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 			})
+			caseNo++
 		}
 	}
 	if err := service.ApplyResult(JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
-		Verdict: "accepted", Score: 90, CaseCount: len(results), CaseResults: results,
+		Verdict: "wrong_answer", CaseCount: len(results), CaseResults: results,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -635,11 +622,22 @@ func TestMixedExplicitAndWeightScoring(t *testing.T) {
 		t.Fatal(err)
 	}
 	revision := finished.CurrentRevision
-	if revision.MaxScore == nil || *revision.MaxScore != 100 || revision.Score != 100 {
-		t.Fatalf("mixed total: max=%v score=%v", revision.MaxScore, revision.Score)
+	if revision.MaxScore == nil || *revision.MaxScore != 100 {
+		t.Fatalf("total max: %v", revision.MaxScore)
 	}
-	scored, weighted := revision.SubtaskResults[0], revision.SubtaskResults[1]
-	if scored.MaxScore != 40 || weighted.MaxScore != 60 {
-		t.Fatalf("mixed subtask maxes (weighted fills the remainder): %+v %+v", scored, weighted)
+	// A：Sum 平均 15/点，通过 1 点 → 15。
+	if got := revision.SubtaskResults[0]; got.MaxScore != 30 || got.Score != 15 {
+		t.Fatalf("sum subtask: %+v", got)
+	}
+	// B：Min，最弱点 wrong_answer（0%）→ 0 分。
+	if got := revision.SubtaskResults[1]; got.MaxScore != 70 || got.Score != 0 {
+		t.Fatalf("min subtask: %+v", got)
+	}
+	// Sum 组每点满分 15；Min 组每点满分记组分 70（points/max = worker 百分比）。
+	caseMax := []float64{15, 15, 70, 70}
+	for i, item := range revision.CaseResults {
+		if item.MaxScore == nil || *item.MaxScore != caseMax[i] {
+			t.Fatalf("case %d max: %+v", i, item.MaxScore)
+		}
 	}
 }

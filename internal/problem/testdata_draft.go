@@ -33,28 +33,29 @@ func (e *DraftValidationError) Error() string { return e.Message }
 
 // DraftCase is one testcase of the working draft.  Assets are authored as
 // {fileId} (this problem's testdata) or {text} (materialized on save);
-// incomplete cases (empty assets) are legal draft states.  Score is the
-// direct point value; 0 = unset (weight-derived scoring applies).
+// incomplete cases (empty assets) are legal draft states.  时间/内存/分数
+// 全部记录在组上，测试点不携带。
 type DraftCase struct {
-	Type           string  `json:"type"`
-	Weight         float64 `json:"weight"`
-	Score          float64 `json:"score,omitempty"`
-	Input          Asset   `json:"input,omitempty"`
-	ExpectedOutput Asset   `json:"expectedOutput,omitempty"`
+	Type           string `json:"type"`
+	Input          Asset  `json:"input,omitempty"`
+	ExpectedOutput Asset  `json:"expectedOutput,omitempty"`
 }
 
 // DraftGroup keeps the user's array order; ordinal mirrors the position.
-// Score is the direct subtask score; when set, cases without their own
-// score split it by weight.  ScoreWeight only applies when Score is unset.
+// Score 是该 subtask 的总分：Sum 组平均分摊；Min 组整组取此分。
+// 组级时空（0/缺省 = 继承题目修订）。
 type DraftGroup struct {
-	Name        string  `json:"name"`
-	Ordinal     int     `json:"ordinal"`
-	ScoringType string  `json:"scoringType"`
-	ScoreWeight float64 `json:"scoreWeight"`
-	Score       float64 `json:"score,omitempty"`
+	Name          string  `json:"name"`
+	Ordinal       int     `json:"ordinal"`
+	ScoringType   string  `json:"scoringType"`
+	Score         float64 `json:"score"`
+	TimeLimitMS   int     `json:"timeLimitMs,omitempty"`
+	MemoryLimitKB int     `json:"memoryLimitKb,omitempty"`
 	// DependencyGroupNames lists subtasks that must all be fully accepted
 	// before this group scores.  Empty = no dependencies; every name must
-	// exist in this revision, self-dependencies and cycles are rejected.
+	// exist in this revision.  Cycles are legal: the dependency graph is
+	// condensed into SCCs — one failed member fails the whole component
+	// and everything downstream of it.
 	DependencyGroupNames []string    `json:"dependencyGroupNames,omitempty"`
 	Cases                []DraftCase `json:"cases"`
 }
@@ -131,7 +132,7 @@ func (s *Service) draftViewLocked(p *storedProblem) TestdataDraft {
 	}
 	typeCode := p.Current().TypeCode
 	groups := []DraftGroup{{
-		Name: "default", Ordinal: 1, ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{},
+		Name: "default", Ordinal: 1, ScoringType: "sum", Score: 100, Cases: []DraftCase{},
 	}}
 	subtaskMode := false
 	if published, ok := s.latestPublishedTestdataLocked(p.ID); ok {
@@ -226,12 +227,12 @@ func (s *Service) normalizeDraftAssetsLocked(actor uuid.UUID, slug, typeCode str
 	for gi, group := range groups {
 		out[gi] = DraftGroup{
 			Name: group.Name, Ordinal: group.Ordinal,
-			ScoringType: group.ScoringType, ScoreWeight: group.ScoreWeight,
-			Score:                group.Score,
+			ScoringType: group.ScoringType, Score: group.Score,
+			TimeLimitMS: group.TimeLimitMS, MemoryLimitKB: group.MemoryLimitKB,
 			DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
 		}
 		for _, draftCase := range group.Cases {
-			normalized := DraftCase{Type: draftCase.Type, Weight: draftCase.Weight, Score: draftCase.Score}
+			normalized := DraftCase{Type: draftCase.Type}
 			for _, slot := range []*Asset{&draftCase.Input, &draftCase.ExpectedOutput} {
 				asset := *slot
 				if asset.FileID == uuid.Nil && strings.TrimSpace(asset.Text) == "" {
@@ -346,7 +347,7 @@ func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input Draft
 		published := next.CreatedAt
 		next.PublishedAt = &published
 		next.State = StateActive
-		next.Locales = cloneLocales(problemRevision.Locales)
+		next.Branches = cloneBranches(problemRevision.Branches)
 		if _, err := s.commitRevisionLocked(p, next); err != nil {
 			return PublishResult{}, err
 		}
@@ -404,34 +405,20 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 				return fmt.Errorf("分组名 %q 重复", name)
 			}
 			seenNames[name] = true
-			if group.ScoreWeight <= 0 && group.Score <= 0 {
-				return fmt.Errorf("分组 %q 的分值必须为正数（score 或 scoreWeight 至少设置一项）", name)
-			}
 			if group.ScoringType != "sum" && group.ScoringType != "group_min" {
 				return fmt.Errorf("分组 %q 的计分类型必须是 sum 或 group_min", name)
 			}
 		}
-		if !validExplicitScore(group.Score) {
-			return fmt.Errorf("分组 %q 的分值必须在 0 到 %g 之间", group.Name, maxExplicitScore)
+		if group.Score <= 0 || !validExplicitScore(group.Score) {
+			return fmt.Errorf("分组 %q 的分值必须是 0 到 %g 之间的正数", group.Name, maxExplicitScore)
 		}
-		explicitSum, allExplicit := 0.0, len(group.Cases) > 0
+		if !validCaseLimits(group.TimeLimitMS, group.MemoryLimitKB) {
+			return fmt.Errorf("分组 %q 的时空限制超范围（时间 100-60000ms、内存 1024-8388608KB，留空表示继承题目级）", group.Name)
+		}
 		for ci, draftCase := range group.Cases {
 			caseCount++
 			if draftCase.Type != typeCode {
 				return &DraftValidationError{Message: fmt.Errorf(draftCaseTypeMismatch, typeCode, ci+1, group.Name, draftCase.Type).Error()}
-			}
-			if !validExplicitScore(draftCase.Score) {
-				return fmt.Errorf("分组 %q 用例 #%d 的分值必须在 0 到 %g 之间", group.Name, ci+1, maxExplicitScore)
-			}
-			if draftCase.Score > 0 {
-				explicitSum += draftCase.Score
-			} else {
-				allExplicit = false
-				// Weight drives this case's score (group split or legacy
-				// share), so it must be a usable positive number.
-				if draftCase.Weight <= 0 {
-					return fmt.Errorf("分组 %q 用例 #%d 的权重必须为正数", group.Name, ci+1)
-				}
 			}
 			hasInput, hasAnswer := draftAssetPresent(draftCase.Input), draftAssetPresent(draftCase.ExpectedOutput)
 			switch typeCode {
@@ -444,14 +431,6 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 					return fmt.Errorf("分组 %q 用例 #%d 只允许 expectedOutput", group.Name, ci+1)
 				}
 			}
-		}
-		if group.Score > 0 && allExplicit {
-			if diff := explicitSum - group.Score; diff > scoreEpsilon || diff < -scoreEpsilon {
-				return fmt.Errorf("分组 %q 的分值 (%g) 与用例分值之和 (%g) 不一致", group.Name, group.Score, explicitSum)
-			}
-		}
-		if group.Score > 0 && !allExplicit && explicitSum > group.Score+scoreEpsilon {
-			return fmt.Errorf("分组 %q 的用例分值之和 (%g) 超过了分组分值 (%g)", group.Name, explicitSum, group.Score)
 		}
 	}
 	if caseCount == 0 {
@@ -496,27 +475,18 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 		} else if effective != "group_min" {
 			effective = "sum"
 		}
-		weight := group.ScoreWeight
-		if weight <= 0 && group.Score <= 0 {
-			weight = 100
-		}
 		stored := Group{
 			ID: groupIDs[gi], TestdataID: revision.ID, Name: group.Name,
-			Ordinal: gi + 1, ScoreWeight: weight, ScoringType: effective,
-			Score: group.Score,
+			Ordinal: gi + 1, ScoringType: effective, Score: group.Score,
+			TimeLimitMS: group.TimeLimitMS, MemoryLimitKB: group.MemoryLimitKB,
 		}
 		if subtaskMode {
 			stored.DependencyGroupIDs = dependencyIDs(group.DependencyGroupNames)
 		}
 		for ci, draftCase := range group.Cases {
-			caseWeight := draftCase.Weight
-			if caseWeight <= 0 {
-				caseWeight = 1
-			}
 			stored.Cases = append(stored.Cases, Case{
 				ID: uuid.New(), TestdataID: revision.ID, GroupID: stored.ID, Ordinal: ci + 1,
 				Type: draftCase.Type, Input: draftCase.Input, ExpectedOutput: draftCase.ExpectedOutput,
-				Weight: caseWeight, Score: draftCase.Score,
 			})
 		}
 		revision.Groups = append(revision.Groups, stored)
@@ -533,8 +503,8 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 	groups := make([]DraftGroup, 0, len(revision.Groups))
 	for gi, group := range revision.Groups {
 		draft := DraftGroup{
-			Name: group.Name, Ordinal: gi + 1, ScoreWeight: group.ScoreWeight,
-			Score: group.Score,
+			Name: group.Name, Ordinal: gi + 1, Score: group.Score,
+			TimeLimitMS: group.TimeLimitMS, MemoryLimitKB: group.MemoryLimitKB,
 		}
 		if group.ScoringType == "group_min" {
 			draft.ScoringType = "group_min"
@@ -548,7 +518,7 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 		}
 		for _, testCase := range group.Cases {
 			draft.Cases = append(draft.Cases, DraftCase{
-				Type: testCase.Type, Weight: testCase.Weight, Score: testCase.Score,
+				Type: testCase.Type,
 				Input: testCase.Input, ExpectedOutput: testCase.ExpectedOutput,
 			})
 		}
@@ -577,68 +547,94 @@ func draftAssetPresent(asset Asset) bool {
 // every referenced name must exist in the same revision, self-dependencies
 // and dependency cycles are rejected.  Blank names are ignored (empty
 // array = no dependencies).
+// validateDraftGroupDependencies 只校验引用存在与去重；循环依赖是合法的
+// ——计分侧把依赖图缩点成强连通分量（SCC），分量内一点挂掉整环挂掉、
+// 环外下游随之挂掉（见 judge/scoring.go 的聚合）。
 func validateDraftGroupDependencies(groups []DraftGroup) error {
-	index := map[string]int{}
-	for i, group := range groups {
-		name := strings.TrimSpace(group.Name)
-		if name != "" {
-			index[name] = i
-		}
-	}
-	dependencies := make([][]int, len(groups))
-	for i, group := range groups {
+	for _, group := range groups {
 		seen := map[string]bool{}
 		for _, raw := range group.DependencyGroupNames {
 			name := strings.TrimSpace(raw)
-			if name == "" {
-				continue
-			}
-			target, ok := index[name]
-			if !ok {
-				return &DraftValidationError{Message: fmt.Sprintf("分组 %q 依赖了不存在的分组 %q", group.Name, name)}
-			}
-			if target == i {
-				return &DraftValidationError{Message: fmt.Sprintf("分组 %q 不能依赖自身", name)}
-			}
-			if seen[name] {
+			if name == "" || seen[name] {
 				continue
 			}
 			seen[name] = true
-			dependencies[i] = append(dependencies[i], target)
-		}
-	}
-	// Cycle detection: DFS with visit states (0=unseen, 1=in-stack, 2=done).
-	const (
-		unseen  = 0
-		inStack = 1
-		done    = 2
-	)
-	state := make([]int, len(groups))
-	var visit func(int) bool
-	visit = func(node int) bool {
-		state[node] = inStack
-		for _, next := range dependencies[node] {
-			switch state[next] {
-			case inStack:
-				return false
-			case unseen:
-				if !visit(next) {
-					return false
+			found := false
+			for _, other := range groups {
+				if strings.TrimSpace(other.Name) == name {
+					found = true
+					break
 				}
 			}
-		}
-		state[node] = done
-		return true
-	}
-	for i := range groups {
-		if state[i] == unseen && !visit(i) {
-			return &DraftValidationError{Message: "分组依赖存在循环（A→B→A）"}
+			if !found {
+				return &DraftValidationError{Message: fmt.Sprintf("分组 %q 依赖了不存在的分组 %q", group.Name, name)}
+			}
 		}
 	}
 	return nil
 }
 
+// validCaseLimits mirrors the problem-revision ranges; zero means inherit.
+func validCaseLimits(timeLimitMS, memoryLimitKB int) bool {
+	if timeLimitMS != 0 && (timeLimitMS < 100 || timeLimitMS > 60000) {
+		return false
+	}
+	if memoryLimitKB != 0 && (memoryLimitKB < 1024 || memoryLimitKB > 8388608) {
+		return false
+	}
+	return true
+}
+
 func validDraftReason(reason string) bool {
 	trimmed := strings.TrimSpace(reason)
 	return trimmed != "" && len(trimmed) <= 2048
+}
+
+// FileReference describes one usage of a file by the testdata: where the
+// asset slot lives (draft or a published revision, group, case ordinal,
+// input/answer role).  A file may be referenced many times.
+type FileReference struct {
+	Source  string `json:"source"` // "draft" | "published"
+	Group   string `json:"group"`
+	CaseNo  int    `json:"caseNo"` // 1-based within the group
+	Role    string `json:"role"`   // "input" | "answer"
+}
+
+// FileReferences lists every testdata usage of a file: the current draft
+// plus every published testdata revision of the problem.  Read permission
+// is enough (viewers see references to guard against deleting live data).
+func (s *Service) FileReferences(actor uuid.UUID, slug string, fileID uuid.UUID) ([]FileReference, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionView) {
+		return nil, ErrNotFound
+	}
+	var refs []FileReference
+	slot := func(source, group string, caseNo int, role string, asset Asset) {
+		if asset.FileID == fileID {
+			refs = append(refs, FileReference{Source: source, Group: group, CaseNo: caseNo, Role: role})
+		}
+	}
+	if n := len(p.draftHistory); n > 0 {
+		for _, group := range p.draftHistory[n-1].Groups {
+			for ci, c := range group.Cases {
+				slot("draft", group.Name, ci+1, "input", c.Input)
+				slot("draft", group.Name, ci+1, "answer", c.ExpectedOutput)
+			}
+		}
+	}
+	for _, revisionID := range s.problemTestData[p.ID] {
+		revision, ok := s.testdata[revisionID]
+		if !ok {
+			continue
+		}
+		for _, group := range revision.Groups {
+			for ci, c := range group.Cases {
+				slot("published", group.Name, ci+1, "input", c.Input)
+				slot("published", group.Name, ci+1, "answer", c.ExpectedOutput)
+			}
+		}
+	}
+	return refs, nil
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -40,8 +41,9 @@ func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
 			return
 		}
 		// Problem managers (owner, manage grants, platform admins) download
-		// their problem's testdata by default; the per-file download
-		// policies gate ordinary readers only.
+		// their problem's testdata by default; ordinary readers are denied on
+		// the generic route (testdata bytes are served through problem-scoped
+		// preview endpoints that enforce problem visibility).
 		record, err := s.storageService.Record(id.String())
 		if err != nil {
 			s.writeStorageError(w, r, err)
@@ -111,12 +113,10 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		Content       *string          `json:"content"`
 		ContentBase64 *string          `json:"contentBase64"`
 	}
-	if decode(r, &input) != nil || (input.Content == nil) == (input.ContentBase64 == nil) || (input.Category != storage.TestData && input.Category != storage.Assets) {
-		httpx.Fail(w, r, 400, "invalid_input", "category must be testdata or assets; provide exactly one of content/contentBase64", nil)
-		return
-	}
-	if input.Category == storage.TestData && (input.ProblemSlug == "" || !s.problemService.CanManage(actor.ID, input.ProblemSlug)) {
-		s.writeStorageError(w, r, storage.ErrForbidden)
+	// JSON 上传只服务 assets（题图/附件）；题目文件与测试数据走各自的
+	// 专用端点（/problems/{slug}/files 与 multipart /files/upload）。
+	if decode(r, &input) != nil || (input.Content == nil) == (input.ContentBase64 == nil) || input.Category != storage.Assets {
+		httpx.Fail(w, r, 400, "invalid_input", "category must be assets; provide exactly one of content/contentBase64", nil)
 		return
 	}
 	content, err := fileContent(input.Content, input.ContentBase64)
@@ -124,19 +124,259 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	save := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		record, err := s.storageService.Put(r.Context(), input.Category, actor.ID, input.ProblemSlug, content, input.ContentType)
+	record, err := s.storageService.Put(r.Context(), storage.Assets, actor.ID, "", content, input.ContentType)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, record)
+}
+
+// problemFileSpace resolves the slug's file-space permission guard: the
+// caller must manage the problem (mirrors managedTestdata's check).
+func (s *Server) problemFileSpace(w http.ResponseWriter, r *http.Request) (string, bool) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
+	if slug == "" || !s.problemService.CanManage(actor.ID, slug) {
+		s.writeStorageError(w, r, storage.ErrForbidden)
+		return "", false
+	}
+	return slug, true
+}
+
+// problemFileList serves one problem's uploaded originals.
+func (s *Server) problemFileList(w http.ResponseWriter, r *http.Request) {
+	slug, ok := s.problemFileSpace(w, r)
+	if !ok {
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.storageService.ProblemFiles(slug)})
+}
+
+// problemFileUpload accepts multipart/form-data into the problem file space;
+// streaming like /files/upload but relative paths are preserved (folder
+// upload), optionally rooted under the `path` form field (target directory).
+func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
+	slug, ok := s.problemFileSpace(w, r)
+	if !ok {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	reader, err := r.MultipartReader()
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "expected multipart/form-data with a file part", nil)
+		return
+	}
+	uploaded := make([]storage.FileRecord, 0, 1)
+	prefix := ""
+	for {
+		part, err := reader.NextRawPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "malformed multipart body: "+err.Error(), nil)
+			return
+		}
+		if part.FormName() == "path" {
+			value, _ := io.ReadAll(io.LimitReader(part, 4096))
+			trimmed := strings.TrimSpace(string(value))
+			if trimmed != "" {
+				clean, err := SanitizeRelPath(trimmed)
+				if err != nil {
+					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", err.Error(), map[string]any{"field": "path", "reason": "format"})
+					return
+				}
+				prefix = clean + "/"
+			}
+			continue
+		}
+		if part.FormName() != "file" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
+			continue
+		}
+		name, err := SanitizeRelPath(prefix + part.FileName())
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "file part requires a valid path: "+err.Error(), nil)
+			return
+		}
+		contentType := strings.TrimSpace(strings.Split(part.Header.Get("Content-Type"), ";")[0])
+		content, err := io.ReadAll(io.LimitReader(part, importMaxBytes+1))
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "file part could not be read: "+err.Error(), nil)
+			return
+		}
+		if int64(len(content)) > importMaxBytes {
+			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "file exceeds the 200 MiB limit", map[string]any{"limit": importMaxBytes, "size": int64(len(content))})
+			return
+		}
+		if contentType == "" || strings.HasPrefix(strings.ToLower(contentType), "application/octet-stream") {
+			if guessed := mime.TypeByExtension(strings.ToLower(path.Ext(name))); guessed != "" {
+				contentType = strings.Split(guessed, ";")[0]
+			}
+		}
+		if contentType == "" && len(content) > 0 {
+			sniff := len(content)
+			if sniff > 512 {
+				sniff = 512
+			}
+			contentType = strings.Split(http.DetectContentType(content[:sniff]), ";")[0]
+		}
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		record, err := s.storageService.PutNamed(r.Context(), storage.ProblemFile, actor.ID, slug, name, string(content), contentType)
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
 		}
-		httpx.Write(w, r, http.StatusCreated, record)
-	})
-	if input.Category == storage.Assets {
-		save.ServeHTTP(w, r)
-	} else {
-		s.requireRecaptcha("file_write", true)(save).ServeHTTP(w, r)
+		uploaded = append(uploaded, *record)
 	}
+	if len(uploaded) == 0 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "a file part is required", nil)
+		return
+	}
+	for _, record := range uploaded {
+		s.cleanupReplacedPath(actor.ID, slug, record)
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": uploaded})
+}
+
+// problemFileImport pulls a URL server-side into the problem file space
+// (题目文件树的「输入链接」上传)：存为 uploadDir 指定目录下的文件，
+// 名称取 body.name 或 URL basename，路径经 SanitizeRelPath。
+func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
+	slug, ok := s.problemFileSpace(w, r)
+	if !ok {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		URL  string `json:"url"`
+		Name string `json:"name"`
+		Dir  string `json:"dir"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "url is required", nil)
+		return
+	}
+	fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
+	if err != nil {
+		var imp *importError
+		if errors.As(err, &imp) {
+			httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+			return
+		}
+		s.writeStorageError(w, r, err)
+		return
+	}
+	dir := ""
+	if strings.TrimSpace(input.Dir) != "" {
+		clean, err := SanitizeRelPath(input.Dir)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", err.Error(), map[string]any{"field": "dir", "reason": "format"})
+			return
+		}
+		dir = clean
+	}
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		name = path.Base(strings.TrimSpace(input.URL))
+	}
+	full, err := SanitizeRelPath(strings.TrimSuffix(dir, "/") + "/" + name)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "file name must be a valid path: "+err.Error(), nil)
+		return
+	}
+	contentType := fetched.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	record, err := s.storageService.PutNamed(r.Context(), storage.ProblemFile, actor.ID, slug, full, fetched.Content, contentType)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	s.cleanupReplacedPath(actor.ID, slug, *record)
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": []storage.FileRecord{*record}})
+}
+
+// cleanupReplacedPath implements cloud-drive replace semantics: after a
+// file lands on an occupied path, older records at the same path are hard
+// deleted — unless a testdata draft/published revision still references
+// them, in which case they stay (immutable history) and the caller's list
+// keeps both (the panel surfaces the newest).
+func (s *Server) cleanupReplacedPath(actorID uuid.UUID, slug string, keep storage.FileRecord) {
+	items := s.storageService.ProblemFiles(slug)
+	for _, item := range items {
+		if item.ID == keep.ID || item.Name != keep.Name {
+			continue
+		}
+		id, err := uuid.Parse(item.ID)
+		if err != nil {
+			continue
+		}
+		if refs, err := s.problemService.FileReferences(actorID, slug, id); err != nil || len(refs) > 0 {
+			continue
+		}
+		_ = s.storageService.DeleteProblemFile(context.Background(), slug, item.ID)
+	}
+}
+
+// problemFileMove renames / relocates one problem file (PATCH {path}).
+func (s *Server) problemFileMove(w http.ResponseWriter, r *http.Request) {
+	slug, ok := s.problemFileSpace(w, r)
+	if !ok {
+		return
+	}
+	var input struct {
+		Path string `json:"path"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", `body must be {"path": ...}`, nil)
+		return
+	}
+	target, err := SanitizeRelPath(input.Path)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", err.Error(), map[string]any{"field": "path", "reason": "format"})
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	record, err := s.storageService.MoveProblemFile(slug, fileParam(r), target)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	s.cleanupReplacedPath(actor.ID, slug, record)
+	httpx.Write(w, r, http.StatusOK, record)
+}
+
+// problemFileDelete removes one file from the problem space.
+func (s *Server) problemFileDelete(w http.ResponseWriter, r *http.Request) {
+	slug, ok := s.problemFileSpace(w, r)
+	if !ok {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	fileID, err := uuid.Parse(fileParam(r))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
+		return
+	}
+	refs, err := s.problemService.FileReferences(actor.ID, slug, fileID)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	if len(refs) > 0 {
+		httpx.Fail(w, r, http.StatusConflict, "file_in_use", "file is referenced by testdata", map[string]any{"references": refs})
+		return
+	}
+	if err := s.storageService.DeleteProblemFile(r.Context(), slug, fileParam(r)); err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
 
 // uploadFileMultipart handles POST /files/upload (multipart/form-data):
@@ -263,45 +503,6 @@ func (s *Server) managedTestdata(w http.ResponseWriter, r *http.Request) (storag
 		return storage.FileRecord{}, false
 	}
 	return record, true
-}
-
-func (s *Server) downloadPolicy(w http.ResponseWriter, r *http.Request) {
-	record, ok := s.managedTestdata(w, r)
-	if !ok {
-		return
-	}
-	policies, err := s.storageService.DownloadPolicies(record.ID)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	allowed := false
-	if len(policies) > 0 {
-		allowed = policies[len(policies)-1].Allowed
-	}
-	httpx.Write(w, r, 200, map[string]any{"fileId": record.ID, "allowed": allowed, "revisions": policies})
-}
-
-func (s *Server) updateDownloadPolicy(w http.ResponseWriter, r *http.Request) {
-	record, ok := s.managedTestdata(w, r)
-	if !ok {
-		return
-	}
-	var input struct {
-		Allowed *bool  `json:"allowed"`
-		Reason  string `json:"reason"`
-	}
-	if decode(r, &input) != nil || input.Allowed == nil {
-		httpx.Fail(w, r, 400, "invalid_input", "allowed and reason required", nil)
-		return
-	}
-	actor, _ := s.auth.ContextUser(r.Context())
-	policy, err := s.storageService.SetDownloadPolicy(r.Context(), actor.ID, record.ID, *input.Allowed, input.Reason)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, 200, policy)
 }
 
 func fileContent(text, encoded *string) (string, error) {

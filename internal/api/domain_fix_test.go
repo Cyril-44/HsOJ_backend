@@ -80,7 +80,7 @@ func TestFixTeamDomainCreationOverHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		path, body string
 	}{
-		{"/problems", `{"domainId":"` + teamID + `","slug":"fix-problem","locale":"en-US","title":"F",` +
+		{"/problems", `{"domainId":"` + teamID + `","slug":"fix-problem","branches":[{"branch":"en-US","title":"F"}],` +
 			`"typeCode":"traditional","visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144}`},
 		{"/posts", `{"domainId":"` + teamID + `","slug":"fix-blog","title":"B","body":"markdown","visibility":"domain"}`},
 		{"/discussions", `{"domainId":"` + teamID + `","title":"D","body":"thread"}`},
@@ -158,8 +158,8 @@ func TestFixPersonalDomainAddressing(t *testing.T) {
 		path, body string
 		want       int
 	}{
-		{"/problems", `{"domainId":"` + personal + `","slug":"personal-fix","locale":"en-US",` +
-			`"title":"P","typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`, http.StatusCreated},
+		{"/problems", `{"domainId":"` + personal + `","slug":"personal-fix","branches":[{"branch":"en-US","title":"P"}],` +
+			`"typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`, http.StatusCreated},
 		{"/posts", `{"domainId":"` + personal + `","slug":"personal-blog-fix","title":"B","body":"m"}`, http.StatusCreated},
 		{"/discussions", `{"domainId":"` + personal + `","title":"D","body":"b"}`, http.StatusForbidden},
 	} {
@@ -260,8 +260,8 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 		t.Fatalf("deny batch: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodPost, "/problems",
-		strings.NewReader(`{"domainId":"`+team.ID.String()+`","slug":"blocked-fix","locale":"en-US",`+
-			`"title":"X","typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`))
+		strings.NewReader(`{"domainId":"`+team.ID.String()+`","slug":"blocked-fix","branches":[{"branches":[{"branch":"en-US","title":"X"}]}],`+
+			`"typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
@@ -450,7 +450,7 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 	closed := New(config.Config{
 		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
 		JWTAccessSecret: "a", JWTRefreshSecret: "r",
-		RecaptchaEnabled: true, RecaptchaSecretKey: "secret",
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaV3SecretKey: "secret",
 		RecaptchaVerifyURL: "http://127.0.0.1:1/unused",
 	})
 	_, closedToken, err := closed.auth.Register("fix-captcha@hsoj.local", "password1234", "C")

@@ -147,29 +147,11 @@ func FindProblemLanguage(languages []ProblemLanguage, ref string) (ProblemLangua
 	return ProblemLanguage{}, false
 }
 
-// WireLanguageVersion extracts the version part of "cpp/11" ("11"); bare
-// slugs map to their historical version tags.
+// WireLanguageVersion extracts the version part of "cpp/11" ("11").
 func WireLanguageVersion(ref string) string {
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	if i := strings.IndexByte(ref, '/'); i >= 0 {
 		return ref[i+1:]
 	}
-	switch ref {
-	case "cpp17":
-		return "17"
-	case "python3":
-		return "3"
-	default:
-		return ""
-	}
-}
-
-// TopCoderLanguageSet is the allow-list the importer pins on every
-// TopCoder-class problem (C++ 11-23, Java 8-25, Free Pascal).
-func TopCoderLanguageSet() []string {
-	return []string{
-		"cpp/11", "cpp/14", "cpp/17", "cpp/20", "cpp/23",
-		"java/8", "java/11", "java/17", "java/21", "java/25",
-		"pascal/fpc",
-	}
+	return ""
 }

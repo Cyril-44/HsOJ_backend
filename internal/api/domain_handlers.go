@@ -331,16 +331,34 @@ func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 }
 
 // domainIdentities adapts the judge IdentityStore to the unified domain
-// model: a team subject may be a legacy workspace team or a team domain.
+// model: a team subject is a team domain member.
 type domainIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
-		IsTeamMember(teamID, userID uuid.UUID) bool
 	}
 	domains *domain.Service
 }
 
 func (i domainIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
 func (i domainIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
-	return i.accounts.IsTeamMember(teamID, userID) || i.domains.IsMember(teamID, userID)
+	return i.domains.IsMember(teamID, userID)
+}
+
+// problemIdentities resolves problem-grant identities: admins from the auth
+// directory, team subjects from the unified domain membership.
+type problemIdentities struct {
+	accounts interface {
+		IsAdmin(id uuid.UUID) bool
+	}
+	domains *domain.Service
+}
+
+func (i problemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
+func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
+	teams := i.domains.TeamsForUser(userID)
+	out := make([]uuid.UUID, 0, len(teams))
+	for _, team := range teams {
+		out = append(out, team.ID)
+	}
+	return out
 }

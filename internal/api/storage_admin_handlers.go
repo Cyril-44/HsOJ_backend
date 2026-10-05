@@ -34,8 +34,11 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 		value := raw == "true"
 		active = &value
 	}
-	users := s.auth.ListAdminUsers(r.URL.Query().Get("q"), r.URL.Query().Get("role"), active)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": users})
+	page, pageSize := parsePageParams(r, 50, 100)
+	users, total := s.auth.ListAdminUsersPage(r.URL.Query().Get("q"), r.URL.Query().Get("role"), active, page, pageSize)
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"items": users, "total": total, "page": page, "pageSize": pageSize,
+	})
 }
 
 // adminLogs serves the site-wide audit log: one random-access page plus the

@@ -1,16 +1,17 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
-	"log/slog"
-	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -307,6 +308,62 @@ func (s *Server) domainTeamMembers(w http.ResponseWriter, r *http.Request) {
 		items = append(items, memberView{UserID: userID, Role: role, Name: s.auth.DisplayName(userID)})
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+}
+
+// domainUsers 后台权限页的数据源：域内用户目录，支持 q 搜索（显示名/
+// 邮箱子串，服务端过滤）与 offset 分页。team 域 = 团队成员目录；全域
+// 需要平台管理员或域成员（与团队成员列表同门槛）。
+func (s *Server) domainUsers(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	domainID, err := uuid.Parse(chi.URLParam(r, "domainId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
+		return
+	}
+	if !s.domainService.IsMember(domainID, u.ID) && !s.domainService.IsPlatformAdmin(u.ID) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "domain membership is required", nil)
+		return
+	}
+	needle := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	page, pageSize := parsePageParams(r, 50, 100)
+
+	type row struct {
+		UserID      uuid.UUID   `json:"userId"`
+		Role        domain.Role `json:"role"`
+		DisplayName string      `json:"displayName"`
+		Email       string      `json:"email,omitempty"`
+		JoinedAt    time.Time   `json:"joinedAt"`
+	}
+	rows := make([]row, 0)
+	for userID, role := range s.domainService.Members(domainID) {
+		name := s.auth.DisplayName(userID)
+		email := s.auth.Email(userID)
+		if needle != "" &&
+			!strings.Contains(strings.ToLower(name), needle) &&
+			!strings.Contains(strings.ToLower(email), needle) {
+			continue
+		}
+		rows = append(rows, row{
+			UserID: userID, Role: role, DisplayName: name, Email: email,
+			JoinedAt: time.Time{},
+		})
+	}
+	// 稳定排序按显示名，避免 map 迭代序抖动。
+	sort.Slice(rows, func(i, j int) bool { return rows[i].DisplayName < rows[j].DisplayName })
+	total := len(rows)
+	start := (page - 1) * pageSize
+	if start >= total {
+		rows = []row{}
+	} else {
+		end := start + pageSize
+		if end > total {
+			end = total
+		}
+		rows = rows[start:end]
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"items": rows, "total": total, "page": page, "pageSize": pageSize,
+	})
 }
 
 func (s *Server) addDomainTeamMember(w http.ResponseWriter, r *http.Request) {

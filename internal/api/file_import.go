@@ -227,6 +227,35 @@ func importSanitizeName(name string) string {
 	return name
 }
 
+// SanitizeRelPath normalizes a problem-file-space path: slash-separated,
+// each segment cleaned like a filename (≤200 bytes), empty segments folded,
+// "." and ".." rejected so the tree stays inside the problem's space.
+func SanitizeRelPath(raw string) (string, error) {
+	segments := strings.FieldsFunc(strings.ReplaceAll(raw, "\\", "/"), func(r rune) bool { return r == '/' })
+	out := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		segment = strings.TrimSpace(segment)
+		if segment == "" || segment == "." {
+			continue
+		}
+		if segment == ".." {
+			return "", fmt.Errorf("path must not contain '..'")
+		}
+		cleaned := strings.NewReplacer("\x00", "").Replace(segment)
+		if len(cleaned) > 200 {
+			cleaned = cleaned[len(cleaned)-200:]
+		}
+		if cleaned == "" {
+			continue
+		}
+		out = append(out, cleaned)
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("path is empty")
+	}
+	return strings.Join(out, "/"), nil
+}
+
 // importFile pulls a temp-host link server-side and stores it exactly like
 // POST /files would have: same categories, permissions, captcha rules,
 // registry record and MinIO bucket.  Auth/profile errors from the download
@@ -240,8 +269,9 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 		Name        string           `json:"name"`
 		ContentType string           `json:"contentType"`
 	}
-	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" || (input.Category != storage.TestData && input.Category != storage.Assets) {
-		httpx.Fail(w, r, 400, "invalid_input", "category must be testdata or assets; url is required", nil)
+	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" ||
+		(input.Category != storage.Assets && input.Category != storage.TestData) {
+		httpx.Fail(w, r, 400, "invalid_input", "category must be assets or testdata; url is required", nil)
 		return
 	}
 	if input.Category == storage.TestData && (input.ProblemSlug == "" || !s.problemService.CanManage(actor.ID, input.ProblemSlug)) {

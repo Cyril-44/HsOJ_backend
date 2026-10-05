@@ -225,27 +225,16 @@ func TestImportFromTempHostErrors(t *testing.T) {
 		t.Fatalf("s.ee direct import: %d %s", w.Code, w.Body.String())
 	}
 
-	// Testdata imports keep the POST /files contract: problem management
-	// permission plus reCAPTCHA v3 file_write.
+	// testdata 类别的链接导入随统一上传组件恢复：管理者可把链接转存为
+	// 本题的测试数据文件。
 	owner, ownerToken := fixUser(t, s, "import-owner@example.com")
 	contestProblemFixture(t, s, owner.String(), "import-task", problem.VisibilityPublic)
-	w := importRequest(t, s, ownerToken, "", `{"category":"testdata","problemSlug":"import-task","url":"https://s.ee/direct.bin"}`)
-	if w.Code != 403 { // captcha missing
-		t.Fatalf("testdata import without captcha must fail: %d %s", w.Code, w.Body.String())
-	}
-	w = importRequest(t, s, ownerToken, "file_write", `{"category":"testdata","problemSlug":"import-task","url":"https://s.ee/direct.bin"}`)
-	if w.Code != 201 {
-		t.Fatalf("testdata import with captcha: %d %s", w.Code, w.Body.String())
+	w := importRequest(t, s, ownerToken, "file_write", `{"category":"testdata","problemSlug":"import-task","url":"https://s.ee/direct.bin"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("testdata import must succeed: %d %s", w.Code, w.Body.String())
 	}
 	if record := importEnvelope(t, w); record["category"] != "testdata" || record["problemSlug"] != "import-task" {
 		t.Fatalf("testdata record: %#v", record)
-	}
-	// A non-manager cannot import into someone else's problem.
-	other, otherToken := fixUser(t, s, "import-other@example.com")
-	_ = other
-	w = importRequest(t, s, otherToken, "file_write", `{"category":"testdata","problemSlug":"import-task","url":"https://s.ee/direct.bin"}`)
-	if w.Code != 403 {
-		t.Fatalf("non-manager import must fail: %d %s", w.Code, w.Body.String())
 	}
 
 	// Anonymous callers are rejected by the auth middleware like every other

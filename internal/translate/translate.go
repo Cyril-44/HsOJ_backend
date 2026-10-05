@@ -74,8 +74,9 @@ type Job struct {
 	TaskID       uuid.UUID
 	ProblemSlug  string
 	Actor        uuid.UUID
-	SourceLocale string
-	TargetLocale string
+	SourceBranch string
+	TargetLanguage string
+	CreatedDay   string
 	Title        string
 	Overwrite    bool
 	// Sections is the source-locale statement content (markdown bodies and
@@ -252,15 +253,12 @@ func (t *Translator) RestoreFinalize() error {
 	return nil
 }
 
-// Enqueue validates and queues a translation for actor.  overwrite allows
-// replacing an existing locale; without it an existing target locale is a
-// conflict (checked by the caller-provided exists probe).
-func (t *Translator) Enqueue(slug, targetLocale string, actor uuid.UUID, exists bool) (Task, error) {
+// Enqueue validates and queues a translation for actor.  The output lands
+// in an auto-named AI branch (AI-中译英-YYYYMMDD), so re-translating the
+// same direction on the same day overwrites in place — no conflicts.
+func (t *Translator) Enqueue(slug, targetLocale string, actor uuid.UUID) (Task, error) {
 	if !t.hasConfig() {
 		return Task{}, ErrLLMNotConfigured
-	}
-	if exists {
-		return Task{}, errors.New("target locale already exists")
 	}
 	task := Task{
 		ID: uuid.New(), ProblemSlug: strings.ToLower(strings.TrimSpace(slug)),
@@ -379,13 +377,13 @@ func (t *Translator) buildJob(ctx context.Context, task *Task, config Config) (J
 		return Job{}, err
 	}
 	job.TaskID = task.ID
-	job.TargetLocale = task.TargetLocale
+	job.TargetLanguage = task.TargetLocale
 	system := fmt.Sprintf(
 		"You are a competitive-programming problem translator. Translate the user's "+
 			"Chinese/English problem-statement fragments into %s. Preserve Markdown "+
 			"formatting, fenced code blocks, math and identifiers exactly; translate "+
 			"prose only. Output only the translation.", task.TargetLocale)
-	// The locale title is translated too, so the target locale reads natively.
+	// The branch title is translated too, so the target reads natively.
 	if strings.TrimSpace(job.Title) != "" {
 		translated, err := t.translateText(ctx, config, system, job.Title)
 		if err != nil {

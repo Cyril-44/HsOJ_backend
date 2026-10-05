@@ -245,7 +245,7 @@ func TestContestRegisterFlow(t *testing.T) {
 
 	submit := func() int {
 		record := doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/submit", contenderToken,
-			`{"problemLabel":"A","language":"python3","source":"print(2)"}`)
+			`{"problemLabel":"A","language":"python/3","source":"print(2)"}`)
 		return record.Code
 	}
 
@@ -297,7 +297,7 @@ func TestContestRegisterFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	record = doJSON(t, s, http.MethodPost, "/contests/"+openContest.ID.String()+"/submit", contenderToken,
-		`{"problemLabel":"A","language":"python3","source":"print(2)"}`)
+		`{"problemLabel":"A","language":"python/3","source":"print(2)"}`)
 	if record.Code != http.StatusAccepted {
 		t.Fatalf("open contest auto-register submit: %d %s", record.Code, record.Body.String())
 	}

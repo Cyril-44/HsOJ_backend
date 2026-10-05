@@ -1,7 +1,6 @@
 package content
 
 import (
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,14 +128,4 @@ func (s *Service) CommentOperations(actor, commentID uuid.UUID) ([]Operation, er
 
 func (s *Service) FloorOperations(actor, floorID uuid.UUID) ([]Operation, error) {
 	return s.ReplyOperations(&s.floorStore, actor, floorID)
-}
-
-// AllOperations exposes the global trail (admin surfaces).
-func (s *Service) AllOperations() []Operation {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]Operation, len(s.operations))
-	copy(out, s.operations)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].OccurredAt.Before(out[j].OccurredAt) })
-	return out
 }

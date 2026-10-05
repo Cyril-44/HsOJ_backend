@@ -134,90 +134,41 @@ type scoreSnapshot struct {
 func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *scoreSnapshot {
 	snapshot := &scoreSnapshot{
 		ProblemType: problemType,
-		TotalMax:    submissionFullScore,
 		Cases:       map[string]scoreCaseMeta{},
 	}
 	idsToName := map[uuid.UUID]string{}
 	for _, group := range testdata.Groups {
 		idsToName[group.ID] = group.Name
 	}
-	// Pass 1: per-group residual splits (explicit cases keep their value,
-	// the rest split the remainder) plus the legacy bookkeeping — the weight
-	// mass of weight-driven cases and the points already claimed by direct
-	// scores.
-	type groupPlan struct {
-		meta                 scoreGroupMeta
-		residual, residualWt float64
-	}
-	plans := make([]groupPlan, 0, len(testdata.Groups))
-	legacyWeight, deducted := 0.0, 0.0
+	// 无权重模型：组分即 subtask 总分。Sum（按测试点累加）把组内分数
+	// 平均分摊到每个测试点；Min 整组取组分的通过率折算。题目总分 =
+	// 各组分数之和。
+	total := 0.0
 	for _, group := range testdata.Groups {
-		plan := groupPlan{meta: scoreGroupMeta{
+		meta := scoreGroupMeta{
 			Name: group.Name, Ordinal: group.Ordinal, ScoringType: "sum",
-		}}
+			MaxScore: group.Score,
+		}
 		if group.ScoringType == "group_min" {
-			plan.meta.ScoringType = "group_min"
+			meta.ScoringType = "group_min"
 		}
 		for _, id := range group.DependencyGroupIDs {
 			if name, ok := idsToName[id]; ok {
-				plan.meta.DependencyNames = append(plan.meta.DependencyNames, name)
+				meta.DependencyNames = append(meta.DependencyNames, name)
 			}
 		}
-		if group.Score > 0 {
-			plan.residual = group.Score
-			for _, testCase := range group.Cases {
-				if testCase.Score > 0 {
-					plan.residual -= testCase.Score
-					continue
-				}
-				weight := max(testCase.Weight, 1)
-				plan.residualWt += weight
-			}
-			if plan.residual < 0 {
-				plan.residual = 0
-			}
+		// Sum：每点 = 组分/n。Min：每点满分记组分，points/max 即 worker
+		// 百分比，聚合时取最弱百分比折算组分。
+		casePoints := group.Score
+		if n := len(group.Cases); n > 0 && meta.ScoringType != "group_min" {
+			casePoints = group.Score / float64(n)
 		}
-		groupWeight := max(group.ScoreWeight, 1)
 		for _, testCase := range group.Cases {
-			weight := max(testCase.Weight, 1)
-			switch {
-			case testCase.Score > 0:
-				deducted += testCase.Score
-			case group.Score > 0:
-				deducted += plan.residual * weight / plan.residualWt
-			default:
-				legacyWeight += groupWeight * weight
-			}
-		}
-		plans = append(plans, plan)
-	}
-	legacyPool := submissionFullScore - deducted
-	if legacyPool < 0 {
-		legacyPool = 0
-	}
-	// Pass 2: materialize the pinned case metadata with the resolved maxima.
-	total := 0.0
-	for gi, group := range testdata.Groups {
-		plan := &plans[gi]
-		groupWeight := max(group.ScoreWeight, 1)
-		for _, testCase := range group.Cases {
-			weight := max(testCase.Weight, 1)
 			caseID := testCase.ID.String()
-			var maxScore float64
-			switch {
-			case testCase.Score > 0:
-				maxScore = testCase.Score
-			case group.Score > 0:
-				maxScore = plan.residual * weight / plan.residualWt
-			default:
-				if legacyWeight > 0 {
-					maxScore = legacyPool * (groupWeight * weight) / legacyWeight
-				}
-			}
 			snapshot.Cases[caseID] = scoreCaseMeta{
 				GroupName:    group.Name,
 				GroupOrdinal: group.Ordinal,
-				MaxScore:     maxScore,
+				MaxScore:     casePoints,
 				InputText:    testCase.Input.Text,
 				InputFileID:  testCase.Input.FileID,
 				AnswerFileID: testCase.ExpectedOutput.FileID,
@@ -225,23 +176,20 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 				AnswerBytes:  int64(len(testCase.ExpectedOutput.Text)),
 				AnswerText:   testCase.ExpectedOutput.Text,
 			}
-			meta := snapshot.Cases[caseID]
-			if meta.InputFileID != uuid.Nil {
-				meta.InputText = ""
+			caseMeta := snapshot.Cases[caseID]
+			if caseMeta.InputFileID != uuid.Nil {
+				caseMeta.InputText = ""
 			}
-			if meta.AnswerFileID != uuid.Nil {
-				meta.AnswerText = ""
+			if caseMeta.AnswerFileID != uuid.Nil {
+				caseMeta.AnswerText = ""
 			}
-			snapshot.Cases[caseID] = meta
-			plan.meta.CaseIDs = append(plan.meta.CaseIDs, caseID)
-			plan.meta.MaxScore += maxScore
+			snapshot.Cases[caseID] = caseMeta
+			meta.CaseIDs = append(meta.CaseIDs, caseID)
 		}
-		snapshot.Groups = append(snapshot.Groups, plan.meta)
-		total += plan.meta.MaxScore
+		snapshot.Groups = append(snapshot.Groups, meta)
+		total += group.Score
 	}
-	if deducted > 0 {
-		snapshot.TotalMax = total
-	}
+	snapshot.TotalMax = total
 	return snapshot
 }
 
@@ -384,10 +332,10 @@ func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, c
 		}
 		out = append(out, result)
 	}
-	// Dependency gating (before sum/group_min results are exposed): a group
-	// only scores when every dependency group is fully accepted; gated groups
-	// lose their accepted status so failures cascade transitively.  The
-	// fixpoint loop handles dependency edges in any order.
+	// Dependency gating（缩点语义）：依赖图按强连通分量（SCC）理解——
+	// 分量内任一成员未全对，整环清零为 dependency_failed；环外下游沿依赖
+	// 边级联清零。fixpoint 循环天然实现该语义：失败沿依赖边传播至不动点，
+	// 环上成员互相拉挂，无需显式 Tarjan。
 	index := map[string]int{}
 	for i, group := range snapshot.Groups {
 		index[group.Name] = i

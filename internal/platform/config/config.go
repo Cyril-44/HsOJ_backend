@@ -20,7 +20,7 @@ type Config struct {
 	AccessTokenTTL, RefreshTokenTTL                            time.Duration
 	WebSocketAllowedOrigins                                    []string
 	RecaptchaEnabled                                           bool
-	RecaptchaSiteKey, RecaptchaSecretKey, RecaptchaVerifyURL   string
+	RecaptchaVerifyURL                                         string
 	RecaptchaV2SiteKey, RecaptchaV2SecretKey                   string
 	RecaptchaV3SiteKey, RecaptchaV3SecretKey                   string
 	RecaptchaProxy                                             string
@@ -90,8 +90,6 @@ type fileConfig struct {
 		V3SiteKey   string  `yaml:"v3_site_key"`
 		V3SecretKey string  `yaml:"v3_secret_key"`
 		Proxy       string  `yaml:"proxy"`
-		SiteKey     string  `yaml:"site_key"`
-		SecretKey   string  `yaml:"secret_key"`
 		VerifyURL   string  `yaml:"verify_url"`
 		V3MinScore  float64 `yaml:"v3_min_score"`
 	} `yaml:"recaptcha"`
@@ -169,12 +167,6 @@ func applyFile(cfg *Config, path string) error {
 	cfg.RecaptchaV3SiteKey = f.Recaptcha.V3SiteKey
 	cfg.RecaptchaV3SecretKey = f.Recaptcha.V3SecretKey
 	cfg.RecaptchaProxy = f.Recaptcha.Proxy
-	if f.Recaptcha.SiteKey != "" {
-		cfg.RecaptchaSiteKey = f.Recaptcha.SiteKey
-	}
-	if f.Recaptcha.SecretKey != "" {
-		cfg.RecaptchaSecretKey = f.Recaptcha.SecretKey
-	}
 	if f.Recaptcha.VerifyURL != "" {
 		cfg.RecaptchaVerifyURL = f.Recaptcha.VerifyURL
 	}
@@ -212,8 +204,6 @@ func applyEnv(cfg *Config) {
 		cfg.RecaptchaProxy = proxy
 	}
 	cfg.RecaptchaEnabled = envBool("RECAPTCHA_ENABLED", cfg.RecaptchaEnabled)
-	cfg.RecaptchaSiteKey = env("RECAPTCHA_SITE_KEY", cfg.RecaptchaSiteKey)
-	cfg.RecaptchaSecretKey = env("RECAPTCHA_SECRET_KEY", cfg.RecaptchaSecretKey)
 	cfg.RecaptchaVerifyURL = env("RECAPTCHA_VERIFY_URL", cfg.RecaptchaVerifyURL)
 	if v := os.Getenv("RECAPTCHA_V3_MIN_SCORE"); v != "" {
 		if x, e := strconv.ParseFloat(v, 64); e == nil && x >= 0 && x <= 1 {
@@ -287,16 +277,12 @@ func splitComma(v string) []string {
 	return out
 }
 
-// RecaptchaSecret selects credentials by policy, with legacy single-key fallback.
+// RecaptchaSecret selects credentials by captcha version.
 func (cfg Config) RecaptchaSecret(v3 bool) string {
-	key := cfg.RecaptchaV2SecretKey
 	if v3 {
-		key = cfg.RecaptchaV3SecretKey
+		return cfg.RecaptchaV3SecretKey
 	}
-	if key == "" {
-		return cfg.RecaptchaSecretKey
-	}
-	return key
+	return cfg.RecaptchaV2SecretKey
 }
 
 // RecaptchaProxyURL returns nil for direct connections. Errors omit the URL

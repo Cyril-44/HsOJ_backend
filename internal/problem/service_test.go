@@ -45,7 +45,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
 	created, err := service.CreateProblem(owner, ProblemInput{
-		Slug: "traditional-problem", Locale: "zh-CN", Title: "传统题",
+		Slug: "traditional-problem", Branches: []LocalizedContent{{Branch: "zh-CN", Title: "传统题"}},
 		TypeCode: "traditional", Visibility: VisibilityPrivate,
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -55,9 +55,9 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 
 	newTitle := "传统题 第二版"
 	updated, err := service.UpdateProblem(owner, created.Slug, ProblemUpdate{
-		Locales: &[]LocalizedContent{{Locale: "zh-CN", Title: newTitle, Statement: "new statement"}},
+		Branches: &[]LocalizedContent{{Branch: "zh-CN", Title: newTitle, Statement: "new statement"}},
 	})
-	if err != nil || updated.CurrentRevision.RevisionNo != 2 || updated.CurrentRevision.Locales[0].Title != newTitle {
+	if err != nil || updated.CurrentRevision.RevisionNo != 2 || updated.CurrentRevision.Branches[0].Title != newTitle {
 		t.Fatalf("update problem: %#v %v", updated, err)
 	}
 	revisions, err := service.Revisions(owner, created.Slug)
@@ -65,7 +65,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 		t.Fatalf("revision history: %#v %v", revisions, err)
 	}
 	restored, err := service.RestoreRevision(owner, created.Slug, revisions[len(revisions)-1].ID, "restore problem regression")
-	if err != nil || restored.CurrentRevision.RevisionNo != 3 || restored.CurrentRevision.Locales[0].Title != "传统题" {
+	if err != nil || restored.CurrentRevision.RevisionNo != 3 || restored.CurrentRevision.Branches[0].Title != "传统题" {
 		t.Fatalf("restore revision: %#v %v", restored, err)
 	}
 
@@ -94,7 +94,7 @@ func TestProblemCurrentRevisionIntegrityDiagnostics(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
 	created, err := service.CreateProblem(owner, ProblemInput{
-		Slug: "integrity", Locale: "en-US", Title: "Integrity", TypeCode: "traditional",
+		Slug: "integrity", Branches: []LocalizedContent{{Branch: "en-US", Title: "Integrity"}}, TypeCode: "traditional",
 		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -132,12 +132,12 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 	}{
 		{
 			typeCode: "traditional",
-			caseIn:   DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "1 2"}, ExpectedOutput: Asset{Text: "3"}},
+			caseIn:   DraftCase{Type: "traditional", Input: Asset{Text: "1 2"}, ExpectedOutput: Asset{Text: "3"}},
 		},
 		{
 			typeCode: "interactive",
 			config:   map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"}},
-			caseIn:   DraftCase{Type: "interactive", Weight: 1},
+			caseIn:   DraftCase{Type: "interactive"},
 		},
 		{
 			typeCode: "communication",
@@ -145,11 +145,11 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 				"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){ quitf(_ok, \"ok\"); }"},
 				"communication": map[string]any{"mode": "dual_source"},
 			},
-			caseIn: DraftCase{Type: "communication", Weight: 1},
+			caseIn: DraftCase{Type: "communication"},
 		},
 		{
 			typeCode: "output_only",
-			caseIn:   DraftCase{Type: "output_only", Weight: 1, ExpectedOutput: Asset{Text: "answer"}},
+			caseIn:   DraftCase{Type: "output_only", ExpectedOutput: Asset{Text: "answer"}},
 		},
 	}
 
@@ -157,7 +157,7 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		service := NewService()
 		actor := uuid.New()
 		p, err := service.CreateProblem(actor, ProblemInput{
-			Slug: tt.typeCode, Locale: "en-US", Title: tt.typeCode,
+			Slug: tt.typeCode, Branches: []LocalizedContent{{Branch: "en-US", Title: tt.typeCode}},
 			TypeCode: tt.typeCode, TypeConfig: tt.config, Visibility: VisibilityPrivate,
 			TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		})
@@ -167,7 +167,7 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		result, err := service.PublishTestdataDraft(actor, p.Slug, DraftInput{
 			TypeCode: tt.typeCode, SubtaskMode: false,
 			Groups: []DraftGroup{{
-				Name: "all", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{tt.caseIn},
+				Name: "all", ScoringType: "sum", Score: 100, Cases: []DraftCase{tt.caseIn},
 			}},
 			Reason: "publish testdata regression",
 		})
@@ -191,18 +191,18 @@ func TestDraftSaveEditAndRestoreFlow(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
 	p, err := service.CreateProblem(owner, ProblemInput{
-		Slug: "mutation", Locale: "en-US", Title: "Mutation", TypeCode: "traditional",
+		Slug: "mutation", Branches: []LocalizedContent{{Branch: "en-US", Title: "Mutation"}}, TypeCode: "traditional",
 		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sample := func(input, answer string, weight float64) DraftCase {
-		return DraftCase{Type: "traditional", Weight: weight, Input: Asset{Text: input}, ExpectedOutput: Asset{Text: answer}}
+	sample := func(input, answer string) DraftCase {
+		return DraftCase{Type: "traditional", Input: Asset{Text: input}, ExpectedOutput: Asset{Text: answer}}
 	}
 	first, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
 		TypeCode: "traditional", SubtaskMode: false,
-		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{sample("1", "2", 1)}}},
+		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", Cases: []DraftCase{sample("1", "2")}}},
 		Reason: "first save",
 	})
 	if err != nil || first.Version != 1 {
@@ -210,7 +210,7 @@ func TestDraftSaveEditAndRestoreFlow(t *testing.T) {
 	}
 	second, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
 		ExpectedVersion: 1, TypeCode: "traditional", SubtaskMode: false,
-		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", ScoreWeight: 100, Cases: []DraftCase{sample("3", "4", 2)}}},
+		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", Cases: []DraftCase{sample("3", "4")}}},
 		Reason: "edit case",
 	})
 	if err != nil || second.Version != 2 || second.Groups[0].Cases[0].Input.Text != "3" {
@@ -368,13 +368,12 @@ func assertNoSecrets(t *testing.T, where string, config map[string]any) {
 
 func problemInput(slug, typeCode string, config map[string]any) ProblemInput {
 	return ProblemInput{
-		Slug: slug, Locale: "en-US", Title: slug, TypeCode: typeCode, TypeConfig: config,
+		Slug: slug, Branches: []LocalizedContent{{Branch: "en-US", Title: slug}}, TypeCode: typeCode, TypeConfig: config,
 		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}
 }
 
-// Multi-dependency acceptance: save/read roundtrip, validation matrix and
-// legacy single-dependency migration.
+// Multi-dependency acceptance: save/read roundtrip + validation matrix.
 func TestDraftGroupDependencies(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
@@ -383,28 +382,35 @@ func TestDraftGroupDependencies(t *testing.T) {
 	}
 	group := func(name string, deps []string, cases int) DraftGroup {
 		g := DraftGroup{
-			Name: name, ScoringType: "sum", ScoreWeight: 10,
+			Name: name, ScoringType: "sum", Score: 100,
 			DependencyGroupNames: deps,
 		}
 		for i := 0; i < cases; i++ {
 			g.Cases = append(g.Cases, DraftCase{
-				Type: "traditional", Weight: 1,
+				Type: "traditional",
 				Input: Asset{Text: name}, ExpectedOutput: Asset{Text: "ok"},
 			})
 		}
 		return g
 	}
-	draft := func(version int, deps []DraftGroup) DraftInput {
+	version := 0
+	draft := func(deps []DraftGroup) DraftInput {
 		return DraftInput{
 			ExpectedVersion: version, TypeCode: "traditional", SubtaskMode: true, Groups: deps,
 			Reason: "保存子任务依赖",
 		}
 	}
+	commit := func(err error) {
+		if err == nil {
+			version++
+		}
+	}
 
 	// Roundtrip: C depends on [A, B].
-	saved, err := service.SaveTestdataDraft(owner, "deps-task", draft(0, []DraftGroup{
+	saved, err := service.SaveTestdataDraft(owner, "deps-task", draft([]DraftGroup{
 		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
 	}))
+	commit(err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,25 +418,42 @@ func TestDraftGroupDependencies(t *testing.T) {
 		t.Fatalf("dependency roundtrip: %#v", saved.Groups[2])
 	}
 
-	// Validation matrix: unknown name, self-dependency, cycle.
+	// Validation matrix: unknown name rejected; self/cycle now legal (SCC gating on judge side).
 	for name, groups := range map[string][]DraftGroup{
 		"unknown": {group("A", nil, 1), group("C", []string{"nope"}, 1)},
-		"self":    {group("A", []string{"A"}, 1)},
-		"cycle":   {group("A", []string{"B"}, 1), group("B", []string{"A"}, 1)},
-		"long":    {group("A", []string{"C"}, 1), group("B", []string{"A"}, 1), group("C", []string{"B"}, 1)},
 	} {
-		if _, err := service.SaveTestdataDraft(owner, "deps-task", draft(1, groups)); err == nil {
+		if _, err := service.SaveTestdataDraft(owner, "deps-task", draft(groups)); err == nil {
 			t.Fatalf("%s dependency must be rejected", name)
 		}
-		if _, err := service.PublishTestdataDraft(owner, "deps-task", draft(1, groups)); err == nil {
+		if _, err := service.PublishTestdataDraft(owner, "deps-task", draft(groups)); err == nil {
 			t.Fatalf("%s dependency must be rejected at publish", name)
+		}
+	}
+	// 循环依赖（含自依赖）合法保存并发布——缩点后整环共生死。
+	for name, groups := range map[string][]DraftGroup{
+		"self":  {group("A", []string{"A"}, 1)},
+		"cycle": {group("A", []string{"B"}, 1), group("B", []string{"A"}, 1)},
+		"long":  {group("A", []string{"C"}, 1), group("B", []string{"A"}, 1), group("C", []string{"B"}, 1)},
+	} {
+		if err := func() error {
+			_, err := service.SaveTestdataDraft(owner, "deps-task", draft(groups))
+			commit(err)
+			if err != nil {
+				return err
+			}
+			_, err = service.PublishTestdataDraft(owner, "deps-task", draft(groups))
+			commit(err)
+			return err
+		}(); err != nil {
+			t.Fatalf("%s cyclic dependency must be accepted: %v", name, err)
 		}
 	}
 
 	// Publish the valid draft; the stored revision keeps the ids.
-	result, err := service.PublishTestdataDraft(owner, "deps-task", draft(1, []DraftGroup{
+	result, err := service.PublishTestdataDraft(owner, "deps-task", draft([]DraftGroup{
 		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
 	}))
+	commit(err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,140 +475,7 @@ func TestDraftGroupDependencies(t *testing.T) {
 // Legacy single-value dependencyGroupId snapshots unmarshal as one-element
 // dependencyGroupIds, surface as single-element dependencyGroupNames in the
 // draft, and migrate to the slice shape on the next save.
-func TestLegacySingleDependencyMigration(t *testing.T) {
-	service := NewService()
-	owner := uuid.New()
-	created, err := service.CreateProblem(owner, problemInput("legacy-deps", "traditional", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A legacy stored revision with the v1 single-value dependency field.
-	legacy := `{"id":"` + uuid.NewString() + `","problemId":"` + created.ID.String() + `",
-		"problemRevisionId":"` + created.CurrentRevision.ID.String() + `","revisionNo":1,
-		"createdBy":"` + owner.String() + `","createdAt":"2026-01-01T00:00:00Z","publishedAt":"2026-01-01T00:00:00Z",
-		"groups":[
-			{"id":"11111111-1111-4111-8111-111111111111","name":"A","ordinal":1,"scoreWeight":1,"cases":[]},
-			{"id":"22222222-2222-4222-8222-222222222222","name":"B","ordinal":2,"scoreWeight":1,
-			 "dependencyGroupId":"11111111-1111-4111-8111-111111111111","cases":[]}
-		]}`
-	var revision TestDataRevision
-	if err := json.Unmarshal([]byte(legacy), &revision); err != nil {
-		t.Fatal(err)
-	}
-	if ids := revision.Groups[1].DependencyGroupIDs; len(ids) != 1 || ids[0].String() != "11111111-1111-4111-8111-111111111111" {
-		t.Fatalf("legacy single dependency migration: %#v", ids)
-	}
-	service.mu.Lock()
-	service.testdata[revision.ID] = revision
-	service.problemTestData[created.ID] = append(service.problemTestData[created.ID], revision.ID)
-	service.mu.Unlock()
-
-	// Draft read-out wraps it as a single-element names array.
-	view, err := service.TestdataDraft(owner, "legacy-deps")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if names := view.Groups[1].DependencyGroupNames; len(names) != 1 || names[0] != "A" {
-		t.Fatalf("legacy read-out: %#v", names)
-	}
-
-	// Re-saving the (edited) draft publishes the migrated slice shape.
-	groups := view.Groups
-	groups[0].Cases = append(groups[0].Cases, DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}})
-	groups[1].Cases = append(groups[1].Cases, DraftCase{Type: "traditional", Weight: 1, Input: Asset{Text: "3"}, ExpectedOutput: Asset{Text: "4"}})
-	groups[1].DependencyGroupNames = []string{"A"}
-	result, err := service.PublishTestdataDraft(owner, "legacy-deps", DraftInput{
-		TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "迁移旧依赖",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	published, err := service.TestDataRevision(owner, "legacy-deps", result.PublishedRevisionID.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ids := published.Groups[1].DependencyGroupIDs; len(ids) != 1 || ids[0] != published.Groups[0].ID {
-		t.Fatalf("migrated dependency must point at the fresh group A: %#v vs %s", ids, published.Groups[0].ID)
-	}
-}
 
 // Direct scores on testcases and subtasks: publish validation (range,
 // group/case consistency, weight required only when weight-derived),
 // revision roundtrip and the draft re-seed.
-func TestDraftExplicitScores(t *testing.T) {
-	service := NewService()
-	owner := uuid.New()
-	if _, err := service.CreateProblem(owner, problemInput("scored-task", "traditional", nil)); err != nil {
-		t.Fatal(err)
-	}
-	draft := func(version int, groups []DraftGroup) DraftInput {
-		return DraftInput{
-			ExpectedVersion: version, TypeCode: "traditional", SubtaskMode: true, Groups: groups,
-			Reason: "设置分值",
-		}
-	}
-	caseOf := func(score float64) DraftCase {
-		return DraftCase{
-			Type: "traditional", Weight: 1, Score: score,
-			Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "ok"},
-		}
-	}
-
-	// Explicit case scores must sum to the group score when every case
-	// carries one; exceeding the group score is rejected even with
-	// weight-derived cases left.
-	group := func(scoreWeight, score float64, cases ...DraftCase) DraftGroup {
-		return DraftGroup{Name: "A", Ordinal: 1, ScoringType: "sum", ScoreWeight: scoreWeight, Score: score, Cases: cases}
-	}
-	rejections := map[string][]DraftGroup{
-		"sum mismatch": {group(0, 50, caseOf(15), caseOf(25))},
-		"overflow":     {group(0, 30, caseOf(15), caseOf(25))},
-		"negative":     {group(0, -5, caseOf(10), caseOf(10))},
-		"too large":    {group(0, 30, caseOf(10001))},
-	}
-	for name, groups := range rejections {
-		if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, groups)); err == nil {
-			t.Fatalf("%s must be rejected at publish", name)
-		}
-	}
-
-	// Weight stays mandatory where weights drive the score.
-	if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
-		{"A", 1, "sum", 30, 0, nil, []DraftCase{{Type: "traditional", Weight: 0, Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "ok"}}}},
-	})); err == nil {
-		t.Fatal("weight-derived case without weight must be rejected")
-	}
-	if _, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
-		{"A", 1, "sum", 0, 0, nil, []DraftCase{caseOf(0)}},
-	})); err == nil {
-		t.Fatal("group without score and scoreWeight must be rejected")
-	}
-
-	// Valid: group score 30 splits across two unscored cases; explicit cases
-	// keep their own value.
-	result, err := service.PublishTestdataDraft(owner, "scored-task", draft(0, []DraftGroup{
-		{"A", 1, "sum", 0, 30, nil, []DraftCase{caseOf(0), caseOf(0)}},
-		{"B", 2, "group_min", 0, 70, nil, []DraftCase{caseOf(40), caseOf(30)}},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	published, err := service.TestDataRevision(owner, "scored-task", result.PublishedRevisionID.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if published.Groups[0].Score != 30 || published.Groups[1].Score != 70 {
-		t.Fatalf("group scores lost: %#v", published.Groups)
-	}
-	if published.Groups[1].Cases[0].Score != 40 || published.Groups[1].Cases[1].Score != 30 {
-		t.Fatalf("case scores lost: %#v", published.Groups[1].Cases)
-	}
-	// The version-0 draft seed reads scores back.
-	seeded, err := service.TestdataDraft(owner, "scored-task")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if seeded.Groups[0].Score != 30 || seeded.Groups[1].Cases[0].Score != 40 {
-		t.Fatalf("draft seed lost scores: %#v", seeded.Groups)
-	}
-}

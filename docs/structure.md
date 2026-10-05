@@ -152,23 +152,20 @@ The handoff prompt for a separate evaluator implementation is
 
 ## Database ownership
 
+Business state (accounts, domains, problems, submissions, content) lives in
+memory on the Go API and checkpoints into two PostgreSQL layers; only the
+account mirror and the object-storage registry are relational rows.
+
 | Schema | Responsibility |
 | --- | --- |
-| `auth` | accounts, sessions, identities, CAPTCHA verification/policy, login history and profile revisions |
-| `iam` | roles, permission catalogue, subject-role bindings, scoped grants and per-user bitmask overrides |
-| `domain` | unified tenant registry (root domain + team domains), membership with rank roles, blacklists, join requests and domain role permission sets |
-| `workspace` | personal/team ownership, membership and invitations |
-| `storage` | MinIO upload sessions, object/file versions, directory view and grants |
-| `problem` | problem identity, localized revision components, type plug-ins and problem history |
-| `judge` | immutable submission/rejudge revisions, test-data revisions/groups/cases, queues, runs and result events |
-| `content`, `community`, `clipboard` | blog, discussion and Markdown collaboration revisions/shares |
-| `contest`, `chat` | contest and real-time social data |
-| `audit` | append-only request, business revision and administrative action records |
+| `state` | `state.entities`: one JSONB row per problem/judge/translate entity (the system of record for business data) |
+| `store` | `store.service_state`: one JSONB document per low-volume service (auth, domain, content) |
+| `auth` | `auth.users`: relational mirror of the in-memory account directory (FK target) |
+| `storage` | `storage.files`/`file_versions`/`drives`/`drive_nodes`: MinIO object registry (bytes never live in PostgreSQL) |
 
-The canonical resettable DDL is [`db/schema.sql`](../db/schema.sql), with
-development fixtures in [`db/seed.sql`](../db/seed.sql).  The database is still
-pre-release: change the SQL directly, recreate the database, and run both files.
-Freeze a migration baseline only before admitting production data.
+The canonical resettable DDL is [`db/schema.sql`](../db/schema.sql).  The
+database is still pre-release: change the SQL directly and recreate the
+database.  Freeze a migration baseline only before admitting production data.
 
 ## Implementation order
 

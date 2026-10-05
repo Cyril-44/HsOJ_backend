@@ -23,7 +23,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	// Create with tags + difficulty; names normalize (trim/collapse) and
 	// dedupe case-insensitively.
 	created := doJSON(t, s, http.MethodPost, "/problems", ownerToken, `{
-		"slug":"meta-task","locale":"zh-CN","title":"元数据题","typeCode":"traditional",
+		"slug":"meta-task","branches":[{"branch":"zh-CN","title":"元数据题"}],"typeCode":"traditional",
 		"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144,
 		"tags":["  动态  规划 ","动态规划","DP"],"difficulty":2
 	}`)
@@ -86,7 +86,7 @@ func TestTagsAndProblemMeta(t *testing.T) {
 
 	// The autocomplete endpoint: usage counts and substring filter.
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "meta-task-2", Locale: "zh-CN", Title: "元数据题 2", TypeCode: "traditional",
+		Slug: "meta-task-2", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "元数据题 2"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Tags: []string{"dp", "math"},
 	}); err != nil {
@@ -144,7 +144,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "stats-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "stats-task", Locale: "en-US", Title: "Stats", TypeCode: "traditional",
+		Slug: "stats-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Stats"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -156,8 +156,8 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	if _, err := s.problemService.PublishTestdataDraft(ownerID, "stats-task", problem.DraftInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
-			Name: "g", ScoringType: "sum", ScoreWeight: 100,
-			Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+			Name: "g", ScoringType: "sum", Score: 100,
+			Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
 		}},
 		Reason: "publish stats fixture",
 	}); err != nil {
@@ -168,7 +168,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	// toward neither.
 	for i, verdict := range []string{"accepted", "wrong_answer", ""} {
 		submit := doJSON(t, s, http.MethodPost, "/submissions", ownerToken,
-			`{"problemSlug":"stats-task","language":"python3","source":"print(2)","openSource":true}`)
+			`{"problemSlug":"stats-task","language":"python/3","source":"print(2)","openSource":true}`)
 		if submit.Code != http.StatusAccepted {
 			t.Fatalf("submit: %d %s", submit.Code, submit.Body.String())
 		}
@@ -226,7 +226,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	// A problem the caller never submitted to omits myStatus.
 	otherID, _ := fixUser(t, s, "stats-other@hsoj.local")
 	if _, err := s.problemService.CreateProblem(otherID, problem.ProblemInput{
-		Slug: "stats-quiet", Locale: "en-US", Title: "Quiet", TypeCode: "traditional",
+		Slug: "stats-quiet", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Quiet"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
@@ -243,7 +243,7 @@ func jobResultFor(jobID, runID string, attempt int, verdict string, score float6
 		Verdict: verdict, Score: score, CaseCount: 1, TotalTimeMS: 1, PeakMemoryKB: 8,
 		CaseResults: []judge.CaseResult{{
 			JobID: jobID, RunID: runID, CaseID: "case-1", CaseNo: 1,
-			Status: "done", Verdict: verdict, Score: score, TimeMS: 1, MemoryKB: 8, Sandbox: "isolate",
+			Verdict: verdict, Score: score, TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 		}},
 	}
 }
@@ -351,7 +351,7 @@ func TestProblemBankFilter(t *testing.T) {
 		{"banked-task", bank.Data.ID},
 		{"loose-task", ""},
 	} {
-		body := `{"slug":"` + tc.slug + `","locale":"en-US","title":"` + tc.slug + `","typeCode":"traditional",
+		body := `{"slug":"` + tc.slug + `","branches":[{"branch":"en-US","title":"` + tc.slug + `"}],"typeCode":"traditional",
 			"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144`
 		if tc.bankID != "" {
 			body += `,"bankId":"` + tc.bankID + `"`
@@ -383,7 +383,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "langpin-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "langpin-task", Locale: "en-US", Title: "LangPin", TypeCode: "traditional",
+		Slug: "langpin-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "LangPin"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Languages: []problem.ProblemLanguage{
 			{Language: "cpp", Version: "17", Options: "-O2 -march=native", Template: "class X {};"},
@@ -419,8 +419,8 @@ func TestProblemLanguagePinning(t *testing.T) {
 	if _, err := s.problemService.PublishTestdataDraft(ownerID, "langpin-task", problem.DraftInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
-			Name: "g", ScoringType: "sum", ScoreWeight: 100,
-			Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+			Name: "g", ScoringType: "sum", Score: 100,
+			Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
 		}},
 		Reason: "publish langpin fixture",
 	}); err != nil {
@@ -428,7 +428,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 	}
 
 	// Gating: pinned refs pass, unpinned refs are rejected outright.
-	for lang, ok := range map[string]bool{"cpp/17": true, "java/17": true, "cpp17": true, "cpp/20": false, "python/3": false} {
+	for lang, ok := range map[string]bool{"cpp/17": true, "java/17": true, "cpp/20": false, "python/3": false} {
 		payload, _ := json.Marshal(map[string]string{
 			"problemSlug": "langpin-task", "language": lang, "source": "int main(){}",
 		})
@@ -446,7 +446,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 		"unknown":     {{Language: "rust", Version: ""}},
 	} {
 		if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-			Slug: "langpin-bad-" + name, Locale: "en-US", Title: "Bad", TypeCode: "traditional",
+			Slug: "langpin-bad-" + name, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Bad"}}, TypeCode: "traditional",
 			Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 			Languages: langs,
 		}); err == nil {

@@ -36,8 +36,8 @@ func TestProblemDomainTiersAndExposeHTTP(t *testing.T) {
 
 	// Team member creates a problem inside the team domain via HTTP; the
 	// service defaults it to team-visible.
-	body := `{"domainId":"` + team.ID.String() + `","slug":"team-only","locale":"en-US",` +
-		`"title":"Team only","typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`
+	body := `{"domainId":"` + team.ID.String() + `","slug":"team-only","branches":[{"branch":"en-US","title":"Team only"}],` +
+		`"typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`
 	request := httptest.NewRequest(http.MethodPost, "/problems", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+memberToken)
 	record := httptest.NewRecorder()
@@ -111,7 +111,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 
 	submit := func() *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/submissions",
-			strings.NewReader(`{"problemSlug":"gate-task","language":"python3","source":"print(2)"}`))
+			strings.NewReader(`{"problemSlug":"gate-task","language":"python/3","source":"print(2)"}`))
 		request.Header.Set("Authorization", "Bearer "+userToken)
 		record := httptest.NewRecorder()
 		s.Router().ServeHTTP(record, request)
@@ -140,7 +140,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 		Verdict: "Accepted", Score: 100, CaseCount: 1,
 		CaseResults: []judge.CaseResult{{
 			JobID: submission.Data.CurrentRevision.JobID, RunID: submission.Data.CurrentRevision.RunID,
-			CaseID: testdata.Groups[0].Cases[0].ID.String(), CaseNo: 1, Status: "done", Verdict: "Accepted", Score: 100,
+			CaseID: testdata.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "Accepted", Score: 100,
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 	}
 	teamProblemFixture(t, s, teamOwner, "team-gate-task", problem.VisibilityPublic, team.ID)
 	request = httptest.NewRequest(http.MethodPost, "/submissions",
-		strings.NewReader(`{"problemSlug":"team-gate-task","language":"python3","source":"print(2)"}`))
+		strings.NewReader(`{"problemSlug":"team-gate-task","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+userToken)
 	record = httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
@@ -184,7 +184,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string, visibility problem.Visibility, domainID uuid.UUID) {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		DomainID: domainID, Slug: slug, Locale: "en-US", Title: "Team task",
+		DomainID: domainID, Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}},
 		TypeCode: "traditional", Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -203,7 +203,7 @@ func TestHandleJudgeResultSkipsInvalidResults(t *testing.T) {
 	ownerID, _ := registerContentUser(t, s, "bad-result-owner@hsoj.local")
 	testdata := contestProblemFixture(t, s, ownerID.String(), "bad-result-task", problem.VisibilityPublic)
 	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{
-		Actor: ownerID, ProblemSlug: "bad-result-task", Language: "python3",
+		Actor: ownerID, ProblemSlug: "bad-result-task", Language: "python/3",
 		SourceText: "print(2)",
 	}, nil)
 	if err != nil {
@@ -212,7 +212,7 @@ func TestHandleJudgeResultSkipsInvalidResults(t *testing.T) {
 	caseResults := []judge.CaseResult{{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
 		CaseID: testdata.Groups[0].Cases[0].ID.String(), CaseNo: 1,
-		Status: "done", Verdict: "Accepted", Score: 100, Sandbox: "isolate",
+		Verdict: "Accepted", Score: 100, Sandbox: "isolate",
 	}}
 	valid := judge.JobResult{
 		JobID: view.CurrentRevision.JobID.String(), SubmissionID: view.ID.String(), RevisionNo: 1,
@@ -247,7 +247,7 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	testdata := contestProblemFixture(t, s, ownerID.String(), "artifact-task", problem.VisibilityPublic)
 
 	record := doJSON(t, s, http.MethodPost, "/submissions", ownerToken,
-		`{"problemSlug":"artifact-task","language":"python3","source":"print(2)"}`)
+		`{"problemSlug":"artifact-task","language":"python/3","source":"print(2)"}`)
 	if record.Code != http.StatusAccepted {
 		t.Fatalf("submit: %d %s", record.Code, record.Body.String())
 	}
@@ -283,8 +283,8 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
 		CaseResults: []judge.CaseResult{{
 			JobID: created.Data.CurrentRevision.JobID, RunID: created.Data.CurrentRevision.RunID,
-			CaseID: caseID, CaseNo: 1, Status: "done", Verdict: "wrong_answer",
-			Output: "3", Stderr: "note", Message: "differs", MemoryKB: 512, Sandbox: "isolate",
+			CaseID: caseID, CaseNo: 1, Verdict: "wrong_answer",
+			Output: "3", Stderr: "note", Message: "differs", PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)

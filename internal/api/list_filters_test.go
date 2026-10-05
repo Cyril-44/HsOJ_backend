@@ -149,7 +149,7 @@ func TestProblemListDomainAndOwnerFilters(t *testing.T) {
 func mustCreateProblem(t *testing.T, s *Server, owner uuid.UUID, slug string, domainID uuid.UUID, visibility problem.Visibility, _ bool) string {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		DomainID: domainID, Slug: slug, Locale: "en-US", Title: slug, TypeCode: "traditional",
+		DomainID: domainID, Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: slug}}, TypeCode: "traditional",
 		Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {

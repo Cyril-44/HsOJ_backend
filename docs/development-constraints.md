@@ -25,8 +25,8 @@ change.
    configurations.
 7. Any new development constraints must be continuously documented and updated in
    [`docs/development-constraints.md`](./development-constraints.md).
-8. While the database is pre-release, change `db/schema.sql` and `db/seed.sql`
-   directly, recreate the development database, and execute both files. Do not
+8. While the database is pre-release, change `db/schema.sql`
+   directly and recreate the development database. Do not
    reintroduce migration bridges before the first production-compatible schema
    snapshot is frozen.
 9. Judge material transfer must pass through an explicit versioned adapter

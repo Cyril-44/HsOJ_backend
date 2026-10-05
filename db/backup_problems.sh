@@ -6,7 +6,6 @@
 #                             —— 题目/修订/测试数据/草稿/标签字典/翻译任务
 #   storage.files             category IN ('testdata','assets')
 #                             —— 测试数据与题面资源文件的注册表
-#   storage.testdata_download_policies —— 测试数据下载策略
 #   auth.users                —— 全量（仅数行；storage.files 外键目标）
 #   MinIO 对象                —— testdata/ 与 assets/ 前缀（装了 mc 才镜像，
 #                                否则生成对象清单与手工同步命令）
@@ -32,12 +31,11 @@ echo "[backup] 题目备份 -> $OUT"
 
 echo "[backup] 导出数据（列清单随备份保存，恢复时按列名对齐）："
 dump_query "$OUT/entities" state entities "service IN ('problem','translate')"
-dump_query "$OUT/files" storage files "category IN ('testdata','assets')"
-dump_query "$OUT/policies" storage testdata_download_policies ""
+dump_query "$OUT/files" storage files "category IN ('testdata','assets','problem_file')"
 dump_query "$OUT/users" auth users ""
 
 # 对象清单：即使没有 mc，也记录本备份引用的全部对象键，供任意 S3 工具精确同步。
-psql -qtAX -c "\copy (SELECT object_key FROM storage.files WHERE category IN ('testdata','assets') ORDER BY object_key) TO '$OUT/object-keys.txt'"
+psql -qtAX -c "\copy (SELECT object_key FROM storage.files WHERE category IN ('testdata','assets','problem_file') ORDER BY object_key) TO '$OUT/object-keys.txt'"
 
 # 让备份目录自包含：恢复脚本复用同一份连接解析逻辑。
 cp "$SCRIPT_DIR/backup_common.sh" "$OUT/backup_common.sh"
@@ -92,11 +90,10 @@ COMMIT;
 SQL
   rm -f "$HERE/$name.tsv"
 }
-# 顺序：users（外键目标）→ 实体 → 文件 → 策略
+# 顺序：users（外键目标）→ 实体 → 文件
 load users auth users "" ""
 load entities state entities "service, entity_type, entity_id"
 load files storage files id owner_id created_by
-load policies storage testdata_download_policies "file_id, revision_no" changed_by
 echo "[restore] 完成。MinIO 对象请按 MINIO-RESTORE.txt / object-keys.txt 同步回桶。"
 EOS
 chmod +x "$OUT/restore.sh"

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +29,10 @@ const DefaultBucket = "hsoj-files"
 type Category string
 
 const (
-	TestData Category = "testdata"
-	UserData Category = "userdata"
-	Assets   Category = "assets"
+	TestData    Category = "testdata"
+	UserData    Category = "userdata"
+	Assets      Category = "assets"
+	ProblemFile Category = "problem_file"
 )
 
 var (
@@ -45,6 +47,12 @@ type FileRecord struct {
 	Category    Category  `json:"category"`
 	OwnerID     uuid.UUID `json:"ownerId"`
 	ProblemSlug string    `json:"problemSlug,omitempty"`
+	// Name is the original filename (problem file space / imports); the
+	// DB registry stores it in the path column.  Path mirrors Name for
+	// problem-file records so API consumers read one field regardless of
+	// category semantics (LOJ-style relative path).
+	Name        string    `json:"name,omitempty"`
+	Path        string    `json:"path,omitempty"`
 	ObjectKey   string    `json:"objectKey"`
 	ContentType string    `json:"contentType"`
 	Checksum    string    `json:"checksum"`
@@ -99,7 +107,6 @@ type Service struct {
 	nodes       map[string]*DriveNode // nodeID -> node
 	byDrive     map[string][]string   // driveID -> nodeIDs (insertion order)
 	ownerDrives map[string]string     // ownerID -> driveID
-	policies    map[string][]DownloadPolicy
 	versions    map[string][]Version // fileID -> versions
 }
 
@@ -111,7 +118,7 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 	}
 	s := &Service{
 		bucket: bucket, db: db,
-		policies: map[string][]DownloadPolicy{}, files: map[string]*FileRecord{}, drives: map[string]*Drive{},
+		files: map[string]*FileRecord{}, drives: map[string]*Drive{},
 		nodes: map[string]*DriveNode{}, byDrive: map[string][]string{},
 		ownerDrives: map[string]string{}, versions: map[string][]Version{},
 		durableFallback: db == nil,
@@ -154,11 +161,20 @@ func (s *Service) loadRegistry(ctx context.Context) error {
 		return err
 	}
 	for _, row := range rows {
-		s.files[row.ID] = &FileRecord{
+		record := &FileRecord{
 			ID: row.ID, ObjectKey: row.ObjectKey, ContentType: row.ContentType,
 			Checksum: row.Checksum.String, Size: row.Size, Deleted: row.Deleted,
 			Category: Category(row.Category), OwnerID: row.OwnerID, ProblemSlug: row.ProblemSlug, CreatedAt: row.CreatedAt,
 		}
+		// 题目文件空间：path 列存 problem-file/<slug>/<相对路径>，回填 Name。
+		if record.Category == ProblemFile {
+			rest := strings.TrimPrefix(row.Path, "problem-file/"+record.ProblemSlug+"/")
+			if rest != row.Path && rest != "" {
+				record.Name = rest
+				record.Path = rest
+			}
+		}
+		s.files[row.ID] = record
 	}
 	// Drive tree (only rows this deployment owns).
 	driveRows, err := s.db.QueryContext(ctx, `
@@ -214,16 +230,23 @@ func (s *Service) loadRegistry(ctx context.Context) error {
 	if err := rowsV.Err(); err != nil {
 		return err
 	}
-	return s.loadPolicies(ctx)
+	return nil
 }
 
 // Put stores content and returns the registry record.  With MinIO attached
 // the bytes go to the object store; otherwise they ride in the record
 // (fallback mode only).
 func (s *Service) Put(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, content, contentType string) (*FileRecord, error) {
+	return s.PutNamed(ctx, category, ownerID, problemSlug, "", content, contentType)
+}
+
+// PutNamed stores a file carrying its original filename (problem file
+// space).  The name lives in the registry path column and FileRecord.Name.
+func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, name, content, contentType string) (*FileRecord, error) {
 	// Empty content is legal (zero-byte testdata files); only the category
 	// and ownership invariants are enforced here.
-	if category != TestData && category != UserData && category != Assets || ownerID == uuid.Nil || (category == TestData && problemSlug == "") {
+	if category != TestData && category != UserData && category != Assets && category != ProblemFile ||
+		ownerID == uuid.Nil || (category == TestData && problemSlug == "") || (category == ProblemFile && (problemSlug == "" || name == "")) {
 		return nil, ErrInvalid
 	}
 	if contentType == "" {
@@ -239,20 +262,27 @@ func (s *Service) Put(ctx context.Context, category Category, ownerID uuid.UUID,
 			return nil, err
 		}
 	}
+	registryPath := "registry/" + fileID
+	if category == ProblemFile {
+		registryPath = "problem-file/" + problemSlug + "/" + name
+	}
 	record := &FileRecord{
 		ID: fileID, ObjectKey: key, ContentType: contentType, Category: category, OwnerID: ownerID, ProblemSlug: problemSlug,
-		Checksum: hex.EncodeToString(sum[:]), Size: int64(len(content)),
+		Name: name, Checksum: hex.EncodeToString(sum[:]), Size: int64(len(content)),
 		CreatedAt: time.Now().UTC(),
+	}
+	if category == ProblemFile {
+		record.Path = name
 	}
 	if s.client == nil {
 		record.content = content
 	}
 	if s.db != nil {
 		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO storage.files (id, drive_id, parent_id, kind, path, object_key,
+			INSERT INTO storage.files (id, path, object_key,
 			                           content_type, size_bytes, checksum_sha256, created_by, updated_at, category, owner_id, problem_slug)
-            VALUES ($1, NULL, NULL, 'file', $2, $3, $4, $5, $6, $7, now(), $8, $7, $9)`,
-			fileID, "registry/"+fileID, key, contentType, record.Size, record.Checksum, ownerID, category, problemSlug)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $7, $9)`,
+			fileID, registryPath, key, contentType, record.Size, record.Checksum, ownerID, category, problemSlug)
 		if err != nil {
 			return nil, err
 		}
@@ -309,6 +339,67 @@ func (s *Service) SoftDelete(ctx context.Context, fileID string) error {
 // Cloud drive
 
 // EnsureUserDrive lazily provisions the caller's personal drive.
+// ProblemFiles lists one problem's file space (uploaded originals), newest last.
+func (s *Service) ProblemFiles(problemSlug string) []FileRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]FileRecord, 0)
+	for _, record := range s.files {
+		if record.Category == ProblemFile && record.ProblemSlug == problemSlug {
+			out = append(out, *record)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// DeleteProblemFile removes one registry entry (and its object when stored).
+func (s *Service) DeleteProblemFile(ctx context.Context, problemSlug, fileID string) error {
+	s.mu.Lock()
+	record, ok := s.files[fileID]
+	if !ok || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
+		s.mu.Unlock()
+		return ErrNotFound
+	}
+	delete(s.files, fileID)
+	s.mu.Unlock()
+	if s.db != nil {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, fileID); err != nil {
+			return err
+		}
+	}
+	if s.client != nil {
+		_ = s.client.RemoveObject(ctx, s.bucket, record.ObjectKey, minio.RemoveObjectOptions{})
+	}
+	return nil
+}
+
+// MoveProblemFile renames / relocates one problem file (virtual directory:
+// the registry path IS the location). Same-path semantics for edits are done
+// by the caller uploading a fresh record and deleting the old one.
+func (s *Service) MoveProblemFile(problemSlug, fileID, newPath string) (FileRecord, error) {
+	s.mu.Lock()
+	record, ok := s.files[fileID]
+	if !ok || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
+		s.mu.Unlock()
+		return FileRecord{}, ErrNotFound
+	}
+	registryPath := "problem-file/" + problemSlug + "/" + newPath
+	previous := *record
+	record.Name = newPath
+	record.Path = newPath
+	s.mu.Unlock()
+	if s.db != nil {
+		if _, err := s.db.Exec(`UPDATE storage.files SET path=$1, updated_at=now() WHERE id=$2`, registryPath, fileID); err != nil {
+			s.mu.Lock()
+			*record = previous
+			s.mu.Unlock()
+			return FileRecord{}, err
+		}
+	}
+	return *record, nil
+}
+
 func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displayName string) (Drive, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,8 +413,8 @@ func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displa
 	s.ownerDrives[ownerID.String()] = drive.ID
 	if s.db != nil {
 		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO storage.drives (id, workspace_id, name, bucket, is_private, owner_id, created_at)
-			VALUES ($1, NULL, $2, $3, true, $4, now())
+			INSERT INTO storage.drives (id, name, bucket, owner_id, created_at)
+			VALUES ($1, $2, $3, $4, now())
 			ON CONFLICT DO NOTHING`,
 			drive.ID, drive.Name, s.bucket, ownerID)
 		if err != nil {

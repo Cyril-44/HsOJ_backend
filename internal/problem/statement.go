@@ -32,19 +32,22 @@ func (s *Service) SetStatementPDFValidator(validate func(uuid.UUID) error) {
 	s.statementPDFValidator = validate
 }
 
-func (s *Service) normalizeLocales(in []LocalizedContent) ([]LocalizedContent, error) {
+func (s *Service) normalizeBranches(in []LocalizedContent) ([]LocalizedContent, error) {
 	out := make([]LocalizedContent, 0, len(in))
 	seen := map[string]bool{}
-	for _, content := range cloneLocales(in) {
+	for _, content := range cloneBranches(in) {
 		content.Title = strings.TrimSpace(content.Title)
-		// Disabled translations do not validate stale editor body/template fields.
+		// Disabled branches do not validate stale editor body/template fields.
 		if content.Title == "" {
 			continue
 		}
-		if !validLocale(content.Locale) || utf8.RuneCountInString(content.Title) > 255 || seen[content.Locale] {
+		content.Branch = strings.TrimSpace(content.Branch)
+		content.Language = canonicalLocale(content.Language)
+		if !validBranch(content.Branch) || !validLanguage(content.Language) ||
+			utf8.RuneCountInString(content.Title) > 255 || seen[content.Branch] {
 			return nil, ErrInvalidInput
 		}
-		seen[content.Locale] = true
+		seen[content.Branch] = true
 		if err := s.validateStatement(content); err != nil {
 			return nil, err
 		}
@@ -135,7 +138,7 @@ func cloneSample(in StatementSample) StatementSample {
 	return in
 }
 
-func cloneLocales(in []LocalizedContent) []LocalizedContent {
+func cloneBranches(in []LocalizedContent) []LocalizedContent {
 	if in == nil {
 		return nil
 	}
@@ -169,7 +172,7 @@ func cloneLocales(in []LocalizedContent) []LocalizedContent {
 }
 
 func cloneRevision(in Revision) Revision {
-	in.Locales = cloneLocales(in.Locales)
+	in.Branches = cloneBranches(in.Branches)
 	in.TypeConfig = cloneMap(in.TypeConfig)
 	in.PublishedAt = copyPointer(in.PublishedAt)
 	return in

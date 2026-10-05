@@ -87,7 +87,6 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		t.Fatalf("asset upload captcha exemption: %d %s", w.Code, w.Body.String())
 	}
 	for _, upload := range []struct{ path, body string }{
-		{"/files", `{"category":"testdata","problemSlug":"file-task","content":"test"}`},
 		{"/drives/me/nodes", `{"name":"binary.bin","contentBase64":"AAECA/8="}`},
 	} {
 		if w := request("POST", upload.path, ownerToken, "", upload.body); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
@@ -99,11 +98,11 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	}
 
 	// Testdata downloads default-allow problem managers (owner, grants,
-	// platform admins); ordinary readers stay denied until a manager
-	// explicitly enables the per-file policy.
+	// platform admins); ordinary readers are denied outright — the per-file
+	// download-policy API is gone and readers use problem-scoped previews.
 	path := "/files/" + testID
 	if w := request("GET", path+"/raw", ownerToken, "file_download", ""); w.Code != 200 {
-		t.Fatalf("manager default download: %d %s", w.Code, w.Body.String())
+		t.Fatalf("manager default download: %d", w.Code)
 	}
 	if w := request("GET", path+"/raw", otherToken, "file_download", ""); w.Code != 403 {
 		t.Fatalf("reader default deny: %d", w.Code)
@@ -111,35 +110,13 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	if w := request("GET", path+"/raw", adminToken, "file_download", ""); w.Code != 200 {
 		t.Fatalf("platform admin default download: %d", w.Code)
 	}
-	if w := request("PATCH", path+"/download-policy", otherToken, "file_write", `{"allowed":true,"reason":"steal"}`); w.Code != 403 {
-		t.Fatalf("non-manager policy: %d", w.Code)
-	}
-	if w := request("PATCH", path+"/download-policy", ownerToken, "file_write", `{"allowed":true,"reason":"release"}`); w.Code != 200 {
-		t.Fatalf("enable: %d %s", w.Code, w.Body.String())
-	}
-	if w := request("GET", path+"/raw", otherToken, "file_download", ""); w.Code != 200 {
-		t.Fatalf("allowed testdata: %d %s", w.Code, w.Body.String())
-	}
-	if w := request("PATCH", path+"/download-policy", ownerToken, "file_write", `{"allowed":false,"reason":"withdraw"}`); w.Code != 200 {
-		t.Fatal(w.Body.String())
-	}
-	if w := request("GET", path+"/raw", otherToken, "file_download", ""); w.Code != 403 {
-		t.Fatalf("revoked download: %d", w.Code)
-	}
-	w := request("GET", path+"/download-policy", ownerToken, "file_read", "")
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revisionNo":2`) {
-		t.Fatalf("policy history: %d %s", w.Code, w.Body.String())
-	}
 	// Assets cannot be relabelled as userdata through the drive alias.
 	if w := request("GET", "/drives/me/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != 403 {
 		t.Fatalf("drive category bypass: %d", w.Code)
 	}
-	// An enabled flag alone does not grant access to a private problem.
+	// Testdata of a private problem stays closed to non-managers.
 	private := contestProblemFixture(t, s, owner.String(), "private-file-task", problem.VisibilityPrivate)
 	privateID := private.Groups[0].Cases[0].Input.FileID.String()
-	if _, err := s.storageService.SetDownloadPolicy(context.Background(), owner, privateID, true, "release"); err != nil {
-		t.Fatal(err)
-	}
 	if w := request("GET", "/files/"+privateID+"/raw", otherToken, "file_download", ""); w.Code != 403 {
 		t.Fatalf("private problem testdata: %d", w.Code)
 	}
@@ -180,8 +157,8 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	// A different category cannot be attached as test input to exfiltrate bytes.
 	_, err = s.problemService.PublishTestdataDraft(owner, "upload-task", problem.DraftInput{
 		TypeCode: "traditional",
-		Groups: []problem.DraftGroup{{Name: "bad", ScoringType: "sum", ScoreWeight: 100, Cases: []problem.DraftCase{{
-			Type: "traditional", Weight: 1, Input: problem.Asset{FileID: uuid.MustParse(response.Data.ID)}, ExpectedOutput: problem.Asset{Text: "answer"},
+		Groups: []problem.DraftGroup{{Name: "bad", ScoringType: "sum", Cases: []problem.DraftCase{{
+			Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(response.Data.ID)}, ExpectedOutput: problem.Asset{Text: "answer"},
 		}}}},
 		Reason: "attempt exfiltration",
 	})

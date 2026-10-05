@@ -18,7 +18,7 @@ func TestProblemAdvancedSearch(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "search-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "search-task", Locale: "en-US", Title: "Dynamic Waterfall", TypeCode: "traditional",
+		Slug: "search-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Dynamic Waterfall"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.Difficulty(2).Ptr(),
 	})
@@ -73,7 +73,7 @@ func TestMetaActorRecorded(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "meta-actor@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "meta-actor", Locale: "en-US", Title: "Meta", TypeCode: "traditional",
+		Slug: "meta-actor", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Meta"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 
 	// Bilingual problem: zh-CN primary with a custom section; en-US absent.
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "tr-task", Locale: "zh-CN", Title: "翻译测试", TypeCode: "traditional",
+		Slug: "tr-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -140,7 +140,7 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	}
 	statement := "这是一个测试题目。求解方程。"
 	if _, err := s.problemService.UpdateProblem(ownerID, "tr-task", problem.ProblemUpdate{
-		Locales: &[]problem.LocalizedContent{{Locale: "zh-CN", Title: "翻译测试", StatementMode: "standard", Statement: statement}},
+		Branches: &[]problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试", StatementMode: "standard", Statement: statement}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +179,9 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	// The en-US locale now exists, authored by the requesting user.
 	detail := doJSON(t, s, http.MethodGet, "/problems/tr-task", userToken, "")
 	body := detail.Body.String()
-	if !strings.Contains(body, `"locale":"en-US"`) || !strings.Contains(body, "Translated statement body.") {
-		t.Fatalf("translated locale missing: %s", body)
+	if !strings.Contains(body, `"language":"en-US"`) || !strings.Contains(body, "AI-中译英-") ||
+		!strings.Contains(body, "Translated statement body.") {
+		t.Fatalf("translated AI branch missing: %s", body)
 	}
 	// Section titles are translated as well (the fake LLM rewrites every
 	// input to the same text, so the original "Statement" title must be gone).
@@ -196,11 +197,12 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		t.Fatalf("translation reason missing: %s", body)
 	}
 
-	// Re-translating an existing locale conflicts unless overwrite.
+	// Re-translating the same direction re-queues and overwrites the
+	// same-day AI branch (no conflict semantics anymore).
 	record := doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
 		`{"targetLocale":"en-US"}`)
-	if record.Code != http.StatusConflict {
-		t.Fatalf("existing locale without overwrite: %d", record.Code)
+	if record.Code != http.StatusAccepted {
+		t.Fatalf("re-translate should be accepted: %d", record.Code)
 	}
 	// Unknown locale code rejected.
 	record = doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
@@ -234,7 +236,7 @@ func TestTranslationReverseDirection(t *testing.T) {
 	}
 	userID, userToken := fixUser(t, s, "rev-user@hsoj.local")
 	created, err := s.problemService.CreateProblem(userID, problem.ProblemInput{
-		Slug: "rev-task", Locale: "en-US", Title: "English Only", TypeCode: "traditional",
+		Slug: "rev-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "English Only"}}, TypeCode: "traditional",
 		StatementMode: "standard", Statement: "English statement body.",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -271,8 +273,9 @@ func TestTranslationReverseDirection(t *testing.T) {
 	}
 	detail := doJSON(t, s, http.MethodGet, "/problems/rev-task", userToken, "")
 	body := detail.Body.String()
-	if !strings.Contains(body, `"locale":"zh-CN"`) || !strings.Contains(body, "这是翻译后的中文描述。") {
-		t.Fatalf("zh-CN locale missing: %s", body)
+	if !strings.Contains(body, `"language":"zh-CN"`) || !strings.Contains(body, "AI-英译中-") ||
+		!strings.Contains(body, "这是翻译后的中文描述。") {
+		t.Fatalf("zh-CN AI branch missing: %s", body)
 	}
 	// The revision records the operating user as its author.
 	if !strings.Contains(body, `"createdBy":"`+userID.String()+`"`) {

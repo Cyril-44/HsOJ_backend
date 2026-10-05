@@ -75,7 +75,7 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	submit := func(slug string, contestID uuid.UUID, teamID uuid.UUID) {
 		if _, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
 			Actor: authorID, TeamID: teamID, ContestID: contestID, ProblemSlug: slug,
-			Language: "python3", SourceText: "print(1)", OpenSource: boolPtr(true),
+			Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(true),
 			IdempotencyKey: "sf-" + slug + uuid.NewString()[:8],
 		}, nil); err != nil {
 			t.Fatalf("submit %s: %v", slug, err)
@@ -106,8 +106,8 @@ func publishProblemForSubmissions(t *testing.T, s *Server, owner uuid.UUID, slug
 		t.Fatal(err)
 	}
 	publishTestdataFixture(t, s, owner, slug, "traditional", []problem.DraftGroup{{
-		Name: "g", ScoringType: "sum", ScoreWeight: 100,
-		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
+		Name: "g", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
 	}})
 }
 
@@ -278,7 +278,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	}
 	if _, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
 		Actor: otherOwner, TeamID: otherTeam.ID, ProblemSlug: "sf-root-a",
-		Language: "python3", SourceText: "print(1)", OpenSource: boolPtr(true),
+		Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(true),
 		IdempotencyKey: "sf-other-" + uuid.NewString()[:8],
 	}, nil); err != nil {
 		t.Fatal(err)

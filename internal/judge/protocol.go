@@ -32,40 +32,23 @@ const (
 // WireLanguages are the executor language slugs defined by the worker.
 var WireLanguages = map[string]bool{"go": true, "cpp": true, "c": true, "python": true, "java": true, "pascal": true}
 
-// wireLanguage maps internal slugs ("python3", "cpp17", "cpp/11") onto the
-// worker's table.
-var wireLanguageAliases = map[string]string{
-	"python3": "python", "go": "go", "cpp17": "cpp", "c": "c", "cpp": "cpp", "python": "python",
-	"java": "java", "pascal": "pascal", "fpc": "pascal",
-}
-
-// WireLanguage resolves an internal language reference (bare slug or
-// "lang/version") to the worker's executor slug; the version rides in
-// job_language_version.
+// WireLanguage resolves a "lang/version" reference to the worker's executor
+// slug; the version rides in job_language_version.
 func WireLanguage(internal string) (string, bool) {
 	ref := strings.ToLower(strings.TrimSpace(internal))
 	if i := strings.IndexByte(ref, '/'); i >= 0 {
 		ref = ref[:i]
 	}
-	wire, ok := wireLanguageAliases[ref]
-	return wire, ok && WireLanguages[wire]
+	return ref, WireLanguages[ref]
 }
 
-// WireLanguageVersion extracts the version part of "cpp/11" ("11"); bare
-// slugs map to their historical version tags.
+// WireLanguageVersion extracts the version part of "cpp/11" ("11").
 func WireLanguageVersion(internal string) string {
 	ref := strings.ToLower(strings.TrimSpace(internal))
 	if i := strings.IndexByte(ref, '/'); i >= 0 {
 		return ref[i+1:]
 	}
-	switch ref {
-	case "cpp17":
-		return "17"
-	case "python3":
-		return "3"
-	default:
-		return ""
-	}
+	return ""
 }
 
 // Problem types understood by the worker.
@@ -122,6 +105,16 @@ type Test struct {
 	CaseID string `json:"case_id"`
 	Input  string `json:"input,omitempty"`  // file table id
 	Answer string `json:"answer,omitempty"` // file table id
+	// Limits 覆盖该测试点的 job 级限制（组级时空）；nil = 沿用
+	// job 级。旧 worker 忽略未知字段，升级后自动生效。
+	Limits *Limits `json:"limits,omitempty"`
+	// 组语义提示（worker 执行顺序与跳过策略；tests 数组已按组拓扑序排列）：
+	// Group 为 1 起组序号；Scoring "min" 表示该组取最弱——worker 遇到
+	// 0 分测试点应直接跳过同组后续测试点；DependsOn 列出该组依赖的组
+	// 序号——被依赖组未全对时整组跳过（拓扑序保证依赖组先出结果）。
+	Group     int    `json:"group,omitempty"`
+	Scoring   string `json:"scoring,omitempty"`
+	DependsOn []int  `json:"depends_on,omitempty"`
 }
 
 type Limits struct {
@@ -200,22 +193,19 @@ type Job struct {
 	Storage         StorageEndpoint `json:"storage"`
 }
 
-// CaseResult mirrors the worker's per-test report.  Field aliases follow the
-// deployed worker: status is optional (verdict carries the verdict), memory
-// arrives as peak_memory_kb (memory_kb is accepted as a legacy alias), and
-// output_bytes/message are informational.
+// CaseResult mirrors the worker's per-test report: verdict carries the
+// outcome, memory arrives as peak_memory_kb, output_bytes/message are
+// informational.
 type CaseResult struct {
 	JobID          string  `json:"job_id"`
 	RunID          string  `json:"run_id"`
 	CaseID         string  `json:"case_id"`
 	CaseNo         int     `json:"case_no"`
 	CPUId          int     `json:"cpu_id,omitempty"`
-	Status         string  `json:"status,omitempty"`
 	Verdict        string  `json:"verdict"`
 	Score          float64 `json:"score"`
 	TimeMS         int64   `json:"time_ms"`
 	WallTimeMS     int64   `json:"wall_time_ms,omitempty"`
-	MemoryKB       int64   `json:"memory_kb,omitempty"`
 	PeakMemoryKB   int64   `json:"peak_memory_kb,omitempty"`
 	OutputBytes    int64   `json:"output_bytes,omitempty"`
 	ExitCode       int     `json:"exit_code,omitempty"`
@@ -478,7 +468,7 @@ func (j Job) validateConfig(table map[string]File) error {
 	return nil
 }
 
-func (j Job) IdempotencyKey() string { return fmt.Sprintf("%s:%d", j.JobID, j.Attempt) }
+func (j Job) idempotencyKey() string { return fmt.Sprintf("%s:%d", j.JobID, j.Attempt) }
 
 // decodeStrict mirrors the worker's DisallowUnknownFields parsing so the
 // publisher catches unknown-field violations before they hit the stream.

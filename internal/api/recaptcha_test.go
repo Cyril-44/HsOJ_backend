@@ -37,7 +37,7 @@ func TestRecaptchaVersionCredentialsAndProxy(t *testing.T) {
 				fmt.Fprint(w, `{"success":true,"hostname":"example.com","action":"submission","score":0.9}`)
 			}))
 			defer proxy.Close()
-			s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2-secret", RecaptchaV3SecretKey: "v3-secret", RecaptchaSecretKey: "legacy", RecaptchaProxy: proxy.URL, RecaptchaVerifyURL: "http://verify.invalid/siteverify", RecaptchaV3MinScore: 0.5})
+			s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2-secret", RecaptchaV3SecretKey: "v3-secret", RecaptchaProxy: proxy.URL, RecaptchaVerifyURL: "http://verify.invalid/siteverify", RecaptchaV3MinScore: 0.5})
 			handler := s.requireRecaptcha("submission", v3)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 			req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
 			req.Header.Set("X-Recaptcha-Token", "token")
@@ -161,7 +161,7 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 }
 
 // domain_admin verifies v3 tokens (the frontend signs v3), /admin users
-// carries the admin v3 policy, and download-policy reads are bearer-only.
+// carries the admin v3 policy, and file raw reads are bearer-only.
 func TestRecaptchaPolicyAlignment(t *testing.T) {
 	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -218,18 +218,19 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 		t.Fatalf("admin without token must fail closed: %d", bareRec.Code)
 	}
 
-	// download-policy reads are bearer-only (no captcha token).
+	// /files/{id}/raw 下载读取仍为 bearer-only（无验证码）——download-policy
+	// 管理端点已随测试点编辑框的下载策略 UI 移除。
 	owner, fileOwnerToken := fixUser(t, s, "policy-file-owner@hsoj.local")
 	record, err := s.storageService.Put(context.Background(), storage.TestData, owner, "policy-task", "x", "text/plain")
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := httptest.NewRequest(http.MethodGet, "/files/"+record.ID+"/download-policy", nil)
-	policy.Header.Set("Authorization", "Bearer "+fileOwnerToken)
-	policyRec := httptest.NewRecorder()
-	s.Router().ServeHTTP(policyRec, policy)
-	if policyRec.Code == http.StatusForbidden && strings.Contains(policyRec.Body.String(), "recaptcha") {
-		t.Fatalf("download-policy must be bearer-only: %d %s", policyRec.Code, policyRec.Body.String())
+	raw := httptest.NewRequest(http.MethodGet, "/files/"+record.ID+"/raw", nil)
+	raw.Header.Set("Authorization", "Bearer "+fileOwnerToken)
+	rawRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rawRec, raw)
+	if rawRec.Code == http.StatusForbidden && strings.Contains(rawRec.Body.String(), "recaptcha") {
+		t.Fatalf("file raw read must be bearer-only: %d %s", rawRec.Code, rawRec.Body.String())
 	}
 }
 

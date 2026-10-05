@@ -19,7 +19,7 @@ func TestRequeueEntitiesRetriesFailedFlush(t *testing.T) {
 		PublishTestdataDraft(uuid.UUID, string, problem.DraftInput) (problem.PublishResult, error)
 	})
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
-		Slug: slug, Locale: "en-US", Title: "Requeue", TypeCode: "traditional",
+		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Requeue"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -30,8 +30,8 @@ func TestRequeueEntitiesRetriesFailedFlush(t *testing.T) {
 	}
 	if _, err := store.PublishTestdataDraft(owner, slug, problem.DraftInput{
 		TypeCode: "traditional", Groups: []problem.DraftGroup{{
-			Name: "g", ScoringType: "sum", ScoreWeight: 100, Cases: []problem.DraftCase{{
-				Type: "traditional", Weight: 1,
+			Name: "g", ScoringType: "sum", Score: 100, Cases: []problem.DraftCase{{
+				Type: "traditional",
 				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "1"},
 			}},
 		}}, Reason: "publish",
@@ -39,7 +39,7 @@ func TestRequeueEntitiesRetriesFailedFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := service.Create(t.Context(), SubmissionInput{
-		Actor: owner, ProblemSlug: slug, Language: "python3",
+		Actor: owner, ProblemSlug: slug, Language: "python/3",
 		SourceText: "print(1)", IdempotencyKey: "requeue-" + uuid.NewString(),
 	}, nil); err != nil {
 		t.Fatal(err)

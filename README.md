@@ -12,7 +12,6 @@ OnlineJudge 后端，采用 Go 模块化单体 API 与独立 Judge Worker。Post
    ```bash
    createdb hsoj
    psql hsoj -f db/schema.sql
-   psql hsoj -f db/seed.sql
    ```
 
 2. 将 [`config.example.yaml`](./config.example.yaml) 复制为 `config.yaml`，
@@ -44,23 +43,10 @@ go vet ./...
 go build -o bin/api ./cmd/api
 ```
 
-修改 SQL 查询后重新生成数据库访问代码：
-
-```bash
-go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.27.0
-sqlc generate
-```
-
 清 SQL + RedisStream 重建：
 
 ```bash
-sudo -u postgres dropdb hsoj
-sudo -u postgres createdb hsoj
-sudo -u postgres psql hsoj -f db/schema.sql > /dev/null
-sudo -u postgres psql hsoj -f db/seed.sql > /dev/null
-sudo pkill -x judge-worker
-redis-cli -n 0 DEL oj:judge:jobs oj:judge:results oj:judge:dead
-redis-cli -n 0 --scan --pattern "oj:idempotency:*" | xargs -r redis-cli -n 0 DEL
+bash ./db/rebuild.sh
 ```
 
 ## 文档

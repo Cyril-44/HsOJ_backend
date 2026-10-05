@@ -63,8 +63,8 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 		}
 		files = append(files, *file)
 	}
-	if _, err := s.SetDownloadPolicy(ctx, owner, files[0].ID, true, "release"); err != nil {
-		t.Fatal(err)
+	if _, err := s.AuthorizeDownload(owner, files[0].ID); err != ErrForbidden {
+		t.Fatal("testdata must not be downloadable through the generic route")
 	}
 	node, err := s.Upload(ctx, owner, "history.txt", "text/plain", "v1")
 	if err != nil {
@@ -76,10 +76,13 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	restarted := open()
 	for _, file := range files {
 		record, err := restarted.AuthorizeDownload(owner, file.ID)
-		if err != nil {
+		if file.Category == TestData {
+			if err != ErrForbidden {
+				t.Fatalf("testdata download gate lost: %v", err)
+			}
+		} else if err != nil {
 			t.Fatal(err)
-		}
-		if record.Category != file.Category || record.OwnerID != owner {
+		} else if record.Category != file.Category || record.OwnerID != owner {
 			t.Fatal("metadata lost at restart")
 		}
 		raw, err := restarted.Get(ctx, file.ID)
@@ -101,17 +104,7 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	if raw, err := restarted.Get(ctx, restored.FileID); err != nil || raw != "v1" {
 		t.Fatalf("restore bytes: %q %v", raw, err)
 	}
-	if _, err := restarted.SetDownloadPolicy(ctx, owner, files[0].ID, false, "withdraw"); err != nil {
-		t.Fatal(err)
-	}
 	again := open()
-	if _, err := again.AuthorizeDownload(owner, files[0].ID); err != ErrForbidden {
-		t.Fatalf("revocation lost: %v", err)
-	}
-	history, err := again.DownloadPolicies(files[0].ID)
-	if err != nil || len(history) != 2 || history[0].Allowed != true || history[1].Allowed != false {
-		t.Fatalf("history lost: %+v %v", history, err)
-	}
 	if _, err := again.AuthorizeDownload(uuid.New(), files[2].ID); err != ErrForbidden {
 		t.Fatal("userdata owner bypass")
 	}

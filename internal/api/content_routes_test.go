@@ -366,7 +366,7 @@ func TestContentRoutesFailClosedOnCaptcha(t *testing.T) {
 	s := New(config.Config{
 		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
 		JWTAccessSecret: "a", JWTRefreshSecret: "r",
-		RecaptchaEnabled: true, RecaptchaSecretKey: "secret",
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaV3SecretKey: "secret",
 		RecaptchaVerifyURL: "http://127.0.0.1:1/unused",
 	})
 	_, token, err := s.auth.Register("content-captcha@example.com", "password1234", "Captcha")

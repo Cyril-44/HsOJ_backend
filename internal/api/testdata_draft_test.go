@@ -1,14 +1,21 @@
 package api
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
+	"context"
 	"github.com/google/uuid"
+
 	"hsoj/internal/problem"
+	"hsoj/internal/storage"
 )
 
 // doKey is doJSON plus an Idempotency-Key header.
@@ -32,7 +39,7 @@ func TestDraftEmptySavesAndEmptyPublishRejected(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "draft-empty@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "draft-empty", Locale: "en-US", Title: "Empty", TypeCode: "traditional",
+		Slug: "draft-empty", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Empty"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
@@ -72,7 +79,7 @@ func TestDraftPublishRestoreAndConflicts(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "draft-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "draft-task", Locale: "zh-CN", Title: "草稿题", TypeCode: "traditional",
+		Slug: "draft-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "草稿题"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -83,11 +90,11 @@ func TestDraftPublishRestoreAndConflicts(t *testing.T) {
 	}
 
 	caseJSON := func(input, answer string) string {
-		return fmt.Sprintf(`{"type":"traditional","weight":1,"input":{"text":%q},"expectedOutput":{"text":%q}}`, input, answer)
+		return fmt.Sprintf(`{"type":"traditional","input":{"text":%q},"expectedOutput":{"text":%q}}`, input, answer)
 	}
 	body := func(version int, input, answer, reason string) string {
 		return fmt.Sprintf(`{"expectedVersion":%d,"typeCode":"traditional","subtaskMode":false,"reason":%q,
-			"groups":[{"name":"samples","scoringType":"sum","scoreWeight":100,"cases":[%s]}]}`,
+			"groups":[{"name":"samples","scoringType":"sum","score":100,"cases":[%s]}]}`,
 			version, reason, caseJSON(input, answer))
 	}
 
@@ -150,8 +157,8 @@ func TestDraftPublishRestoreAndConflicts(t *testing.T) {
 	// Type switch without a matching judge config rolls back atomically:
 	// no new draft history, no new published data (acceptance 3).
 	switchBody := `{"expectedVersion":4,"typeCode":"interactive","subtaskMode":false,
-		"reason":"尝试发布交互题","groups":[{"name":"g","scoringType":"sum","scoreWeight":100,
-		"cases":[{"type":"interactive","weight":1}]}]}`
+		"reason":"尝试发布交互题","groups":[{"name":"g","scoringType":"sum","score":100,
+		"cases":[{"type":"interactive"}]}]}`
 	if record := doJSON(t, s, http.MethodPost, "/problems/draft-task/testdata/publish", ownerToken, switchBody); record.Code != http.StatusBadRequest {
 		t.Fatalf("interactive switch without interactor must 400: %d %s", record.Code, record.Body.String())
 	}
@@ -182,37 +189,34 @@ func TestTestdataFilePreviewBoundaries(t *testing.T) {
 	otherID, otherToken := fixUser(t, s, "preview-other@hsoj.local")
 	for _, owner := range []previewProblem{{id: ownerID, slug: "preview-task"}, {id: otherID, slug: "other-task"}} {
 		if _, err := s.problemService.CreateProblem(owner.id, problem.ProblemInput{
-			Slug: owner.slug, Locale: "en-US", Title: owner.slug, TypeCode: "traditional",
+			Slug: owner.slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: owner.slug}}, TypeCode: "traditional",
 			Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	upload := func(token, slug, content, contentB64 string) string {
-		bodyFmt := `{"category":"testdata","problemSlug":%q,"contentType":"text/plain"`
-		payload := fmt.Sprintf(bodyFmt+`,"content":%q}`, slug, content)
-		if contentB64 != "" {
-			payload = fmt.Sprintf(bodyFmt+`,"contentBase64":%q}`, slug, contentB64)
+	// JSON /files 只剩 assets：测试数据文件直接走存储服务（与物化 {text}
+	// 资产的 TestAssetStore 同一条路径）。
+	upload := func(owner uuid.UUID, slug, content, _ string) string {
+		record, err := s.storageService.Put(context.Background(), storage.TestData, owner, slug, content, "text/plain")
+		if err != nil {
+			t.Fatalf("upload %s: %v", slug, err)
 		}
-		record := doJSON(t, s, http.MethodPost, "/files", token, payload)
-		if record.Code != http.StatusCreated {
-			t.Fatalf("upload %s: %d %s", slug, record.Code, record.Body.String())
-		}
-		return extractFileID(t, record)
+		return record.ID
 	}
 
 	// 0, 1 and 1023 bytes are editable (UTF-8); 1024 and 1025 are not;
 	// Chinese counts by UTF-8 bytes (341 chars × 3 = 1023 → editable, 342 × 3 = 1026 → not).
-	empty := upload(ownerToken, "preview-task", "", "")
-	oneByte := upload(ownerToken, "preview-task", "x", "")
-	small := upload(ownerToken, "preview-task", strings.Repeat("a", 1023), "")
-	exact := upload(ownerToken, "preview-task", strings.Repeat("a", 1024), "")
-	over := upload(ownerToken, "preview-task", strings.Repeat("a", 1025), "")
-	chineseOK := upload(ownerToken, "preview-task", strings.Repeat("中", 341), "")
-	chineseBig := upload(ownerToken, "preview-task", strings.Repeat("中", 342), "")
-	binary := upload(ownerToken, "preview-task", "", "AAECA/8=")
-	foreign := upload(otherToken, "other-task", "small", "")
+	empty := upload(ownerID, "preview-task", "", "")
+	oneByte := upload(ownerID, "preview-task", "x", "")
+	small := upload(ownerID, "preview-task", strings.Repeat("a", 1023), "")
+	exact := upload(ownerID, "preview-task", strings.Repeat("a", 1024), "")
+	over := upload(ownerID, "preview-task", strings.Repeat("a", 1025), "")
+	chineseOK := upload(ownerID, "preview-task", strings.Repeat("中", 341), "")
+	chineseBig := upload(ownerID, "preview-task", strings.Repeat("中", 342), "")
+	binary := upload(ownerID, "preview-task", string([]byte{0, 1, 2, 3, 0xff}), "")
+	foreign := upload(otherID, "other-task", "small", "")
 
 	preview := func(token, slug, fileID string) *httptest.ResponseRecorder {
 		return doJSON(t, s, http.MethodGet, "/problems/"+slug+"/testdata/files/"+fileID+"/preview", token, "")
@@ -291,4 +295,60 @@ func extractFileID(t *testing.T, record *httptest.ResponseRecorder) string {
 	}
 	t.Fatalf("no file id in response: %s", body)
 	return ""
+}
+
+// 测试点引用题目文件空间（problem_file，左侧文件树）的文件是合法的：
+// 手动编辑的测试点会回存到文件树。
+func TestDraftAssetFromProblemFileSpace(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "draft-pf@hsoj.local")
+	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "draft-pf", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "PF"}}, TypeCode: "traditional",
+		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 上传两个配对文件到题目文件空间。
+	body := &bytes.Buffer{}
+	form := multipart.NewWriter(body)
+	for _, name := range []string{"1.in", "1.ans"} {
+		part, err := form.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(part, "42\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/problems/draft-pf/files", body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record := httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("problem-file upload: %d %s", record.Code, record.Body.String())
+	}
+	ids := regexp.MustCompile(`"id":"([0-9a-f-]{36})"`).FindAllStringSubmatch(record.Body.String(), -1)
+	if len(ids) < 2 {
+		t.Fatalf("expected 2 file ids: %s", record.Body.String())
+	}
+	inID, ansID := ids[0][1], ids[1][1]
+
+	// 引用 problem_file 文件的草稿保存成功。
+	draft := fmt.Sprintf(`{"expectedVersion":0,"typeCode":"traditional","subtaskMode":false,"groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":"%s"},"expectedOutput":{"fileId":"%s"}}]}],"reason":"tree refs"}`, inID, ansID)
+	record = doJSON(t, s, http.MethodPut, "/problems/draft-pf/testdata/draft", ownerToken, draft)
+	if record.Code != http.StatusOK {
+		t.Fatalf("draft with problem-file refs must save: %d %s", record.Code, record.Body.String())
+	}
+
+	// 跨题引用仍然拒绝。
+	other := fmt.Sprintf(`{"expectedVersion":1,"typeCode":"traditional","subtaskMode":false,"groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":"%s"}}]}],"reason":"cross"}`, uuid.NewString())
+	record = doJSON(t, s, http.MethodPut, "/problems/draft-pf/testdata/draft", ownerToken, other)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("cross-problem ref must 400: %d %s", record.Code, record.Body.String())
+	}
 }

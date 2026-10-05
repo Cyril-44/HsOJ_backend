@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"unicode/utf8"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -78,6 +79,10 @@ type TypeDefinition struct {
 	IsEnabled           bool           `json:"isEnabled"`
 }
 
+// LocalizedContent 是题面的一个「分支」：自定义命名的题面版本（如
+// Default-中文、AI-中译英-20260930、PDF 版）。Branch 为分支名（唯一键，
+// 自由文本）；Language 为可选的语言提示（zh-CN/en-US），供 AI 翻译定向
+// 与列表标题协商使用，不参与展示。
 type LocalizedContent struct {
 	StatementMode string             `json:"statementMode,omitempty"`
 	PDFFileID     *uuid.UUID         `json:"pdfFileId,omitempty"`
@@ -85,7 +90,8 @@ type LocalizedContent struct {
 	Constraints   string             `json:"constraints,omitempty"`
 	Sections      []StatementSection `json:"sections,omitempty"`
 
-	Locale     string `json:"locale"`
+	Branch     string `json:"branch"`
+	Language   string `json:"language,omitempty"`
 	Title      string `json:"title"`
 	Statement  string `json:"statement,omitempty"`
 	InputSpec  string `json:"inputSpec,omitempty"`
@@ -101,7 +107,7 @@ type Revision struct {
 	TypeConfig    map[string]any     `json:"typeConfig"`
 	TimeLimitMS   int                `json:"timeLimitMs"`
 	MemoryLimitKB int                `json:"memoryLimitKb"`
-	Locales       []LocalizedContent `json:"locales"`
+	Branches      []LocalizedContent `json:"branches"`
 	CreatedBy     uuid.UUID          `json:"createdBy"`
 	Reason        string             `json:"reason,omitempty"`
 	CreatedAt     time.Time          `json:"createdAt"`
@@ -114,6 +120,7 @@ type Problem struct {
 	BankID            uuid.UUID `json:"bankId"`
 	DomainID          uuid.UUID `json:"domainId"`
 	IsGloballyExposed bool      `json:"isGloballyExposed"`
+
 	Slug              string    `json:"slug"`
 	OwnerID           uuid.UUID `json:"ownerId"`
 	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
@@ -170,12 +177,12 @@ type ProblemInput struct {
 	Constraints   string             `json:"constraints,omitempty"`
 	Sections      []StatementSection `json:"sections,omitempty"`
 
-	Locales       []LocalizedContent `json:"locales,omitempty"`
+	Branches      []LocalizedContent `json:"branches,omitempty"`
 	Slug          string             `json:"slug"`
 	BankID        *uuid.UUID         `json:"bankId,omitempty"`
 	DomainID      uuid.UUID          `json:"domainId,omitempty"`
-	Locale        string             `json:"locale"`
-	Title         string             `json:"title"`
+	Branch        string             `json:"branch,omitempty"`
+	Title         string             `json:"title,omitempty"`
 	Statement     string             `json:"statement,omitempty"`
 	InputSpec     string             `json:"inputSpec,omitempty"`
 	OutputSpec    string             `json:"outputSpec,omitempty"`
@@ -196,7 +203,7 @@ type ProblemUpdate struct {
 	TypeConfig    *map[string]any     `json:"typeConfig,omitempty"`
 	TimeLimitMS   *int                `json:"timeLimitMs,omitempty"`
 	MemoryLimitKB *int                `json:"memoryLimitKb,omitempty"`
-	Locales       *[]LocalizedContent `json:"locales,omitempty"`
+	Branches      *[]LocalizedContent `json:"branches,omitempty"`
 	Reason        string              `json:"reason,omitempty"`
 }
 
@@ -215,51 +222,31 @@ type Case struct {
 	Type           string    `json:"type"`
 	Input          Asset     `json:"input,omitempty"`
 	ExpectedOutput Asset     `json:"expectedOutput,omitempty"`
-	Weight         float64   `json:"weight"`
-	// Score is the direct point value pinned by the draft; 0 = unset
-	// (weight-derived scoring applies).
-	Score  float64        `json:"score,omitempty"`
+	// 时间/内存/分数全部以组为单位记录；测试点不再携带这些字段。
 	Config map[string]any `json:"config,omitempty"`
 }
 
 type Group struct {
-	ID          uuid.UUID `json:"id"`
-	TestdataID  uuid.UUID `json:"testdataRevisionId"`
-	Name        string    `json:"name"`
-	Ordinal     int       `json:"ordinal"`
-	ScoreWeight float64   `json:"scoreWeight"`
-	// Score is the direct subtask score; when set, cases without their own
-	// score split it by weight.  ScoreWeight only applies when Score is 0.
-	Score float64 `json:"score,omitempty"`
+	ID         uuid.UUID `json:"id"`
+	TestdataID uuid.UUID `json:"testdataRevisionId"`
+	Name       string    `json:"name"`
+	Ordinal    int       `json:"ordinal"`
+	// Score 是该 subtask 的总分：Sum 组平均分摊到每个测试点；
+	// Min 组整组取此分。
+	Score float64 `json:"score"`
+	// 组级时空（0/缺省 = 继承题目修订；测试点不再单独记录）。
+	TimeLimitMS   int `json:"timeLimitMs,omitempty"`
+	MemoryLimitKB int `json:"memoryLimitKb,omitempty"`
 	// ScoringType aggregates case scores into the subtask score: sum adds
 	// every case, group_min is all-or-nothing (maxScore × the weakest
 	// case's percentage — 0 unless every case passes).  Empty defaults
 	// to sum.
 	ScoringType string `json:"scoringType,omitempty"`
 	// DependencyGroupIDs lists the subtasks that must all be fully accepted
-	// before this group scores.  Legacy single-dependency snapshots (the
-	// v1 dependencyGroupId field) unmarshal as one-element slices.
+	// before this group scores (SCC-condensed at aggregation time).
 	DependencyGroupIDs []uuid.UUID    `json:"dependencyGroupIds,omitempty"`
 	CheckerConfig      map[string]any `json:"checkerConfig,omitempty"`
 	Cases              []Case         `json:"cases"`
-}
-
-// UnmarshalJSON migrates the legacy single-value dependencyGroupId onto the
-// dependencyGroupIds slice (snapshot restore path).
-func (g *Group) UnmarshalJSON(data []byte) error {
-	type groupAlias Group
-	var aux struct {
-		groupAlias
-		DependencyGroupID uuid.UUID `json:"dependencyGroupId"`
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	*g = Group(aux.groupAlias)
-	if aux.DependencyGroupID != uuid.Nil && len(g.DependencyGroupIDs) == 0 {
-		g.DependencyGroupIDs = []uuid.UUID{aux.DependencyGroupID}
-	}
-	return nil
 }
 
 type TestDataRevision struct {
@@ -372,7 +359,7 @@ type Service struct {
 
 func NewService(identities ...IdentityDirectory) *Service {
 	mainBank := Bank{
-		ID: uuid.New(), Slug: "main", DisplayName: "Main local problem bank",
+		ID: uuid.New(), Slug: "main", DisplayName: "Main",
 		Kind: BankKindLocal, Adapter: "builtin", IsPrimary: true, IsEnabled: true,
 		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
 	}
@@ -654,14 +641,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if err := ValidateProblemLanguages(input.Languages); err != nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	localized := input.Locales
-	if localized == nil {
-		localized = []LocalizedContent{{Locale: input.Locale, Title: input.Title, Statement: input.Statement, InputSpec: input.InputSpec, OutputSpec: input.OutputSpec,
-			StatementMode: input.StatementMode, PDFFileID: input.PDFFileID, Samples: input.Samples, Constraints: input.Constraints, Sections: input.Sections}}
-	} else if input.Locale != "" || input.Title != "" || input.Statement != "" || input.InputSpec != "" || input.OutputSpec != "" || input.StatementMode != "" || input.PDFFileID != nil || len(input.Samples) > 0 || input.Constraints != "" || len(input.Sections) > 0 {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	locales, err := s.normalizeLocales(localized)
+	locales, err := s.normalizeBranches(input.Branches)
 	if err != nil {
 		return ProblemDetail{}, err
 	}
@@ -686,7 +666,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
-		Locales:   locales,
+		Branches: locales,
 		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
 	}
 	p.revisions = append(p.revisions, revision)
@@ -800,7 +780,7 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: len(p.revisions) + 1, Visibility: current.Visibility,
 		TypeCode: current.TypeCode, TypeConfig: cloneMap(current.TypeConfig),
 		TimeLimitMS: current.TimeLimitMS, MemoryLimitKB: current.MemoryLimitKB,
-		Locales: cloneLocales(current.Locales), CreatedBy: actor,
+		Branches: cloneBranches(current.Branches), CreatedBy: actor,
 		Reason: normalizeRevisionReason(update.Reason), CreatedAt: now, State: current.State,
 	}
 	if current.State == StateActive {
@@ -825,19 +805,19 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 	if update.MemoryLimitKB != nil {
 		next.MemoryLimitKB = *update.MemoryLimitKB
 	}
-	if update.Locales != nil {
-		next.Locales = cloneLocales(*update.Locales)
+	if update.Branches != nil {
+		next.Branches = cloneBranches(*update.Branches)
 	}
 	if !validVisibility(next.Visibility) || !s.validTypeLocked(next.TypeCode, next.TypeConfig) ||
 		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) ||
 		!validRevisionReason(update.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	locales, err := s.normalizeLocales(next.Locales)
+	locales, err := s.normalizeBranches(next.Branches)
 	if err != nil {
 		return ProblemDetail{}, err
 	}
-	next.Locales = locales
+	next.Branches = locales
 	return s.commitRevisionLocked(p, next)
 }
 
@@ -863,7 +843,7 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
 	current.CreatedAt = now
 	current.PublishedAt = nil
 	current.State = StateRetracted
-	current.Locales = cloneLocales(current.Locales)
+	current.Branches = cloneBranches(current.Branches)
 	current.TypeConfig = cloneMap(current.TypeConfig)
 	if _, err := s.commitRevisionLocked(p, current); err != nil {
 		return err
@@ -903,7 +883,7 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	source.CreatedAt = now
 	source.State = StateActive
 	source.PublishedAt = &now
-	source.Locales = cloneLocales(source.Locales)
+	source.Branches = cloneBranches(source.Branches)
 	source.TypeConfig = cloneMap(source.TypeConfig)
 	if _, err := s.commitRevisionLocked(p, source); err != nil {
 		return ProblemDetail{}, err
@@ -943,7 +923,7 @@ func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.
 			next.CreatedAt = time.Now().UTC()
 			next.PublishedAt = &next.CreatedAt
 			next.State = StateActive
-			next.Locales = cloneLocales(old.Locales)
+			next.Branches = cloneBranches(old.Branches)
 			next.TypeConfig = cloneMap(old.TypeConfig)
 			return s.commitRevisionLocked(p, next)
 		}
@@ -977,26 +957,27 @@ func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.
 		next.CreatedAt = now
 		next.PublishedAt = &now
 		next.State = StateActive
-		next.Locales = cloneLocales(old.Locales)
+		next.Branches = cloneBranches(old.Branches)
 		next.TypeConfig = cloneMap(old.TypeConfig)
 		return s.commitRevisionLocked(p, next)
 	}
 	return ProblemDetail{}, ErrNotFound
 }
 
-func (s *Service) Locales(actor uuid.UUID, slug string) ([]LocalizedContent, error) {
+func (s *Service) Branches(actor uuid.UUID, slug string) ([]LocalizedContent, error) {
 	detail, err := s.Problem(actor, slug)
 	if err != nil {
 		return nil, err
 	}
-	return detail.CurrentRevision.Locales, nil
+	return detail.CurrentRevision.Branches, nil
 }
 
-func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content LocalizedContent, reason string) (ProblemDetail, error) {
-	if !validRevisionReason(reason) || !validLocale(locale) || !validLocale(content.Locale) || locale != content.Locale {
+func (s *Service) PutBranch(actor uuid.UUID, slug string, branch string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	branch = strings.TrimSpace(branch)
+	if !validRevisionReason(reason) || !validBranch(branch) || !validBranch(content.Branch) || branch != content.Branch {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	content.Locale = locale
+	content.Branch = branch
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -1007,10 +988,10 @@ func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content
 	if !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
-	locales := cloneLocales(current.Locales)
+	locales := cloneBranches(current.Branches)
 	found := false
 	for i := range locales {
-		if locales[i].Locale == content.Locale {
+		if locales[i].Branch == content.Branch {
 			locales[i] = content
 			found = true
 		}
@@ -1018,11 +999,11 @@ func (s *Service) PutLocale(actor uuid.UUID, slug string, locale string, content
 	if !found {
 		locales = append(locales, content)
 	}
-	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &locales, Reason: reason})
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &locales, Reason: reason})
 }
 
-func (s *Service) DeleteLocale(actor uuid.UUID, slug string, locale, reason string) (ProblemDetail, error) {
-	if !validRevisionReason(reason) || !validLocale(locale) {
+func (s *Service) DeleteBranch(actor uuid.UUID, slug string, branch, reason string) (ProblemDetail, error) {
+	if !validRevisionReason(reason) || !validBranch(branch) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	s.mu.Lock()
@@ -1035,17 +1016,17 @@ func (s *Service) DeleteLocale(actor uuid.UUID, slug string, locale, reason stri
 	if !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
-	locales := cloneLocales(current.Locales)
+	locales := cloneBranches(current.Branches)
 	filtered := locales[:0]
 	for _, item := range locales {
-		if item.Locale != locale {
+		if item.Branch != branch {
 			filtered = append(filtered, item)
 		}
 	}
 	if len(filtered) == 0 || len(filtered) == len(locales) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &filtered, Reason: reason})
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &filtered, Reason: reason})
 }
 
 func (s *Service) TestDataRevision(actor uuid.UUID, slug, id string) (TestDataRevision, error) {
@@ -1301,7 +1282,7 @@ func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
 		if locale.ID != p.CurrentRevisionID {
 			continue
 		}
-		for _, content := range locale.Locales {
+		for _, content := range locale.Branches {
 			if strings.Contains(strings.ToLower(content.Title), q) {
 				return true
 			}
@@ -1310,15 +1291,17 @@ func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
 	return false
 }
 
-// ApplyTranslatedLocale commits a translated locale authored by actor.
+// ApplyTranslatedBranch commits an AI-translated branch authored by actor.
 // Translation is deliberately open to any logged-in user (not only the
 // problem's editors): the new revision records them as the author and the
-// reason marks the write as a machine-assisted translation.  overwrite
-// replaces an existing target locale; without it a present locale is a
-// conflict.
-func (s *Service) ApplyTranslatedLocale(actor uuid.UUID, slug string, content LocalizedContent, overwrite bool, reason string) (ProblemDetail, error) {
-	content.Locale = canonicalLocale(content.Locale)
-	if actor == uuid.Nil || !validLocale(content.Locale) || strings.TrimSpace(content.Title) == "" {
+// reason marks the write as a machine-assisted translation.  The caller
+// names the branch (e.g. AI-中译英-20260930); an existing branch with the
+// same name is replaced (same-day re-translate overwrites in place).
+func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	content.Branch = strings.TrimSpace(content.Branch)
+	content.Language = canonicalLocale(content.Language)
+	if actor == uuid.Nil || !validBranch(content.Branch) || !validLanguage(content.Language) ||
+		strings.TrimSpace(content.Title) == "" {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	if !validRevisionReason(reason) {
@@ -1334,18 +1317,13 @@ func (s *Service) ApplyTranslatedLocale(actor uuid.UUID, slug string, content Lo
 	if !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
-	for _, locale := range current.Locales {
-		if locale.Locale == content.Locale && !overwrite {
-			return ProblemDetail{}, ErrSlugExists
-		}
-	}
 	if err := s.validateStatement(content); err != nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	locales := cloneLocales(current.Locales)
+	locales := cloneBranches(current.Branches)
 	replaced := false
 	for i := range locales {
-		if locales[i].Locale == content.Locale {
+		if locales[i].Branch == content.Branch {
 			locales[i] = content
 			replaced = true
 		}
@@ -1353,7 +1331,7 @@ func (s *Service) ApplyTranslatedLocale(actor uuid.UUID, slug string, content Lo
 	if !replaced {
 		locales = append(locales, content)
 	}
-	return s.updateProblemLocked(actor, p, ProblemUpdate{Locales: &locales, Reason: reason})
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &locales, Reason: reason})
 }
 
 // problemInDomainScope: root scope (zero UUID) covers home-owned root
@@ -1564,6 +1542,28 @@ func canonicalLocale(locale string) string {
 
 func validLocale(locale string) bool {
 	return locale == "zh-CN" || locale == "en-US"
+}
+
+// validLanguage: 分支的语言提示要么为空（未指定），要么是受支持的 UI 语言。
+func validLanguage(language string) bool {
+	return language == "" || validLocale(language)
+}
+
+// validBranch: 分支名为自由文本（可含中文），但不含路径分隔符与控制字符，
+// 长度 1..64（按 rune），同一修订内唯一（由 normalizeBranches 保证）。
+func validBranch(branch string) bool {
+	if branch == "" || utf8.RuneCountInString(branch) > 64 {
+		return false
+	}
+	if strings.ContainsAny(branch, "/\\\x00") {
+		return false
+	}
+	for _, r := range branch {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func validRevisionReason(reason string) bool {

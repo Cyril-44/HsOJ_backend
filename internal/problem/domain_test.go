@@ -59,7 +59,7 @@ func TestProblemDomainTiers(t *testing.T) {
 	// Team tier: members create inside the domain; the problem defaults to
 	// team-visible (public within the domain).
 	created, err := service.CreateProblem(member, ProblemInput{
-		DomainID: team.ID, Slug: "team-task", Locale: "en-US", Title: "Team task",
+		DomainID: team.ID, Slug: "team-task", Branches: []LocalizedContent{{Branch: "en-US", Title: "Team task"}},
 		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -77,7 +77,7 @@ func TestProblemDomainTiers(t *testing.T) {
 	}
 	// Outsiders cannot create team problems.
 	if _, err := service.CreateProblem(outsider, ProblemInput{
-		DomainID: team.ID, Slug: "intruder", Locale: "en-US", Title: "x",
+		DomainID: team.ID, Slug: "intruder", Branches: []LocalizedContent{{Branch: "en-US", Title: "x"}},
 		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != ErrUnauthorized {
 		t.Fatalf("outsider create must be denied: %v", err)
@@ -85,7 +85,7 @@ func TestProblemDomainTiers(t *testing.T) {
 
 	// Personal tier: a root-domain problem defaults to private (owner-only).
 	personal, err := service.CreateProblem(outsider, ProblemInput{
-		Slug: "my-draft", Locale: "en-US", Title: "Draft", TypeCode: "traditional",
+		Slug: "my-draft", Branches: []LocalizedContent{{Branch: "en-US", Title: "Draft"}}, TypeCode: "traditional",
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -108,7 +108,7 @@ func TestProblemGlobalExposure(t *testing.T) {
 	directory.admins[platform] = true
 
 	if _, err := service.CreateProblem(member, ProblemInput{
-		DomainID: team.ID, Slug: "exposable", Locale: "en-US", Title: "T",
+		DomainID: team.ID, Slug: "exposable", Branches: []LocalizedContent{{Branch: "en-US", Title: "T"}},
 		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)

@@ -107,8 +107,8 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.IdempotencyKey() != "job-1:1" {
-		t.Fatalf("unexpected idempotency key: %s", decoded.IdempotencyKey())
+	if decoded.idempotencyKey() != "job-1:1" {
+		t.Fatalf("unexpected idempotency key: %s", decoded.idempotencyKey())
 	}
 }
 

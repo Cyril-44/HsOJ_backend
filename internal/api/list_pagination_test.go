@@ -1,11 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -151,5 +155,146 @@ func TestSubmissionsPaginationAndUserSearch(t *testing.T) {
 	f.s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK || !json.Valid(record.Body.Bytes()) {
 		t.Fatalf("cursor mode: %d", record.Code)
+	}
+}
+
+func TestProblemFileSpace(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "pfs-owner@hsoj.local")
+	_, outsiderToken := fixUser(t, s, "pfs-outsider@hsoj.local")
+	mustCreateProblem(t, s, ownerID, "pfs-probe", uuid.Nil, problem.VisibilityPublic, false)
+
+	// Upload two named files (multipart).
+	body := &bytes.Buffer{}
+	form := multipart.NewWriter(body)
+	for _, name := range []string{"a.in", "a.out"} {
+		part, err := form.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(part, "1 2\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/problems/pfs-probe/files", body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record := httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", record.Code, record.Body.String())
+	}
+	var uploaded struct {
+		Data struct {
+			Items []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Path string `json:"path"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &uploaded); err != nil || len(uploaded.Data.Items) != 2 {
+		t.Fatalf("upload decode: %v %s", err, record.Body.String())
+	}
+	// The web tree reads `path`（虚拟目录相对路径）；it must be present.
+	for _, item := range uploaded.Data.Items {
+		if item.Path == "" {
+			t.Fatalf("upload item missing path: %+v", item)
+		}
+	}
+
+	// List carries names; outsiders are rejected.
+	request = httptest.NewRequest(http.MethodGet, "/problems/pfs-probe/files", nil)
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusOK {
+		t.Fatalf("list: %d", record.Code)
+	}
+	var listed struct {
+		Data struct {
+			Items []struct {
+				Name string `json:"name"`
+				Path string `json:"path"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &listed); err != nil || len(listed.Data.Items) != 2 {
+		t.Fatalf("list decode: %v %s", err, record.Body.String())
+	}
+	for _, item := range listed.Data.Items {
+		if item.Path != item.Name {
+			t.Fatalf("list item path != name: %+v", item)
+		}
+		if item.Name != "a.in" && item.Name != "a.out" {
+			t.Fatalf("unexpected name %q", item.Name)
+		}
+	}
+	request = httptest.NewRequest(http.MethodGet, "/problems/pfs-probe/files", nil)
+	request.Header.Set("Authorization", "Bearer "+outsiderToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusForbidden {
+		t.Fatalf("outsider list: %d", record.Code)
+	}
+
+	// Path-aware upload (folder drop semantics) into a subdirectory.
+	body.Reset()
+	form = multipart.NewWriter(body)
+	form.WriteField("path", "cases/sub")
+	part, _ := form.CreateFormFile("file", "1.in")
+	io.WriteString(part, "1 2\n")
+	form.Close()
+	request = httptest.NewRequest(http.MethodPost, "/problems/pfs-probe/files", body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("path upload: %d %s", record.Code, record.Body.String())
+	}
+	var nested struct {
+		Data struct {
+			Items []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	json.Unmarshal(record.Body.Bytes(), &nested)
+	if nested.Data.Items[0].Name != "cases/sub/1.in" {
+		t.Fatalf("nested path: %q", nested.Data.Items[0].Name)
+	}
+
+	// Move it.
+	request = httptest.NewRequest(http.MethodPatch, "/problems/pfs-probe/files/"+nested.Data.Items[0].ID, strings.NewReader(`{"path":"moved/1.in"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusOK {
+		t.Fatalf("move: %d %s", record.Code, record.Body.String())
+	}
+
+	// `..` traversal is rejected.
+	request = httptest.NewRequest(http.MethodPatch, "/problems/pfs-probe/files/"+nested.Data.Items[0].ID, strings.NewReader(`{"path":"../escape"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("traversal: %d", record.Code)
+	}
+
+	// Delete removes the entry.
+	request = httptest.NewRequest(http.MethodDelete, "/problems/pfs-probe/files/"+uploaded.Data.Items[0].ID, nil)
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", record.Code, record.Body.String())
 	}
 }

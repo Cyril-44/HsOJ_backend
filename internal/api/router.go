@@ -119,8 +119,8 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		client = redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
 	}
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
-	problemService := problem.NewService(authService)
 	domainService := domain.NewService(authService)
+	problemService := problem.NewService(problemIdentities{accounts: authService, domains: domainService})
 	problemService.SetDomainPermissions(domainService)
 	contentService := content.NewService(domainService, authService)
 
@@ -171,7 +171,10 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 	problemService.SetTestAssetStore(func(actor uuid.UUID, slug string, asset problem.Asset) (problem.Asset, error) {
 		if asset.FileID != uuid.Nil {
 			record, err := storageService.Record(asset.FileID.String())
-			if err != nil || record.Category != storage.TestData || record.ProblemSlug != slug || asset.Text != "" {
+			// 合法引用：本题的 testdata 文件，或本题文件空间（problem_file，
+			// 左侧文件树）里的文件——测试点回存会把手动编辑写进文件树。
+			if err != nil || record.ProblemSlug != slug || asset.Text != "" ||
+				(record.Category != storage.TestData && record.Category != storage.ProblemFile) {
 				return problem.Asset{}, problem.ErrInvalidInput
 			}
 			return asset, nil
@@ -255,13 +258,14 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 				})
 			}
 			content := problem.LocalizedContent{
-				Locale:        job.TargetLocale,
+				Branch:        aiBranchName(job.TargetLanguage, job.CreatedDay),
+				Language:      job.TargetLanguage,
 				Title:         job.Title,
 				StatementMode: "custom",
 				Sections:      sections,
 			}
-			_, err := problemService.ApplyTranslatedLocale(job.Actor, job.ProblemSlug, content,
-				job.Overwrite, fmt.Sprintf("translated from %s (task %s)", job.SourceLocale, job.TaskID))
+			_, err := problemService.ApplyTranslatedBranch(job.Actor, job.ProblemSlug, content,
+				fmt.Sprintf("AI translated from %s to %s (task %s)", job.SourceBranch, job.TargetLanguage, job.TaskID))
 			return err
 		},
 		func(ctx context.Context, task *translate.Task) (translate.Job, error) {
@@ -524,11 +528,13 @@ func (s *Server) Router() http.Handler {
 			r.Get("/users/search", s.userSearch)
 			r.Get("/users/{id}/profile", s.publicProfile)
 			r.Get("/domains/{domainId}", s.domainProfile)
+			r.Get("/domains/{domainId}/users", s.domainUsers)
 			r.Get("/problems/{slug}/revisions", s.problemRevisions)
-			r.Get("/problems/{slug}/locales", s.problemLocales)
+			r.Get("/problems/{slug}/branches", s.problemBranches)
 			r.Get("/problems/{slug}/grants", s.problemGrants)
 			r.Get("/problems/{slug}/testdata/draft", s.testdataDraftGet)
 			r.Get("/problems/{slug}/testdata/draft/history", s.testdataDraftHistory)
+			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.With(s.requireRecaptcha("file_read", true)).Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -536,9 +542,14 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems", s.createProblem)
 				r.Patch("/problems/{slug}", s.updateProblem)
 				r.Patch("/problems/{slug}/meta", s.problemMetaPatch)
-				r.Post("/problems/{slug}/locales", s.createProblemLocale)
-				r.Patch("/problems/{slug}/locales/{locale}", s.updateProblemLocale)
-				r.Delete("/problems/{slug}/locales/{locale}", s.deleteProblemLocale)
+				r.Post("/problems/{slug}/files", s.problemFileUpload)
+				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
+				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
+				r.Post("/problems/{slug}/files/{fileId}/extract", s.problemFileExtract)
+				r.Post("/problems/{slug}/files/import", s.problemFileImport)
+				r.Post("/problems/{slug}/branches", s.createProblemBranch)
+				r.Patch("/problems/{slug}/branches/{branch}", s.updateProblemBranch)
+				r.Delete("/problems/{slug}/branches/{branch}", s.deleteProblemBranch)
 				r.Put("/problems/{slug}/testdata/draft", s.testdataDraftPut)
 				r.Post("/problems/{slug}/testdata/draft/restore", s.testdataDraftRestore)
 				r.Post("/problems/{slug}/testdata/publish", s.testdataPublish)
@@ -565,9 +576,8 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.Post("/files", s.uploadFile)
 				r.Post("/files/import", s.importFile)
-				r.With(s.requireRecaptcha("file_write", true)).Patch("/files/{id}/download-policy", s.updateDownloadPolicy)
 			})
-			r.Get("/files/{id}/download-policy", s.downloadPolicy)
+
 			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
 			// Cloud drive (MinIO-backed, per-user, versioned).
 			r.Get("/drives/me", s.driveMe)
@@ -1483,59 +1493,59 @@ func (s *Server) exposeProblem(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, updated)
 }
 
-func (s *Server) problemLocales(w http.ResponseWriter, r *http.Request) {
+func (s *Server) problemBranches(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	items, err := s.problemService.Locales(u.ID, chi.URLParam(r, "slug"))
+	items, err := s.problemService.Branches(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
-func (s *Server) createProblemLocale(w http.ResponseWriter, r *http.Request) {
+func (s *Server) createProblemBranch(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		problem.LocalizedContent
 		Reason string `json:"reason"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid branch content", nil)
 		return
 	}
-	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), input.Locale, input.LocalizedContent, input.Reason)
+	updated, err := s.problemService.PutBranch(u.ID, chi.URLParam(r, "slug"), input.Branch, input.LocalizedContent, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
 	httpx.Write(w, r, http.StatusCreated, updated)
 }
-func (s *Server) updateProblemLocale(w http.ResponseWriter, r *http.Request) {
+func (s *Server) updateProblemBranch(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		problem.LocalizedContent
 		Reason string `json:"reason"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale content", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid branch content", nil)
 		return
 	}
-	updated, err := s.problemService.PutLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input.LocalizedContent, input.Reason)
+	updated, err := s.problemService.PutBranch(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "branch"), input.LocalizedContent, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, updated)
 }
-func (s *Server) deleteProblemLocale(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deleteProblemBranch(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		Reason string `json:"reason"`
 	}
 	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid locale deletion request", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid branch deletion request", nil)
 		return
 	}
-	updated, err := s.problemService.DeleteLocale(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "locale"), input.Reason)
+	updated, err := s.problemService.DeleteBranch(u.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "branch"), input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1631,8 +1641,11 @@ func (s *Server) testdataFilePreview(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "problem edit permission is required", nil)
 		return
 	}
+	// 合法来源：本题的 testdata 文件，或本题文件空间（左侧文件树——测试点
+	// 可引用树内文件）里的文件。
 	record, err := s.storageService.Record(fileID.String())
-	if err != nil || record.Category != storage.TestData || record.ProblemSlug != slug {
+	if err != nil || record.ProblemSlug != slug ||
+		(record.Category != storage.TestData && record.Category != storage.ProblemFile) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "testdata file not found", nil)
 		return
 	}
@@ -2127,11 +2140,18 @@ func canonicalTargetLocale(raw string) string {
 	return normalized
 }
 
+// aiBranchName 命名翻译产物分支：AI-中译英-YYYYMMDD / AI-英译中-YYYYMMDD。
+func aiBranchName(targetLanguage, day string) string {
+	if targetLanguage == "zh-CN" {
+		return fmt.Sprintf("AI-英译中-%s", day)
+	}
+	return fmt.Sprintf("AI-中译英-%s", day)
+}
+
 func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		TargetLocale string `json:"targetLocale"`
-		Overwrite    bool   `json:"overwrite"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "targetLocale is required",
@@ -2150,21 +2170,15 @@ func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	exists := false
-	for _, locale := range detail.CurrentRevision.Locales {
-		if strings.EqualFold(locale.Locale, input.TargetLocale) {
-			exists = true
-		}
+	if translationSourceBranch(detail.CurrentRevision.Branches, targetLocale) == nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "translation_rejected", "no non-AI branch with a title to translate from", nil)
+		return
 	}
-	task, err := s.translator.Enqueue(slug, canonicalTargetLocale(input.TargetLocale), u.ID, exists && !input.Overwrite)
+	// 译入语言以 AI 分支落盘（AI-中译英-YYYYMMDD）：同日重译覆盖同名分支，
+	// 不再与现有分支冲突。
+	task, err := s.translator.Enqueue(slug, targetLocale, u.ID)
 	if err != nil {
-		code := http.StatusConflict
-		if errors.Is(err, translate.ErrLLMNotConfigured) {
-			code = http.StatusServiceUnavailable
-		} else if !exists {
-			code = http.StatusBadRequest
-		}
-		httpx.Fail(w, r, code, "translation_rejected", err.Error(), nil)
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "translation_rejected", err.Error(), nil)
 		return
 	}
 	httpx.Write(w, r, http.StatusAccepted, task)
@@ -2203,22 +2217,36 @@ func (s *Server) adminTestLLMConfig(w http.ResponseWriter, r *http.Request) {
 // source locale is the problem's primary titled locale; only prose pieces
 // (markdown bodies and sample explanations) are translated — sample
 // inputs/outputs are data and stay verbatim.
-func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (translate.Job, error) {
-	current := detail.CurrentRevision.Locales
-	var source *problem.LocalizedContent
-	for i := range current {
-		if current[i].Locale != task.TargetLocale && strings.TrimSpace(current[i].Title) != "" {
-			source = &current[i]
-			break
+// translationSourceBranch picks the branch to translate FROM: prefer a
+// titled non-AI branch whose language hint differs from the target; fall
+// back to any titled non-AI branch (unhinted Default-style branches).
+func translationSourceBranch(branches []problem.LocalizedContent, target string) *problem.LocalizedContent {
+	var fallback *problem.LocalizedContent
+	for i := range branches {
+		if strings.TrimSpace(branches[i].Title) == "" || strings.HasPrefix(branches[i].Branch, "AI-") {
+			continue
+		}
+		if fallback == nil {
+			fallback = &branches[i]
+		}
+		if branches[i].Language != target {
+			return &branches[i]
 		}
 	}
+	return fallback
+}
+
+func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (translate.Job, error) {
+	source := translationSourceBranch(detail.CurrentRevision.Branches, task.TargetLocale)
 	if source == nil {
-		return translate.Job{}, fmt.Errorf("no source locale to translate from")
+		return translate.Job{}, fmt.Errorf("no source branch to translate from")
 	}
+	day := time.Now().Format("20060102")
 	job := translate.Job{
 		TaskID: task.ID, ProblemSlug: task.ProblemSlug, Actor: task.Actor,
-		SourceLocale: source.Locale, TargetLocale: task.TargetLocale,
-		Title: source.Title,
+		SourceBranch: source.Branch, TargetLanguage: task.TargetLocale,
+		CreatedDay: day,
+		Title:      source.Title,
 	}
 	for _, section := range source.Sections {
 		switch section.Type {

@@ -30,7 +30,7 @@ func TestReadOnlyAuthRoutesDoNotRequireCaptcha(t *testing.T) {
 	s := New(config.Config{
 		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
 		JWTAccessSecret: "a", JWTRefreshSecret: "r",
-		RecaptchaEnabled: true, RecaptchaSecretKey: "secret",
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaV3SecretKey: "secret",
 		RecaptchaVerifyURL: "http://127.0.0.1:1/unused",
 	})
 	_, token, err := s.auth.Register("reads@example.com", "password1234", "Reads")
@@ -248,7 +248,7 @@ func TestProblemBankTypeRevisionAndTestdataEndpoints(t *testing.T) {
 	}
 
 	body := `{
-		"slug":"communication-task","locale":"zh-CN","title":"通信题",
+		"slug":"communication-task","branches":[{"branch":"zh-CN","title":"通信题"}],
 		"typeCode":"communication","typeConfig":{"interactor":{"text":"#include \"testlib.h\"\nint main(){}"},"communication":{"mode":"dual_source"}},
 		"visibility":"private","timeLimitMs":2000,"memoryLimitKb":262144
 	}`
@@ -272,8 +272,8 @@ func TestProblemBankTypeRevisionAndTestdataEndpoints(t *testing.T) {
 	testdataBody := `{
 		"expectedVersion":0,"typeCode":"communication","subtaskMode":false,
 		"reason":"publish fixture",
-		"groups":[{"name":"defaults","scoringType":"sum","scoreWeight":100,"cases":[
-			{"type":"communication","weight":1}
+		"groups":[{"name":"defaults","scoringType":"sum","score":100,"cases":[
+			{"type":"communication"}
 		]}]
 	}`
 	request = authHeader(httptest.NewRequest(http.MethodPost, "/problems/communication-task/testdata/publish", strings.NewReader(testdataBody)))
@@ -302,7 +302,7 @@ func TestProblemResourcePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
-		Slug: "private-problem", Locale: "en-US", Title: "Private", TypeCode: "traditional",
+		Slug: "private-problem", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Private"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -343,8 +343,31 @@ func TestProblemResourcePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	teamID := uuid.New()
-	if err := s.auth.AddTeamMember(teamID, teamViewer.ID); err != nil {
+	request = httptest.NewRequest(http.MethodPost, "/teams", strings.NewReader(`{"name":"Problem Grant Team"}`))
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create team: %d %s", record.Code, record.Body.String())
+	}
+	var grantTeam struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &grantTeam); err != nil {
+		t.Fatal(err)
+	}
+	memberBody := fmt.Sprintf(`{"userId":"%s","reason":"grant team membership"}`, teamViewer.ID)
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+grantTeam.Data.ID+"/members", strings.NewReader(memberBody))
+	request.Header.Set("Authorization", "Bearer "+ownerToken)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("add team member: %d %s", record.Code, record.Body.String())
+	}
+	teamID, err := uuid.Parse(grantTeam.Data.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	grantBody = fmt.Sprintf(`{"subjectKind":"team","subjectId":%q,"permission":"edit","effect":"allow","reason":"grant team editor"}`, teamID)
@@ -399,7 +422,7 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 		Visibility    string                     `json:"visibility"`
 		TimeLimitMS   int                        `json:"timeLimitMs"`
 		MemoryLimitKB int                        `json:"memoryLimitKb"`
-		Locales       []problem.LocalizedContent `json:"locales"`
+		Branches      []problem.LocalizedContent `json:"branches"`
 		State         string                     `json:"state"`
 	}
 	type detail struct {
@@ -436,7 +459,7 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 	}
 
 	record, created := do(http.MethodPost, "/problems", `{
-		"slug":"lifecycle-problem","locale":"zh-CN","title":"第一版",
+		"slug":"lifecycle-problem","branches":[{"branch":"zh-CN","title":"第一版"}],
 		"statement":"初始描述","typeCode":"traditional","typeConfig":{},
 		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
 	}`)
@@ -452,14 +475,14 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 	if created.Grants == nil || len(created.Grants) != 0 {
 		t.Fatalf("create grants must be an empty array, got %#v", created.Grants)
 	}
-	if len(created.CurrentRevision.Locales) != 1 || created.CurrentRevision.Locales[0].Locale != "zh-CN" {
-		t.Fatalf("create locale was not preserved exactly: %#v", created.CurrentRevision.Locales)
+	if len(created.CurrentRevision.Branches) != 1 || created.CurrentRevision.Branches[0].Branch != "zh-CN" {
+		t.Fatalf("create locale was not preserved exactly: %#v", created.CurrentRevision.Branches)
 	}
 
 	record, updated := do(http.MethodPatch, "/problems/lifecycle-problem", `{
-		"locales":[
-			{"locale":"zh-CN","title":"第二版","statement":"第二版描述"},
-			{"locale":"en-US","title":"Version 2","statement":"Second statement"}
+		"branches":[
+			{"branch":"zh-CN","title":"第二版","statement":"第二版描述"},
+			{"branch":"en-US","title":"Version 2","statement":"Second statement"}
 		]
 	}`)
 	if record.Code != http.StatusOK {
@@ -470,8 +493,8 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 		t.Fatalf("first patch did not create and point to revision 2: %#v", updated)
 	}
 	if updated.CurrentRevision.Visibility != "private" || updated.CurrentRevision.TimeLimitMS != 1000 ||
-		updated.CurrentRevision.MemoryLimitKB != 262144 || updated.CurrentRevision.Locales[0].Locale != "zh-CN" ||
-		updated.CurrentRevision.Locales[1].Locale != "en-US" {
+		updated.CurrentRevision.MemoryLimitKB != 262144 || updated.CurrentRevision.Branches[0].Branch != "zh-CN" ||
+		updated.CurrentRevision.Branches[1].Branch != "en-US" {
 		t.Fatalf("first patch did not inherit and preserve current values: %#v", updated.CurrentRevision)
 	}
 
@@ -490,9 +513,9 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 
 	record, activePatch := do(http.MethodPatch, "/problems/lifecycle-problem", `{
 		"visibility":"public","timeLimitMs":3000,"memoryLimitKb":524288,
-		"locales":[
-			{"locale":"zh-CN","title":"第三版","statement":"第三版新描述","inputSpec":"新输入","outputSpec":"新输出"},
-			{"locale":"en-US","title":"Version 3","statement":"Third statement"}
+		"branches":[
+			{"branch":"zh-CN","title":"第三版","statement":"第三版新描述","inputSpec":"新输入","outputSpec":"新输出"},
+			{"branch":"en-US","title":"Version 3","statement":"Third statement"}
 		]
 	}`)
 	if record.Code != http.StatusOK || activePatch.CurrentRevision.RevisionNo != 4 ||
@@ -501,14 +524,14 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 	}
 	current := activePatch.CurrentRevision
 	if current.State != "active" || current.Visibility != "public" || current.TimeLimitMS != 3000 ||
-		current.MemoryLimitKB != 524288 || current.Locales[0].Title != "第三版" ||
-		current.Locales[0].Statement != "第三版新描述" || current.Locales[0].Locale != "zh-CN" ||
-		current.Locales[1].Locale != "en-US" {
+		current.MemoryLimitKB != 524288 || current.Branches[0].Title != "第三版" ||
+		current.Branches[0].Statement != "第三版新描述" || current.Branches[0].Branch != "zh-CN" ||
+		current.Branches[1].Branch != "en-US" {
 		t.Fatalf("patch after publish lost requested changes: %#v", current)
 	}
 
 	record, nextPatch := do(http.MethodPatch, "/problems/lifecycle-problem", `{
-		"locales":[{"locale":"zh-CN","title":"第四版","statement":"第四版描述"}]
+		"branches":[{"branch":"zh-CN","title":"第四版","statement":"第四版描述"}]
 	}`)
 	if record.Code != http.StatusOK || nextPatch.CurrentRevision.RevisionNo != 5 ||
 		nextPatch.CurrentRevision.State != "active" || nextPatch.CurrentRevisionID != nextPatch.CurrentRevision.ID {
@@ -519,7 +542,7 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 	record, restored := do(http.MethodPost, restorePath, `{"reason":"restore lifecycle regression"}`)
 	if record.Code != http.StatusOK || restored.CurrentRevision.RevisionNo != 6 ||
 		restored.CurrentRevision.State != "active" || restored.CurrentRevisionID != restored.CurrentRevision.ID ||
-		restored.CurrentRevision.Locales[0].Title != "第三版" {
+		restored.CurrentRevision.Branches[0].Title != "第三版" {
 		t.Fatalf("restore historical revision: status=%d body=%s", record.Code, record.Body.String())
 	}
 
@@ -541,19 +564,29 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 		previous = item.RevisionNo
 	}
 
+	// 分支名为自由命名：路径分隔符拒绝 + 超长拒绝 + 自定义名合法。
 	record, _ = do(http.MethodPost, "/problems", `{
-		"slug":"bad-locale","locale":"zh-cn","title":"Bad locale","typeCode":"traditional",
+		"slug":"bad-branch","branches":[{"branch":"a/b","title":"Path separator"}],"typeCode":"traditional",
 		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
 	}`)
 	if record.Code != http.StatusBadRequest {
-		t.Fatalf("lowercase locale was silently normalized: status=%d body=%s", record.Code, record.Body.String())
+		t.Fatalf("branch with path separator was accepted: status=%d body=%s", record.Code, record.Body.String())
 	}
+	longBranch := strings.Repeat("长", 65)
 	record, _ = do(http.MethodPost, "/problems", `{
-		"slug":"unknown-locale","locale":"fr-FR","title":"Unknown locale","typeCode":"traditional",
+		"slug":"long-branch","branches":[{"branch":"`+longBranch+`","title":"Too long"}],"typeCode":"traditional",
 		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
 	}`)
 	if record.Code != http.StatusBadRequest {
-		t.Fatalf("unknown locale was accepted: status=%d body=%s", record.Code, record.Body.String())
+		t.Fatalf("overlong branch name was accepted: status=%d body=%s", record.Code, record.Body.String())
+	}
+	record, created2 := do(http.MethodPost, "/problems", `{
+		"slug":"named-branch","branches":[{"branch":"AI-中译英-20260930","title":"自定义分支"}],"typeCode":"traditional",
+		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144
+	}`)
+	if record.Code != http.StatusCreated || len(created2.CurrentRevision.Branches) != 1 ||
+		created2.CurrentRevision.Branches[0].Branch != "AI-中译英-20260930" {
+		t.Fatalf("custom branch name rejected: status=%d body=%s", record.Code, record.Body.String())
 	}
 }
 
@@ -564,7 +597,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
-		Slug: "submission-task", Locale: "en-US", Title: "Submission", TypeCode: "traditional",
+		Slug: "submission-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Submission"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -574,8 +607,8 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishedTestdata := publishTestdataFixture(t, s, owner.ID, "submission-task", "traditional", []problem.DraftGroup{{
-		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
-		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+		Name: "samples", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
 	}})
 
 	var request *http.Request
@@ -588,7 +621,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 		t.Fatalf("default open-source preference: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodPost, "/submissions", strings.NewReader(`{
-		"problemSlug":"submission-task","language":"python3","source":"print(2)"
+		"problemSlug":"submission-task","language":"python/3","source":"print(2)"
 	}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record = httptest.NewRecorder()
@@ -627,7 +660,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 		CaseResults: []judge.CaseResult{{
 			JobID: submission.Data.CurrentRevision.JobID, RunID: submission.Data.CurrentRevision.RunID,
 			CaseID: publishedTestdata.Groups[0].Cases[0].ID.String(), CaseNo: 1,
-			Status: "done", Verdict: "Accepted", Score: 100,
+			Verdict: "Accepted", Score: 100,
 		}},
 	})
 	if err != nil {
@@ -693,7 +726,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	}
 
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
-		Slug: "team-task", Locale: "en-US", Title: "Team task", TypeCode: "traditional",
+		Slug: "team-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -703,8 +736,8 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishTestdataFixture(t, s, owner.ID, "team-task", "traditional", []problem.DraftGroup{{
-		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
-		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+		Name: "samples", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
 	}})
 	teamID, err := uuid.Parse(team.Data.ID)
 	if err != nil {
@@ -712,7 +745,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	}
 	openSource := false
 	submission, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{
-		Actor: owner.ID, TeamID: teamID, ProblemSlug: "team-task", Language: "python3",
+		Actor: owner.ID, TeamID: teamID, ProblemSlug: "team-task", Language: "python/3",
 		SourceText: "team-secret()", OpenSource: &openSource,
 	}, nil)
 	if err != nil {
@@ -763,7 +796,7 @@ func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
 	}
 
 	record = do(http.MethodPost, "/problems", `{
-		"slug":"metadata-problem","locale":"zh-CN","title":"Metadata","typeCode":"traditional",
+		"slug":"metadata-problem","branches":[{"branch":"zh-CN","title":"Metadata"}],"typeCode":"traditional",
 		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144,
 		"reason":"problem creation regression"
 	}`)
@@ -835,8 +868,8 @@ func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
 	testdataBody := `{
 		"expectedVersion":0,"typeCode":"traditional","subtaskMode":false,
 		"reason":"testdata publish regression",
-		"groups":[{"name":"samples","scoringType":"sum","scoreWeight":100,
-			"cases":[{"type":"traditional","weight":1,"input":{"text":"1"},"expectedOutput":{"text":"2"}}]}]
+		"groups":[{"name":"samples","scoringType":"sum","score":100,
+			"cases":[{"type":"traditional","input":{"text":"1"},"expectedOutput":{"text":"2"}}]}]
 	}`
 	record = do(http.MethodPost, "/problems/metadata-problem/testdata/publish", testdataBody)
 	if record.Code != http.StatusOK {
@@ -859,7 +892,7 @@ func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
 	}
 
 	record = do(http.MethodPost, "/submissions", `{
-		"problemSlug":"metadata-problem","language":"python3","source":"print(2)",
+		"problemSlug":"metadata-problem","language":"python/3","source":"print(2)",
 		"reason":"submission regression"
 	}`)
 	if record.Code != http.StatusAccepted {

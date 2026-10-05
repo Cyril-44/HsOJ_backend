@@ -8,3 +8,7 @@
 /config.yaml
 __pycache__/
 db/backups/
+
+# local build artifacts
+/tc-import
+/bin/

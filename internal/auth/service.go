@@ -43,12 +43,6 @@ type User struct {
 	// convention it equals the user's own UUID (frontend: useDomain).
 	PersonalDomainID uuid.UUID `json:"personalDomainId"`
 }
-type Team struct {
-	ID        uuid.UUID `json:"id"`
-	Name      string    `json:"name"`
-	OwnerID   uuid.UUID `json:"ownerId"`
-	CreatedAt time.Time `json:"createdAt"`
-}
 type PublicProfile struct {
 	UserID            uuid.UUID         `json:"userId"`
 	DisplayName       string            `json:"displayName"`
@@ -96,13 +90,11 @@ type Service struct {
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration
 	refresh                     map[string]uuid.UUID
-	teams                       map[uuid.UUID]map[uuid.UUID]struct{}
-	teamDetails                 map[uuid.UUID]Team
 	captchaVerifications        []CaptchaVerification
 }
 
 func New(as, rs string, at, rt time.Duration) *Service {
-	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, teams: map[uuid.UUID]map[uuid.UUID]struct{}{}, teamDetails: map[uuid.UUID]Team{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
+	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
 }
 
 func (s *Service) RecordCaptchaVerification(verification CaptchaVerification) {
@@ -248,7 +240,8 @@ type AdminUser struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-// ListAdminUsers returns the user directory (optionally filtered).
+// ListAdminUsers returns the user directory (optionally filtered), sorted
+// by registration time ascending.
 func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -272,6 +265,22 @@ func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
+}
+
+// ListAdminUsersPage 过滤后在 offset 分页窗口内返回（1 起 page）；
+// total 为过滤后总数。排序与 ListAdminUsers 一致（注册时间升序）。
+func (s *Service) ListAdminUsersPage(query, role string, active *bool, page, pageSize int) ([]AdminUser, int) {
+	all := s.ListAdminUsers(query, role, active)
+	total := len(all)
+	start := (page - 1) * pageSize
+	if start >= total {
+		return []AdminUser{}, total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	return all[start:end], total
 }
 
 // SetActive suspends or re-activates an account.  Suspending revokes all
@@ -344,98 +353,13 @@ func (s *Service) DisplayName(id uuid.UUID) string {
 	return u.DisplayName
 }
 
-func (s *Service) CreateTeam(actor uuid.UUID, name string) (Team, error) {
-	name = strings.TrimSpace(name)
-	if actor == uuid.Nil || name == "" || len(name) > 128 {
-		return Team{}, ErrInvalidProfile
+// Email resolves the account email (admin listing / search join keys).
+func (s *Service) Email(id uuid.UUID) string {
+	u, ok := s.UserByID(id)
+	if !ok {
+		return ""
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.accountByIDLocked(actor) == nil {
-		return Team{}, ErrUnauthorized
-	}
-	team := Team{ID: uuid.New(), Name: name, OwnerID: actor, CreatedAt: time.Now().UTC()}
-	s.teamDetails[team.ID] = team
-	s.teams[team.ID] = map[uuid.UUID]struct{}{actor: {}}
-	return team, nil
-}
-
-func (s *Service) TeamsForUser(actor uuid.UUID) []Team {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]Team, 0, len(s.teams[actor]))
-	for teamID := range s.teams[actor] {
-		if team, ok := s.teamDetails[teamID]; ok {
-			out = append(out, team)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out
-}
-
-func (s *Service) TeamMembers(actor, teamID uuid.UUID) ([]uuid.UUID, error) {
-	if !s.IsTeamMember(teamID, actor) {
-		return nil, ErrUnauthorized
-	}
-	members := s.TeamMemberIDs(teamID)
-	sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
-	return members, nil
-}
-
-func (s *Service) AddTeamMemberAs(actor, teamID, userID uuid.UUID) error {
-	if actor == uuid.Nil || userID == uuid.Nil {
-		return ErrInvalidProfile
-	}
-	if !s.IsTeamMember(teamID, actor) {
-		return ErrUnauthorized
-	}
-	s.mu.RLock()
-	team, ok := s.teamDetails[teamID]
-	s.mu.RUnlock()
-	if !ok || team.OwnerID != actor && !s.IsAdmin(actor) {
-		return ErrUnauthorized
-	}
-	return s.AddTeamMember(teamID, userID)
-}
-
-func (s *Service) AddTeamMember(teamID, userID uuid.UUID) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	x := s.accountByIDLocked(userID)
-	if x == nil {
-		return ErrUnauthorized
-	}
-	if s.teams[teamID] == nil {
-		s.teams[teamID] = map[uuid.UUID]struct{}{}
-	}
-	s.teams[teamID][userID] = struct{}{}
-	return nil
-}
-func (s *Service) IsTeamMember(teamID, userID uuid.UUID) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.teams[teamID][userID]
-	return ok
-}
-func (s *Service) TeamMemberIDs(teamID uuid.UUID) []uuid.UUID {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]uuid.UUID, 0, len(s.teams[teamID]))
-	for id := range s.teams[teamID] {
-		out = append(out, id)
-	}
-	return out
-}
-func (s *Service) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]uuid.UUID, 0)
-	for teamID, members := range s.teams {
-		if _, ok := members[userID]; ok {
-			out = append(out, teamID)
-		}
-	}
-	return out
+	return u.Email
 }
 
 // PublicUserSummary is one read-only directory entry: minimal public fields,
@@ -453,6 +377,8 @@ type PublicUserSummary struct {
 type PublicUserPage struct {
 	Items      []PublicUserSummary `json:"items"`
 	NextCursor string              `json:"nextCursor,omitempty"`
+	// Total 是过滤后的总条数（前端分页展示用；与 cursor 分页并存）。
+	Total int `json:"total"`
 }
 
 // UserSearchHit is one global user-search result for permission pickers.
@@ -573,7 +499,7 @@ func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
 			}
 		}
 	}
-	page := PublicUserPage{Items: []PublicUserSummary{}}
+	page := PublicUserPage{Items: []PublicUserSummary{}, Total: len(entries)}
 	if offset < len(entries) {
 		end := offset + limit
 		if end > len(entries) {

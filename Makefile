@@ -1,12 +1,10 @@
-.PHONY: fmt vet test generate build run-api
+.PHONY: fmt vet test build run-api
 fmt:
 	gofmt -w $$(find . -name '*.go')
 vet:
 	go vet ./...
 test:
 	go test ./...
-generate:
-	sqlc generate
 build:
 	go build -o bin/api ./cmd/api
 run-api:

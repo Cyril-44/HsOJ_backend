@@ -78,9 +78,33 @@ func (f *fakeObjectStore) Get(_ context.Context, fileID string) (string, error) 
 	return content, nil
 }
 
-func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, uuid.UUID, uuid.UUID, []string, *fakeObjectStore) {
+// testIdentities wraps the auth directory with an in-test team-membership
+// registry so IdentityStore can be satisfied without the deleted legacy
+// auth team registry (production resolves membership via domain service).
+type testIdentities struct {
+	*auth.Service
+	members map[uuid.UUID]map[uuid.UUID]struct{}
+}
+
+func newTestIdentities(service *auth.Service) *testIdentities {
+	return &testIdentities{Service: service, members: map[uuid.UUID]map[uuid.UUID]struct{}{}}
+}
+
+func (i *testIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
+	_, ok := i.members[teamID][userID]
+	return ok
+}
+
+func (i *testIdentities) AddTeamMember(teamID, userID uuid.UUID) {
+	if i.members[teamID] == nil {
+		i.members[teamID] = map[uuid.UUID]struct{}{}
+	}
+	i.members[teamID][userID] = struct{}{}
+}
+
+func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities, uuid.UUID, uuid.UUID, []string, *fakeObjectStore) {
 	t.Helper()
-	identities := auth.New("access", "refresh", time.Minute, time.Hour)
+	identities := newTestIdentities(auth.New("access", "refresh", time.Minute, time.Hour))
 	problems := problem.NewService()
 	// Bootstrap sink: the first registered user becomes the site admin, so
 	// fixtures register a sacrificial user first to keep the real actors on
@@ -93,7 +117,7 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, u
 		t.Fatal(err)
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
-		Slug: "judge-task", Locale: "en-US", Title: "Judge task", TypeCode: "traditional",
+		Slug: "judge-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Judge task"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -106,10 +130,10 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *auth.Service, u
 	publishedResult, err := problems.PublishTestdataDraft(owner.ID, "judge-task", problem.DraftInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
-			Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+			Name: "samples", ScoringType: "sum", Score: 100,
 			Cases: []problem.DraftCase{
-				{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}},
-				{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "3"}, ExpectedOutput: problem.Asset{Text: "4"}},
+				{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}},
+				{Type: "traditional", Input: problem.Asset{Text: "3"}, ExpectedOutput: problem.Asset{Text: "4"}},
 			},
 		}},
 		Reason: "publish judge testdata",
@@ -161,9 +185,7 @@ func capturePublisher(jobs *[]Job) JobPublisher {
 func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	service, _, identities, ownerID, _, caseIDs, objects := newJudgeFixture(t)
 	teamID := uuid.New()
-	if err := identities.AddTeamMember(teamID, ownerID); err != nil {
-		t.Fatal(err)
-	}
+	identities.AddTeamMember(teamID, ownerID)
 	var jobs []Job
 	created, err := service.Create(context.Background(), SubmissionInput{
 		Actor: ownerID, TeamID: teamID, ProblemSlug: "judge-task", Language: "go",
@@ -180,9 +202,7 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := identities.AddTeamMember(teamID, peer.ID); err != nil {
-		t.Fatal(err)
-	}
+	identities.AddTeamMember(teamID, peer.ID)
 	peerView, err := service.View(peer.ID, created.ID)
 	if err != nil || peerView.Source == nil || peerView.CodePermission != "team" {
 		t.Fatalf("team member cannot access internal code: %#v %v", peerView, err)
@@ -252,8 +272,8 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 		JobID: created.CurrentRevision.JobID.String(), RunID: created.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "Accepted", Score: 100, CaseCount: 2, TotalTimeMS: 12, PeakMemoryKB: 1024,
 		CaseResults: []CaseResult{
-			{JobID: created.CurrentRevision.JobID.String(), RunID: created.CurrentRevision.RunID, CaseID: caseIDs[0], CaseNo: 1, Status: "done", Verdict: "Accepted", Score: 50},
-			{JobID: created.CurrentRevision.JobID.String(), RunID: created.CurrentRevision.RunID, CaseID: caseIDs[1], CaseNo: 2, Status: "done", Verdict: "Accepted", Score: 50},
+			{JobID: created.CurrentRevision.JobID.String(), RunID: created.CurrentRevision.RunID, CaseID: caseIDs[0], CaseNo: 1, Verdict: "Accepted", Score: 50},
+			{JobID: created.CurrentRevision.JobID.String(), RunID: created.CurrentRevision.RunID, CaseID: caseIDs[1], CaseNo: 2, Verdict: "Accepted", Score: 50},
 		},
 	}
 	if err := service.ApplyResult(result); err != nil {
@@ -289,7 +309,7 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed, err := service.Create(context.Background(), SubmissionInput{
-		Actor: submitter.ID, ProblemSlug: "judge-task", Language: "python3",
+		Actor: submitter.ID, ProblemSlug: "judge-task", Language: "python/3",
 		SourceText: "secret()", OpenSource: boolPointer(false),
 	}, nil)
 	if err != nil {
@@ -300,7 +320,7 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 		t.Fatalf("problem owner unexpectedly read closed source: %#v %v", problemOwnerView, err)
 	}
 	created, err := service.Create(context.Background(), SubmissionInput{
-		Actor: ownerID, ProblemSlug: "judge-task", Language: "python3",
+		Actor: ownerID, ProblemSlug: "judge-task", Language: "python/3",
 		SourceText: "print(2)", DefaultOpen: true,
 	}, nil)
 	if err != nil {
@@ -324,7 +344,7 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 	stored := &StoredSubmission{
 		Submission: Submission{
 			ID: uuid.New(), UserID: uuid.New(), ProblemID: uuid.New(),
-			ProblemSlug: "judge-task", Language: "python3",
+			ProblemSlug: "judge-task", Language: "python/3",
 		},
 		revisions: []SubmissionRevision{{ID: uuid.New(), JobID: uuid.New(), RevisionNo: 1}},
 	}
@@ -390,7 +410,7 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 	service, problems, _, ownerID, _, _, _ := newJudgeFixture(t)
 	commOwner := ownerID
 	created, err := problems.CreateProblem(commOwner, problem.ProblemInput{
-		Slug: "comm-task", Locale: "en-US", Title: "Comm task", TypeCode: "communication",
+		Slug: "comm-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Comm task"}}, TypeCode: "communication",
 		TypeConfig: map[string]any{
 			"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){}"},
 			"communication": map[string]any{"mode": "dual_source"},
@@ -406,8 +426,8 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 	if _, err := problems.PublishTestdataDraft(commOwner, "comm-task", problem.DraftInput{
 		TypeCode: "communication", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
-			Name: "all", ScoringType: "sum", ScoreWeight: 100,
-			Cases: []problem.DraftCase{{Type: "communication", Weight: 1}},
+			Name: "all", ScoringType: "sum", Score: 100,
+			Cases: []problem.DraftCase{{Type: "communication"}},
 		}},
 		Reason: "publish comm testdata",
 	}); err != nil {
@@ -416,13 +436,13 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 
 	// Missing partner source is rejected.
 	if _, err := service.Create(context.Background(), SubmissionInput{
-		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp17", SourceText: "int main(){}",
+		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp/17", SourceText: "int main(){}",
 	}, nil); !errors.Is(err, ErrInvalidSubmission) {
 		t.Fatalf("dual_source without partner must be rejected: %v", err)
 	}
 	// Partner source on a traditional problem is rejected.
 	if _, err := service.Create(context.Background(), SubmissionInput{
-		Actor: commOwner, ProblemSlug: "judge-task", Language: "cpp17",
+		Actor: commOwner, ProblemSlug: "judge-task", Language: "cpp/17",
 		SourceText: "int main(){}", PartnerSourceText: "int main(){}",
 	}, nil); !errors.Is(err, ErrInvalidSubmission) {
 		t.Fatalf("partner on traditional must be rejected: %v", err)
@@ -430,7 +450,7 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 
 	var jobs []Job
 	submission, err := service.Create(context.Background(), SubmissionInput{
-		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp17",
+		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp/17",
 		SourceText: "int main(){} // main", PartnerSourceText: "int main(){} // partner",
 	}, capturePublisher(&jobs))
 	if err != nil {
@@ -460,7 +480,7 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 // an object store and storage pointer configured, submissions must not be
 // accepted (jobs could never reference their files).
 func TestJudgingWithoutObjectPipeline(t *testing.T) {
-	identities := auth.New("access", "refresh", time.Minute, time.Hour)
+	identities := newTestIdentities(auth.New("access", "refresh", time.Minute, time.Hour))
 	problems := problem.NewService()
 	if _, _, err := identities.Register("pipeline-bootstrap@example.com", "password1234", "Bootstrap"); err != nil {
 		t.Fatal(err)
@@ -470,7 +490,7 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
-		Slug: "pipeline-task", Locale: "en-US", Title: "Pipeline", TypeCode: "traditional",
+		Slug: "pipeline-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Pipeline"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -482,8 +502,8 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 	if _, err := problems.PublishTestdataDraft(owner.ID, "pipeline-task", problem.DraftInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
-			Name: "all", ScoringType: "sum", ScoreWeight: 100,
-			Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+			Name: "all", ScoringType: "sum", Score: 100,
+			Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
 		}},
 		Reason: "publish pipeline testdata",
 	}); err != nil {
@@ -492,7 +512,7 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 	service := NewService(problems, identities)
 	// No SetObjectStore / SetStorageInfo: the pipeline is unavailable.
 	if _, err := service.Create(context.Background(), SubmissionInput{
-		Actor: owner.ID, ProblemSlug: "pipeline-task", Language: "cpp17", SourceText: "int main(){}",
+		Actor: owner.ID, ProblemSlug: "pipeline-task", Language: "cpp/17", SourceText: "int main(){}",
 	}, nil); !errors.Is(err, ErrJudgeUnavailable) {
 		t.Fatalf("submission without object pipeline must fail closed: %v", err)
 	}

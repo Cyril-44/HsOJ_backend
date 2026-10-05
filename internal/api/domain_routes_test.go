@@ -208,7 +208,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibility problem.Visibility) problem.TestDataRevision {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(mustUUID(ownerID), problem.ProblemInput{
-		Slug: slug, Locale: "en-US", Title: "Task " + slug, TypeCode: "traditional",
+		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Task " + slug}}, TypeCode: "traditional",
 		Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -218,9 +218,9 @@ func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibi
 		t.Fatal(err)
 	}
 	return publishTestdataFixture(t, s, mustUUID(ownerID), slug, "traditional", []problem.DraftGroup{{
-		Name: "samples", ScoringType: "sum", ScoreWeight: 100,
+		Name: "samples", ScoringType: "sum", Score: 100,
 		Cases: []problem.DraftCase{{
-			Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
+			Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
 		}},
 	}})
 }
@@ -261,7 +261,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 	// Unregistered users are stopped by the registration gate.
 	request := httptest.NewRequest(http.MethodPost, "/contests/"+contest.ID.String()+"/submit",
-		strings.NewReader(`{"problemLabel":"A","language":"python3","source":"print(2)"}`))
+		strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+peerToken)
 	record := httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
@@ -272,7 +272,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 	// Registered contestant submits the public problem...
 	request = httptest.NewRequest(http.MethodPost, "/contests/"+contest.ID.String()+"/submit",
-		strings.NewReader(`{"problemLabel":"A","language":"python3","source":"print(2)"}`))
+		strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
@@ -294,7 +294,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 	// ...and the temporary privilege grants access to the private problem B.
 	request = httptest.NewRequest(http.MethodPost, "/contests/"+contest.ID.String()+"/submit",
-		strings.NewReader(`{"problemLabel":"B","language":"python3","source":"print(2)"}`))
+		strings.NewReader(`{"problemLabel":"B","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
@@ -309,7 +309,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 		CaseResults: []judge.CaseResult{{
 			JobID: submission.Data.CurrentRevision.JobID, RunID: submission.Data.CurrentRevision.RunID,
 			CaseID: testdata.Groups[0].Cases[0].ID.String(), CaseNo: 1,
-			Status: "done", Verdict: "Accepted", Score: 100,
+			Verdict: "Accepted", Score: 100,
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -384,7 +384,7 @@ func TestContestSubmissionCapRoute(t *testing.T) {
 	}
 	submit := func() *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/contests/"+contest.ID.String()+"/submit",
-			strings.NewReader(`{"problemLabel":"A","language":"python3","source":"print(2)"}`))
+			strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 		request.Header.Set("Authorization", "Bearer "+token)
 		record := httptest.NewRecorder()
 		s.Router().ServeHTTP(record, request)
@@ -402,7 +402,7 @@ func TestContestRoutesFailClosedOnCaptcha(t *testing.T) {
 	s := New(config.Config{
 		AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
 		JWTAccessSecret: "a", JWTRefreshSecret: "r",
-		RecaptchaEnabled: true, RecaptchaSecretKey: "secret",
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaV3SecretKey: "secret",
 		RecaptchaVerifyURL: "http://127.0.0.1:1/unused",
 	})
 	_, token, err := s.auth.Register("captcha@example.com", "password1234", "Captcha")

@@ -41,8 +41,8 @@ func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) [
 		if !ok || current.State != StateRetracted {
 			continue
 		}
-		title := bestLocaleTitle(current.Locales, acceptLanguage)
-		if needle != "" && !trashMatches(p.Slug, current.Locales, needle) {
+		title := bestBranchTitle(current.Branches, acceptLanguage)
+		if needle != "" && !trashMatches(p.Slug, current.Branches, needle) {
 			continue
 		}
 		entries = append(entries, DeletedProblemSummary{
@@ -63,33 +63,38 @@ func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) [
 // trashMatches reports whether the q needle hits the slug or ANY locale
 // title (an admin typing the English name finds the zh-CN-titled problem
 // regardless of their Accept-Language).
-func trashMatches(slug string, locales []LocalizedContent, needle string) bool {
+func trashMatches(slug string, branches []LocalizedContent, needle string) bool {
 	if strings.Contains(strings.ToLower(slug), needle) {
 		return true
 	}
-	for _, locale := range locales {
-		if strings.Contains(strings.ToLower(locale.Title), needle) {
+	for _, branch := range branches {
+		if strings.Contains(strings.ToLower(branch.Title), needle) {
 			return true
 		}
 	}
 	return false
 }
 
-// bestLocaleTitle picks the title of the locale best matching the
-// Accept-Language header, falling back to any titled locale (document
-// order: zh-CN first as the site default).
-func bestLocaleTitle(locales []LocalizedContent, acceptLanguage string) string {
-	titled := make(map[string]string, len(locales))
-	order := make([]string, 0, len(locales))
-	for _, locale := range locales {
-		if strings.TrimSpace(locale.Title) == "" {
+// bestBranchTitle picks the title of the branch whose language hint best
+// matches the Accept-Language header, falling back to the first titled
+// branch (document order; branches without a hint never match a tag but
+// still serve as the fallback).
+func bestBranchTitle(branches []LocalizedContent, acceptLanguage string) string {
+	titled := make(map[string]string, len(branches))
+	order := make([]string, 0, len(branches))
+	first := ""
+	for _, branch := range branches {
+		if strings.TrimSpace(branch.Title) == "" {
 			continue
 		}
-		key := strings.ToLower(locale.Locale)
+		if first == "" {
+			first = branch.Title
+		}
+		key := strings.ToLower(branch.Language)
 		if _, seen := titled[key]; !seen {
 			order = append(order, key)
 		}
-		titled[key] = locale.Title
+		titled[key] = branch.Title
 	}
 	if len(titled) == 0 {
 		return ""
@@ -105,7 +110,7 @@ func bestLocaleTitle(locales []LocalizedContent, acceptLanguage string) string {
 			}
 		}
 	}
-	return titled[order[0]]
+	return first
 }
 
 // parseAcceptLanguage returns language tags ordered by preference

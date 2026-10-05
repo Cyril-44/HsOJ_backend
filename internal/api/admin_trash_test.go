@@ -21,7 +21,7 @@ func TestAdminProblemTrash(t *testing.T) {
 	}
 	ownerID, ownerToken := fixUser(t, s, "trash-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "trash-live", Locale: "en-US", Title: "Live", TypeCode: "traditional",
+		Slug: "trash-live", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Live"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
@@ -32,15 +32,17 @@ func TestAdminProblemTrash(t *testing.T) {
 	makeDeleted := func(slug, zhTitle, enTitle, reason string, delay time.Duration) {
 		t.Helper()
 		created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-			Slug: slug, Locale: "zh-CN", Title: zhTitle, TypeCode: "traditional",
+			Slug: slug, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: zhTitle}}, TypeCode: "traditional",
 			Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		en := problem.LocalizedContent{Locale: "en-US", Title: enTitle, Statement: "x"}
+		en := problem.LocalizedContent{Branch: "en-US", Language: "en-US", Title: enTitle, Statement: "x"}
+		zh := created.CurrentRevision.Branches[0]
+		zh.Language = "zh-CN"
 		if _, err := s.problemService.UpdateProblem(ownerID, slug, problem.ProblemUpdate{
-			Locales: &[]problem.LocalizedContent{created.CurrentRevision.Locales[0], en},
+			Branches: &[]problem.LocalizedContent{zh, en},
 		}); err != nil {
 			t.Fatal(err)
 		}

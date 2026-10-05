@@ -94,13 +94,13 @@ request ──► authenticate (JWT)
 // internal/iam package (design sketch)
 
 // Permission is a bit in the catalogue bitmaps.  Values are generated from
-// iam.permissions.bit_position, never hand-numbered.
+// the permissionCodes catalogue in internal/domain, never hand-numbered.
 type Permission uint64
 
 const (
-    PermProblemView   Permission = 1 << 0  // bit_position 0
+    PermProblemView   Permission = 1 << 0  // catalogue bit 0
     PermProblemEdit   Permission = 1 << 1
-    // ... 18 catalogue bits, see db/seed.sql
+    // ... 18 catalogue bits, see internal/domain/service.go
     PermDomainManage  Permission = 1 << 17
 )
 

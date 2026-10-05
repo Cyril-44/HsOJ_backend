@@ -31,7 +31,7 @@ paths:
         descending. Data is never destroyed: restoring is the regular
         POST /problems/{slug}/restore, which creates a new active revision.
         `q` filters by case-insensitive substring over the slug and any
-        locale's title (not just the Accept-Language-selected one).
+        branch's title (every branch title is searched).
       security: [{bearerAuth: []}]
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 128}}
@@ -95,9 +95,11 @@ paths:
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Email/display-name substring}
         - {name: role, in: query, schema: {type: string, enum: [user, moderator, admin]}}
         - {name: active, in: query, schema: {type: boolean}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
         "200":
-          description: User directory
+          description: User directory (offset-paged; total is the filtered count)
           content:
             application/json:
               schema: {$ref: '#/components/schemas/AdminUserListEnvelope'}
@@ -377,7 +379,7 @@ paths:
   /i18n/translations:
     get:
       parameters:
-        - name: locale
+        - name: branch
           in: query
           schema: {type: string}
       responses:
@@ -684,8 +686,7 @@ paths:
     post:
       summary: Create a team domain; the caller becomes its owner
       description: |
-        Creates a unified kind='team' domain (the legacy workspace-team
-        registry is no longer the HTTP target). The team UUID doubles as the
+        Creates a unified kind='team' domain. The team UUID doubles as the
         private-team access handle. Owner/super_admin/admin/member role
         defaults carry the content-creation bits (problem.create,
         contest.create, discussion.create, blog.create) inside the team.
@@ -786,6 +787,46 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DomainMeEnvelope'}
+  /domains/{domainId}/users:
+    get:
+      summary: Domain user directory for permission management (search + paging)
+      description: |
+        Members of a team domain with their roles; `q` is a case-insensitive
+        display-name/email substring filter and the result is offset-paged
+        (`total` is the filtered count).  Requires domain membership or a
+        platform administrator.  Powers the admin permission page.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: domainId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        "200":
+          description: Domain users (offset-paged)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [items, total, page, pageSize]
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          required: [userId, role, displayName]
+                          properties:
+                            userId: {type: string, format: uuid}
+                            role: {type: string}
+                            displayName: {type: string}
+                            email: {type: string, description: Present for member viewers.}
+                      total: {type: integer}
+                      page: {type: integer}
+                      pageSize: {type: integer}
+        "403": {description: Domain membership required}
   /domains/{domainId}/profile:
     patch:
       summary: Update a domain homepage markdown intro (and team icon)
@@ -1333,7 +1374,7 @@ paths:
         - {name: ownerId, in: query, schema: {type: string, format: uuid}}
         - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
         - {name: bankIds, in: query, schema: {type: string}, description: Comma-separated bank UUIDs; a problem matches ANY listed bank.}
-        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any locale title and tag names.}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any branch title and tag names.}
         - {name: difficulty, in: query, schema: {type: integer, minimum: 0}, description: Integer rating filter — bigger = harder; 0 = unrated.}
         - {name: tags, in: query, schema: {type: string}, description: Comma-separated tag names; every requested tag must be present (AND).}
         - {name: visibility, in: query, schema: {type: string, enum: [public, unlisted, private, archived]}, description: Exact visibility of the current revision.}
@@ -1525,6 +1566,51 @@ paths:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problems/{slug}/files/import:
+    post:
+      summary: Import an allowlisted URL into the problem file space
+      description: |
+        Server-side fetch of a temp-host link (same allowlist/SSRF boundary as
+        POST /files/import) stored into the file tree at `{dir}/{name}`
+        (name defaults to the URL basename; paths are sanitized — traversal
+        rejected). Same-path replace semantics apply.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: {type: string, format: uri}
+                name: {type: string, maxLength: 255}
+                dir: {type: string, description: Target directory ('' = root).}
+      responses:
+        "201": {description: Created entries (single-item items array carrying path + UUID)}
+        "400": {description: Invalid URL/name or disallowed host}
+        "404": {description: Problem not found}
+  /problems/{slug}/files/{fileId}/extract:
+    post:
+      summary: Extract an archive into the problem file space
+      description: |
+        Supported formats: zip, tar, tar.gz/tgz, tar.xz/txz, 7z, rar (4/5,
+        read-only). Entries land under `<archive dir>/<archive name without
+        extension>/`; entry paths are sanitized (zip-slip rejected; invalid
+        entries are skipped and counted). Limits: 5000 entries, 200 MiB per
+        entry, 1 GiB total. Same-path replace semantics apply per entry.
+      security: [{bearerAuth: [], recaptchaToken: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "201":
+          description: Created entries and skipped (directory/invalid) count
+        "400": {description: Unsupported or corrupt archive}
+        "404": {description: File not in this problem's space}
+        "413": {description: Entry/total size or entry-count limit exceeded}
   /problems/{slug}/meta:
     patch:
       summary: Update mutable problem metadata (tags, difficulty) without a revision
@@ -1587,15 +1673,15 @@ paths:
         "503": {description: Judge unavailable or timed out}
   /problems/{slug}/translate:
     post:
-      summary: Queue an LLM translation of a missing (or, with overwrite, an existing) locale
+      summary: Queue an LLM translation into an auto-named AI branch (AI-中译英-YYYYMMDD)
       description: |
         Any logged-in user may queue; the operating user becomes the author
         of the revision the translation produces. Requires the provider to
         be configured under /admin/llm (503 otherwise). targetLocale must be
-        zh-CN or en-US. Direction is arbitrary: any existing locale with a
-        non-empty title drives any missing locale (en-US → zh-CN and
-        zh-CN → en-US alike); the source is picked automatically. Without
-        `overwrite` an existing target locale is a 409. Tasks run on a
+        zh-CN or en-US (the language to translate INTO). The result lands in
+        an auto-named AI branch; re-translating the same direction on the
+        same day overwrites that branch. Any existing non-AI branch with a
+        zh-CN → en-US alike); the source is picked automatically. Tasks run on a
         background queue — poll GET /translate/tasks/{taskId}.
       security: [{bearerAuth: []}]
       parameters:
@@ -1613,7 +1699,6 @@ paths:
                 overwrite:
                   type: boolean
                   default: false
-                  description: Replace an existing target locale.
       responses:
         "202":
           description: Task queued
@@ -1621,7 +1706,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TranslationTaskEnvelope'}
         "403": {description: Translation provider not configured (also 503)}
-        "409": {description: Target locale exists without overwrite}
+        "400": {description: No non-AI titled branch to translate from}
   /translate/tasks/{taskId}:
     get:
       summary: Poll one translation task
@@ -1690,7 +1775,7 @@ paths:
                 properties:
                   ok: {type: boolean}
                   error: {type: string}
-  /problems/{slug}/locales:
+  /problems/{slug}/branches:
     parameters:
       - name: slug
         in: path
@@ -1700,7 +1785,7 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Current revision locales
+          description: Current revision statement branches
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LocalizedContentListEnvelope'}
@@ -1720,19 +1805,19 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/locales/{locale}:
+  /problems/{slug}/branches/{branch}:
     parameters:
       - name: slug
         in: path
         required: true
         schema: {type: string}
-      - name: locale
+      - name: branch
         in: path
         required: true
         schema: {type: string, enum: [zh-CN, en-US]}
     patch:
       summary: Replace localized content or disable the language with an empty title
-      description: The body locale must equal the path locale; removing the last available language is rejected.
+      description: The body branch must equal the path branch; removing the last available branch is rejected. Branch names are free-form (unique per revision, no path separators, ≤64 chars).
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1747,7 +1832,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
     delete:
-      summary: Remove one locale by creating a new revision
+      summary: Remove one branch by creating a new revision
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -2015,8 +2100,8 @@ paths:
               type: object
               required: [category]
               properties:
-                category: {type: string, enum: [testdata, assets]}
-                problemSlug: {type: string, description: Required for testdata; caller must manage this problem.}
+                category: {type: string, enum: [assets]}
+                problemSlug: {type: string, description:}
                 contentType: {type: string, default: application/octet-stream}
                 content: {type: string}
                 contentBase64: {type: string, format: byte}
@@ -2097,8 +2182,8 @@ paths:
               required: [category, url]
               additionalProperties: false
               properties:
-                category: {type: string, enum: [testdata, assets]}
-                problemSlug: {type: string, description: Required for testdata; caller must manage this problem.}
+                category: {type: string, enum: [assets, testdata]}
+                problemSlug: {type: string, description:}
                 url:
                   type: string
                   format: uri
@@ -2121,64 +2206,6 @@ paths:
         "413": {description: import_too_large — file exceeds the 200 MiB import limit}
         "429": {description: import_rate_limited — provider rate-limited the download}
         "502": {description: import_unreachable / import_upstream_error — provider unreachable or failed}
-  /files/{id}/download-policy:
-    parameters:
-      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-    get:
-      summary: Read a testdata file's effective policy and immutable policy history
-      description: Requires management permission on the associated problem. No revisions means allowed=false. Reads are CAPTCHA-exempt (bearer only).
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: Current policy with oldest-first revisions
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    required: [fileId, allowed, revisions]
-                    properties:
-                      fileId: {type: string, format: uuid}
-                      allowed: {type: boolean}
-                      revisions: {type: array, items: {$ref: '#/components/schemas/TestdataDownloadPolicy'}}
-        "401": {description: Login required}
-        "403": {description: Not a testdata manager or CAPTCHA failed}
-        "404": {description: File missing or deleted}
-    patch:
-      summary: Append a testdata download policy revision
-      description: |
-        Requires management permission on the associated problem. A non-empty reason
-        is mandatory. Revocation applies to subsequent raw and download-url requests.
-        Restore a historical setting by sending that allowed value with a new reason;
-        previous revisions are never rewritten. This policy does not block internal judging.
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [allowed, reason]
-              properties:
-                allowed: {type: boolean}
-                reason: {type: string, minLength: 1, maxLength: 2048}
-      responses:
-        "200":
-          description: New immutable policy revision
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data: {$ref: '#/components/schemas/TestdataDownloadPolicy'}
-        "400": {description: Invalid policy or missing reason}
-        "401": {description: Login required}
-        "403": {description: Not a testdata manager or CAPTCHA failed}
-        "404": {description: File missing or deleted}
   /files/{id}/download-url:
     get:
       summary: Resolve a file to an authenticated backend download URL
@@ -3180,12 +3207,13 @@ components:
         createdAt: {type: string, format: date-time}
     PublicUserList:
       type: object
-      required: [items]
+      required: [items, total]
       properties:
         items:
           type: array
           items: {$ref: '#/components/schemas/PublicUserSummary'}
         nextCursor: {type: string, description: Omitted when the final page is reached.}
+        total: {type: integer, description: Filtered total for pagination displays.}
     UserSearchListEnvelope:
       type: object
       required: [data, meta]
@@ -3429,19 +3457,20 @@ components:
     LocalizedContent:
       type: object
       description: |
-        A language is unavailable when title is empty or whitespace-only. Such entries
-        are omitted from the new revision; a blank-title locale upsert removes that
-        language from the current revision. At least one titled language must remain.
-        Titles are trimmed; sample input/output is never trimmed. Disabled language
-        body fields are ignored after JSON decoding. Available locale codes must be unique.
+        A branch is unavailable when title is empty or whitespace-only. Such entries
+        are omitted from the new revision; a blank-title branch upsert removes that
+        branch from the current revision. At least one titled branch must remain.
+        Titles are trimmed; sample input/output is never trimmed. Disabled branch
+        body fields are ignored after JSON decoding. Branch names must be unique.
         standard uses statement/inputSpec/outputSpec/samples/constraints in that order;
         markdown uses statement as the complete Markdown document; pdf uses pdfFileId;
         custom uses the ordered sections array. Content belonging to a different mode
         is rejected rather than silently discarded. Blank Markdown draft text is allowed.
-      required: [locale, title]
+      required: [branch, title]
       additionalProperties: false
       properties:
-        locale: {type: string, enum: [zh-CN, en-US]}
+        branch: {type: string, maxLength: 64, description: Free-form unique branch name (e.g. Default-中文, AI-中译英-20260930, PDF版). No path separators or control characters.}
+        language: {type: string, enum: ["", zh-CN, en-US], description: Optional language hint used for AI-translation direction and Accept-Language title negotiation; not user-visible.
         title: {type: string, maxLength: 255, description: Empty/whitespace disables this language.}
         statement: {type: string, description: Standard statement body or the full document in markdown mode.}
         inputSpec: {type: string, description: Standard-mode Markdown input specification.}
@@ -3584,7 +3613,7 @@ components:
             append: {type: boolean}
     ProblemRevision:
       type: object
-      required: [id, problemId, revisionNo, visibility, typeCode, typeConfig, timeLimitMs, memoryLimitKb, locales, createdBy, createdAt, state]
+      required: [id, problemId, revisionNo, visibility, typeCode, typeConfig, timeLimitMs, memoryLimitKb, branches, createdBy, createdAt, state]
       properties:
         id: {type: string, format: uuid}
         problemId: {type: string, format: uuid}
@@ -3602,7 +3631,7 @@ components:
             code assets or their file ids.
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
-        locales:
+        branches:
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
@@ -3773,7 +3802,7 @@ components:
             entry must name a catalog language/version (`GET /languages`);
             duplicates collapse; `options` is capped at 256 chars and
             `template` at 64 KiB. Omitted = unchanged; empty array = clear
-            the pin and fall back to the legacy language set.
+            the pin (every catalog language becomes submittable).
     Tag:
       type: object
       required: [name, usageCount]
@@ -3834,49 +3863,19 @@ components:
     ProblemCreateRequest:
       type: object
       description: |
-        Supply either the single-language fields locale/title/body, or locales for
-        multilingual creation; do not mix them. Empty-title languages are omitted,
-        and at least one available language is required. Statement fields follow
-        LocalizedContent. Existing single-language payloads default to standard mode.
-      required: [slug, typeCode]
-      oneOf:
-        - required: [locale, title]
-        - required: [locales]
+        Multibranch creation via the branches array; every element follows
+        LocalizedContent. At least one titled branch is required.
+      required: [slug, typeCode, branches]
       additionalProperties: false
       properties:
         slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
         bankId: {type: string, format: uuid}
         domainId: {type: string, format: uuid, description: Owning domain; defaults to the global root domain. Team domains require problem.create}
-        locale: {type: string, enum: [zh-CN, en-US]}
-        title: {type: string, maxLength: 255}
-        statement: {type: string}
-        inputSpec: {type: string}
-        outputSpec: {type: string}
-        statementMode:
-          type: string
-          enum: [standard, markdown, pdf, custom]
-          default: standard
-          description: Selected independently for each available language; omitted mode means standard.
-        pdfFileId:
-          type: string
-          format: uuid
-          description: Required only for pdf mode; existing non-deleted assets file with Content-Type application/pdf.
-        samples:
-          type: array
-          items: {$ref: '#/components/schemas/StatementSample'}
-          description: Ordered samples for standard mode; not judge testcases.
-        constraints:
-          type: string
-          description: Markdown constraints/conventions for standard mode.
-        sections:
-          type: array
-          items: {$ref: '#/components/schemas/StatementSection'}
-          description: Required non-empty list for custom mode; exact array order is the rendering order.
-        locales:
+        branches:
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}
-          description: Complete initial language list; mutually exclusive with top-level locale/title/body fields.
+          description: Complete initial branch list; mutually exclusive with top-level branch/title/body fields.
         tags:
           type: array
           items: {type: string, minLength: 1, maxLength: 32}
@@ -3902,7 +3901,7 @@ components:
         typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
-        locales:
+        branches:
           description: Replaces the current language list in a new revision; blank-title entries are omitted and at least one titled language must remain.
           type: array
           minItems: 1
@@ -3935,15 +3934,6 @@ components:
             category: {type: string, enum: [testdata, userdata, assets]}
             url: {type: string, description: Authenticated backend raw endpoint.}
             expiresIn: {type: integer, enum: [0], description: Stable path; authorization is rechecked per request.}
-    TestdataDownloadPolicy:
-      type: object
-      required: [revisionNo, allowed, changedBy, reason, createdAt]
-      properties:
-        revisionNo: {type: integer, minimum: 1}
-        allowed: {type: boolean}
-        changedBy: {type: string, format: uuid}
-        reason: {type: string, minLength: 1, maxLength: 2048}
-        createdAt: {type: string, format: date-time}
     TestAsset:
       description: |
         On write, provide text or an existing fileId, never both. Text is stored in
@@ -3983,7 +3973,7 @@ components:
         typeCode: {type: string, enum: [traditional, interactive, communication, output_only]}
         subtaskMode:
           type: boolean
-          description: false = one default sum group with independent per-case scoring; true = groups are ordered subtasks (name/score/scoreWeight/scoringType).
+          description: false = one default sum group; true = groups are ordered subtasks (name/score/scoringType).
         groups:
           type: array
           items: {$ref: '#/components/schemas/TestdataDraftGroup'}
@@ -3997,30 +3987,24 @@ components:
         name: {type: string}
         ordinal: {type: integer, description: Readonly convenience mirroring array order.}
         scoringType: {type: string, enum: [sum, group_min]}
-        scoreWeight:
-          type: number
-          description: |
-            Relative weight for the legacy 100-point share model.  Only used
-            when score is unset (0); in subtask mode one of score/scoreWeight
-            must be positive at publish.
         score:
           type: number
           description: |
-            Direct subtask score in points (0 = unset, max 10000).  When set,
-            the subtask is worth exactly this many points: cases with their
-            own score keep it, the remaining cases split the remainder
-            (score − Σ explicit case scores) by relative weight.  When every
-            case carries an explicit score, it must equal their sum.
+            Direct subtask score in points (positive, max 10000).  Sum groups
+            split it evenly across cases (score ÷ n each); group_min scores
+            the group score × the weakest case's acceptance ratio.
+        timeLimitMs: {type: integer, minimum: 100, maximum: 60000, description: 'Group-level time limit; 0/absent = inherit the problem revision limit. Time/memory/score are recorded per group only — cases carry none.'}
+        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608, description: 'Group-level memory in KB; 0/absent = inherit the problem revision limit.'}
         dependencyGroupNames:
           type: array
           description: |
-            Subtasks that must all be fully accepted before this group
-            scores (gating runs before sum/group_min aggregation; failures
-            cascade transitively).  Replaces the legacy single-value
-            dependencyGroupName.  Every name must exist in this revision;
-            self-dependencies and cycles are rejected with 400.  Empty or
-            omitted = no dependencies.  Legacy single-dependency data reads
-            back as a one-element array.
+            Subtasks this group depends on; all must be fully accepted
+            before this group scores.  Cycles (A↔B) and self-dependencies
+            are legal: the dependency graph is condensed into strongly
+            connected components — one failed member zeroes the whole
+            component and everything downstream of it.  Every name must
+            exist in this revision; unknown names are rejected with 400.
+            Empty or omitted = no dependencies.
           items: {type: string}
         cases:
           type: array
@@ -4030,15 +4014,6 @@ components:
       required: [type]
       properties:
         type: {type: string, description: Must equal the page typeCode.}
-        weight:
-          type: number
-          description: |
-            Positive when this case's score is weight-derived (no explicit
-            case score and no group score, or splitting a group score
-            remainder).  Ignored when score is set.
-        score:
-          type: number
-          description: Direct testcase score in points (0 = unset, max 10000); overrides the weight-derived value.
         input: {$ref: '#/components/schemas/TestdataDraftAsset'}
         expectedOutput: {$ref: '#/components/schemas/TestdataDraftAsset'}
     TestdataDraftAsset:
@@ -4181,8 +4156,7 @@ components:
     SubmissionVerdict:
       type: string
       description: |
-        Judge verdict. The web UI maps these to icon + colour badges; free-text
-        verdicts from older workers are normalised client-side.
+        Judge verdict. The web UI maps these to icon + colour badges.
       enum:
         [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded,
          output_limit_exceeded, runtime_error, compile_error, system_error,
@@ -4231,7 +4205,7 @@ components:
         verdict: {type: string}
         verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number}
-        maxScore: {type: number, description: Full score of this case per the linked testdata revision (explicit testcase/subtask scores, else the legacy group scoreWeight x case weight share of the 100-point total).}
+        maxScore: {type: number, description: Full score of this case per the linked testdata revision (sum groups split the group score evenly; min groups record the group score).}
         groupName: {type: string, description: Subtask (test group) name for grouping and subtask scores.}
         groupOrdinal: {type: integer}
         timeMs: {type: integer, format: int64}
@@ -4261,7 +4235,7 @@ components:
         verdict: {type: string}
         verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number, minimum: 0, description: Total score in points (Σ subtask scores under the pinned testdata snapshot).}
-        maxScore: {type: number, description: Full score of the submission (Σ subtask maxima; 100 unless the problem configures direct testdata scores).}
+        maxScore: {type: number, description: Full score of the submission (Σ subtask maxima from the pinned testdata snapshot).}
         subtaskResults:
           type: array
           description: |
@@ -4270,10 +4244,9 @@ components:
             all-or-nothing: maxScore x the weakest case's percentage — 0
             unless every case reaches full marks).  score and
             maxScore are in points of the submission's maxScore (Σ subtask
-            maxima — 100 in the legacy weight model, or the direct scores
-            configured on the testdata draft).  The aggregation is pinned to
-            the testdata revision the submission was judged under; later
-            testdata edits never rewrite history.
+            maxima — the group scores configured on the testdata draft).  The
+            aggregation is pinned to the testdata revision the submission was
+            judged under; later testdata edits never rewrite history.
           items:
             type: object
             required: [name, score, maxScore]
@@ -4300,7 +4273,7 @@ components:
         teamId: {type: string, format: uuid, nullable: true}
         problemId: {type: string, format: uuid}
         problemSlug: {type: string}
-        problemTitle: {type: string, description: Primary-locale title captured at submission time}
+        problemTitle: {type: string, description: Primary-branch title captured at submission time}
         language: {type: string}
         currentRevisionId: {type: string, format: uuid}
         createdAt: {type: string, format: date-time}
@@ -4389,10 +4362,10 @@ components:
         language:
           type: string
           description: |
-            Executor reference: bare slug (python3|go|cpp17, legacy) or
-            "language/version" (cpp/11..23, java/8..25, pascal/fpc,
-            python/3) — must be in the problem's languages list when it
-            pins one (TopCoder-class problems do).
+            Executor reference "language/version" (cpp/11..23, java/8..25,
+            pascal/fpc, python/3, or the version-less go and c) — must be in
+            the problem's languages list when it pins one (TopCoder-class
+            problems do).
         source: {type: string, minLength: 1, maxLength: 1048576}
         partnerSource:
           type: string
@@ -5283,11 +5256,14 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
             items:
               type: array
               items: {$ref: '#/components/schemas/AdminUser'}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DeletedProblemSummary:
@@ -5296,7 +5272,7 @@ components:
       description: Recycle-bin entry for a soft-deleted problem.
       properties:
         slug: {type: string}
-        title: {type: string, description: Title of the retracted revision's best-matching locale.}
+        title: {type: string, description: Title of the retracted revision's best-matching branch (language hint + Accept-Language, else first titled).}
         domainId: {type: string, format: uuid}
         deletedAt: {type: string, format: date-time}
         deletedBy: {type: string, format: uuid}

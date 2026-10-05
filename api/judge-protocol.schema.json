@@ -216,6 +216,25 @@
         "answer": {
           "$ref": "#/definitions/uuid",
           "description": "Optional; references an answer-kind file."
+        },
+        "limits": {
+          "$ref": "#/definitions/limits",
+          "description": "Optional per-test override of the job-level limits (group-level time/memory). Absent = use the job limits."
+        },
+        "group": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based group (subtask) ordinal this case belongs to. Tests are ordered topologically by group dependencies; workers should run them in array order."
+        },
+        "scoring": {
+          "type": "string",
+          "enum": ["sum", "min"],
+          "description": "Group aggregation hint. min: stop executing remaining cases of the same group as soon as one case scores 0 (they are skipped)."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "description": "Group ordinals this group depends on. Topological order guarantees dependencies produce results first; if any dependency group is not fully accepted, skip the whole dependent group (its cases count as skipped)."
         }
       }
     },
@@ -372,7 +391,7 @@
     },
     "case_result": {
       "type": "object",
-      "description": "Per-test report. The deployed worker omits status (verdict carries the outcome; the API derives status when persisting) and reports memory as peak_memory_kb.",
+      "description": "Per-test report. verdict carries the outcome (the API derives status when persisting); memory is reported as peak_memory_kb.",
       "additionalProperties": true,
       "required": [
         "job_id",
@@ -400,10 +419,6 @@
           "type": "integer",
           "minimum": 0
         },
-        "status": {
-          "type": "string",
-          "description": "Optional; derived from verdict when absent."
-        },
         "verdict": {
           "type": "string"
         },
@@ -419,11 +434,6 @@
         "wall_time_ms": {
           "type": "integer",
           "minimum": 0
-        },
-        "memory_kb": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "Legacy alias for peak_memory_kb."
         },
         "peak_memory_kb": {
           "type": "integer",

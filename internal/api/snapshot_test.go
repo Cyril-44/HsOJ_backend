@@ -33,7 +33,7 @@ func TestServiceSnapshotsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "snap-task", Locale: "en-US", Title: "Snap", TypeCode: "traditional",
+		Slug: "snap-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Snap"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -43,8 +43,8 @@ func TestServiceSnapshotsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishTestdataFixture(t, s, ownerID, "snap-task", "traditional", []problem.DraftGroup{{
-		Name: "g", ScoringType: "sum", ScoreWeight: 100,
-		Cases: []problem.DraftCase{{Type: "traditional", Weight: 1, Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
+		Name: "g", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
 	}})
 	post, _, err := s.contentService.CreatePost(ownerID, contentPkg.PostInput{
 		Slug: "snap-blog", Title: "Snap blog", Body: "hello", Visibility: contentPkg.VisibilityPublic,
@@ -56,7 +56,7 @@ func TestServiceSnapshotsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
-		Actor: ownerID, ProblemSlug: "snap-task", Language: "python3",
+		Actor: ownerID, ProblemSlug: "snap-task", Language: "python/3",
 		SourceText: "print(2)", IdempotencyKey: "snap-once",
 	}, nil)
 	if err != nil {
