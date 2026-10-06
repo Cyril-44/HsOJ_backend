@@ -29,8 +29,22 @@ func TestRegisterLoginAndRefreshRotation(t *testing.T) {
 	if _, _, err := s.RotateRefreshToken(refresh); err != nil {
 		t.Fatalf("refresh failed: %v", err)
 	}
+	// 单次轮换 + 宽限窗：立即重放幂等返回同一后继，宽限窗外彻底失效。
+	_, replayNext, err := s.RotateRefreshToken(refresh)
+	if err != nil {
+		t.Fatalf("grace-window replay should succeed: %v", err)
+	}
+	if replayNext == "" {
+		t.Fatal("grace-window replay must return the replacement token")
+	}
+	s.mu.Lock()
+	for k, entry := range s.rotated {
+		entry.expires = time.Now().UTC().Add(-time.Second)
+		s.rotated[k] = entry
+	}
+	s.mu.Unlock()
 	if _, _, err := s.RotateRefreshToken(refresh); err == nil {
-		t.Fatal("refresh token replay should fail")
+		t.Fatal("expired grace replay should fail")
 	}
 }
 
@@ -120,5 +134,43 @@ func TestProfileHistoryAndSensitiveChanges(t *testing.T) {
 	}
 	if _, _, err := s.Login("new@example.com", "new-password-1234"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRotateGraceWindow: cookie rotation is single-use, but a replay within
+// the grace window must return the SAME replacement token (a lost refresh
+// response must not strand the session as a "replayed" logout).
+func TestRotateGraceWindow(t *testing.T) {
+	s := New("a", "r", time.Minute, time.Hour)
+	u, _, err := s.Register("grace@example.com", "password1234", "Grace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := s.NewRefreshToken(u)
+	first, next1, err := s.RotateRefreshToken(refresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Immediate replay (lost response / racing tab): same replacement token.
+	second, next2, err := s.RotateRefreshToken(refresh)
+	if err != nil {
+		t.Fatalf("grace replay rejected: %v", err)
+	}
+	if next1 != next2 || first.ID != second.ID {
+		t.Fatalf("grace replay must be idempotent: %q vs %q", next1[:12], next2[:12])
+	}
+	// The replacement itself continues the chain normally.
+	if _, _, err := s.RotateRefreshToken(next1); err != nil {
+		t.Fatalf("replacement token rejected: %v", err)
+	}
+	// After the grace window the old token is dead for good.
+	s.mu.Lock()
+	for k, entry := range s.rotated {
+		entry.expires = time.Now().UTC().Add(-time.Second)
+		s.rotated[k] = entry
+	}
+	s.mu.Unlock()
+	if _, _, err := s.RotateRefreshToken(refresh); err == nil {
+		t.Fatal("expired grace replay must be rejected")
 	}
 }

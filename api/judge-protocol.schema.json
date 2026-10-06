@@ -175,6 +175,27 @@
         },
         "wrap": {
           "$ref": "#/definitions/wrap"
+        },
+        "file_io": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "input",
+            "output"
+          ],
+          "properties": {
+            "input": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Plain file name the submission reads instead of stdin (staged in the case run directory)."
+            },
+            "output": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Plain file name the submission writes instead of stdout; the judge reads it back as the answer."
+            }
+          },
+          "description": "File IO redirection (traditional problems only)."
         }
       }
     },
@@ -196,6 +217,14 @@
         },
         "file_id": {
           "$ref": "#/definitions/uuid"
+        },
+        "prepend_file_id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Per-source compile wrap fragment prepended before this source (dual-source communication)."
+        },
+        "append_file_id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Per-source compile wrap fragment appended after this source (dual-source communication)."
         }
       }
     },
@@ -228,12 +257,18 @@
         },
         "scoring": {
           "type": "string",
-          "enum": ["sum", "min"],
+          "enum": [
+            "sum",
+            "min"
+          ],
           "description": "Group aggregation hint. min: stop executing remaining cases of the same group as soon as one case scores 0 (they are skipped)."
         },
         "depends_on": {
           "type": "array",
-          "items": { "type": "integer", "minimum": 1 },
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
           "description": "Group ordinals this group depends on. Topological order guarantees dependencies produce results first; if any dependency group is not fully accepted, skip the whole dependent group (its cases count as skipped)."
         }
       }

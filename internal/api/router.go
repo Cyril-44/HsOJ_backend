@@ -2051,6 +2051,16 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, judge.ErrUnsupportedLanguage):
+		httpx.Fail(w, r, http.StatusBadRequest, "unsupported_language", "language not supported by this problem", nil)
+	case errors.Is(err, judge.ErrProblemNotReady):
+		httpx.Fail(w, r, http.StatusBadRequest, "problem_not_ready", "problem revision is not published", nil)
+	case errors.Is(err, judge.ErrJudgeConfigInvalid):
+		httpx.Fail(w, r, http.StatusBadRequest, "judge_config_invalid", "problem judge configuration is invalid", nil)
+	case errors.Is(err, judge.ErrPartnerSourceMismatch):
+		httpx.Fail(w, r, http.StatusBadRequest, "partner_source_mismatch", "dual-source communication requires both sources", nil)
+	case errors.Is(err, judge.ErrTestdataUnpublished):
+		httpx.Fail(w, r, http.StatusBadRequest, "testdata_unpublished", "problem has no published test data", nil)
 	case errors.Is(err, judge.ErrInvalidSubmission):
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission request", nil)
 	case errors.Is(err, judge.ErrSubmissionForbidden):

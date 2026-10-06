@@ -22,6 +22,12 @@ var (
 	ErrSubmissionForbidden = errors.New("submission permission denied")
 	ErrInvalidSubmission   = errors.New("invalid submission")
 	ErrJudgeUnavailable    = errors.New("judge is unavailable")
+	// 细分提交校验失败原因：API 各自映射错误码，前端按码给出准确提示。
+	ErrUnsupportedLanguage   = errors.New("language not supported by this problem")
+	ErrProblemNotReady       = errors.New("problem revision is not published")
+	ErrJudgeConfigInvalid    = errors.New("problem judge configuration is invalid")
+	ErrPartnerSourceMismatch = errors.New("partner source mismatch for communication mode")
+	ErrTestdataUnpublished   = errors.New("problem has no published test data")
 )
 
 type ProblemStore interface {
@@ -203,7 +209,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
 	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
-		return SubmissionView{}, ErrInvalidSubmission
+		return SubmissionView{}, ErrProblemNotReady
 	}
 	// Per-problem language pinning: problems with a pinned list accept
 	// exactly the listed language/version entries; unpinned problems accept
@@ -1051,7 +1057,7 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint, stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source, partnerSource, languageOptions string) (Job, error) {
 	language, ok := WireLanguage(stored.Language)
 	if !ok {
-		return Job{}, ErrInvalidSubmission
+		return Job{}, ErrUnsupportedLanguage
 	}
 	judgeConfig, err := problem.ParseJudgeConfig(problemRevision.TypeConfig)
 	if err != nil || problem.ValidateJudgeConfig(problemRevision.TypeCode, judgeConfig) != nil {
@@ -1078,13 +1084,39 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	if err != nil {
 		return Job{}, err
 	}
-	job.Sources = append(job.Sources, Source{Role: SourceRoleMain, FileID: mainID})
+	mainEntry := Source{Role: SourceRoleMain, FileID: mainID}
+	if dualCommunication && judgeConfig.Communication.Main != nil {
+		if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Prepend != nil && err == nil {
+			mainEntry.PrependFileID = id
+		} else if judgeConfig.Communication.Main.Prepend != nil && err != nil {
+			return Job{}, err
+		}
+		if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Append != nil && err == nil {
+			mainEntry.AppendFileID = id
+		} else if judgeConfig.Communication.Main.Append != nil && err != nil {
+			return Job{}, err
+		}
+	}
+	job.Sources = append(job.Sources, mainEntry)
 	if dualCommunication {
 		partnerID, err := m.text(ctx, partnerSource, "source", "text/plain; charset=utf-8")
 		if err != nil {
 			return Job{}, err
 		}
-		job.Sources = append(job.Sources, Source{Role: SourceRolePartner, FileID: partnerID})
+		partnerEntry := Source{Role: SourceRolePartner, FileID: partnerID}
+		if judgeConfig.Communication.Partner != nil {
+			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Prepend != nil && err == nil {
+				partnerEntry.PrependFileID = id
+			} else if judgeConfig.Communication.Partner.Prepend != nil && err != nil {
+				return Job{}, err
+			}
+			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Append != nil && err == nil {
+				partnerEntry.AppendFileID = id
+			} else if judgeConfig.Communication.Partner.Append != nil && err != nil {
+				return Job{}, err
+			}
+		}
+		job.Sources = append(job.Sources, partnerEntry)
 	}
 	baseLimits := job.Limits
 	// 组按依赖拓扑序进入 tests：worker 顺序执行即依赖组先出结果，被依赖
@@ -1291,6 +1323,9 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 			wrap.Append = &FileRef{FileID: id}
 		}
 		job.Config.Wrap = wrap
+	}
+	if config.FileIO != nil {
+		job.Config.FileIO = &FileIOConfig{Input: config.FileIO.Input, Output: config.FileIO.Output}
 	}
 	return nil
 }

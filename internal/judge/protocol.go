@@ -94,11 +94,17 @@ type File struct {
 const (
 	SourceRoleMain    = "main"
 	SourceRolePartner = "partner"
+
+// FileWrap is the wrap-fragment file kind (per-source compile fragments).
+	FileWrap = "wrap"
 )
 
 type Source struct {
 	Role   string `json:"role"` // main | partner
 	FileID string `json:"file_id"`
+	// Prepend/Append 是该源码专属的编译包装片段（双源通信题）。
+	PrependFileID string `json:"prepend_file_id,omitempty"`
+	AppendFileID  string `json:"append_file_id,omitempty"`
 }
 
 type Test struct {
@@ -167,6 +173,15 @@ type JobConfig struct {
 	Communication *CommunicationConfig `json:"communication,omitempty"`
 	Headers       []HeaderFile         `json:"headers,omitempty"`
 	Wrap          *WrapConfig          `json:"wrap,omitempty"`
+	// FileIO redirects traditional-problem stdin/stdout to named files
+	// staged inside the case sandbox.
+	FileIO *FileIOConfig `json:"file_io,omitempty"`
+}
+
+// FileIOConfig names the sandbox files the submission reads/writes.
+type FileIOConfig struct {
+	Input  string `json:"input"`
+	Output string `json:"output"`
 }
 
 // Job is the judge.job payload (schema_version 3).  It marshals to exactly
@@ -366,6 +381,16 @@ func (j Job) validateSources(table map[string]File) error {
 			return fmt.Errorf("sources[%d].role %q is duplicated", i, source.Role)
 		}
 		roles[source.Role] = true
+		if source.PrependFileID != "" {
+			if err := validFileRef(table, &FileRef{FileID: source.PrependFileID}, FileWrap, fmt.Sprintf("sources[%d].prepend", i)); err != nil {
+				return err
+			}
+		}
+		if source.AppendFileID != "" {
+			if err := validFileRef(table, &FileRef{FileID: source.AppendFileID}, FileWrap, fmt.Sprintf("sources[%d].append", i)); err != nil {
+				return err
+			}
+		}
 		if err := validFileRef(table, &FileRef{FileID: source.FileID}, "source", fmt.Sprintf("sources[%d]", i)); err != nil {
 			return err
 		}

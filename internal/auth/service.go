@@ -90,11 +90,12 @@ type Service struct {
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration
 	refresh                     map[string]uuid.UUID
+	rotated                     map[string]rotatedToken
 	captchaVerifications        []CaptchaVerification
 }
 
 func New(as, rs string, at, rt time.Duration) *Service {
-	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
+	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, rotated: map[string]rotatedToken{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
 }
 
 func (s *Service) RecordCaptchaVerification(verification CaptchaVerification) {
@@ -168,6 +169,22 @@ func (s *Service) NewRefreshToken(u User) string {
 	s.mu.Unlock()
 	return token
 }
+
+// rotateGrace lets a just-rotated refresh token be replayed once more within
+// a short window.  Cookie rotation is single-use, so a lost HTTP response
+// (backend restart mid-flight, network hiccup, two tabs racing past the
+// localStorage lock) used to strand the session: the browser still holds the
+// OLD cookie, the map no longer knows it, and the next refresh is rejected
+// as a replay — logging the user out.  Within the grace window the SAME
+// replacement token is returned, making rotation idempotent for retries.
+const rotateGrace = 30 * time.Second
+
+type rotatedToken struct {
+	user    uuid.UUID
+	next    string // the already-minted replacement refresh token
+	expires time.Time
+}
+
 func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	t, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return []byte(s.refreshSecret), nil })
 	if err != nil || !t.Valid {
@@ -184,7 +201,19 @@ func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	key := hex.EncodeToString(sum[:])
 	s.mu.Lock()
 	id, exists := s.refresh[key]
-	delete(s.refresh, key)
+	if exists {
+		delete(s.refresh, key)
+	} else if grace, replayed := s.rotated[key]; replayed && time.Now().UTC().Before(grace.expires) {
+		s.mu.Unlock()
+		if claims["sub"] != grace.user.String() {
+			return User{}, "", ErrUnauthorized
+		}
+		u, ok := s.UserByID(grace.user)
+		if !ok {
+			return User{}, "", ErrUnauthorized
+		}
+		return u, grace.next, nil
+	}
 	s.mu.Unlock()
 	if !exists || claims["sub"] != id.String() {
 		return User{}, "", ErrUnauthorized
@@ -193,7 +222,13 @@ func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	if !ok {
 		return User{}, "", ErrUnauthorized
 	}
-	return u, s.NewRefreshToken(u), nil
+	next := s.NewRefreshToken(u)
+	nextSum := sha256.Sum256([]byte(next))
+	_ = nextSum
+	s.mu.Lock()
+	s.rotated[key] = rotatedToken{user: id, next: next, expires: time.Now().UTC().Add(rotateGrace)}
+	s.mu.Unlock()
+	return u, next, nil
 }
 func (s *Service) ParseAccess(token string) (uuid.UUID, error) {
 	t, e := jwt.Parse(token, func(t *jwt.Token) (any, error) {

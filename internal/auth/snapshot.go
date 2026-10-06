@@ -1,11 +1,17 @@
 package auth
 
-import "github.com/google/uuid"
+import (
+	"time"
 
-// Snapshot/restore adapters: the full service state (accounts, captcha log)
-// is exported as one JSON document for the durable store.service_state
-// checkpoint.  Sessions are skipped — refresh tokens rotate constantly and
-// surviving restarts is not worth the churn; users simply log in again.
+	"github.com/google/uuid"
+)
+
+// Snapshot/restore adapters: the full service state (accounts, sessions,
+// captcha log) is exported as one JSON document for the durable
+// store.service_state checkpoint.  Refresh sessions ARE persisted (keyed by
+// token sha256, never the raw token): an API restart must not log every
+// user out.  The rotate-grace map rides along so in-flight rotations
+// survive restarts too.
 
 type accountSnapshot struct {
 	Email     string            `json:"email"`
@@ -15,8 +21,20 @@ type accountSnapshot struct {
 	Revisions []ProfileRevision `json:"revisions"`
 }
 
+type sessionSnapshot struct {
+	Refresh map[string]uuid.UUID       `json:"refresh,omitempty"`
+	Rotated map[string]rotatedSnapshot `json:"rotated,omitempty"`
+}
+
+type rotatedSnapshot struct {
+	User    uuid.UUID `json:"user"`
+	Next    string    `json:"next"`
+	Expires time.Time `json:"expires"`
+}
+
 type authSnapshot struct {
 	Accounts   []accountSnapshot     `json:"accounts"`
+	Sessions   sessionSnapshot       `json:"sessions,omitempty"`
 	CaptchaLog []CaptchaVerification `json:"captchaLog,omitempty"`
 }
 
@@ -39,6 +57,22 @@ func (s *Service) ExportState() any {
 			Email: acc.user.Email, User: acc.user, Hash: acc.hash,
 			Profile: acc.profile, Revisions: acc.revisions,
 		})
+	}
+	if len(s.refresh) > 0 {
+		out.Sessions.Refresh = make(map[string]uuid.UUID, len(s.refresh))
+		for key, id := range s.refresh {
+			out.Sessions.Refresh[key] = id
+		}
+	}
+	if len(s.rotated) > 0 {
+		out.Sessions.Rotated = make(map[string]rotatedSnapshot, len(s.rotated))
+		now := time.Now().UTC()
+		for key, entry := range s.rotated {
+			if now.After(entry.expires) {
+				continue
+			}
+			out.Sessions.Rotated[key] = rotatedSnapshot{User: entry.user, Next: entry.next, Expires: entry.expires}
+		}
 	}
 	if len(s.captchaVerifications) > 1000 {
 		out.CaptchaLog = s.captchaVerifications[len(s.captchaVerifications)-1000:]
@@ -65,5 +99,12 @@ func (s *Service) ImportState(payload any) error {
 	}
 	s.captchaVerifications = raw.CaptchaLog
 	s.refresh = map[string]uuid.UUID{}
+	for key, id := range raw.Sessions.Refresh {
+		s.refresh[key] = id
+	}
+	s.rotated = map[string]rotatedToken{}
+	for key, entry := range raw.Sessions.Rotated {
+		s.rotated[key] = rotatedToken{user: entry.User, next: entry.Next, expires: entry.Expires}
+	}
 	return nil
 }

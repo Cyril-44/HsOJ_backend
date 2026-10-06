@@ -133,13 +133,14 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("captcha-free refresh: %d %s", rec.Code, rec.Body.String())
 	}
-	// The rotated (single-use) token replays to 401.
+	// The rotated token replays to 200 within the grace window (a lost
+	// refresh response must not strand the session) and dies after it.
 	req = httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refresh})
 	rec = httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("replayed refresh token must be rejected: %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("grace-window replay must succeed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Logout without any captcha token.

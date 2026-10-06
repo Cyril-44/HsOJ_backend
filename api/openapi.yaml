@@ -2352,7 +2352,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
-        "400": {description: Invalid submission, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "400": {description: "Invalid submission — error.code distinguishes unsupported_language (language gate), problem_not_ready (revision unpublished), judge_config_invalid (e.g. missing interactor), partner_source_mismatch (dual-source needs both sources), testdata_unpublished (publish test data first) and generic invalid_input", content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Problem or team permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /submissions/{submissionId}:
@@ -3573,6 +3573,42 @@ components:
               properties:
                 text: {type: string}
                 fileId: {type: string, format: uuid}
+            main:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              description: Per-source compile wrap for the main program (dual_source only).
+              properties:
+                prepend:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    text: {type: string}
+                    fileId: {type: string, format: uuid}
+                append:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    text: {type: string}
+                    fileId: {type: string, format: uuid}
+            partner:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              description: Per-source compile wrap for the partner program (dual_source only).
+              properties:
+                prepend:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    text: {type: string}
+                    fileId: {type: string, format: uuid}
+                append:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    text: {type: string}
+                    fileId: {type: string, format: uuid}
         headers:
           type: array
           items:
@@ -3604,6 +3640,14 @@ components:
               properties:
                 text: {type: string}
                 fileId: {type: string, format: uuid}
+        fileIO:
+          type: object
+          additionalProperties: false
+          required: [input, output]
+          description: File IO redirection — the submission reads/writes named files instead of stdin/stdout (traditional only).
+          properties:
+            input: {type: string, maxLength: 128, description: "Plain file name staged in the run directory (e.g. xxx.in)."}
+            output: {type: string, maxLength: 128, description: "Plain file name read back as the contestant output (e.g. xxx.out)."}
     ProblemTypeConfigReader:
       type: object
       additionalProperties: false

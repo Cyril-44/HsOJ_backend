@@ -30,6 +30,17 @@ type JudgeConfig struct {
 	Communication *JudgeCommunication `json:"communication,omitempty"`
 	Headers       []JudgeHeader       `json:"headers,omitempty"`
 	Wrap          *JudgeWrap          `json:"wrap,omitempty"`
+	// FileIO redirects the submission's stdin/stdout to named files inside
+	// the case sandbox (traditional problems only).
+	FileIO *JudgeFileIO `json:"fileIO,omitempty"`
+}
+
+// JudgeFileIO names the case-sandbox files the program reads/writes instead
+// of pipes.  Plain file names only — the worker stages them beside the run
+// directory.
+type JudgeFileIO struct {
+	Input  string `json:"input"`
+	Output string `json:"output"`
 }
 
 // JudgeChecker selects the comparison strategy.  Kind "default" is the
@@ -47,6 +58,9 @@ type JudgeChecker struct {
 type JudgeCommunication struct {
 	Mode    string      `json:"mode"`
 	Harness *JudgeAsset `json:"harness,omitempty"`
+	// Main/Partner 是双源通信题各自的编译包装片段（仅 dual_source 有效）。
+	Main    *JudgeWrap  `json:"main,omitempty"`
+	Partner *JudgeWrap  `json:"partner,omitempty"`
 }
 
 type JudgeHeader struct {
@@ -160,10 +174,24 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 			}
 		}
 	}
+	if config.FileIO != nil {
+		if typeCode != "traditional" {
+			return errors.New("fileIO is only valid for traditional problems")
+		}
+		if err := validFileIOName(config.FileIO.Input); err != nil {
+			return fmt.Errorf("fileIO.input: %w", err)
+		}
+		if err := validFileIOName(config.FileIO.Output); err != nil {
+			return fmt.Errorf("fileIO.output: %w", err)
+		}
+	}
 	switch typeCode {
 	case "traditional", "output_only":
 		if config.Interactor.NonEmpty() || config.Communication != nil {
 			return errors.New("interactor and communication are only valid for interactive/communication problems")
+		}
+		if typeCode == "output_only" && (len(config.Headers) > 0 || config.Wrap != nil) {
+			return errors.New("output-only problems are not compiled: headers and wrap are not supported")
 		}
 	case "interactive":
 		if !config.Interactor.NonEmpty() {
@@ -179,8 +207,38 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 		if config.Communication == nil {
 			return errors.New("communication problems require a communication mode")
 		}
+		if config.Communication.Mode == "dual_source" {
+			for name, wrap := range map[string]*JudgeWrap{"main": config.Communication.Main, "partner": config.Communication.Partner} {
+				if wrap == nil {
+					continue
+				}
+				if wrap.Prepend == nil && wrap.Append == nil {
+					return fmt.Errorf("communication.%s wrap requires prepend, append or both", name)
+				}
+				if err := wrap.Prepend.present(); wrap.Prepend != nil && err != nil {
+					return fmt.Errorf("communication.%s wrap.prepend: %w", name, err)
+				}
+				if err := wrap.Append.present(); wrap.Append != nil && err != nil {
+					return fmt.Errorf("communication.%s wrap.append: %w", name, err)
+				}
+			}
+		} else if config.Communication.Main != nil || config.Communication.Partner != nil {
+			return errors.New("communication per-source wrap is only valid with mode=dual_source")
+		}
 	default:
 		return errors.New("unknown problem type")
+	}
+	return nil
+}
+
+// validFileIOName accepts plain single-component file names only.
+func validFileIOName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("file name is required")
+	}
+	if len(name) > 128 || strings.ContainsAny(name, "/\\\x00") || strings.Contains(name, "..") {
+		return errors.New("must be a plain file name without path separators")
 	}
 	return nil
 }
