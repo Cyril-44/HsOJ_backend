@@ -475,9 +475,9 @@ func (s *Server) Router() http.Handler {
 		})
 		r.Group(func(r chi.Router) {
 			r.Use(s.withIdempotency)
-			r.Use(s.requireAuthCaptcha)
-			r.Post("/auth/register", s.register)
-			r.Post("/auth/login", s.login)
+			// 仅登录保留 V2 交互验证；注册等其余账户写操作走 V3 静默。
+			r.With(s.requireRecaptcha("auth", true)).Post("/auth/register", s.register)
+			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
 		})
 		// Domain homepage profiles are publicly readable (root + public
 		// teams); the service enforces visibility for private teams.
@@ -488,15 +488,15 @@ func (s *Server) Router() http.Handler {
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
 			r.Get("/auth/profile/revisions", s.profileRevisions)
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireAuthCaptcha)
-				r.Patch("/auth/profile", s.updateProfile)
-				r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
-				r.Patch("/auth/preferences", s.preferences)
-				r.Patch("/auth/email", s.changeEmail)
-				r.Patch("/auth/password", s.changePassword)
-			})
+		r.Group(func(r chi.Router) {
+			r.Use(s.withIdempotency)
+			r.Use(s.requireRecaptcha("auth", true))
+			r.Patch("/auth/profile", s.updateProfile)
+			r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
+			r.Patch("/auth/preferences", s.preferences)
+			r.Patch("/auth/email", s.changeEmail)
+			r.Patch("/auth/password", s.changePassword)
+		})
 			r.Get("/teams", s.listTeams)
 			r.Get("/teams/{teamId}/members", s.domainTeamMembers)
 			r.Get("/teams/{teamId}/blacklist", s.listBlacklist)
@@ -591,7 +591,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUpload)
 			})
-			// Admin user management (platform admins; /admin v2 policy).
+			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
 				r.Use(s.requireRecaptcha("admin", true))
@@ -850,10 +850,6 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), u)))
 	})
 }
-func (s *Server) requireAuthCaptcha(next http.Handler) http.Handler {
-	return s.requireRecaptcha("auth", false)(next)
-}
-
 func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) http.Handler {
 	proxyURL, proxyErr := s.cfg.RecaptchaProxyURL()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
