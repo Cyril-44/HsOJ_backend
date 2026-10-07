@@ -1723,6 +1723,40 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TranslationTaskEnvelope'}
         "404": {description: Unknown task}
+  /admin/translate/tasks/{taskId}/cancel:
+    post:
+      summary: Stop a pending/running translation (platform admins)
+      description: |
+        Marks the task terminally failed with "stopped by administrator".
+        An in-flight LLM request finishes, but the task leaves the queue and
+        no AI branch is applied for it.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: taskId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Updated task view
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TranslationTask'}
+        "404": {description: Unknown task}
+  /admin/translate/tasks/{taskId}/retry:
+    post:
+      summary: Re-queue a translation (platform admins)
+      description: |
+        Enqueues a NEW task with the same problem, source branch and target
+        locale as the referenced one (failed, stopped or completed); the old
+        record is replaced.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: taskId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: New task view
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TranslationTask'}
+        "400": {description: Translation provider not configured (503) or unknown task}
   /admin/translate/tasks:
     get:
       summary: Translation queue snapshot (platform admins)

@@ -175,3 +175,43 @@ func TestConcurrentWorkersBoundedByThree(t *testing.T) {
 	}
 	close(release)
 }
+
+// TestCancelAndRetry: cancel terminates a queued task; retry re-queues the
+// same problem/branch/locale as a new live task.
+func TestCancelAndRetry(t *testing.T) {
+	tr, gate := newTranslatorWithGate(t)
+	defer close(gate.release)
+	actor := uuid.New()
+
+	first, err := tr.Enqueue("p1", "中文", "en-US", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-gate.started // first is running; queue a second behind it
+	second, err := tr.Enqueue("p1", "中文", "en-US", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, ok := tr.Cancel(second.ID, actor)
+	if !ok || view.Status != StatusFailed || view.Error != "stopped by administrator" {
+		t.Fatalf("cancel: %+v ok=%v", view, ok)
+	}
+	cancelled, ok := tr.Cancel(second.ID, actor)
+	if !ok || cancelled.Status != StatusFailed {
+		t.Fatalf("re-cancel must stay terminal: %+v", cancelled)
+	}
+	retried, err := tr.Retry(second.ID, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.ProblemSlug != "p1" || retried.SourceBranch != "中文" || retried.TargetLocale != "en-US" ||
+		retried.Status != StatusPending || retried.QueuePosition != 1 {
+		t.Fatalf("retry view: %+v", retried)
+	}
+	if _, ok := tr.Task(second.ID); ok {
+		t.Fatal("old record should be replaced")
+	}
+	if _, ok := tr.Task(first.ID); !ok {
+		t.Fatal("unrelated running task must survive")
+	}
+}

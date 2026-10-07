@@ -601,6 +601,8 @@ func (s *Server) Router() http.Handler {
 			// Site-wide audit log viewer: platform admin read, bearer-only.
 			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
 			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
+			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
+			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
 			// Problem recycle bin: platform admin read, bearer-only (no
 			// captcha, no idempotency per the OpenAPI contract).
 			r.Group(func(r chi.Router) {
@@ -2249,6 +2251,41 @@ func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
 // translation queue (pending with positions) plus recent history.
 func (s *Server) adminTranslateTasks(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.translator.Snapshot()})
+}
+
+// adminTranslateTaskCancel stops a pending/running translation (platform
+// admins).  In-flight LLM requests finish, but the task records a terminal
+// "stopped" failure and leaves the queue.
+func (s *Server) adminTranslateTaskCancel(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "taskId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid task id", nil)
+		return
+	}
+	view, ok := s.translator.Cancel(id, u.ID)
+	if !ok {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "translation task not found", nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
+// adminTranslateTaskRetry re-queues a failed/stopped/completed translation
+// with the same problem, source branch and target locale.
+func (s *Server) adminTranslateTaskRetry(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "taskId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid task id", nil)
+		return
+	}
+	view, err := s.translator.Retry(id, u.ID)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "translation_rejected", err.Error(), nil)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
 }
 
 // adminTestLLMConfig probes the configured provider with a minimal chat

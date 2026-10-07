@@ -537,3 +537,45 @@ func (t *Translator) translateText(ctx context.Context, config Config, system, u
 	}
 	return strings.TrimSpace(result.Choices[0].Message.Content), nil
 }
+
+// Cancel marks a pending/running task failed ("stopped by administrator") so
+// the worker's next status write lands on an already-terminal record and the
+// queue view drops it.  In-flight LLM calls are not aborted mid-request; the
+// result of a finished apply is still recorded but the task stays failed.
+func (t *Translator) Cancel(id uuid.UUID, actor uuid.UUID) (TaskView, bool) {
+	now := time.Now().UTC()
+	t.mu.Lock()
+	if task, ok := t.tasks[id]; ok && (task.Status == StatusPending || task.Status == StatusRunning) {
+		task.Status = StatusFailed
+		task.Error = "stopped by administrator"
+		task.FinishedAt = &now
+		t.dirty[id.String()] = struct{}{}
+	}
+	t.mu.Unlock()
+	return t.TaskWithPosition(id)
+}
+
+// Retry re-queues a failed (or stopped, or completed) translation as a NEW
+// task with the same problem/branch/locale, then forgets the old record so
+// the queue view shows one live entry per logical job.
+func (t *Translator) Retry(id uuid.UUID, actor uuid.UUID) (TaskView, error) {
+	t.mu.Lock()
+	old, ok := t.tasks[id]
+	if !ok {
+		t.mu.Unlock()
+		return TaskView{}, errors.New("translation task not found")
+	}
+	clone := *old
+	t.mu.Unlock()
+	task, err := t.Enqueue(clone.ProblemSlug, clone.SourceBranch, clone.TargetLocale, actor)
+	if err != nil {
+		return TaskView{}, err
+	}
+	// 把旧记录指向新任务：队列视图按 ID 列表展示，这里直接替换。
+	t.mu.Lock()
+	delete(t.tasks, id)
+	t.dirty[id.String()] = struct{}{}
+	t.mu.Unlock()
+	view, _ := t.TaskWithPosition(task.ID)
+	return view, nil
+}
