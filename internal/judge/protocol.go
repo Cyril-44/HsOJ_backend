@@ -176,6 +176,14 @@ type JobConfig struct {
 	// FileIO redirects traditional-problem stdin/stdout to named files
 	// staged inside the case sandbox.
 	FileIO *FileIOConfig `json:"file_io,omitempty"`
+	// Judge tunes interactor-side judging (interactive/communication).
+	Judge *JudgeOptions `json:"judge,omitempty"`
+}
+
+// JudgeOptions: the interactor itself decides the score; ScoreMax is the
+// quitp upper bound (0 = default 1, i.e. a [0,1] ratio).
+type JudgeOptions struct {
+	ScoreMax float64 `json:"score_max,omitempty"`
 }
 
 // FileIOConfig names the sandbox files the submission reads/writes.

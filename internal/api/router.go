@@ -603,6 +603,8 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
+			r.With(s.requirePlatformAdmin).Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
+			r.With(s.requirePlatformAdmin).Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
 			// Problem recycle bin: platform admin read, bearer-only (no
 			// captcha, no idempotency per the OpenAPI contract).
 			r.Group(func(r chi.Router) {
@@ -2251,6 +2253,37 @@ func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
 // translation queue (pending with positions) plus recent history.
 func (s *Server) adminTranslateTasks(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.translator.Snapshot()})
+}
+
+// adminTranslateConcurrency serves GET/PUT /admin/translate/concurrency:
+// the live worker-pool size for translations, admin-settable from the
+// queue page (persisted via the LLM config entity).
+func (s *Server) adminTranslateConcurrency(w http.ResponseWriter, r *http.Request) {
+	httpx.Write(w, r, http.StatusOK, map[string]any{"concurrency": s.translator.Concurrency()})
+}
+
+func (s *Server) adminPutTranslateConcurrency(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Concurrency int `json:"concurrency"`
+	}
+	if decode(r, &input) != nil || input.Concurrency < 1 || input.Concurrency > translate.MaxTranslatorConcurrency {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
+			fmt.Sprintf("concurrency must be an integer in [1, %d]", translate.MaxTranslatorConcurrency), nil)
+		return
+	}
+	s.translator.SetConcurrency(input.Concurrency)
+	if s.stateStore != nil {
+		config := s.translator.Config()
+		config.Concurrency = input.Concurrency
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.stateStore.SaveEntities(ctx, "llm", []store.EntityRecord{
+			{Type: "config", ID: "active", Data: config},
+		}); err != nil {
+			slog.Error("llm config checkpoint failed", "error", err)
+		}
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"concurrency": s.translator.Concurrency()})
 }
 
 // adminTranslateTaskCancel stops a pending/running translation (platform

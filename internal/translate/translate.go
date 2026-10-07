@@ -34,7 +34,13 @@ type Config struct {
 	BaseURL  string `json:"baseUrl"`  // OpenAI-compatible root, e.g. https://api.openai.com/v1
 	Model    string `json:"model"`
 	APIKey   string `json:"apiKey"`
+	// Concurrency is the worker-pool size for translations (admin-settable
+	// from the queue page; 0 falls back to the boot default).
+	Concurrency int `json:"concurrency,omitempty"`
 }
+
+// MaxTranslatorConcurrency bounds the admin-settable worker pool.
+const MaxTranslatorConcurrency = 16
 
 func (c Config) masked() Config {
 	out := c
@@ -121,6 +127,7 @@ type Translator struct {
 	load     func(ctx context.Context, task *Task) (Job, error)
 	persist  persistFn
 	workers  int
+	spawned  int
 	wg       sync.WaitGroup
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -149,9 +156,41 @@ func New(workers int, apply func(context.Context, Job) error,
 	}
 	for i := 0; i < workers; i++ {
 		t.wg.Add(1)
+		t.spawned++
 		go t.workerLoop()
 	}
 	return t
+}
+
+// SetConcurrency resizes the worker pool (admin-settable).  Growing spawns
+// new workers immediately; shrinking lets surplus workers exit after their
+// current task.  Values below 1 or above MaxTranslatorConcurrency clamp.
+func (t *Translator) SetConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	if n > MaxTranslatorConcurrency {
+		n = MaxTranslatorConcurrency
+	}
+	t.mu.Lock()
+	target := n
+	delta := target - t.spawned
+	t.workers = target
+	t.mu.Unlock()
+	for ; delta > 0; delta-- {
+		t.wg.Add(1)
+		t.mu.Lock()
+		t.spawned++
+		t.mu.Unlock()
+		go t.workerLoop()
+	}
+}
+
+// Concurrency reports the current worker-pool size.
+func (t *Translator) Concurrency() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.spawned
 }
 
 type persistFn = func(context.Context, []store.EntityRecord) error
@@ -177,6 +216,9 @@ func (t *Translator) SetConfig(config Config) {
 	t.config = config
 	t.configDirty = true
 	t.mu.Unlock()
+	if config.Concurrency > 0 {
+		t.SetConcurrency(config.Concurrency)
+	}
 }
 
 // TestConnection performs a minimal chat completion against the configured
@@ -360,6 +402,20 @@ func (t *Translator) Task(id uuid.UUID) (Task, bool) {
 func (t *Translator) workerLoop() {
 	defer t.wg.Done()
 	for {
+		t.mu.Lock()
+		surplus := t.spawned > t.workers
+		t.mu.Unlock()
+		if surplus {
+			t.mu.Lock()
+			t.spawned--
+			t.mu.Unlock()
+			return
+		}
+		select {
+		case <-t.stop:
+			return
+		default:
+		}
 		select {
 		case <-t.stop:
 			return

@@ -30,6 +30,12 @@ type JudgeConfig struct {
 	Communication *JudgeCommunication `json:"communication,omitempty"`
 	Headers       []JudgeHeader       `json:"headers,omitempty"`
 	Wrap          *JudgeWrap          `json:"wrap,omitempty"`
+	// JudgeInInteractor：交互/通信题勾选后由 interactor.cpp 直接判题
+	// （系统只喂 in / out1，interactor 以 quitp 给分）。
+	JudgeInInteractor bool `json:"judgeInInteractor,omitempty"`
+	// ScoreMax 是 quitp 分数上界（默认 1 = [0,1] 比例；可设 [0,x]，
+	// 评测先折算成 [0,1] 再乘测试点分数）。
+	ScoreMax float64 `json:"scoreMax,omitempty"`
 	// FileIO redirects the submission's stdin/stdout to named files inside
 	// the case sandbox (traditional problems only).
 	FileIO *JudgeFileIO `json:"fileIO,omitempty"`
@@ -172,6 +178,14 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 			if err := config.Wrap.Append.present(); err != nil {
 				return fmt.Errorf("wrap.append: %w", err)
 			}
+		}
+	}
+	if config.JudgeInInteractor || config.ScoreMax != 0 {
+		if typeCode != "interactive" && typeCode != "communication" {
+			return errors.New("judgeInInteractor/scoreMax are only valid for interactive/communication problems")
+		}
+		if config.ScoreMax < 0 || config.ScoreMax > 1e9 {
+			return errors.New("scoreMax must be a non-negative finite bound")
 		}
 	}
 	if config.FileIO != nil {

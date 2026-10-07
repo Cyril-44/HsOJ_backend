@@ -1723,6 +1723,43 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TranslationTaskEnvelope'}
         "404": {description: Unknown task}
+  /admin/translate/concurrency:
+    get:
+      summary: Translation worker-pool size (platform admins)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Current concurrency
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      concurrency: {type: integer, minimum: 1, maximum: 16}
+    put:
+      summary: Resize the translation worker pool (platform admins)
+      description: |
+        Applies immediately (growing spawns workers at once; shrinking lets
+        surplus workers exit after their current task) and persists via the
+        LLM config entity.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [concurrency]
+              additionalProperties: false
+              properties:
+                concurrency: {type: integer, minimum: 1, maximum: 16}
+      responses:
+        "200":
+          description: Updated concurrency
+        "400": {description: concurrency out of range}
   /admin/translate/tasks/{taskId}/cancel:
     post:
       summary: Stop a pending/running translation (platform admins)
@@ -3674,6 +3711,13 @@ components:
               properties:
                 text: {type: string}
                 fileId: {type: string, format: uuid}
+        judgeInInteractor:
+          type: boolean
+          description: Interactive/communication only — the interactor.cpp itself decides the score (quitp); the system passes only the case input (plus out1 for dual-source).
+        scoreMax:
+          type: number
+          minimum: 0
+          description: quitp upper bound (default 1 = [0,1] ratio; e.g. 100 normalizes to [0,1] before multiplying the case score).
         fileIO:
           type: object
           additionalProperties: false
