@@ -905,6 +905,9 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			}
 			if response.StatusCode/100 != 2 || json.NewDecoder(response.Body).Decode(&result) != nil || !result.Success {
 				s.recordCaptchaFailure(ip)
+				slog.Warn("recaptcha verify rejected by provider",
+					"requestId", httpx.RequestID(r), "action", action, "v3", v3,
+					"host", result.Hostname, "requestHost", r.Host, "status", response.StatusCode)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA verification failed", nil)
 				return
 			}
@@ -912,14 +915,22 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			responseHost := strings.ToLower(hostOnly(result.Hostname))
 			if responseHost != "" && responseHost != requestHost {
 				s.recordCaptchaFailure(ip)
+				slog.Warn("recaptcha hostname mismatch",
+					"requestId", httpx.RequestID(r), "action", action,
+					"tokenHost", responseHost, "requestHost", requestHost)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA hostname did not match", nil)
 				return
 			}
 			if v3 && (result.Action != action || result.Score < s.cfg.RecaptchaV3MinScore) {
 				s.recordCaptchaFailure(ip)
+				slog.Warn("recaptcha action or score below threshold",
+					"requestId", httpx.RequestID(r), "action", action, "tokenAction", result.Action,
+					"score", result.Score, "threshold", s.cfg.RecaptchaV3MinScore, "host", responseHost)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA action or score did not match", nil)
 				return
 			}
+			slog.Info("recaptcha verified",
+				"requestId", httpx.RequestID(r), "action", action, "score", result.Score, "host", responseHost)
 			s.auth.RecordCaptchaVerification(auth.CaptchaVerification{
 				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
 			})
