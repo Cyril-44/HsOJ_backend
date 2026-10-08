@@ -475,8 +475,8 @@ func (s *Server) Router() http.Handler {
 		})
 		r.Group(func(r chi.Router) {
 			r.Use(s.withIdempotency)
-			// 仅登录保留 V2 交互验证；注册等其余账户写操作走 V3 静默。
-			r.With(s.requireRecaptcha("auth", true)).Post("/auth/register", s.register)
+			// 注册与登录使用 V2 交互验证；其余账户写操作走 V3 静默。
+			r.With(s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
 			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
 		})
 		// Domain homepage profiles are publicly readable (root + public
