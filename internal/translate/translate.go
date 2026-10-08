@@ -231,6 +231,10 @@ func (t *Translator) TestConnection(ctx context.Context) error {
 	if !t.hasConfigLocked(config) {
 		return ErrLLMNotConfigured
 	}
+	if config.Provider == ProviderCodex {
+		_, err := translateViaCodex(ctx, config, "Reply with the single word: ok.")
+		return err
+	}
 	_, err := t.translateText(ctx, config,
 		"You are a connectivity probe. Reply with the single word: ok.",
 		"Reply with: ok")
@@ -238,6 +242,9 @@ func (t *Translator) TestConnection(ctx context.Context) error {
 }
 
 func (t *Translator) hasConfigLocked(config Config) bool {
+	if config.Provider == ProviderCodex {
+		return strings.TrimSpace(config.Model) != ""
+	}
 	return config.APIKey != "" && config.BaseURL != "" && config.Model != ""
 }
 
@@ -251,7 +258,7 @@ func (t *Translator) Config() Config {
 func (t *Translator) hasConfig() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.config.APIKey != "" && t.config.BaseURL != "" && t.config.Model != ""
+	return t.hasConfigLocked(t.config)
 }
 
 func (t *Translator) markDirty(id string) {
@@ -499,45 +506,39 @@ func (t *Translator) buildJob(ctx context.Context, task *Task, config Config) (J
 	}
 	job.TaskID = task.ID
 	job.TargetLanguage = task.TargetLocale
-	system := fmt.Sprintf(
-		"You are a competitive-programming problem translator. Translate the user's "+
-			"Chinese/English problem-statement fragments into %s. Preserve Markdown "+
-			"formatting, fenced code blocks, math and identifiers exactly; translate "+
-			"prose only. Output only the translation.", task.TargetLocale)
-	// The branch title is translated too, so the target reads natively.
-	if strings.TrimSpace(job.Title) != "" {
-		translated, err := t.translateText(ctx, config, system, job.Title)
-		if err != nil {
-			return Job{}, err
-		}
-		job.Title = translated
-	}
-	for i := range job.Sections {
-		section := &job.Sections[i]
-		// Section titles are user-visible; translate them as well.
-		if strings.TrimSpace(section.Title) != "" {
-			translated, err := t.translateText(ctx, config, system, section.Title)
-			if err != nil {
-				return Job{}, err
-			}
-			section.Title = translated
-		}
+	// 整题一次翻译：所有分节拼成完整题面（标题 + 正文 + 样例说明），
+	// 用统一翻译 prompt + 随机源数据包裹；codex/HTTP 两种 provider 同一入口。
+	statement := strings.TrimSpace(job.Title)
+	for _, section := range job.Sections {
 		if strings.TrimSpace(section.Markdown) != "" {
-			translated, err := t.translateText(ctx, config, system, section.Markdown)
-			if err != nil {
-				return Job{}, err
+			if statement != "" {
+				statement += "\n\n"
 			}
-			section.Markdown = translated
+			statement += section.Markdown
 		}
-		if strings.TrimSpace(section.Explanation) != "" {
-			translated, err := t.translateText(ctx, config, system, section.Explanation)
-			if err != nil {
-				return Job{}, err
-			}
-			section.Explanation = translated
+		if section.Sample && strings.TrimSpace(section.Explanation) != "" {
+			statement += "\n\n> " + strings.ReplaceAll(section.Explanation, "\n", "\n> ")
 		}
 	}
+	if statement == "" {
+		return Job{}, errors.New("nothing to translate")
+	}
+	translated, err := t.translateOnce(ctx, config, statement)
+	if err != nil {
+		return Job{}, err
+	}
+	job.Title = strings.TrimSpace(job.Title)
+	job.Sections = []Section{{Title: "", Markdown: translated}}
 	return job, nil
+}
+
+// translateOnce dispatches one statement translation to the configured provider.
+func (t *Translator) translateOnce(ctx context.Context, config Config, statement string) (string, error) {
+	user := buildUserPrompt(statement)
+	if config.Provider == ProviderCodex {
+		return translateViaCodex(ctx, config, user)
+	}
+	return t.translateText(ctx, config, translationPrompt, user)
 }
 
 // translateText performs one OpenAI-compatible chat completion.

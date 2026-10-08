@@ -2132,7 +2132,8 @@ func (s *Server) adminPutLLMConfig(w http.ResponseWriter, r *http.Request) {
 			"body must be an object with provider, baseUrl, model and apiKey", map[string]any{"reason": "format"})
 		return
 	}
-	if strings.TrimSpace(input.BaseURL) == "" || strings.TrimSpace(input.Model) == "" || strings.TrimSpace(input.APIKey) == "" {
+	if input.Provider != translate.ProviderCodex &&
+		(strings.TrimSpace(input.BaseURL) == "" || strings.TrimSpace(input.Model) == "" || strings.TrimSpace(input.APIKey) == "") {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
 			"baseUrl, model and apiKey are all required", map[string]any{"fields": []string{"baseUrl", "model", "apiKey"}, "reason": "format"})
 		return

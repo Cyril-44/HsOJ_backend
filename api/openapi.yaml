@@ -1830,9 +1830,13 @@ paths:
     put:
       summary: Install the LLM provider configuration (platform admins)
       description: |
-        A masked API key (one echoed back by GET and re-saved verbatim) is
-        ignored — the previously stored real key is kept, so GET→PUT round
-        trips cannot destroy credentials. Re-enter the key to rotate it.
+        Provider "codex" runs the local codex CLI (prompt on stdin, answer on
+        stdout; model defaults to gpt-6-luna) and needs only `model` — baseUrl
+        and apiKey are ignored. Any other provider is OpenAI-compatible HTTP
+        and requires baseUrl, model and apiKey. A masked API key (one echoed
+        back by GET and re-saved verbatim) is ignored — the previously stored
+        real key is kept, so GET→PUT round trips cannot destroy credentials.
+        Re-enter the key to rotate it.
       security: [{bearerAuth: []}]
       requestBody:
         required: true

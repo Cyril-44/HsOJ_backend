@@ -4,7 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -213,5 +216,49 @@ func TestCancelAndRetry(t *testing.T) {
 	}
 	if _, ok := tr.Task(first.ID); !ok {
 		t.Fatal("unrelated running task must survive")
+	}
+}
+
+// TestCodexProviderSubprocess: a fake `codex` on PATH must receive the full
+// prompt on stdin and its stdout becomes the translation.
+func TestCodexProviderSubprocess(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncat > /tmp/hsoj-codex-stdin-test\nprintf '给定一个整数 $n$。'\n"
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("HTTP provider must not be called for codex tasks")
+	}))
+	defer llm.Close()
+	tr, gate := newTranslatorWithGate(t)
+	tr.SetConfig(Config{Provider: ProviderCodex, BaseURL: llm.URL, Model: "gpt-6-luna", APIKey: "k"})
+	if _, err := tr.Enqueue("p1", "English", "zh-CN", uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	<-gate.started
+	close(gate.release)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		snapshot := tr.Snapshot()
+		if len(snapshot) > 0 && snapshot[0].Status == StatusDone {
+			break
+		}
+		if len(snapshot) > 0 && snapshot[0].Status == StatusFailed {
+			t.Fatalf("codex task failed: %s", snapshot[0].Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("codex task did not finish")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stdinData, err := os.ReadFile("/tmp/hsoj-codex-stdin-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(stdinData)
+	if !strings.Contains(prompt, "OI_PROBLEM_SOURCE_") || !strings.Contains(prompt, "给定……") {
+		t.Fatalf("stdin must carry the house prompt with source delimiters: %.200s", prompt)
 	}
 }
