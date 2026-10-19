@@ -7,10 +7,14 @@ info:
     endpoints. The complete planned endpoint inventory and lifecycle contract
     are normative in docs/structure.md and will be promoted here alongside
     each implementation module.
-    All write operations use Idempotency-Key. CAPTCHA is resolved by inherited
-    server policy (auth/admin/domain-admin v2 checkbox; problem writes,
-    submissions, contest submissions, team joins, and
-    publishing/community actions v3) and uses X-Recaptcha-Token when required.
+    JSON writes support Idempotency-Key; archive downloads do not cache responses.
+    Login/register use V2. Business reads/search/lists, submissions and writes
+    use V3. Same-action GET requests may share a 60-second read proof through
+    X-Recaptcha-Proof; a proof cannot authorize mutations or downloads.
+    Refresh/logout and live result polling are CAPTCHA-exempt.
+    Google tokens are acquired at operation time and verified once.
+    The business database is read/written directly; mutations commit history
+    before success. MinIO object keys are immutable UUIDs equal to file ids.
 servers:
   - url: /
 x-hsoj-contract:
@@ -18,6 +22,179 @@ x-hsoj-contract:
   revisionSemantics: ../docs/structure.md#scope-and-conventions
   captchaPolicy: ../docs/structure.md#authentication-authorization-and-recaptcha
 paths:
+  /security/recaptcha/{action}:
+    post:
+      summary: Exchange one verified V3 token for a short-lived read proof
+      description: |
+        Accepts read, search or file_read only. Proof expires after 60 seconds
+        and is bound to the authenticated user, action, client IP and Host.
+        It authorizes same-action GET requests only; never writes/downloads.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: action, in: path, required: true, schema: {type: string, enum: [read, search, file_read]}}
+        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Read proof
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [proof, expiresIn]
+                    properties:
+                      proof: {type: string}
+                      expiresIn: {type: integer, example: 60}
+        "401": {description: Authentication required}
+        "403": {description: Google verification rejected}
+        "503": {description: Verification provider unavailable}
+  /files/download-batch:
+    post:
+      summary: Download one permission-checked ZIP for the selected entries
+      description: |
+        One V3 file_download token for the entire request. Accepts 1–500 entries
+        and at most 200 MiB of total uncompressed content. Exactly one of fileId
+        or text is required per entry. Filenames are safe relative paths and
+        must be unique. Authorizes every file before serving any archive bytes.
+        Testdata/problem_file entries require problem view and management;
+        userdata requires exact ownership; assets require login.
+        No idempotency response cache is used for archive bytes.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: {type: string, description: Safe relative ZIP filename}
+                      fileId: {type: string, format: uuid}
+                      text: {type: string, description: Unsaved inline testcase text, including empty content}
+      responses:
+        "200": {description: Complete ZIP archive, content: {application/zip: {schema: {type: string, format: binary}}}}
+        "400": {description: Invalid or duplicate entry name/content}
+        "403": {description: Permission or CAPTCHA denied}
+        "413": {description: Entry count or total content exceeds limit}
+  /admin/operations:
+    get:
+      summary: List reversible business transactions (platform administrators)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        "200":
+          description: Immutable operation summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      total: {type: integer}
+                      items: {type: array, items: {$ref: '#/components/schemas/BusinessOperation'}}
+        "403": {description: Platform administrator required}
+  /admin/operations/{changeId}/rollback:
+    post:
+      summary: Restore the state before a business transaction
+      description: |
+        Platform administrators only; V3 action admin and a reason are required.
+        Locks and checks every affected row. Rejects if later changes made the
+        current state differ from the operation result. Successful rollback
+        creates a new immutable operation and retains the original history.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: changeId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [reason], properties: {reason: {type: string, minLength: 1, maxLength: 2048}}}
+      responses:
+        "200": {description: Restored and history appended}
+        "404": {description: Operation not found}
+        "409": {description: history_conflict — later changes are protected}
+  /problems/{slug}/files/history:
+    get:
+      summary: List retained problem files including hidden versions
+      description: Requires problem view and management permission; V3 read proof action read.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Standard envelope data.items containing file records including deleted flag}
+  /problems/{slug}/files/{fileId}/history:
+    get:
+      summary: List immutable metadata changes for a problem file
+      description: Requires problem view and management permission; V3 read proof action read.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Metadata revisions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            revision: {type: integer, format: int64}
+                            fileId: {type: string, format: uuid}
+                            path: {type: string}
+                            hidden: {type: boolean}
+                            occurredAt: {type: string, format: date-time}
+  /problems/{slug}/files/{fileId}/restore:
+    post:
+      summary: Restore a hidden file or a historical virtual path
+      description: |
+        Requires problem view/management permission, a reason and V3
+        problem_write token. An optional metadata revision restores its path.
+        File bytes and earlier history remain immutable.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 2048}
+                revision: {type: integer, format: int64, minimum: 1}
+      responses:
+        "200": {description: Restored file record in standard envelope data}
+        "404": {description: File or revision not found}
   /healthz:
     get:
       responses:
@@ -42,6 +219,83 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/DeletedProblemListEnvelope'}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/auth/settings:
+    get:
+      summary: Current login persistence settings (platform administrators)
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Current immutable settings revision, content: {application/json: {schema: {$ref: '#/components/schemas/LoginSettingsEnvelope'}}}}
+        "401": {description: Authentication required}
+        "403": {description: Platform administrator required}
+    patch:
+      summary: Set the number of days to stay signed in
+      description: |
+        Appends a settings revision and audit entry. Default is 30 days.
+        Changes apply to subsequently issued or rotated refresh tokens;
+        existing tokens retain their original expiry until rotation.
+        Requires platform administrator, v3 CAPTCHA action admin and a reason.
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [persistenceDays, reason]
+              properties:
+                persistenceDays: {type: integer, minimum: 1, maximum: 3650, default: 30}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200": {description: Newly appended revision, content: {application/json: {schema: {$ref: '#/components/schemas/LoginSettingsEnvelope'}}}}
+        "400": {description: Invalid days or missing reason}
+        "401": {description: Authentication required}
+        "403": {description: Administrator or CAPTCHA requirement failed}
+  /admin/auth/settings/revisions:
+    get:
+      summary: Complete login settings history, newest first
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Immutable settings history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [items]
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/LoginSettingsRevision'}}
+        "401": {description: Authentication required}
+        "403": {description: Platform administrator required}
+  /admin/auth/settings/revisions/{revisionId}/restore:
+    post:
+      summary: Restore settings by appending a new revision
+      description: Platform administrator; v3 CAPTCHA action admin; reason required. Existing history is retained.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200": {description: New revision copied from history, content: {application/json: {schema: {$ref: '#/components/schemas/LoginSettingsEnvelope'}}}}
+        "400": {description: Invalid revision or missing reason}
+        "401": {description: Authentication required}
+        "403": {description: Administrator or CAPTCHA requirement failed}
   /admin/logs:
     get:
       summary: Site-wide audit log (platform administrators)
@@ -70,7 +324,7 @@ paths:
                           type: object
                           properties:
                             id: {type: string, format: uuid}
-                            source: {type: string, enum: [user, permissions, admin, problem]}
+                            source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest]}
                             action: {type: string}
                             actorId: {type: string, format: uuid}
                             targetType: {type: string}
@@ -224,8 +478,8 @@ paths:
         Compatibility alias of /files/{id}/download-url, restricted to userdata.
         Historical file versions retain their original owner. Returns no MinIO URL
         or preview; fetch the returned raw URL with bearer auth and a fresh v3 token.
-      security: [{bearerAuth: [], recaptchaToken: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50}
+        This metadata lookup requires no CAPTCHA; verification happens when fetching bytes.
+      security: [{bearerAuth: []}]
       parameters:
         - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
@@ -235,7 +489,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/FileDownloadEnvelope'}
         "401": {description: Login required}
-        "403": {description: File not owned by caller, not userdata, or CAPTCHA failed}
+        "403": {description: File not owned by caller or not userdata}
         "404": {description: File missing or deleted}
   /posts/{slug}/operations:
     get:
@@ -358,6 +612,8 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: End the current session
       description: |
+        Revokes the current refresh token and its rotation successor and expires
+        the root-scoped HttpOnly cookie.
         Session management endpoints (logout/refresh) are cookie-bearer and
         exempt from CAPTCHA: refresh runs automatically in the background
         after the 15-minute access-token TTL and cannot solve an interactive
@@ -369,7 +625,13 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Rotate refresh token and issue a new access token
-      description: CAPTCHA-exempt (see /auth/logout); single-use rotation.
+      description: |
+        CAPTCHA-exempt. Rotates the HttpOnly refresh_token cookie and returns
+        a new short-lived access token. Cookie Path is / so API proxy prefixes
+        work. Max-Age and Expires follow administrator-configured persistence
+        (30 days by default), renewed on successful rotation. Concurrent or
+        lost-response retries within 30 seconds return the same replacement.
+        Refresh sessions and the rotation grace window survive API restarts.
       responses:
         "200": {description: Token refreshed}
   /i18n/locales:
@@ -1682,9 +1944,17 @@ paths:
         the branch to translate FROM (typically the one the user has open,
         AI branches included); omitted = automatic source selection.
         Same-language translation (润色 refinement) and re-translation of an
-        existing language are both allowed — everything goes through the
-        LLM. The result lands in an auto-named AI branch; re-translating
-        the same direction on the same day overwrites that branch. Tasks run
+        existing language are both allowed. The result retains the source
+        statement mode, section types and order. Titles, prose, input/output
+        specifications, constraints and sample explanations are translated
+        together in one provider request. Sample input/output (including empty
+        strings, whitespace and trailing newlines) and PDF references are copied
+        by the backend; they cannot be changed by the provider. Markdown fenced
+        code blocks are restored verbatim and rejected if missing or reordered.
+        Incomplete or invalid provider replies fail the task without writing a
+        problem revision. The result lands in an auto-named AI branch;
+        re-translating the same direction on the same day replaces that branch
+        in a new revision, retaining previous revisions and history. Tasks run
         on a background queue (3 concurrent) — poll GET /translate/tasks/{taskId}.
         Non-admin users are limited to 3 tasks per hour (429 beyond that).
       security: [{bearerAuth: []}]
@@ -1891,8 +2161,8 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/LocalizedContentListEnvelope'}
     post:
-      summary: Add, replace or disable a language in a new problem revision
-      description: Blank title disables this language; at least one titled language must remain. Each language can use a different statement mode.
+      summary: Add or replace a statement branch in a new problem revision
+      description: Every branch requires a non-blank title. Empty titles are rejected and never remove branches. Each branch can use a different statement mode.
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1915,10 +2185,10 @@ paths:
       - name: branch
         in: path
         required: true
-        schema: {type: string, enum: [zh-CN, en-US]}
+        schema: {type: string, minLength: 1, maxLength: 64}
     patch:
-      summary: Replace localized content or disable the language with an empty title
-      description: The body branch must equal the path branch; removing the last available branch is rejected. Branch names are free-form (unique per revision, no path separators, ≤64 chars).
+      summary: Replace statement branch content
+      description: The body branch must equal the path branch and its title must not be blank. Branch names are free-form (unique per revision, no path separators, ≤64 chars).
       security: [{bearerAuth: [], recaptchaToken: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -2316,13 +2586,13 @@ paths:
         Testdata downloads are default-allow for problem managers (the problem owner,
         manage-granted users and platform admins); ordinary readers additionally need
         an explicitly enabled download policy and visibility of the associated
-        problem. Assets require login only. Non-assets require reCAPTCHA v3
-        action file_download. The returned URL is /files/{id}/raw and independently
-        rechecks login, permissions and a fresh CAPTCHA token on each request.
+        problem. This metadata lookup requires no CAPTCHA. The returned URL is
+        /files/{id}/raw and independently rechecks login and permissions on each
+        request; non-assets additionally require a fresh reCAPTCHA v3 token for
+        action file_download when fetching bytes. Assets require login only.
         expiresIn=0 denotes a stable backend path, not a presigned bearer capability.
         No inline preview or MinIO URL is returned. Responses use Cache-Control: private, no-store.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50, exemptCategory: assets}
+      security: [{bearerAuth: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
@@ -2332,14 +2602,14 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/FileDownloadEnvelope'}
         "401": {description: Login required}
-        "403": {description: Download denied or CAPTCHA failed}
+        "403": {description: Download denied}
         "404": {description: File missing or deleted}
-        "503": {description: CAPTCHA verification unavailable}
   /files/{id}/raw:
     get:
       summary: Download file bytes with authentication and category-specific authorization
       description: |
-        Same policy as download-url, including v3 action file_download for non-assets.
+        Uses the same authorization rules as download-url. Unlike the metadata
+        lookup, fetching bytes requires v3 action file_download for non-assets.
         This endpoint can be fetched directly with the file ID; a pointer request is
         optional. Always send Authorization. Non-assets need a fresh X-Recaptcha-Token.
         Safe raster assets are inline; other files are attachments. Responses include
@@ -3177,6 +3447,31 @@ components:
       name: X-Recaptcha-Token
       description: Required only when the inherited auth.recaptcha_policies rule applies.
   schemas:
+    BusinessOperation:
+      type: object
+      required: [id, actorId, action, reason, occurredAt, rows]
+      properties:
+        id: {type: string, format: uuid}
+        actorId: {type: string, format: uuid}
+        action: {type: string}
+        reason: {type: string}
+        occurredAt: {type: string, format: date-time}
+        rows: {type: integer, minimum: 1}
+    LoginSettingsRevision:
+      type: object
+      required: [id, revisionNo, persistenceDays, changedBy, reason, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        persistenceDays: {type: integer, minimum: 1, maximum: 3650, default: 30}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
+        createdAt: {type: string, format: date-time}
+    LoginSettingsEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: '#/components/schemas/LoginSettingsRevision'}
     RequestMeta:
       type: object
       required: [requestId]
@@ -3558,11 +3853,11 @@ components:
     LocalizedContent:
       type: object
       description: |
-        A branch is unavailable when title is empty or whitespace-only. Such entries
-        are omitted from the new revision; a blank-title branch upsert removes that
-        branch from the current revision. At least one titled branch must remain.
-        Titles are trimmed; sample input/output is never trimmed. Disabled branch
-        body fields are ignored after JSON decoding. Branch names must be unique.
+        Every branch requires a non-empty title after trimming whitespace. Missing,
+        empty or whitespace-only titles reject the entire request; branches are never
+        silently omitted. At least one branch must remain. Remove a branch explicitly
+        or omit it from a full branches replacement; history remains unchanged.
+        Titles are trimmed; sample input/output is never trimmed. Branch names must be unique.
         standard uses statement/inputSpec/outputSpec/samples/constraints in that order;
         markdown uses statement as the complete Markdown document; pdf uses pdfFileId;
         custom uses the ordered sections array. Content belonging to a different mode
@@ -3571,8 +3866,8 @@ components:
       additionalProperties: false
       properties:
         branch: {type: string, maxLength: 64, description: Free-form unique branch name (e.g. Default-中文, AI-中译英-20260930, PDF版). No path separators or control characters.}
-        language: {type: string, enum: ["", zh-CN, en-US], description: Optional language hint used for AI-translation direction and Accept-Language title negotiation; not user-visible.
-        title: {type: string, maxLength: 255, description: Empty/whitespace disables this language.}
+        language: {type: string, enum: ["", zh-CN, en-US], description: Optional language hint used for AI-translation direction and Accept-Language title negotiation; not user-visible.}
+        title: {type: string, minLength: 1, maxLength: 255, pattern: '\S', description: Required non-blank branch title; whitespace is trimmed.}
         statement: {type: string, description: Standard statement body or the full document in markdown mode.}
         inputSpec: {type: string, description: Standard-mode Markdown input specification.}
         outputSpec: {type: string, description: Standard-mode Markdown output specification.}
@@ -4056,7 +4351,7 @@ components:
         timeLimitMs: {type: integer, minimum: 100, maximum: 60000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
         branches:
-          description: Replaces the current language list in a new revision; blank-title entries are omitted and at least one titled language must remain.
+          description: Replaces all statement branches in a new revision. Every branch requires a non-blank title and at least one branch must remain.
           type: array
           minItems: 1
           items: {$ref: '#/components/schemas/LocalizedContent'}

@@ -49,7 +49,7 @@ func Load() (Config, error) {
 
 func defaults() Config {
 	return Config{
-		HTTPPort: 8080, RedisURL: "localhost:6379",
+		HTTPPort: 8080, RedisURL: "redis://localhost:6379/0",
 		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
 		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,

@@ -10,11 +10,10 @@ import (
 	"time"
 
 	"hsoj/internal/platform/config"
-	"hsoj/internal/store"
 )
 
 // TestLivePersistence runs only when LIVE_DATABASE_URL is set: full
-// PostgreSQL checkpoint + MinIO object store round-trip across a restart.
+// PostgreSQL table + MinIO object store round-trip across a restart.
 func TestLivePersistence(t *testing.T) {
 	databaseURL := os.Getenv("LIVE_DATABASE_URL")
 	if databaseURL == "" {
@@ -26,11 +25,6 @@ func TestLivePersistence(t *testing.T) {
 		DatabaseURL:   databaseURL,
 		MinIOEndpoint: os.Getenv("LIVE_MINIO_ENDPOINT"), MinIOAccessKey: os.Getenv("LIVE_MINIO_ACCESS"),
 		MinIOSecretKey: os.Getenv("LIVE_MINIO_SECRET"), MinIOBucket: "hsoj-files",
-	}
-	if st, err := store.Open(databaseURL); err == nil {
-		if _, err := st.DB.Exec("DELETE FROM store.service_state"); err != nil {
-			t.Fatalf("reset state: %v", err)
-		}
 	}
 	first := New(cfg)
 	email := "live-" + time.Now().Format("150405.000000000") + "@hsoj.local"

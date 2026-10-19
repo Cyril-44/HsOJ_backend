@@ -49,6 +49,17 @@ go build -o bin/api ./cmd/api
 bash ./db/rebuild.sh
 ```
 
+数据库结构变更后，重建数据库不会更新已编译的 API。使用 `bin/api`
+启动时需重新构建；使用本地系统服务时，构建后重启服务：
+
+```bash
+go build -o bin/api ./cmd/api
+systemctl --user restart hsoj-api.service
+```
+
+API 使用 `hsoj_api` 专用账户；管理员建表后执行 `db/api-permissions.sql`
+授权，具体权限及重建说明见 [`db/README.md`](./db/README.md)。
+
 ## 文档
 
 - [架构与接口约定](./docs/structure.md)

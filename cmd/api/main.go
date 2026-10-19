@@ -23,6 +23,7 @@ func main() {
 		slog.Error("initialize API", "error", err)
 		os.Exit(1)
 	}
+	defer srv.Close()
 	runContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {

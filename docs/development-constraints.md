@@ -11,8 +11,9 @@ change.
    support restore by creating a new revision: problems and test data,
    submission rejudges, user profile changes, blogs/comments, discussions and
    clipboard documents.
-3. CAPTCHA is policy-inherited by route prefix: auth/admin use reCAPTCHA v2
-   checkbox; code submissions and publishing/sharing actions use reCAPTCHA v3.
+3. Login/register use reCAPTCHA v2. Business reads, search/list requests,
+   submissions and writes use v3. Concurrent reads exchange a Google token
+   once for a short-lived, action/user/IP/host-bound GET-only proof.
    Verification must never fail open.
 4. Problems support localized content, extensible types (traditional,
    interactive, communication and output-only at minimum), and resource-level
@@ -20,7 +21,7 @@ change.
 5. Use `config.yaml` for non-secret self-hosting defaults and environment
    variables/secret stores for credentials. Environment values override YAML.
 6. Preserve unrelated working-tree changes. When committing requested work,
-   specify Git identity `GLM <GLM@localhost>` directly per commit command
+   specify Git identity `Codex <Codex@localhost>` directly per commit command
    rather than modifying repository-local `user.name` and `user.email`
    configurations.
 7. Any new development constraints must be continuously documented and updated in
@@ -29,15 +30,18 @@ change.
    directly and recreate the development database. Do not
    reintroduce migration bridges before the first production-compatible schema
    snapshot is frozen.
-9. Judge material transfer must pass through an explicit versioned adapter
-   contract. The temporary bootstrap adapter is restricted to per-submission
-   directories below `/tmp/problem/`; relative paths, checksums, byte sizes, and
-   symlink/escape checks are mandatory. Future HTTP and remote adapters must be
-   additive and must never expose permanent storage credentials to a worker or
-   client.
+
+   During the current pre-release stage, database and API formats may change
+   directly, including incompatible changes and broad refactors. Keep the current
+   frontend/backend/judger contracts coherent; do not add compatibility layers
+   solely for old database or API formats. Development databases may be rebuilt.
+9. Judge jobs use the versioned Redis/MinIO adapter. File UUIDs, checksums,
+   byte sizes and path/escape checks are mandatory. Workers hold their own
+   storage credentials; jobs never carry secrets. Submission and outbox rows
+   commit before publishing; result rows commit before stream ACK.
 
 10. Store immutable objects in the configured private MinIO bucket under
-    `testdata/<uuid>`, `userdata/<uuid>` or `assets/<uuid>`. Every public file
+    `<uuid>` only. Categories, virtual paths and versions live in PostgreSQL. Every public file
     download must authenticate at the backend, including the raw byte endpoint;
     do not expose presigned MinIO URLs or embed credentials in URLs. Userdata
     requires exact owner identity. Testdata requires an explicit, persisted
@@ -46,14 +50,15 @@ change.
     but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
     Test input/answer bytes must not leak through testcase JSON or result previews.
 
-11. Configured persistence dependencies must fail startup on initialization or
-    checkpoint restore errors. Never silently replace a configured PostgreSQL or
-    MinIO backend with memory storage; memory mode requires explicit omission of
-    the corresponding configuration. Startup logs must distinguish database
-    persistence from object storage availability.
+11. Production requires PostgreSQL and MinIO and must fail startup on
+    initialization/schema errors. Business operations query and update rows
+    directly, committing history before success. Do not reintroduce startup
+    business caches, checkpoint tables or asynchronous business-state saves.
+    Isolated test fixtures may exercise pure business validation.
 
-12. Available statement languages have non-empty trimmed titles; blank-title
-    translations are omitted, with at least one language retained. Each language
+12. Every statement branch must have a non-empty trimmed title; a blank title
+    rejects the entire write instead of omitting a branch. At least one branch
+    must remain. Each language
     independently uses standard, full-Markdown, PDF or ordered custom sections.
     Section/sample content and order are revisioned and deeply copied. PDF
     references must resolve to application/pdf assets. Statement samples are

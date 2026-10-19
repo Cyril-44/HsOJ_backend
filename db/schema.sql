@@ -1,76 +1,163 @@
 -- HsOJ database foundation. PostgreSQL 15+, idempotent bootstrap.
--- Runtime state lives in memory and checkpoints into state.entities /
--- store.service_state; SQL rows exist only where they must be shared with
--- operators or external tools (account mirror, storage file registry).
+-- Business state is read and written directly in SQL transactions.
+-- Immutable file bytes live in MinIO under flat UUID keys.
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE SCHEMA IF NOT EXISTS storage;
-CREATE SCHEMA IF NOT EXISTS state;
-CREATE SCHEMA IF NOT EXISTS store;
+CREATE SCHEMA IF NOT EXISTS audit;
+
+CREATE TABLE IF NOT EXISTS audit.events (
+ id uuid PRIMARY KEY, source text NOT NULL, action text NOT NULL, actor_id uuid NOT NULL,
+ target_type text NOT NULL DEFAULT '', target_id text NOT NULL DEFAULT '',
+ summary text NOT NULL, reason text NOT NULL DEFAULT '', detail jsonb,
+ occurred_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS audit_events_source_time ON audit.events(source,occurred_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS audit_events_target ON audit.events(target_type,target_id,occurred_at DESC);
+
+CREATE OR REPLACE FUNCTION audit.reject_history_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'history is immutable: %', TG_TABLE_NAME; END $$;
+CREATE OR REPLACE TRIGGER immutable_audit_events BEFORE UPDATE OR DELETE ON audit.events
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE TABLE IF NOT EXISTS audit.row_history (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, change_id uuid NOT NULL,
+ table_name text NOT NULL, parent_id text NOT NULL, entity_id text NOT NULL,
+ before_data jsonb, after_data jsonb, actor_id uuid NOT NULL, action text NOT NULL,
+ reason text NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS row_history_entity ON audit.row_history(table_name,parent_id,entity_id,id DESC);
+CREATE INDEX IF NOT EXISTS row_history_change ON audit.row_history(change_id,id);
+CREATE OR REPLACE TRIGGER immutable_row_history BEFORE UPDATE OR DELETE ON audit.row_history
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+-- Individual entity and relation tables. Complex content/configuration uses
+-- typed JSON values; versions and relations each occupy their own row. There
+-- are no whole-service documents or startup business-state caches.
+DO $$
+DECLARE qualified text; parts text[];
+BEGIN
+ FOREACH qualified IN ARRAY ARRAY[
+  'domain.domains','domain.members','domain.blacklists','domain.invites','domain.join_requests',
+  'domain.global_overrides','domain.domain_overrides','domain.personal_profiles','domain.contests','domain.participants',
+  'problem.banks','problem.types','problem.tags','problem.problems','problem.revisions','problem.grants','problem.drafts','problem.testdata',
+  'content.posts','content.post_revisions','content.comments','content.comment_revisions','content.discussions','content.discussion_revisions','content.floors','content.floor_revisions','content.operations',
+  'translate.tasks','translate.config','judge.submissions','judge.revisions','judge.jobs','judge.artifacts','judge.idempotency','judge.outbox','judge.sample_results'
+ ] LOOP
+  parts:=string_to_array(qualified,'.');
+  EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I',parts[1]);
+  EXECUTE format('CREATE TABLE IF NOT EXISTS %I.%I(parent_id text NOT NULL DEFAULT '''', id text NOT NULL, data jsonb NOT NULL, deleted_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(parent_id,id))',parts[1],parts[2]);
+  EXECUTE format('CREATE OR REPLACE TRIGGER no_physical_delete BEFORE DELETE ON %I.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',parts[1],parts[2]);
+ END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS problem_slug ON problem.problems((data->'problem'->>'slug')) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS content_slug ON content.posts((data->>'slug')) WHERE deleted_at IS NULL;
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
--- Mirror of the in-memory account directory (internal/auth). The API is the
--- single writer; the rows let SQL tooling join real user ids.
+-- Accounts, sessions and profile revisions are queried directly.
 CREATE TABLE IF NOT EXISTS auth.users (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL UNIQUE,
- username text NOT NULL UNIQUE CHECK (length(username) BETWEEN 3 AND 64),
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
- preferred_locale text NOT NULL DEFAULT 'en-US', default_code_open boolean NOT NULL DEFAULT false
+ preferred_locale text NOT NULL DEFAULT 'en-US', default_code_open boolean NOT NULL DEFAULT false,
+ profile jsonb NOT NULL DEFAULT '{"profileVisibility":"public"}', created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS auth.profile_revisions (
+ id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ revision_no integer NOT NULL, data jsonb NOT NULL, UNIQUE(user_id,revision_no)
+);
+CREATE TABLE IF NOT EXISTS auth.login_settings (
+ revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
+ changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS auth.sessions (
+ token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ expires_at timestamptz NOT NULL, revoked_at timestamptz,
+ successor_hash text, successor_token bytea, grace_until timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth.sessions(user_id);
+CREATE TABLE IF NOT EXISTS auth.captcha_verifications (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, data jsonb NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE TRIGGER immutable_auth_profiles BEFORE UPDATE OR DELETE ON auth.profile_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_login_settings BEFORE UPDATE OR DELETE ON auth.login_settings
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_accounts BEFORE DELETE ON auth.users
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 -- Object-storage registry. All rows are drive-less: the category decides the
 -- visibility rules and problem_slug ties testdata/problem_file rows to a
 -- problem. File rows are soft-deleted (deleted_at) so audit survives deletion.
 CREATE TABLE IF NOT EXISTS storage.drives (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, bucket text NOT NULL,
- owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ owner_id uuid NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE RESTRICT,
  created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS storage.files (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
  category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file')),
- owner_id uuid REFERENCES auth.users(id) ON DELETE SET NULL, problem_slug text NOT NULL DEFAULT '',
- path text NOT NULL DEFAULT '', object_key text NOT NULL,
+ owner_id uuid REFERENCES auth.users(id) ON DELETE RESTRICT, problem_slug text NOT NULL DEFAULT '',
+ path text NOT NULL DEFAULT '', object_key text NOT NULL CHECK(object_key=id::text),
  content_type text NOT NULL DEFAULT 'application/octet-stream',
  size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), checksum_sha256 text,
- created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ created_by uuid REFERENCES auth.users(id) ON DELETE RESTRICT,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
  deleted_at timestamptz
 );
 CREATE TABLE IF NOT EXISTS storage.file_versions (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE CASCADE,
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
  registry_file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
  version_no integer NOT NULL CHECK (version_no > 0), object_key text NOT NULL, checksum text,
- size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), created_by uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+ size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), created_by uuid REFERENCES auth.users(id) ON DELETE RESTRICT,
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (file_id, version_no)
 );
 CREATE TABLE IF NOT EXISTS storage.drive_nodes (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE CASCADE,
- file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE CASCADE,
- name text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE (drive_id, name), UNIQUE (drive_id, file_id)
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE RESTRICT,
+ file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
+ name text NOT NULL, deleted_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE (drive_id, name), UNIQUE (drive_id, file_id)
 );
 CREATE INDEX IF NOT EXISTS idx_files_problem_slug ON storage.files(problem_slug) WHERE category = 'problem_file';
 CREATE INDEX IF NOT EXISTS idx_drives_owner ON storage.drives(owner_id);
 
--- Durable service state.  Each API service checkpoints its full aggregate
--- durable state.  Two granularities:
---   state.entities  — one row per entity for the services that scale with
---                     problems/submissions (problem, judge); a mutation
---                     upserts only the entities it touched.
---   store.service_state — one JSONB document per low-volume service
---                     (auth, domain, content), written only when dirty.
--- Rows are parameterized writes; the API reads them back at boot.
-CREATE TABLE IF NOT EXISTS state.entities (
- service text NOT NULL, entity_type text NOT NULL, entity_id text NOT NULL,
- data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
- PRIMARY KEY (service, entity_type, entity_id)
+-- Metadata changes and hiding never remove object bytes. Full row revisions
+-- retain the old path/deletion state for restoration and operator inspection.
+CREATE TABLE IF NOT EXISTS storage.file_history (
+ revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
+ data jsonb NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_entities_service ON state.entities(service);
-CREATE TABLE IF NOT EXISTS store.service_state (
- service text PRIMARY KEY, data jsonb NOT NULL,
- revision bigint NOT NULL DEFAULT 1, updated_at timestamptz NOT NULL DEFAULT now()
+CREATE OR REPLACE FUNCTION storage.record_file_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO storage.file_history(file_id,data) VALUES(NEW.id,to_jsonb(NEW)); RETURN NEW; END $$;
+CREATE OR REPLACE TRIGGER record_file_history AFTER INSERT OR UPDATE ON storage.files
+ FOR EACH ROW EXECUTE FUNCTION storage.record_file_history();
+CREATE OR REPLACE TRIGGER immutable_file_history BEFORE UPDATE OR DELETE ON storage.file_history
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_file_objects BEFORE DELETE ON storage.files
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_file_versions BEFORE UPDATE OR DELETE ON storage.file_versions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+
+CREATE TABLE IF NOT EXISTS auth.account_history (
+ revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ data jsonb NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE OR REPLACE FUNCTION auth.record_account_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO auth.account_history(user_id,data) VALUES(NEW.id,to_jsonb(NEW)); RETURN NEW; END $$;
+CREATE OR REPLACE TRIGGER record_account_history AFTER INSERT OR UPDATE ON auth.users FOR EACH ROW EXECUTE FUNCTION auth.record_account_history();
+CREATE OR REPLACE TRIGGER immutable_account_history BEFORE UPDATE OR DELETE ON auth.account_history FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE TABLE IF NOT EXISTS storage.node_history (
+ revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,node_id uuid NOT NULL REFERENCES storage.drive_nodes(id) ON DELETE RESTRICT,
+ data jsonb NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE FUNCTION storage.record_node_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO storage.node_history(node_id,data) VALUES(NEW.id,to_jsonb(NEW));RETURN NEW;END $$;
+CREATE OR REPLACE TRIGGER record_node_history AFTER INSERT OR UPDATE ON storage.drive_nodes FOR EACH ROW EXECUTE FUNCTION storage.record_node_history();
+CREATE OR REPLACE TRIGGER immutable_node_history BEFORE UPDATE OR DELETE ON storage.node_history FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_nodes BEFORE DELETE ON storage.drive_nodes FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_drives BEFORE DELETE ON storage.drives FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_captcha_history BEFORE UPDATE OR DELETE ON auth.captcha_verifications FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();

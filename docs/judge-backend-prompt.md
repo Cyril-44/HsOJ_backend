@@ -24,7 +24,7 @@ repository. 仓库内的旧桩 worker（`cmd/judge-worker`）已删除；评测�
 Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + 对象存储指针交付：
 
 - `storage = {kind:"minio", endpoint, bucket, use_ssl}`：非机密指针。Worker 用**自己的** MinIO 凭据（环境变量/配置注入，绝不在 job 里）通过 S3 API `GetObject(bucket, object_key)` 拉取。
-- `files[] = {id, kind, object_key, sha256, bytes}`：文件表。`id` 即 storage 文件 uuid；`kind ∈ source|input|answer|checker|interactor|harness|header|wrap`；`object_key` 形如 `userdata/<uuid>` / `testdata/<uuid>`。
+- `files[] = {id, kind, object_key, sha256, bytes}`：文件表。`id` 即 storage 文件 uuid；`kind ∈ source|input|answer|checker|interactor|harness|header|wrap`；`object_key` 形如 `<uuid>`，与文件 ID 相等。
 - 下载后必须校验 `sha256`（64 位小写 hex）与 `bytes`；不匹配按 `system_error` 处理并记录对象 id（不得把内容写日志）。
 - 所有 config/测试点引用一律是 `file_id`，worker 不得凭空造路径：引用必须能在文件表中找到且 `kind` 匹配。
 

@@ -7,21 +7,19 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
 
 // ProviderCodex runs the local `codex` CLI as the translation engine:
-// the full prompt rides on stdin, the answer streams back on stdout
-// (`-o /tmp/result.md` also captures the final message on disk).
+// the full prompt rides on stdin and -o captures the final answer on disk.
 const ProviderCodex = "codex"
 
 // codexTimeout bounds one codex invocation (long statements reason slowly).
 const codexTimeout = 10 * time.Minute
 
 // translateViaCodex runs `codex exec` with the house prompt on stdin and
-// returns the trimmed stdout. Model comes from config.Model (default
+// returns the final answer. Model comes from config.Model (default
 // gpt-6-luna); extra CLI args may be passed via config.BaseURL as a shell-free
 // argument string (empty for none).
 func translateViaCodex(ctx context.Context, config Config, user string) (string, error) {
@@ -74,12 +72,12 @@ func translateViaCodex(ctx context.Context, config Config, user string) (string,
 		}
 		return "", fmt.Errorf("codex exec failed: %w", err)
 	}
-	answer := strings.TrimSpace(stdout.String())
+	answer := ""
+	if data, readErr := os.ReadFile(outFile.Name()); readErr == nil {
+		answer = strings.TrimSpace(string(data))
+	}
 	if answer == "" {
-		// stdout 有流式日志但最终答案只在 -o 文件里的情形。
-		if data, readErr := os.ReadFile(outFile.Name()); readErr == nil {
-			answer = strings.TrimSpace(string(data))
-		}
+		answer = strings.TrimSpace(stdout.String())
 	}
 	if answer == "" {
 		return "", errors.New("codex produced no output")
@@ -89,7 +87,7 @@ func translateViaCodex(ctx context.Context, config Config, user string) (string,
 
 // stripCodexWrappers removes the thin wrappers codex sometimes adds around
 // the final message (fences, "AI assistant" headers) so the applied branch
-// stays pure Markdown.
+// remains usable as a structured translation response.
 func stripCodexWrappers(text string) string {
 	text = strings.TrimSpace(text)
 	if strings.HasPrefix(text, "```") {
@@ -118,5 +116,3 @@ func truncateRunes(s string, n int) string {
 	}
 	return string(runes[:n]) + "…"
 }
-
-var _ = filepath.Join

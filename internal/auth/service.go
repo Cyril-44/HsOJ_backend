@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -14,9 +15,9 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
-	"hsoj/internal/store"
 	"net/mail"
 	"net/url"
+	"sync"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
@@ -85,29 +86,40 @@ type account struct {
 	revisions []ProfileRevision
 }
 type Service struct {
-	mu                          store.CheckpointMutex
+	db                          *sql.DB
+	mu                          sync.RWMutex
 	users                       map[string]*account
 	accessSecret, refreshSecret string
 	accessTTL, refreshTTL       time.Duration
 	refresh                     map[string]uuid.UUID
 	rotated                     map[string]rotatedToken
 	captchaVerifications        []CaptchaVerification
+	loginSettings               []LoginSettingsRevision
 }
 
 func New(as, rs string, at, rt time.Duration) *Service {
+	if rt <= 0 {
+		rt = 30 * 24 * time.Hour
+	}
+	// Login persistence is configured in whole days.
+	rt = time.Duration((rt+24*time.Hour-1)/(24*time.Hour)) * 24 * time.Hour
 	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, rotated: map[string]rotatedToken{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
 }
 
 func (s *Service) RecordCaptchaVerification(verification CaptchaVerification) {
+	if s.db != nil {
+		s.sqlCaptcha(verification)
+		return
+	}
 	verification.VerifiedAt = time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.captchaVerifications = append(s.captchaVerifications, verification)
-	if len(s.captchaVerifications) > 1000 {
-		s.captchaVerifications = s.captchaVerifications[len(s.captchaVerifications)-1000:]
-	}
 }
 func (s *Service) Register(email, password, name string) (User, string, error) {
+	if s.db != nil {
+		return s.sqlRegister(email, password, name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	email, err := normalizeEmail(email)
@@ -144,9 +156,12 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	return u, s.token(u, s.accessSecret, s.accessTTL, "access"), nil
 }
 func (s *Service) Login(email, password string) (User, string, error) {
+	if s.db != nil {
+		return s.sqlLogin(email, password)
+	}
 	s.mu.RLock()
 	x, ok := s.users[strings.ToLower(strings.TrimSpace(email))]
-	if !ok || bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
+	if !ok || !x.user.IsActive || bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
 		s.mu.RUnlock()
 		return User{}, "", ErrUnauthorized
 	}
@@ -161,12 +176,19 @@ func (s *Service) token(u User, secret string, ttl time.Duration, typ string) st
 }
 func (s *Service) Refresh(u User) string { return s.token(u, s.accessSecret, s.accessTTL, "access") }
 func (s *Service) NewRefreshToken(u User) string {
+	if s.db != nil {
+		return s.sqlNewSession(u)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.newRefreshTokenLocked(u)
+}
+
+func (s *Service) newRefreshTokenLocked(u User) string {
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": u.ID.String(), "email": u.Email, "typ": "refresh", "jti": uuid.NewString(), "exp": time.Now().Add(s.refreshTTL).Unix(), "iat": time.Now().Unix()})
 	token, _ := t.SignedString([]byte(s.refreshSecret))
 	sum := sha256.Sum256([]byte(token))
-	s.mu.Lock()
 	s.refresh[hex.EncodeToString(sum[:])] = u.ID
-	s.mu.Unlock()
 	return token
 }
 
@@ -186,7 +208,10 @@ type rotatedToken struct {
 }
 
 func (s *Service) RotateRefreshToken(token string) (User, string, error) {
-	t, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return []byte(s.refreshSecret), nil })
+	if s.db != nil {
+		return s.sqlRotate(token)
+	}
+	t, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return []byte(s.refreshSecret), nil }, jwt.WithValidMethods([]string{"HS256"}))
 	if err != nil || !t.Valid {
 		return User{}, "", ErrUnauthorized
 	}
@@ -200,36 +225,54 @@ func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	sum := sha256.Sum256([]byte(token))
 	key := hex.EncodeToString(sum[:])
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	id, exists := s.refresh[key]
-	if exists {
-		delete(s.refresh, key)
-	} else if grace, replayed := s.rotated[key]; replayed && time.Now().UTC().Before(grace.expires) {
-		s.mu.Unlock()
+	if !exists {
+		grace, replayed := s.rotated[key]
+		if !replayed || !time.Now().UTC().Before(grace.expires) {
+			return User{}, "", ErrUnauthorized
+		}
 		if claims["sub"] != grace.user.String() {
 			return User{}, "", ErrUnauthorized
 		}
-		u, ok := s.UserByID(grace.user)
-		if !ok {
+		acc := s.accountByIDLocked(grace.user)
+		if acc == nil || !acc.user.IsActive {
 			return User{}, "", ErrUnauthorized
 		}
-		return u, grace.next, nil
+		return acc.user, grace.next, nil
 	}
-	s.mu.Unlock()
-	if !exists || claims["sub"] != id.String() {
+	if claims["sub"] != id.String() {
 		return User{}, "", ErrUnauthorized
 	}
-	u, ok := s.UserByID(id)
-	if !ok {
+	acc := s.accountByIDLocked(id)
+	if acc == nil || !acc.user.IsActive {
 		return User{}, "", ErrUnauthorized
 	}
-	next := s.NewRefreshToken(u)
-	nextSum := sha256.Sum256([]byte(next))
-	_ = nextSum
-	s.mu.Lock()
+	delete(s.refresh, key)
+	next := s.newRefreshTokenLocked(acc.user)
 	s.rotated[key] = rotatedToken{user: id, next: next, expires: time.Now().UTC().Add(rotateGrace)}
-	s.mu.Unlock()
-	return u, next, nil
+	return acc.user, next, nil
 }
+
+// RevokeRefreshToken also invalidates a replacement issued during rotation,
+// so logout cannot be undone by replaying the grace-window token.
+func (s *Service) RevokeRefreshToken(token string) {
+	if s.db != nil {
+		s.sqlRevoke(token)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token != "" {
+		sum := sha256.Sum256([]byte(token))
+		key := hex.EncodeToString(sum[:])
+		delete(s.refresh, key)
+		next := s.rotated[key].next
+		delete(s.rotated, key)
+		token = next
+	}
+}
+
 func (s *Service) ParseAccess(token string) (uuid.UUID, error) {
 	t, e := jwt.Parse(token, func(t *jwt.Token) (any, error) {
 		if t.Method.Alg() != "HS256" {
@@ -255,6 +298,9 @@ func (s *Service) ParseAccess(token string) (uuid.UUID, error) {
 	return id, e
 }
 func (s *Service) UserByID(id uuid.UUID) (User, bool) {
+	if s.db != nil {
+		return s.sqlUser(id)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, x := range s.users {
@@ -278,6 +324,10 @@ type AdminUser struct {
 // ListAdminUsers returns the user directory (optionally filtered), sorted
 // by registration time ascending.
 func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
+	if s.db != nil {
+		rows, _ := s.sqlAdminUsers(query, role, active, 1, 2147483647)
+		return rows
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	needle := strings.ToLower(strings.TrimSpace(query))
@@ -305,6 +355,9 @@ func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
 // ListAdminUsersPage 过滤后在 offset 分页窗口内返回（1 起 page）；
 // total 为过滤后总数。排序与 ListAdminUsers 一致（注册时间升序）。
 func (s *Service) ListAdminUsersPage(query, role string, active *bool, page, pageSize int) ([]AdminUser, int) {
+	if s.db != nil {
+		return s.sqlAdminUsers(query, role, active, page, pageSize)
+	}
 	all := s.ListAdminUsers(query, role, active)
 	total := len(all)
 	start := (page - 1) * pageSize
@@ -321,6 +374,16 @@ func (s *Service) ListAdminUsersPage(query, role string, active *bool, page, pag
 // SetActive suspends or re-activates an account.  Suspending revokes all
 // refresh sessions immediately.
 func (s *Service) SetActive(id uuid.UUID, active bool) error {
+	if s.db != nil {
+		_, err := s.sqlMutateAccount(id, func(x *account, tx *sql.Tx) error {
+			x.user.IsActive = active
+			if !active {
+				return revokeUserSessions(tx, id)
+			}
+			return nil
+		})
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -335,6 +398,13 @@ func (s *Service) SetActive(id uuid.UUID, active bool) error {
 }
 
 func (s *Service) SetRole(id uuid.UUID, role string) error {
+	if s.db != nil {
+		if role != "user" && role != "moderator" && role != "admin" {
+			return ErrInvalidProfile
+		}
+		_, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error { x.user.Role = role; return nil })
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if role != "user" && role != "moderator" && role != "admin" {
@@ -348,6 +418,10 @@ func (s *Service) SetRole(id uuid.UUID, role string) error {
 	return nil
 }
 func (s *Service) IsAdmin(id uuid.UUID) bool {
+	if s.db != nil {
+		u, ok := s.sqlUser(id)
+		return ok && u.IsActive && u.Role == "admin"
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	x := s.accountByIDLocked(id)
@@ -357,13 +431,36 @@ func (s *Service) IsAdmin(id uuid.UUID) bool {
 // IsActiveUser reports whether the account exists and is usable; the domain
 // permission evaluator treats missing accounts as a hard deny.
 func (s *Service) IsActiveUser(id uuid.UUID) bool {
-	_, ok := s.UserByID(id)
-	return ok
+	u, ok := s.UserByID(id)
+	return ok && u.IsActive
 }
 
 // SearchUserIDsByName returns the IDs of every user whose display name
 // contains the needle case-insensitively (submission-list user search).
 func (s *Service) SearchUserIDsByName(needle string) []uuid.UUID {
+	if s.db != nil {
+		needle = strings.ToLower(strings.TrimSpace(needle))
+		if needle == "" {
+			return nil
+		}
+		rows, err := s.db.Query(`SELECT id FROM auth.users WHERE strpos(lower(display_name),$1)>0`, needle)
+		if err != nil {
+			panic(err)
+		}
+		defer rows.Close()
+		out := []uuid.UUID{}
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err != nil {
+				panic(err)
+			}
+			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			panic(err)
+		}
+		return out
+	}
 	needle = strings.ToLower(strings.TrimSpace(needle))
 	if needle == "" {
 		return nil
@@ -435,6 +532,9 @@ type UserSearchHit struct {
 // already hold.  Ordering: exact-email hits first, then display-name
 // prefix hits, then substring hits — each by registration time desc.
 func (s *Service) SearchUsers(q string, limit int) []UserSearchHit {
+	if s.db != nil {
+		return s.sqlSearchUsers(q, limit)
+	}
 	needle := strings.TrimSpace(q)
 	if needle == "" {
 		return []UserSearchHit{}
@@ -504,6 +604,9 @@ func (s *Service) SearchUsers(q string, limit int) []UserSearchHit {
 // pagination over an offset encoded in the cursor token).  q filters by
 // case-insensitive substring over displayName/signature.
 func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
+	if s.db != nil {
+		return s.sqlPublicUsers(q, cursor, limit)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entries := make([]PublicUserSummary, 0, len(s.users))
@@ -549,6 +652,9 @@ func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
 }
 
 func (s *Service) PublicProfileByID(id, viewerID uuid.UUID) (PublicProfile, bool) {
+	if s.db != nil {
+		return s.sqlProfile(id, viewerID)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, x := range s.users {
@@ -564,6 +670,9 @@ func (s *Service) PublicProfileByID(id, viewerID uuid.UUID) (PublicProfile, bool
 	return PublicProfile{}, false
 }
 func (s *Service) ProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
+	if s.db != nil {
+		return s.sqlProfileHistory(id)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, x := range s.users {
@@ -574,6 +683,9 @@ func (s *Service) ProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
 	return nil, false
 }
 func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevision, error) {
+	if s.db != nil {
+		return s.sqlUpdateProfile(id, input)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -616,6 +728,9 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 	return r, nil
 }
 func (s *Service) RestoreProfile(id, revisionID uuid.UUID, reason string) (ProfileRevision, error) {
+	if s.db != nil {
+		return s.sqlRestoreProfile(id, revisionID, reason)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -641,6 +756,9 @@ func (s *Service) RestoreProfile(id, revisionID uuid.UUID, reason string) (Profi
 	return ProfileRevision{}, ErrInvalidProfile
 }
 func (s *Service) UpdatePreferences(id uuid.UUID, input PreferencesInput) (User, error) {
+	if s.db != nil {
+		return s.sqlPreferences(id, input)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -660,6 +778,9 @@ func (s *Service) UpdatePreferences(id uuid.UUID, input PreferencesInput) (User,
 	return x.user, nil
 }
 func (s *Service) ChangeEmail(id uuid.UUID, currentPassword, newEmail string) (User, error) {
+	if s.db != nil {
+		return s.sqlEmail(id, currentPassword, newEmail)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -683,6 +804,9 @@ func (s *Service) ChangeEmail(id uuid.UUID, currentPassword, newEmail string) (U
 	return x.user, nil
 }
 func (s *Service) ChangePassword(id uuid.UUID, currentPassword, newPassword string) error {
+	if s.db != nil {
+		return s.sqlPassword(id, currentPassword, newPassword)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	x := s.accountByIDLocked(id)
@@ -752,6 +876,11 @@ func (s *Service) revokeRefreshLocked(id uuid.UUID) {
 			delete(s.refresh, token)
 		}
 	}
+	for token, entry := range s.rotated {
+		if entry.user == id {
+			delete(s.rotated, token)
+		}
+	}
 }
 func (s *Service) ContextUser(ctx context.Context) (User, bool) {
 	u, ok := ctx.Value(userKey{}).(User)
@@ -762,44 +891,4 @@ type userKey struct{}
 
 func WithUser(ctx context.Context, u User) context.Context {
 	return context.WithValue(ctx, userKey{}, u)
-}
-
-// UserRows returns the user directory with password hashes for the durable
-// relational sync (auth.users rows back foreign keys across the schema).
-func (s *Service) UserRows() []struct {
-	ID              uuid.UUID
-	Email           string
-	DisplayName     string
-	PreferredLocale string
-	Role            string
-	IsActive        bool
-	DefaultCodeOpen bool
-	PasswordHash    string
-} {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]struct {
-		ID              uuid.UUID
-		Email           string
-		DisplayName     string
-		PreferredLocale string
-		Role            string
-		IsActive        bool
-		DefaultCodeOpen bool
-		PasswordHash    string
-	}, 0, len(s.users))
-	for _, x := range s.users {
-		out = append(out, struct {
-			ID              uuid.UUID
-			Email           string
-			DisplayName     string
-			PreferredLocale string
-			Role            string
-			IsActive        bool
-			DefaultCodeOpen bool
-			PasswordHash    string
-		}{x.user.ID, x.user.Email, x.user.DisplayName, x.user.PreferredLocale,
-			x.user.Role, x.user.IsActive, x.user.DefaultCodeOpen, string(x.hash)})
-	}
-	return out
 }

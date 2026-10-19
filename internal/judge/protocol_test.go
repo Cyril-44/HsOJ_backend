@@ -18,7 +18,7 @@ func digest(content string) string {
 // fileEntry builds one file-table entry whose integrity metadata matches
 // content, as the materializer would produce it.
 func fileEntry(id, kind, content string) File {
-	return File{ID: id, Kind: kind, ObjectKey: "userdata/" + id, SHA256: digest(content), Bytes: int64(len(content))}
+	return File{ID: id, Kind: kind, ObjectKey: id, SHA256: digest(content), Bytes: int64(len(content))}
 }
 
 func ref(id string) *FileRef { return &FileRef{FileID: id} }

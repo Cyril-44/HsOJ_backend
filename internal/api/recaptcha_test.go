@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,7 +205,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
 	req.Header.Set("Authorization", "Bearer "+adminToken)
-	req.Header.Set("X-Recaptcha-Token", "admin")
+	req.Header.Set("X-Recaptcha-Token", "search")
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -285,4 +286,45 @@ func TestInvalidCredentialsErrorCode(t *testing.T) {
 		t.Fatalf("refresh must stay generic unauthorized: %d %s", record.Code, record.Body.String())
 	}
 	_ = user
+}
+
+// TestRecaptchaVerifyTransportRetry: one flaky round trip to the siteverify
+// endpoint must be retried silently instead of surfacing 503.
+func TestRecaptchaVerifyTransportRetry(t *testing.T) {
+	var calls int32
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			// 第一跳：直接断开连接模拟出网抖动。
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, _ := hj.Hijack()
+				_ = conn.Close()
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	}))
+	defer verifier.Close()
+	s := New(config.Config{
+		JWTAccessSecret: "a", JWTRefreshSecret: "r", AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour,
+		RecaptchaEnabled: true, RecaptchaV2SecretKey: "k", RecaptchaV3SecretKey: "k3",
+		RecaptchaVerifyURL: verifier.URL, RecaptchaV3MinScore: 0.5,
+	})
+	userID, token, err := s.auth.Register("retry-probe@hsoj.local", "password1234", "Retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = userID
+	req := httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"retry-probe@hsoj.local","password":"password1234"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Recaptcha-Token", "tok")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verify retry path: %d %s", rec.Code, rec.Body.String())
+	}
+	if atomic.LoadInt32(&calls) < 2 {
+		t.Fatalf("expected retry after transport error, calls=%d", calls)
+	}
 }

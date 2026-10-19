@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"hsoj/ci/testutil"
 	"hsoj/internal/problem"
 	"hsoj/internal/translate"
 )
@@ -93,20 +96,18 @@ func TestMetaActorRecorded(t *testing.T) {
 // configures, any logged-in user queues, the locale is written with the
 // requester as the revision author.
 func TestTranslationQueueEndToEnd(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		if r.Header.Get("Authorization") != "Bearer sk-test" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": "Translated statement body."}},
-			},
-		})
+		if err := testutil.TranslationReply(w, r, "Translated statement body."); err != nil {
+			t.Error(err)
+		}
 	}))
-	defer llm.Close()
+	t.Cleanup(llm.Close)
 
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "tr-owner@hsoj.local")
@@ -127,7 +128,7 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		t.Fatalf("non-admin llm config: %d", record.Code)
 	}
 
-	// Bilingual problem: zh-CN primary with a custom section; en-US absent.
+	// A standard statement must retain every field, including empty samples.
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "tr-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试"}}, TypeCode: "traditional",
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
@@ -139,8 +140,14 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	statement := "这是一个测试题目。求解方程。"
+	input, output, empty := " 2\t3\r\n\n", "5 \n", ""
+	source := problem.LocalizedContent{
+		Branch: "zh-CN", Language: "zh-CN", Title: "翻译测试", StatementMode: "standard", Statement: statement,
+		InputSpec: "输入两个整数。", OutputSpec: "输出它们的和。", Constraints: "$0 \\le n \\le 10$。",
+		Samples: []problem.StatementSample{{Input: &input, Output: &output, Explanation: "两个整数之和是五。"}, {Input: &empty, Output: &empty}},
+	}
 	if _, err := s.problemService.UpdateProblem(ownerID, "tr-task", problem.ProblemUpdate{
-		Branches: &[]problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试", StatementMode: "standard", Statement: statement}},
+		Branches: &[]problem.LocalizedContent{source},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -172,8 +179,8 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if requests == 0 {
-		t.Fatal("fake LLM was never called")
+	if requests.Load() != 1 {
+		t.Fatalf("one complete problem should use one LLM request, got %d", requests.Load())
 	}
 
 	// The en-US locale now exists, authored by the requesting user.
@@ -183,10 +190,27 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		!strings.Contains(body, "Translated statement body.") {
 		t.Fatalf("translated AI branch missing: %s", body)
 	}
-	// Section titles are translated as well (the fake LLM rewrites every
-	// input to the same text, so the original "Statement" title must be gone).
-	if strings.Contains(body, `"title":"Statement"`) {
-		t.Fatalf("section title was not translated: %s", body)
+	var result struct {
+		Data problem.ProblemDetail `json:"data"`
+	}
+	if err := json.Unmarshal(detail.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	branches := result.Data.CurrentRevision.Branches
+	if len(branches) != 2 || !reflect.DeepEqual(branches[0], source) {
+		t.Fatalf("translation modified the source branch: %+v", branches)
+	}
+	translated := branches[1]
+	if translated.StatementMode != "standard" || len(translated.Samples) != 2 || len(translated.Sections) != 0 ||
+		*translated.Samples[0].Input != input || *translated.Samples[0].Output != output ||
+		translated.Samples[1].Input == nil || *translated.Samples[1].Input != empty ||
+		translated.Samples[1].Output == nil || *translated.Samples[1].Output != empty {
+		t.Fatalf("standard sample data or statement mode changed: %+v", translated)
+	}
+	for _, text := range []string{translated.Title, translated.Statement, translated.InputSpec, translated.OutputSpec, translated.Constraints, translated.Samples[0].Explanation} {
+		if text != "Translated statement body." {
+			t.Fatalf("standard prose was not translated: %q", text)
+		}
 	}
 	// The operating user (tr-user) is the revision author — the subject of
 	// a translation is the person who ran it.
@@ -217,13 +241,11 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 // drive any missing target, both ways.
 func TestTranslationReverseDirection(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": "这是翻译后的中文描述。"}},
-			},
-		})
+		if err := testutil.TranslationReply(w, r, "这是翻译后的中文描述。"); err != nil {
+			t.Error(err)
+		}
 	}))
-	defer llm.Close()
+	t.Cleanup(llm.Close)
 
 	s := fixServer(t)
 	adminID, adminToken := fixUser(t, s, "rev-admin@hsoj.local")
@@ -333,13 +355,11 @@ func mustJSON(v any) string {
 // rate limit and the admin queue view.
 func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": "润色后的题面。"}},
-			},
-		})
+		if err := testutil.TranslationReply(w, r, "润色后的题面。"); err != nil {
+			t.Error(err)
+		}
 	}))
-	defer llm.Close()
+	t.Cleanup(llm.Close)
 
 	s := fixServer(t)
 	adminID, adminToken := fixUser(t, s, "src-admin@hsoj.local")

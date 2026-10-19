@@ -6,13 +6,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/ci/testutil"
+	"hsoj/internal/problem"
 )
 
 // blocked gates worker progress so pending-queue positions are observable.
@@ -28,8 +30,9 @@ type blocked struct {
 func newTranslatorWithGate(t *testing.T) (*Translator, *blocked) {
 	t.Helper()
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"译"}}]}`))
+		if err := testutil.TranslationReply(w, r, "译"); err != nil {
+			t.Error(err)
+		}
 	}))
 	t.Cleanup(llm.Close)
 	gate := &blocked{release: make(chan struct{}), started: make(chan struct{}, 16)}
@@ -41,9 +44,8 @@ func newTranslatorWithGate(t *testing.T) (*Translator, *blocked) {
 			return nil
 		},
 		func(ctx context.Context, task *Task) (Job, error) {
-			return Job{Title: "t", Sections: []Section{{Title: "s", Markdown: "m"}}}, nil
+			return Job{Content: problem.LocalizedContent{Title: "t", StatementMode: "custom", Sections: []problem.StatementSection{{Type: "markdown", Title: "s", Markdown: "m"}}}}, nil
 		},
-		nil,
 	)
 	t.Cleanup(tr.Close)
 	tr.SetConfig(Config{Provider: "openai", BaseURL: llm.URL, Model: "m", APIKey: "k"})
@@ -139,8 +141,9 @@ func TestConcurrentWorkersBoundedByThree(t *testing.T) {
 	started := make(chan struct{}, 16)
 	release := make(chan struct{})
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"译"}}]}`))
+		if err := testutil.TranslationReply(w, r, "译"); err != nil {
+			t.Error(err)
+		}
 	}))
 	t.Cleanup(llm.Close)
 	tr := New(3,
@@ -157,9 +160,8 @@ func TestConcurrentWorkersBoundedByThree(t *testing.T) {
 			return nil
 		},
 		func(ctx context.Context, task *Task) (Job, error) {
-			return Job{Title: "t"}, nil
+			return Job{Content: problem.LocalizedContent{Title: "t"}}, nil
 		},
-		nil,
 	)
 	defer tr.Close()
 	tr.SetConfig(Config{Provider: "openai", BaseURL: llm.URL, Model: "m", APIKey: "k"})
@@ -211,8 +213,8 @@ func TestCancelAndRetry(t *testing.T) {
 		retried.Status != StatusPending || retried.QueuePosition != 1 {
 		t.Fatalf("retry view: %+v", retried)
 	}
-	if _, ok := tr.Task(second.ID); ok {
-		t.Fatal("old record should be replaced")
+	if old, ok := tr.Task(second.ID); !ok || old.Status != StatusFailed {
+		t.Fatal("retry must preserve the original task history")
 	}
 	if _, ok := tr.Task(first.ID); !ok {
 		t.Fatal("unrelated running task must survive")
@@ -223,7 +225,7 @@ func TestCancelAndRetry(t *testing.T) {
 // prompt on stdin and its stdout becomes the translation.
 func TestCodexProviderSubprocess(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/bin/sh\ncat > /tmp/hsoj-codex-stdin-test\nprintf '给定一个整数 $n$。'\n"
+	script := "#!/bin/sh\ncat > /tmp/hsoj-codex-stdin-test\nprintf '%s' '{\"fields\":[{\"id\":\"title\",\"text\":\"中文标题\"},{\"id\":\"sections.0.title\",\"text\":\"题面\"},{\"id\":\"sections.0.markdown\",\"text\":\"给定一个整数 $n$。\"}]}'\n"
 	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

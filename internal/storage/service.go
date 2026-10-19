@@ -21,7 +21,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	"hsoj/internal/store"
 )
 
 const DefaultBucket = "hsoj-files"
@@ -97,8 +96,6 @@ type Service struct {
 	client *minio.Client
 	bucket string
 	db     *sql.DB
-	// beforeInsert checkpoints dependent state (auth users) before the
-	// first drive row lands, keeping the owner foreign key valid.
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
@@ -107,7 +104,7 @@ type Service struct {
 	nodes       map[string]*DriveNode // nodeID -> node
 	byDrive     map[string][]string   // driveID -> nodeIDs (insertion order)
 	ownerDrives map[string]string     // ownerID -> driveID
-	versions    map[string][]Version // fileID -> versions
+	versions    map[string][]Version  // fileID -> versions
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for
@@ -147,90 +144,12 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		}
 	}
 	if db != nil {
-		if err := s.loadRegistry(context.Background()); err != nil {
-			return nil, fmt.Errorf("load PostgreSQL file registry (verify schema matches db/schema.sql; rebuild pre-release development database with schema.sql and seed.sql): %w", err)
+		var ready bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM storage.files)`).Scan(&ready); err != nil {
+			return nil, fmt.Errorf("initialize file registry: %w", err)
 		}
 	}
 	return s, nil
-}
-
-func (s *Service) loadRegistry(ctx context.Context) error {
-	st := &store.Store{DB: s.db}
-	rows, err := st.LoadFileRegistry(ctx)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		record := &FileRecord{
-			ID: row.ID, ObjectKey: row.ObjectKey, ContentType: row.ContentType,
-			Checksum: row.Checksum.String, Size: row.Size, Deleted: row.Deleted,
-			Category: Category(row.Category), OwnerID: row.OwnerID, ProblemSlug: row.ProblemSlug, CreatedAt: row.CreatedAt,
-		}
-		// 题目文件空间：path 列存 problem-file/<slug>/<相对路径>，回填 Name。
-		if record.Category == ProblemFile {
-			rest := strings.TrimPrefix(row.Path, "problem-file/"+record.ProblemSlug+"/")
-			if rest != row.Path && rest != "" {
-				record.Name = rest
-				record.Path = rest
-			}
-		}
-		s.files[row.ID] = record
-	}
-	// Drive tree (only rows this deployment owns).
-	driveRows, err := s.db.QueryContext(ctx, `
-		SELECT d.id::text, COALESCE(d.owner_id::text,''), d.name, d.created_at
-		FROM storage.drives d WHERE d.owner_id IS NOT NULL`)
-	if err != nil {
-		return err
-	}
-	defer driveRows.Close()
-	for driveRows.Next() {
-		var d Drive
-		if err := driveRows.Scan(&d.ID, &d.OwnerID, &d.Name, &d.CreatedAt); err != nil {
-			return err
-		}
-		s.drives[d.ID] = &d
-		s.ownerDrives[d.OwnerID] = d.ID
-	}
-	if err := driveRows.Err(); err != nil {
-		return err
-	}
-	nodeRows, err := s.db.QueryContext(ctx, `
- SELECT n.id::text,n.drive_id::text,n.name,n.file_id::text,f.size_bytes,f.deleted_at,n.updated_at,
- (SELECT max(version_no) FROM storage.file_versions v WHERE v.file_id=n.id)
- FROM storage.drive_nodes n JOIN storage.files f ON f.id=n.file_id`)
-	if err != nil {
-		return err
-	}
-	defer nodeRows.Close()
-	for nodeRows.Next() {
-		var n DriveNode
-		if err := nodeRows.Scan(&n.ID, &n.DriveID, &n.Name, &n.FileID, &n.Size, &n.DeletedAt, &n.UpdatedAt, &n.Version); err != nil {
-			return err
-		}
-		s.nodes[n.ID] = &n
-		s.byDrive[n.DriveID] = append(s.byDrive[n.DriveID], n.ID)
-	}
-	if err := nodeRows.Err(); err != nil {
-		return err
-	}
-	rowsV, err := s.db.QueryContext(ctx, `SELECT file_id::text,version_no,registry_file_id::text,size_bytes,checksum,created_at FROM storage.file_versions ORDER BY version_no`)
-	if err != nil {
-		return err
-	}
-	defer rowsV.Close()
-	for rowsV.Next() {
-		var id string
-		var v Version
-		if err := rowsV.Scan(&id, &v.VersionNo, &v.FileID, &v.Size, &v.Checksum, &v.CreatedAt); err != nil {
-			return err
-		}
-		s.versions[id] = append(s.versions[id], v)
-	}
-	if err := rowsV.Err(); err != nil {
-		return err
-	}
-	return nil
 }
 
 // Put stores content and returns the registry record.  With MinIO attached
@@ -254,7 +173,7 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 	}
 	sum := sha256.Sum256([]byte(content))
 	fileID := uuid.NewString()
-	key := string(category) + "/" + fileID
+	key := fileID
 	if s.client != nil {
 		_, err := s.client.PutObject(ctx, s.bucket, key, strings.NewReader(content), int64(len(content)),
 			minio.PutObjectOptions{ContentType: contentType})
@@ -262,9 +181,9 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 			return nil, err
 		}
 	}
-	registryPath := "registry/" + fileID
+	registryPath := ""
 	if category == ProblemFile {
-		registryPath = "problem-file/" + problemSlug + "/" + name
+		registryPath = name
 	}
 	record := &FileRecord{
 		ID: fileID, ObjectKey: key, ContentType: contentType, Category: category, OwnerID: ownerID, ProblemSlug: problemSlug,
@@ -287,9 +206,11 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 			return nil, err
 		}
 	}
-	s.mu.Lock()
-	s.files[fileID] = record
-	s.mu.Unlock()
+	if s.db == nil {
+		s.mu.Lock()
+		s.files[fileID] = record
+		s.mu.Unlock()
+	}
 	return record, nil
 }
 
@@ -299,10 +220,11 @@ func (s *Service) Get(ctx context.Context, fileID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return s.readObject(ctx, record)
+}
+
+func (s *Service) readObject(ctx context.Context, record FileRecord) (string, error) {
 	if s.client == nil {
-		if record.content == "" {
-			return "", ErrNotFound
-		}
 		return record.content, nil
 	}
 	object, err := s.client.GetObject(ctx, s.bucket, record.ObjectKey, minio.GetObjectOptions{})
@@ -310,28 +232,40 @@ func (s *Service) Get(ctx context.Context, fileID string) (string, error) {
 		return "", err
 	}
 	defer object.Close()
-	raw, err := io.ReadAll(object)
+	raw, err := io.ReadAll(io.LimitReader(object, record.Size+1))
 	if err != nil {
 		return "", err
+	}
+	if int64(len(raw)) != record.Size {
+		return "", fmt.Errorf("object size mismatch")
+	}
+	sum := sha256.Sum256(raw)
+	if record.Checksum != "" && hex.EncodeToString(sum[:]) != record.Checksum {
+		return "", fmt.Errorf("object checksum mismatch")
 	}
 	return string(raw), nil
 }
 
 // SoftDelete hides a file while keeping registry + object history.
 func (s *Service) SoftDelete(ctx context.Context, fileID string) error {
-	s.mu.Lock()
-	record, ok := s.files[fileID]
-	if ok {
-		record.Deleted = true
-	}
-	s.mu.Unlock()
-	if !ok {
-		return ErrNotFound
-	}
 	if s.db != nil {
-		_, err := s.db.ExecContext(ctx, `UPDATE storage.files SET deleted_at = now() WHERE id = $1`, fileID)
+		result, err := s.db.ExecContext(ctx, `UPDATE storage.files SET deleted_at=now(),updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, fileID)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n == 0 {
+			return ErrNotFound
+		}
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.files[fileID]
+	if f == nil {
+		return ErrNotFound
+	}
+	f.Deleted = true
 	return nil
 }
 
@@ -341,11 +275,14 @@ func (s *Service) SoftDelete(ctx context.Context, fileID string) error {
 // EnsureUserDrive lazily provisions the caller's personal drive.
 // ProblemFiles lists one problem's file space (uploaded originals), newest last.
 func (s *Service) ProblemFiles(problemSlug string) []FileRecord {
+	if s.db != nil {
+		return s.sqlProblemFiles(problemSlug)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]FileRecord, 0)
 	for _, record := range s.files {
-		if record.Category == ProblemFile && record.ProblemSlug == problemSlug {
+		if record.Category == ProblemFile && record.ProblemSlug == problemSlug && !record.Deleted {
 			out = append(out, *record)
 		}
 	}
@@ -353,38 +290,29 @@ func (s *Service) ProblemFiles(problemSlug string) []FileRecord {
 	return out
 }
 
-// DeleteProblemFile removes one registry entry (and its object when stored).
+// DeleteProblemFile hides the current entry. Object bytes and registry history stay.
 func (s *Service) DeleteProblemFile(ctx context.Context, problemSlug, fileID string) error {
-	s.mu.Lock()
-	record, ok := s.files[fileID]
-	if !ok || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
-		s.mu.Unlock()
+	record, err := s.Record(fileID)
+	if err != nil || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
 		return ErrNotFound
 	}
-	delete(s.files, fileID)
-	s.mu.Unlock()
-	if s.db != nil {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, fileID); err != nil {
-			return err
-		}
-	}
-	if s.client != nil {
-		_ = s.client.RemoveObject(ctx, s.bucket, record.ObjectKey, minio.RemoveObjectOptions{})
-	}
-	return nil
+	return s.SoftDelete(ctx, fileID)
 }
 
 // MoveProblemFile renames / relocates one problem file (virtual directory:
 // the registry path IS the location). Same-path semantics for edits are done
 // by the caller uploading a fresh record and deleting the old one.
 func (s *Service) MoveProblemFile(problemSlug, fileID, newPath string) (FileRecord, error) {
+	if s.db != nil {
+		return scanFile(s.db.QueryRow(`UPDATE storage.files SET path=$1,updated_at=now() WHERE id=$2 AND category='problem_file' AND problem_slug=$3 AND deleted_at IS NULL RETURNING `+fileColumns, newPath, fileID, problemSlug))
+	}
 	s.mu.Lock()
 	record, ok := s.files[fileID]
 	if !ok || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
 		s.mu.Unlock()
 		return FileRecord{}, ErrNotFound
 	}
-	registryPath := "problem-file/" + problemSlug + "/" + newPath
+	registryPath := newPath
 	previous := *record
 	record.Name = newPath
 	record.Path = newPath
@@ -401,6 +329,9 @@ func (s *Service) MoveProblemFile(problemSlug, fileID, newPath string) (FileReco
 }
 
 func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displayName string) (Drive, error) {
+	if s.db != nil {
+		return s.sqlDrive(ctx, ownerID, displayName)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id, ok := s.ownerDrives[ownerID.String()]; ok {
@@ -444,6 +375,9 @@ func (s *Service) Upload(ctx context.Context, ownerID uuid.UUID, name, contentTy
 	if err := s.persistVersion(ctx, node, *record, true); err != nil {
 		return DriveNode{}, err
 	}
+	if s.db != nil {
+		return node, nil
+	}
 	s.mu.Lock()
 	s.nodes[node.ID] = &node
 	s.byDrive[drive.ID] = append(s.byDrive[drive.ID], node.ID)
@@ -454,6 +388,9 @@ func (s *Service) Upload(ctx context.Context, ownerID uuid.UUID, name, contentTy
 
 // NewVersion adds another immutable version to an existing drive file.
 func (s *Service) NewVersion(ctx context.Context, ownerID uuid.UUID, nodeID, contentType, content string) (DriveNode, error) {
+	if s.db != nil {
+		return s.sqlNewVersion(ctx, ownerID, nodeID, contentType, content)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	node, ok := s.nodes[nodeID]
@@ -487,6 +424,9 @@ func (s *Service) NewVersion(ctx context.Context, ownerID uuid.UUID, nodeID, con
 
 // Nodes lists the drive's files (including soft-deleted ones for history).
 func (s *Service) Nodes(ownerID uuid.UUID) ([]DriveNode, error) {
+	if s.db != nil {
+		return s.sqlNodes(ownerID)
+	}
 	drive, err := s.EnsureUserDrive(context.Background(), ownerID, "")
 	if err != nil {
 		return nil, err
@@ -502,6 +442,9 @@ func (s *Service) Nodes(ownerID uuid.UUID) ([]DriveNode, error) {
 
 // Versions returns the immutable history of one node's file.
 func (s *Service) Versions(ownerID, nodeID uuid.UUID) ([]Version, error) {
+	if s.db != nil {
+		return s.sqlVersions(ownerID, nodeID)
+	}
 	s.mu.RLock()
 	node, ok := s.nodes[nodeID.String()]
 	s.mu.RUnlock()
@@ -521,6 +464,9 @@ func (s *Service) Versions(ownerID, nodeID uuid.UUID) ([]Version, error) {
 
 // Delete soft-deletes a drive file (history stays).
 func (s *Service) Delete(ctx context.Context, ownerID, nodeID uuid.UUID) error {
+	if s.db != nil {
+		return s.sqlDeleteNode(ctx, ownerID, nodeID)
+	}
 	s.mu.RLock()
 	node, ok := s.nodes[nodeID.String()]
 	s.mu.RUnlock()
@@ -559,28 +505,25 @@ func (s *Service) RestoreVersion(ctx context.Context, ownerID, nodeID uuid.UUID,
 	if !found {
 		return DriveNode{}, ErrNotFound
 	}
-	// Resolve the historical bytes: fallback records carry inline content,
-	// MinIO records stream from the version's object key.
-	s.mu.RLock()
-	record, known := s.files[target.FileID]
-	s.mu.RUnlock()
-	contentType := "application/octet-stream"
-	content := ""
-	if known {
-		contentType = record.ContentType
-		content = record.content
-	}
-	if s.client != nil && known {
-		object, err := s.client.GetObject(ctx, s.bucket, record.ObjectKey, minio.GetObjectOptions{})
-		if err == nil {
-			if raw, readErr := io.ReadAll(object); readErr == nil {
-				content = string(raw)
-			}
-			object.Close()
+	var record FileRecord
+	if s.db != nil {
+		record, err = s.fileRow(ctx, target.FileID)
+	} else {
+		s.mu.RLock()
+		f := s.files[target.FileID]
+		if f == nil {
+			err = ErrNotFound
+		} else {
+			record = *f
 		}
+		s.mu.RUnlock()
 	}
-	if content == "" {
-		return DriveNode{}, ErrNotFound
+	if err != nil {
+		return DriveNode{}, err
 	}
-	return s.NewVersion(ctx, ownerID, nodeID.String(), contentType, content)
+	content, err := s.readObject(ctx, record)
+	if err != nil {
+		return DriveNode{}, err
+	}
+	return s.NewVersion(ctx, ownerID, nodeID.String(), record.ContentType, content)
 }

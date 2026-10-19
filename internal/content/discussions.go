@@ -71,6 +71,20 @@ type DiscussionQuery struct {
 }
 
 func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Discussion, []DiscussionRevision, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 []DiscussionRevision
+		var dbResult2 error
+		databaseError := s.runDatabase("", actor, true, "CreateDiscussion", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.CreateDiscussion(actor, input)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	input.Title = strings.TrimSpace(input.Title)
 	if actor == uuid.Nil || !validTitle(input.Title) || !validBody(input.Body) {
 		return Discussion{}, nil, ErrInvalidInput
@@ -110,6 +124,20 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 }
 
 func (s *Service) Discussion(actor, discussionID uuid.UUID) (Discussion, []DiscussionRevision, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 []DiscussionRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(discussionID.String(), actor, false, "Discussion", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.Discussion(actor, discussionID)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	stored, ok := s.discussions[discussionID]
@@ -120,6 +148,20 @@ func (s *Service) Discussion(actor, discussionID uuid.UUID) (Discussion, []Discu
 }
 
 func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update DiscussionUpdate) (Discussion, []DiscussionRevision, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 []DiscussionRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "UpdateDiscussion", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.UpdateDiscussion(actor, discussionID, update)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !optionalReason(update.Reason) {
 		return Discussion{}, nil, ErrInvalidInput
 	}
@@ -161,6 +203,18 @@ func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update Discuss
 }
 
 func (s *Service) DeleteDiscussion(actor, discussionID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "DeleteDiscussion", reason, func(rows *Service) error {
+			dbResult0 = rows.DeleteDiscussion(actor, discussionID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if !validReason(reason) {
 		return ErrInvalidInput
 	}
@@ -185,6 +239,20 @@ func (s *Service) DeleteDiscussion(actor, discussionID uuid.UUID, reason string)
 }
 
 func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string) (Discussion, []DiscussionRevision, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 []DiscussionRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "RestoreDiscussion", reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.RestoreDiscussion(actor, discussionID, reason)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !validReason(reason) {
 		return Discussion{}, nil, ErrInvalidInput
 	}
@@ -219,6 +287,20 @@ func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string
 }
 
 func (s *Service) RestoreDiscussionRevision(actor, discussionID, revisionID uuid.UUID, reason string) (Discussion, []DiscussionRevision, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 []DiscussionRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "RestoreDiscussionRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.RestoreDiscussionRevision(actor, discussionID, revisionID, reason)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !validReason(reason) {
 		return Discussion{}, nil, ErrInvalidInput
 	}
@@ -259,6 +341,19 @@ func (s *Service) RestoreDiscussionRevision(actor, discussionID, revisionID uuid
 // SetDiscussionLock toggles the reply lock (locked threads stay readable and
 // existing floors editable, but no new floors may be posted).
 func (s *Service) SetDiscussionLock(actor, discussionID uuid.UUID, locked bool, reason string) (Discussion, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "SetDiscussionLock", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SetDiscussionLock(actor, discussionID, locked, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validReason(reason) {
 		return Discussion{}, ErrInvalidInput
 	}
@@ -283,6 +378,19 @@ func (s *Service) SetDiscussionLock(actor, discussionID uuid.UUID, locked bool, 
 }
 
 func (s *Service) SetDiscussionPin(actor, discussionID uuid.UUID, pinned bool, reason string) (Discussion, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "SetDiscussionPin", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SetDiscussionPin(actor, discussionID, pinned, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validReason(reason) {
 		return Discussion{}, ErrInvalidInput
 	}
@@ -307,6 +415,19 @@ func (s *Service) SetDiscussionPin(actor, discussionID uuid.UUID, pinned bool, r
 }
 
 func (s *Service) ModerateDiscussion(actor, discussionID uuid.UUID, state ModerationState, reason string) (Discussion, error) {
+	if s.db != nil {
+		var dbResult0 Discussion
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "ModerateDiscussion", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ModerateDiscussion(actor, discussionID, state, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validReason(reason) || !validModerationState(state) {
 		return Discussion{}, ErrInvalidInput
 	}
@@ -329,6 +450,19 @@ func (s *Service) ModerateDiscussion(actor, discussionID uuid.UUID, state Modera
 }
 
 func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page, error) {
+	if s.db != nil {
+		var dbResult0 Page
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, false, "ListDiscussions", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ListDiscussions(actor, query)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	normalized, offset, err := normalizeListQuery(query.ListQuery)
 	if err != nil {
 		return Page{}, err
@@ -441,6 +575,19 @@ func (s *Service) canManageDiscussionLocked(actor uuid.UUID, stored *storedDiscu
 // default-allow discussion.reply, team threads require the bit; locked,
 // retracted or moderated-out threads accept no new floors.
 func (s *Service) CreateFloor(actor, discussionID, parentID uuid.UUID, body string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, true, "CreateFloor", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateFloor(actor, discussionID, parentID, body)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	stored, ok := s.discussions[discussionID]
 	if !ok {
@@ -484,6 +631,19 @@ func (s *Service) CreateFloor(actor, discussionID, parentID uuid.UUID, body stri
 }
 
 func (s *Service) ListFloors(actor, discussionID uuid.UUID, query ListQuery) (Page, error) {
+	if s.db != nil {
+		var dbResult0 Page
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, false, "ListFloors", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ListFloors(actor, discussionID, query)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	stored, ok := s.discussions[discussionID]
 	readable := ok && s.canReadDiscussionLocked(actor, stored)
@@ -498,10 +658,35 @@ func (s *Service) ListFloors(actor, discussionID uuid.UUID, query ListQuery) (Pa
 }
 
 func (s *Service) UpdateFloor(actor, floorID uuid.UUID, body, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(floorID.String(), actor, true, "UpdateFloor", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateFloor(actor, floorID, body, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.updateReply(&s.floorStore, actor, floorID, body, reason)
 }
 
 func (s *Service) DeleteFloor(actor, floorID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(floorID.String(), actor, true, "DeleteFloor", reason, func(rows *Service) error {
+			dbResult0 = rows.DeleteFloor(actor, floorID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if err := s.retractReply(&s.floorStore, actor, floorID, reason); err != nil {
 		return err
 	}
@@ -516,6 +701,19 @@ func (s *Service) DeleteFloor(actor, floorID uuid.UUID, reason string) error {
 }
 
 func (s *Service) RestoreFloor(actor, floorID uuid.UUID, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(floorID.String(), actor, true, "RestoreFloor", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreFloor(actor, floorID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	view, err := s.restoreReply(&s.floorStore, actor, floorID, reason)
 	if err != nil {
 		return ReplyView{}, err
@@ -531,10 +729,36 @@ func (s *Service) RestoreFloor(actor, floorID uuid.UUID, reason string) (ReplyVi
 }
 
 func (s *Service) FloorRevisions(actor, floorID uuid.UUID) ([]ReplyRevision, error) {
+	if s.db != nil {
+		var dbResult0 []ReplyRevision
+		var dbResult1 error
+		databaseError := s.runDatabase(floorID.String(), actor, false, "FloorRevisions", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.FloorRevisions(actor, floorID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.replyRevisions(&s.floorStore, actor, floorID)
 }
 
 func (s *Service) RestoreFloorRevision(actor, floorID, revisionID uuid.UUID, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(floorID.String(), actor, true, "RestoreFloorRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreFloorRevision(actor, floorID, revisionID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.restoreReplyRevision(&s.floorStore, actor, floorID, revisionID, reason)
 }
 
@@ -542,6 +766,19 @@ func (s *Service) RestoreFloorRevision(actor, floorID, revisionID uuid.UUID, rea
 // Blog comments — the same component attached to a blog.
 
 func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID, body string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "CreateComment", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateComment(actor, slug, parentID, body)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	stored, err := s.postBySlugLocked(slug)
 	if err != nil {
@@ -580,6 +817,19 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 }
 
 func (s *Service) ListComments(actor uuid.UUID, slug string, query ListQuery) (Page, error) {
+	if s.db != nil {
+		var dbResult0 Page
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "ListComments", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ListComments(actor, slug, query)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	stored, err := s.postBySlugLocked(slug)
 	if err != nil {
@@ -595,10 +845,35 @@ func (s *Service) ListComments(actor uuid.UUID, slug string, query ListQuery) (P
 }
 
 func (s *Service) UpdateComment(actor, commentID uuid.UUID, body, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(commentID.String(), actor, true, "UpdateComment", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateComment(actor, commentID, body, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.updateReply(&s.commentStore, actor, commentID, body, reason)
 }
 
 func (s *Service) DeleteComment(actor, commentID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(commentID.String(), actor, true, "DeleteComment", reason, func(rows *Service) error {
+			dbResult0 = rows.DeleteComment(actor, commentID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if err := s.retractReply(&s.commentStore, actor, commentID, reason); err != nil {
 		return err
 	}
@@ -613,6 +888,19 @@ func (s *Service) DeleteComment(actor, commentID uuid.UUID, reason string) error
 }
 
 func (s *Service) RestoreComment(actor, commentID uuid.UUID, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(commentID.String(), actor, true, "RestoreComment", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreComment(actor, commentID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	view, err := s.restoreReply(&s.commentStore, actor, commentID, reason)
 	if err != nil {
 		return ReplyView{}, err
@@ -628,9 +916,35 @@ func (s *Service) RestoreComment(actor, commentID uuid.UUID, reason string) (Rep
 }
 
 func (s *Service) CommentRevisions(actor, commentID uuid.UUID) ([]ReplyRevision, error) {
+	if s.db != nil {
+		var dbResult0 []ReplyRevision
+		var dbResult1 error
+		databaseError := s.runDatabase(commentID.String(), actor, false, "CommentRevisions", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CommentRevisions(actor, commentID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.replyRevisions(&s.commentStore, actor, commentID)
 }
 
 func (s *Service) RestoreCommentRevision(actor, commentID, revisionID uuid.UUID, reason string) (ReplyView, error) {
+	if s.db != nil {
+		var dbResult0 ReplyView
+		var dbResult1 error
+		databaseError := s.runDatabase(commentID.String(), actor, true, "RestoreCommentRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreCommentRevision(actor, commentID, revisionID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.restoreReplyRevision(&s.commentStore, actor, commentID, revisionID, reason)
 }

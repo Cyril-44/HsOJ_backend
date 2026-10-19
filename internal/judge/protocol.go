@@ -66,7 +66,6 @@ var FileKinds = map[string]bool{
 
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-var objectKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$`)
 var headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
 // StorageEndpoint points the worker at the object store backing the file
@@ -95,7 +94,7 @@ const (
 	SourceRoleMain    = "main"
 	SourceRolePartner = "partner"
 
-// FileWrap is the wrap-fragment file kind (per-source compile fragments).
+	// FileWrap is the wrap-fragment file kind (per-source compile fragments).
 	FileWrap = "wrap"
 )
 
@@ -327,7 +326,7 @@ func (j Job) Validate() error {
 		if !FileKinds[file.Kind] {
 			return fmt.Errorf("files[%d].kind %q is unknown", i, file.Kind)
 		}
-		if !objectKeyPattern.MatchString(file.ObjectKey) || strings.Contains(file.ObjectKey, "..") {
+		if file.ObjectKey != file.ID {
 			return fmt.Errorf("files[%d].object_key is invalid", i)
 		}
 		if !sha256Pattern.MatchString(file.SHA256) {

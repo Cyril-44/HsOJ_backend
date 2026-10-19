@@ -78,15 +78,17 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Role != nil {
-		if err := s.auth.SetRole(targetID, *input.Role); err != nil {
+		if err := s.auth.AdminSetRole(actor.ID, targetID, *input.Role, input.Reason); err != nil {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "role must be user, moderator or admin", nil)
 			return
 		}
-		s.auditLog.Record(audit.SourceAdmin, "role_change", actor.ID, "user", targetID.String(),
-			"调整用户角色为 "+*input.Role, input.Reason, map[string]any{"role": *input.Role})
+		if s.stateStore == nil {
+			s.auditLog.Record(audit.SourceAdmin, "role_change", actor.ID, "user", targetID.String(),
+				"调整用户角色为 "+*input.Role, input.Reason, map[string]any{"role": *input.Role})
+		}
 		slog.Info("admin role changed", "target", targetID, "role", *input.Role, "actor", actor.ID, "reason", input.Reason)
 	} else {
-		if err := s.auth.SetActive(targetID, *input.IsActive); err != nil {
+		if err := s.auth.AdminSetActive(actor.ID, targetID, *input.IsActive, input.Reason); err != nil {
 			httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
 			return
 		}
@@ -94,8 +96,10 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 		if !*input.IsActive {
 			state = "封禁用户"
 		}
-		s.auditLog.Record(audit.SourceAdmin, "account_state", actor.ID, "user", targetID.String(),
-			state, input.Reason, map[string]any{"isActive": *input.IsActive})
+		if s.stateStore == nil {
+			s.auditLog.Record(audit.SourceAdmin, "account_state", actor.ID, "user", targetID.String(),
+				state, input.Reason, map[string]any{"isActive": *input.IsActive})
+		}
 		slog.Info("admin account state changed", "target", targetID, "active", *input.IsActive, "actor", actor.ID, "reason", input.Reason)
 	}
 	users := s.auth.ListAdminUsers("", "", nil)

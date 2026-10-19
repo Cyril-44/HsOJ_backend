@@ -60,6 +60,7 @@ func listProblemFileNames(t *testing.T, s *Server, slug, token string) []string 
 	t.Helper()
 	request := httptest.NewRequest(http.MethodGet, "/problems/"+slug+"/files", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("X-Recaptcha-Token", "search")
 	record := httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
@@ -293,7 +294,7 @@ func TestProblemFileReferenceIntegrity(t *testing.T) {
 func TestProblemFileImportFromURL(t *testing.T) {
 	responses := map[string]stubResponse{
 		"https://s.ee/cases/9.in": {status: 200, headers: map[string]string{"Content-Type": "application/octet-stream"}, body: "1 2\n"},
-		"https://s.ee/x":         {status: 200, headers: map[string]string{"Content-Type": "application/octet-stream"}, body: "x"},
+		"https://s.ee/x":          {status: 200, headers: map[string]string{"Content-Type": "application/octet-stream"}, body: "x"},
 	}
 	s, token := importFixture(t, &importStub{responses: responses}, true)
 	owner, _, err := s.auth.Register("pf-import@hsoj.local", "password1234", "Owner")

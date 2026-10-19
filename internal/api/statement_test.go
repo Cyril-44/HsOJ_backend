@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,6 +12,45 @@ import (
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
+
+func TestProblemBranchTitlesRequiredAPI(t *testing.T) {
+	s := fixServer(t)
+	_, token := fixUser(t, s, "branch-titles@example.com")
+	for i, blank := range []string{`{"branch":"English"}`, `{"branch":"English","title":""}`, `{"branch":"English","title":" \t\n"}`} {
+		body := fmt.Sprintf(`{"slug":"blank-title-%d","typeCode":"traditional","branches":[{"branch":"Default","title":"Valid"},%s]}`, i, blank)
+		if response := doJSON(t, s, "POST", "/problems", token, body); response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid create: %d %s", response.Code, response.Body.String())
+		}
+	}
+	created := doJSON(t, s, "POST", "/problems", token, `{"slug":"required-titles","typeCode":"traditional","branches":[{"branch":"Default","title":"Valid"},{"branch":"English","title":"English","statement":"Preserved"}]}`)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", created.Code, created.Body.String())
+	}
+	for _, request := range []struct{ method, path, body string }{
+		{"PATCH", "/problems/required-titles", `{"branches":[{"branch":"Default","title":"Valid"},{"branch":"English","title":""}]}`},
+		{"POST", "/problems/required-titles/branches", `{"branch":"English","title":" \n\t"}`},
+		{"PATCH", "/problems/required-titles/branches/English", `{"branch":"English","title":""}`},
+		{"POST", "/problems/required-titles/branches", `{"branch":"New"}`},
+	} {
+		response := doJSON(t, s, request.method, request.path, token, request.body)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("blank title accepted by %s %s: %d %s", request.method, request.path, response.Code, response.Body.String())
+		}
+	}
+	response := doJSON(t, s, "GET", "/problems/required-titles", token, "")
+	var detail struct {
+		Data problem.ProblemDetail `json:"data"`
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("read: %d %s", response.Code, response.Body.String())
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Data.Revisions) != 1 || len(detail.Data.CurrentRevision.Branches) != 2 || detail.Data.CurrentRevision.Branches[1].Statement != "Preserved" {
+		t.Fatalf("invalid titles changed content/history: %+v", detail.Data)
+	}
+}
 
 func TestProblemStatementAPI(t *testing.T) {
 	s := fixServer(t)
@@ -25,7 +65,7 @@ func TestProblemStatementAPI(t *testing.T) {
 	if err := json.Unmarshal(upload.Body.Bytes(), &file); err != nil {
 		t.Fatal(err)
 	}
-	create := doJSON(t, s, "POST", "/problems", token, `{"slug":"statement-api","typeCode":"traditional","branches":[{"branch":"zh-CN","title":"PDF 题面","statementMode":"pdf","pdfFileId":"`+file.Data.ID+`"},{"branch":"en-US","title":""}]}`)
+	create := doJSON(t, s, "POST", "/problems", token, `{"slug":"statement-api","typeCode":"traditional","branches":[{"branch":"zh-CN","title":"PDF 题面","statementMode":"pdf","pdfFileId":"`+file.Data.ID+`"},{"branch":"en-US","title":"English"}]}`)
 	if create.Code != 201 {
 		t.Fatalf("create: %d %s", create.Code, create.Body.String())
 	}
@@ -36,8 +76,8 @@ func TestProblemStatementAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial := detail.Data.CurrentRevision.ID
-	if len(detail.Data.CurrentRevision.Branches) != 1 {
-		t.Fatal("blank translation exposed")
+	if len(detail.Data.CurrentRevision.Branches) != 2 {
+		t.Fatal("titled branch lost")
 	}
 	pdf := doJSON(t, s, "GET", "/files/"+file.Data.ID+"/raw", token, "")
 	if pdf.Code != 200 || pdf.Header().Get("Content-Type") != "application/pdf" || !strings.HasPrefix(pdf.Body.String(), "%PDF-") {

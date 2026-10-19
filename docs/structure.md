@@ -152,16 +152,22 @@ The handoff prompt for a separate evaluator implementation is
 
 ## Database ownership
 
-Business state (accounts, domains, problems, submissions, content) lives in
-memory on the Go API and checkpoints into two PostgreSQL layers; only the
-account mirror and the object-storage registry are relational rows.
+Business state is queried and written directly in PostgreSQL. Each entity,
+relation and version occupies its own row; complex content uses typed JSONB.
+Changes and immutable history commit together before a success response.
+There are no startup business caches or checkpoint tables. See
+[the current architecture](architecture-overview.zh-CN.md) for diagrams.
 
 | Schema | Responsibility |
 | --- | --- |
-| `state` | `state.entities`: one JSONB row per problem/judge/translate entity (the system of record for business data) |
-| `store` | `store.service_state`: one JSONB document per low-volume service (auth, domain, content) |
-| `auth` | `auth.users`: relational mirror of the in-memory account directory (FK target) |
-| `storage` | `storage.files`/`file_versions`/`drives`/`drive_nodes`: MinIO object registry (bytes never live in PostgreSQL) |
+| `auth` | Accounts, sessions, login settings and account/profile history |
+| `domain` | Teams, membership, permissions, contests and registration |
+| `problem` | Problems, revisions, grants, drafts and published testdata |
+| `content` | Blogs, comments, discussions, floors and revisions |
+| `judge` | Submissions, scoring snapshots, results, idempotency and outbox |
+| `translate` | Provider configuration, task rows and leases |
+| `storage` | Immutable object registry, virtual paths and version histories |
+| `audit` | Categorized events and conflict-checked operation rollback |
 
 The canonical resettable DDL is [`db/schema.sql`](../db/schema.sql).  The
 database is still pre-release: change the SQL directly and recreate the
@@ -183,8 +189,7 @@ database.  Freeze a migration baseline only before admitting production data.
 
 ## File storage and download authorization
 
-Objects are immutable and use exactly `testdata/<uuid>`, `userdata/<uuid>` or
-`assets/<uuid>` in the configured private bucket. The registry stores category,
+Objects are immutable and use exactly `<uuid>` in the configured private bucket. The registry stores category,
 owner identity and (for testdata) the associated problem slug. Userdata includes
 personal drive versions and judge output/log files; ownership is checked against
 the authenticated user, with no admin/team/public-submission bypass. Safe raster
@@ -217,10 +222,9 @@ Frontend integration instructions: [`frontend-file-storage-prompt.md`](./fronten
 
 ## Localized problem statement modes
 
-Each revision's `locales` includes only translations with non-empty trimmed
-`title`. Blank-title entries in a full locale replacement are omitted; a
-blank-title locale upsert removes that translation from the new revision.
-At least one titled language must remain. Historical translations remain in
+Each revision's `branches` requires non-empty trimmed `title` values.
+An empty or whitespace-only title rejects both a full replacement and a
+single-branch upsert. At least one branch must remain. Historical branches remain in
 older revisions and can be restored by creating another revision.
 
 Each language independently selects `statementMode`:
@@ -243,7 +247,7 @@ not arbitrary URLs. PDF reads follow the existing authenticated, CAPTCHA-exempt
 assets download contract. Samples preserve whitespace exactly.
 
 Statement content, nested samples, section ordering and PDF references are
-stored in the existing PostgreSQL problem JSONB checkpoint with immutable
+stored in individual PostgreSQL problem/version rows with immutable
 revisions. Snapshot and read responses deep-copy nested data so callers cannot
 mutate historical revisions. No relational schema change is required for these
 additional statement fields; generic component tables remain the future

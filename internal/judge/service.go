@@ -3,8 +3,10 @@ package judge
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -161,7 +163,9 @@ type idempotencyRecord struct {
 }
 
 type Service struct {
-	mu sync.RWMutex
+	db          *sql.DB
+	pendingJobs []queuedJob
+	mu          sync.RWMutex
 
 	problems          ProblemStore
 	identities        IdentityStore
@@ -172,11 +176,11 @@ type Service struct {
 	storageInfo       *StorageEndpoint
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
-	dirtyEntities     map[string]struct{}
-	subscribers       map[uuid.UUID]map[int64]subscriber
-	sampleResults     map[uuid.UUID]JobResult
-	idempotency       map[string]idempotencyRecord
-	nextSubID         int64
+
+	subscribers   map[uuid.UUID]map[int64]subscriber
+	sampleResults map[uuid.UUID]JobResult
+	idempotency   map[string]idempotencyRecord
+	nextSubID     int64
 }
 
 func NewService(problems ProblemStore, identities IdentityStore) *Service {
@@ -192,6 +196,20 @@ func NewService(problems ProblemStore, identities IdentityStore) *Service {
 type JobPublisher func(context.Context, Job) error
 
 func (s *Service) Create(ctx context.Context, input SubmissionInput, publish JobPublisher) (SubmissionView, error) {
+	if s.db != nil {
+		input.IdempotencyKey = scopedIdempotencyKey(input.Actor, input.IdempotencyKey)
+		var view SubmissionView
+		err := s.runDatabase("__new__", input.Actor, true, "Create", input.Reason, func(rows *Service) error {
+			var err error
+			view, err = rows.Create(ctx, input, rows.captureJob)
+			return err
+		})
+		if err == nil {
+			s.publish(view.ID, LiveEvent{Type: "submission.created", Data: view})
+		}
+		return view, err
+	}
+
 	input.ProblemSlug = strings.ToLower(strings.TrimSpace(input.ProblemSlug))
 	input.Language = strings.ToLower(strings.TrimSpace(input.Language))
 	if input.Actor == uuid.Nil || input.ProblemSlug == "" || !validSubmissionLanguage(input.Language) ||
@@ -315,7 +333,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	s.items[id] = stored
 	s.byJob[jobID] = id
-	s.markDirty("submission", id.String())
+
 	s.nextSubID++
 	if idempotencyKey != "" {
 		s.idempotency[idempotencyKey] = idempotencyRecord{Fingerprint: fingerprint, Response: view}
@@ -383,6 +401,17 @@ func (s *Service) SetTeamAccessSource(source TeamAccessSource) {
 // and the cursor stays empty (compatibility with the unfiltered contract).
 // scope=team additionally requires teamId and team-view authorization.
 func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, string, error) {
+	if s.db != nil {
+		var v0 []SubmissionView
+		var v1 string
+		var v2 error
+		err := s.runDatabase("", actor, false, "ListPage", "", func(rows *Service) error { v0, v1, v2 = rows.ListPage(actor, query); return v2 })
+		if err != nil {
+			return v0, v1, err
+		}
+		return v0, v1, v2
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if query.Scope == "team" {
@@ -438,6 +467,17 @@ func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]Submission
 // ListPaged returns one random-access page (1-based) of visible
 // submissions plus the total match count, newest first.
 func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
+	if s.db != nil {
+		var v0 []SubmissionView
+		var v1 int
+		var v2 error
+		err := s.runDatabase("", actor, false, "ListPaged", "", func(rows *Service) error { v0, v1, v2 = rows.ListPaged(actor, query); return v2 })
+		if err != nil {
+			return v0, v1, err
+		}
+		return v0, v1, v2
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if query.Scope == "team" {
@@ -552,6 +592,15 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 // every submission with a final verdict (status done/failed), acceptedCount
 // those whose current verdict is accepted.
 func (s *Service) ProblemStats() map[uuid.UUID]problem.ProblemStats {
+	if s.db != nil {
+		var v0 map[uuid.UUID]problem.ProblemStats
+		err := s.runDatabase("", uuid.Nil, false, "ProblemStats", "", func(rows *Service) error { v0 = rows.ProblemStats(); return nil })
+		if err != nil {
+			panic(err)
+		}
+		return v0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := map[uuid.UUID]problem.ProblemStats{}
@@ -573,6 +622,15 @@ func (s *Service) ProblemStats() map[uuid.UUID]problem.ProblemStats {
 // ProblemActorStatus reports the caller's solve state per problem:
 // solved (any accepted) beats attempted (submitted without acceptance).
 func (s *Service) ProblemActorStatus(actor uuid.UUID) map[uuid.UUID]string {
+	if s.db != nil {
+		var v0 map[uuid.UUID]string
+		err := s.runDatabase("", actor, false, "ProblemActorStatus", "", func(rows *Service) error { v0 = rows.ProblemActorStatus(actor); return nil })
+		if err != nil {
+			panic(err)
+		}
+		return v0
+	}
+
 	out := map[uuid.UUID]string{}
 	if actor == uuid.Nil {
 		return out
@@ -612,6 +670,15 @@ type ContestSubmission struct {
 // chronological order.  It backs the derived scoreboard; visibility
 // filtering happens in the scoreboard layer, not here.
 func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
+	if s.db != nil {
+		var v0 []ContestSubmission
+		err := s.runDatabase("", uuid.Nil, false, "ContestSubmissions", "", func(rows *Service) error { v0 = rows.ContestSubmissions(contestID); return nil })
+		if err != nil {
+			panic(err)
+		}
+		return v0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	items := make([]ContestSubmission, 0)
@@ -631,6 +698,16 @@ func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
 }
 
 func (s *Service) View(actor, id uuid.UUID) (SubmissionView, error) {
+	if s.db != nil {
+		var v0 SubmissionView
+		var v1 error
+		err := s.runDatabase(id.String(), actor, false, "View", "", func(rows *Service) error { v0, v1 = rows.View(actor, id); return v1 })
+		if err != nil {
+			return v0, err
+		}
+		return v0, v1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	stored, ok := s.items[id]
@@ -645,6 +722,19 @@ func (s *Service) Result(actor, id uuid.UUID) (SubmissionView, error) {
 }
 
 func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason string, publish JobPublisher) (SubmissionView, error) {
+	if s.db != nil {
+		var view SubmissionView
+		err := s.runDatabase(id.String(), actor, true, "Rejudge", reason, func(rows *Service) error {
+			var err error
+			view, err = rows.Rejudge(ctx, actor, id, reason, rows.captureJob)
+			return err
+		})
+		if err == nil {
+			s.publish(id, LiveEvent{Type: "submission.rejudge_queued", Data: view})
+		}
+		return view, err
+	}
+
 	if !validRevisionReason(reason) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
@@ -710,7 +800,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 	stored.UpdatedAt = now
 	stored.jobs[jobID] = stored.ID
 	s.byJob[jobID] = stored.ID
-	s.markDirty("submission", stored.ID.String())
+
 	view, err := s.viewLocked(actor, stored)
 	s.mu.Unlock()
 	if err != nil {
@@ -775,6 +865,39 @@ func (s *Service) objectPipeline() (ObjectStore, StorageEndpoint, error) {
 }
 
 func (s *Service) ApplyResult(result JobResult) error {
+	if s.db != nil {
+		var view SubmissionView
+		err := s.runDatabase(result.JobID, uuid.Nil, true, "ApplyResult", "judge result", func(rows *Service) error {
+			jobID, e := uuid.Parse(result.JobID)
+			if e != nil {
+				return ErrInvalidSubmission
+			}
+			stored := rows.items[rows.byJob[jobID]]
+			if stored == nil {
+				return ErrSubmissionNotFound
+			}
+			for _, revision := range stored.revisions {
+				if revision.JobID == jobID {
+					if revision.RunID != result.RunID {
+						return ErrInvalidSubmission
+					}
+					if revision.FinishedAt != nil {
+						return nil
+					}
+				}
+			}
+			if err := rows.ApplyResult(result); err != nil {
+				return err
+			}
+			view, e = rows.View(stored.UserID, stored.ID)
+			return e
+		})
+		if err == nil && view.ID != uuid.Nil {
+			s.publish(view.ID, LiveEvent{Type: "submission.updated", Data: view})
+		}
+		return err
+	}
+
 	jobID, err := uuid.Parse(result.JobID)
 	if err != nil {
 		return ErrInvalidSubmission
@@ -841,7 +964,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 		}
 		stored.revisions[i].FinishedAt = &now
 		stored.UpdatedAt = now
-		s.markDirty("submission", stored.ID.String())
+
 		break
 	}
 	s.mu.Unlock()
@@ -1339,9 +1462,24 @@ func (s *Service) WaitSample(ctx context.Context, jobID string, timeout time.Dur
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		s.mu.RLock()
-		result, ok := s.sampleResults[id]
-		s.mu.RUnlock()
+		var result JobResult
+		var ok bool
+		if s.db != nil {
+			var raw []byte
+			err := s.db.QueryRowContext(ctx, `SELECT data FROM judge.sample_results WHERE id=$1`, id.String()).Scan(&raw)
+			if err == nil {
+				if err = json.Unmarshal(raw, &result); err != nil {
+					return JobResult{}, err
+				}
+				ok = true
+			} else if err != sql.ErrNoRows {
+				return JobResult{}, err
+			}
+		} else {
+			s.mu.RLock()
+			result, ok = s.sampleResults[id]
+			s.mu.RUnlock()
+		}
 		if ok {
 			return result, nil
 		}
@@ -1358,7 +1496,10 @@ func (s *Service) WaitSample(ctx context.Context, jobID string, timeout time.Dur
 
 // StoreSampleResult is wired from the results consumer for sample jobs
 // (before ApplyResult's submission lookup rejects the unknown submission).
-func (s *Service) StoreSampleResult(result JobResult) {
+func (s *Service) StoreSampleResult(result JobResult) error {
+	if s.db != nil {
+		return s.storeSQLSampleResult(result)
+	}
 	if id, err := uuid.Parse(result.JobID); err == nil {
 		s.mu.Lock()
 		if s.sampleResults == nil {
@@ -1367,6 +1508,7 @@ func (s *Service) StoreSampleResult(result JobResult) {
 		s.sampleResults[id] = result
 		s.mu.Unlock()
 	}
+	return nil
 }
 
 // CaseOutputOf returns the first case's stdout (IDE runs are single-case).
@@ -1435,6 +1577,15 @@ type SampleRunRequest struct {
 // Returns the job identity the caller waits on; the result flows through
 // the normal results stream, and SampleResultOf extracts stdout/stderr.
 func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish JobPublisher) (jobID, runID string, err error) {
+	if s.db != nil {
+		err = s.runDatabase("__new__", req.Actor, true, "RunSample", "", func(rows *Service) error {
+			var err error
+			jobID, runID, err = rows.RunSample(ctx, req, rows.captureSampleJob)
+			return err
+		})
+		return
+	}
+
 	req.ProblemSlug = strings.ToLower(strings.TrimSpace(req.ProblemSlug))
 	if req.Actor == uuid.Nil || req.ProblemSlug == "" || len(req.Source) == 0 || len(req.Source) > 1024*1024 {
 		return "", "", ErrInvalidSubmission
@@ -1604,7 +1755,7 @@ func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *
 		}
 		record := CaseRecord{
 			CaseID: result.CaseID, CaseNo: result.CaseNo,
-			Status: string(statusFromVerdict(result.Verdict)),
+			Status:  string(statusFromVerdict(result.Verdict)),
 			Verdict: normalizeVerdict(result.Verdict), VerdictCode: VerdictCode(result.Verdict),
 			Score:  result.Score,
 			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.PeakMemoryKB,
@@ -1701,4 +1852,12 @@ func (s *Service) publish(id uuid.UUID, event LiveEvent) {
 		default:
 		}
 	}
+}
+
+func scopedIdempotencyKey(actor uuid.UUID, key string) string {
+	if strings.TrimSpace(key) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(actor.String() + ":" + key))
+	return hex.EncodeToString(sum[:])
 }

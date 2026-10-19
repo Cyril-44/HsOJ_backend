@@ -69,10 +69,10 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 				t.Fatalf("non-owner %s: %d", suffix, w.Code)
 			}
 		}
-		if w := request("GET", path, ownerToken, "", ""); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+		if w := request("GET", path, ownerToken, "", ""); suffix == "raw" && (w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required")) {
 			t.Fatalf("missing captcha: %d %s", w.Code, w.Body.String())
 		}
-		if w := request("GET", path, ownerToken, "wrong_action", ""); w.Code != 403 {
+		if w := request("GET", path, ownerToken, "wrong_action", ""); suffix == "raw" && w.Code != 403 {
 			t.Fatalf("wrong captcha action: %d", w.Code)
 		}
 		if w := request("GET", path, ownerToken, "file_download", ""); w.Code != 200 {
@@ -134,7 +134,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.ObjectKey != "testdata/"+stored.ID {
+	if stored.ObjectKey != stored.ID {
 		t.Fatalf("unexpected testdata key: %s", stored.ObjectKey)
 	}
 	w := doJSON(t, s, "POST", "/files", token, `{"category":"assets","contentType":"image/png","contentBase64":"AAECA/8="}`)
@@ -147,7 +147,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.Data.ObjectKey != "assets/"+response.Data.ID {
+	if response.Data.ObjectKey != response.Data.ID {
 		t.Fatal("incorrect asset key")
 	}
 	raw := doJSON(t, s, "GET", "/files/"+response.Data.ID+"/raw", token, "")

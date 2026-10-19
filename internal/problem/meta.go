@@ -84,6 +84,19 @@ type problemMeta struct {
 // ProblemMetaUpdateRequest validates and applies the meta update.  The
 // returned ProblemDetail carries the refreshed tags/difficulty.
 func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update ProblemMetaUpdate) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "ProblemMetaUpdateRequest", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ProblemMetaUpdateRequest(actor, slug, update)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if update.Tags == nil && update.Difficulty == nil && update.Languages == nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -138,7 +151,7 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	}
 	p.meta.UpdatedBy = actor
 	p.meta.UpdatedAt = time.Now().UTC()
-	s.markDirty("problem", p.ID.String())
+
 	return s.detailLocked(p), nil
 }
 
@@ -152,7 +165,7 @@ func (s *Service) ensureTagLocked(name string) string {
 		return existing.Name
 	}
 	s.tagsByKey[key] = Tag{ID: uuid.New(), Name: name}
-	s.markDirty("catalog", catalogID)
+
 	return name
 }
 
@@ -165,6 +178,18 @@ func (s *Service) canonicalTagName(name string) (string, bool) {
 // ListTags serves GET /tags: q filters by case-insensitive substring
 // (empty q returns the most used tags), ordered by usageCount descending.
 func (s *Service) ListTags(q string, limit int) []Tag {
+	if s.db != nil {
+		var dbResult0 []Tag
+		databaseError := s.runDatabase("", uuid.Nil, false, "ListTags", "", func(rows *Service) error {
+			dbResult0 = rows.ListTags(q, limit)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	usage := map[string]int64{}

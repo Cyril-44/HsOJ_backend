@@ -8,14 +8,15 @@
 package content
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"hsoj/internal/store"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -224,14 +225,15 @@ type PostInput struct {
 	Visibility Visibility
 }
 
-// Service stores blogs, blog comments and discussion threads with their
-// floors in memory, mirroring the SQL model.  All exported methods are safe
-// for concurrent use.
+// Service queries SQL for each operation and uses temporary aggregates for
+// validation. No business objects are retained between production requests.
 type Service struct {
-	mu          store.CheckpointMutex
-	permissions Permissions
-	names       Names
-	operations  []Operation
+	db            *sql.DB
+	operationSink func(Operation)
+	mu            sync.RWMutex
+	permissions   Permissions
+	names         Names
+	operations    []Operation
 
 	posts      map[uuid.UUID]*storedPost
 	postBySlug map[string]uuid.UUID
@@ -270,6 +272,20 @@ type PostQuery struct {
 }
 
 func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevision, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 []PostRevision
+		var dbResult2 error
+		databaseError := s.runDatabase("", actor, true, "CreatePost", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.CreatePost(actor, input)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	input.Slug = strings.ToLower(strings.TrimSpace(input.Slug))
 	input.Title = strings.TrimSpace(input.Title)
 	if input.Visibility == "" {
@@ -321,6 +337,20 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 }
 
 func (s *Service) Post(actor uuid.UUID, slug string) (Post, []PostRevision, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 []PostRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(slug, actor, false, "Post", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.Post(actor, slug)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	stored, err := s.postBySlugLocked(slug)
@@ -334,6 +364,20 @@ func (s *Service) Post(actor uuid.UUID, slug string) (Post, []PostRevision, erro
 }
 
 func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (Post, []PostRevision, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 []PostRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(slug, actor, true, "UpdatePost", update.Reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.UpdatePost(actor, slug, update)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !optionalReason(update.Reason) {
 		return Post{}, nil, ErrInvalidInput
 	}
@@ -383,6 +427,18 @@ func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (P
 // DeletePost retracts the blog (logical delete); privileged write requiring a
 // non-empty reason.  The author or a domain moderator may retract.
 func (s *Service) DeletePost(actor uuid.UUID, slug, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(slug, actor, true, "DeletePost", reason, func(rows *Service) error {
+			dbResult0 = rows.DeletePost(actor, slug, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if !validReason(reason) {
 		return ErrInvalidInput
 	}
@@ -408,6 +464,20 @@ func (s *Service) DeletePost(actor uuid.UUID, slug, reason string) error {
 
 // RestorePost un-retracts a blog by creating a new active revision.
 func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []PostRevision, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 []PostRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(slug, actor, true, "RestorePost", reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.RestorePost(actor, slug, reason)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !validReason(reason) {
 		return Post{}, nil, ErrInvalidInput
 	}
@@ -443,6 +513,20 @@ func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []Pos
 
 // RestorePostRevision creates a new revision copied from a historical one.
 func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (Post, []PostRevision, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 []PostRevision
+		var dbResult2 error
+		databaseError := s.runDatabase(slug, actor, true, "RestorePostRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.RestorePostRevision(actor, slug, revisionID, reason)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if !validReason(reason) {
 		return Post{}, nil, ErrInvalidInput
 	}
@@ -484,6 +568,19 @@ func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID u
 // hidden/removed/published; the moderation tier overrides author visibility
 // choices but never edits content.
 func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationState, reason string) (Post, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "ModeratePost", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ModeratePost(actor, slug, state, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validReason(reason) || !validModerationState(state) {
 		return Post{}, ErrInvalidInput
 	}
@@ -508,6 +605,19 @@ func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationSta
 // SetPostExposure lifts a domain/personal blog to site-wide visibility (or
 // restores the domain wall); platform administrators only, reason required.
 func (s *Service) SetPostExposure(actor uuid.UUID, slug string, exposed bool, reason string) (Post, error) {
+	if s.db != nil {
+		var dbResult0 Post
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "SetPostExposure", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SetPostExposure(actor, slug, exposed, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validReason(reason) {
 		return Post{}, ErrInvalidInput
 	}
@@ -534,6 +644,19 @@ type PostListItem struct {
 }
 
 func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
+	if s.db != nil {
+		var dbResult0 Page
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, false, "ListPosts", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ListPosts(actor, query)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	normalized, offset, err := normalizeListQuery(query.ListQuery)
 	if err != nil {
 		return Page{}, err

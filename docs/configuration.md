@@ -4,22 +4,29 @@ HsOJ loads configuration in this order: built-in defaults, optional YAML file,
 then environment variables.  It reads `config.yaml` from the process working
 directory when present; set `CONFIG_FILE` to use a different absolute path.
 An explicit unreadable or invalid `CONFIG_FILE` stops the process at startup.
-Configured PostgreSQL and MinIO dependencies must initialize successfully; connection,
-credentials, schema or checkpoint restore errors stop startup instead of silently
-switching to memory. For intentional memory mode, leave `database_url` empty and
-leave all three MinIO endpoint/access-key/secret-key settings empty. A configured
-MinIO endpoint requires both credentials. PostgreSQL persistence and MinIO file
-storage are logged separately.
+Production requires PostgreSQL and MinIO. Connection, credentials and schema
+errors stop startup. There is no production memory mode or checkpoint restore.
+All business services query committed rows; MinIO keys are immutable UUIDs.
 
 Start from [`config.example.yaml`](../config.example.yaml). The sample is safe
 to commit; the real `config.yaml` is ignored by Git.
+
+Use `hsoj_api` as the database login. The administrator retains database and
+table ownership, applies `db/schema.sql`, then runs `db/api-permissions.sql` in
+`hsoj`. The API can select, insert and update business rows and use sequences;
+it cannot delete rows, truncate tables, change schemas or disable history
+triggers. Reapply grants after rebuilding the database. Remove `PUBLIC CONNECT`
+from other databases and explicitly grant their own application roles access,
+including when creating new databases. Keep the administrator connection in
+a separate maintenance secret, never in the API configuration. Restrict the
+real configuration file to its operating-system owner (`0600`).
 
 ## What belongs where
 
 | Feature | YAML (safe defaults) | Environment/secret (required in production) |
 | --- | --- | --- |
 | API | `app_env`, `http_port`, `http_addr`, CORS/WebSocket origins | `DATABASE_URL`, production JWT secrets |
-| Judge | `judge.port`, streams, consumer group and reclaim duration | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
+| Judge | `judge.jobs_stream`, `judge.results_stream` | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
 | reCAPTCHA | enabled flag, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY` |
 
@@ -49,7 +56,10 @@ private bucket, TLS in production (`MINIO_USE_SSL=true`), a dedicated least-
 privilege service account and a bucket lifecycle policy for abandoned multipart
 uploads.
 
-The judge worker obtains Redis settings from the same configuration. Keep the
-worker, Redis, MinIO and execution sandbox on a private network. `JUDGE_ADDR`
-is solely the worker health/operations listener and must not be exposed to the
-public internet.
+The API accepts authenticated `redis://username:password@host:6379/0` URLs in
+`redis_url` or `REDIS_URL`; use percent encoding for reserved password characters.
+`rediss://` enables TLS with certificate verification. Existing `host:port`
+configuration remains accepted while credentials are rolled out. The worker
+reads its own `REDIS_URL`. Use different Redis ACL identities for API and worker,
+keep Redis on the private network, and protect configuration files with `0600`.
+The worker does not expose a public HTTP listener.

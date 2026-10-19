@@ -406,7 +406,7 @@ func TestSubtaskDependencyGating(t *testing.T) {
 		return problem.DraftGroup{
 			Name: name, ScoringType: "sum", Score: 25, DependencyGroupNames: deps,
 			Cases: []problem.DraftCase{{
-				Type: "traditional",
+				Type:  "traditional",
 				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
 			}},
 		}
@@ -522,7 +522,7 @@ func TestCyclicDependencySCCGating(t *testing.T) {
 		return problem.DraftGroup{
 			Name: name, ScoringType: "sum", Score: 25, DependencyGroupNames: deps,
 			Cases: []problem.DraftCase{{
-				Type: "traditional",
+				Type:  "traditional",
 				Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"},
 			}},
 		}
@@ -605,7 +605,7 @@ func TestSumAverageAndMinScoring(t *testing.T) {
 			results = append(results, CaseResult{
 				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
 				CaseID: caseID, CaseNo: caseNo + 1, Verdict: verdict,
-				Score: map[string]float64{"accepted": 100}[verdict],
+				Score:  map[string]float64{"accepted": 100}[verdict],
 				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 			})
 			caseNo++

@@ -67,7 +67,7 @@ func TestExampleConfigParsesAndApplies(t *testing.T) {
 	if cfg.RecaptchaEnabled || cfg.RecaptchaV3MinScore != 0.5 {
 		t.Fatalf("recaptcha defaults drifted: %+v", cfg)
 	}
-	if cfg.RedisURL != "localhost:6379" || cfg.AccessTokenTTL != 15*time.Minute || cfg.RefreshTokenTTL != 720*time.Hour {
+	if cfg.RedisURL != "redis://localhost:6379/0" || cfg.AccessTokenTTL != 15*time.Minute || cfg.RefreshTokenTTL != 720*time.Hour {
 		t.Fatalf("redis/auth defaults drifted")
 	}
 	// Secrets stay empty in the example (env-only by design).

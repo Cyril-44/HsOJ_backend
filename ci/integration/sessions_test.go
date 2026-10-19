@@ -1,0 +1,124 @@
+package integration
+
+import (
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"hsoj/internal/auth"
+	"hsoj/internal/store"
+)
+
+func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
+	dsn := os.Getenv("LIVE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("run with ci/postgres.sh")
+	}
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.DB.Close()
+	open := func() *auth.Service {
+		s := auth.New("sql-access", "sql-refresh", time.Minute, 30*24*time.Hour)
+		if err := s.UseDatabase(db.DB); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	first := open()
+	second := open()
+	u, _, err := first.Register(uuid.NewString()+"@example.com", "test-password-123", "SQL owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := second.Login(u.Email, "test-password-123"); err != nil {
+		t.Fatalf("other instance cannot see committed account: %v", err)
+	}
+	if err := first.SetRole(u.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if !second.IsAdmin(u.ID) {
+		t.Fatal("role change hidden in a service cache")
+	}
+	original := first.LoginSettings()
+	settingsHistoryCount := len(first.LoginSettingsHistory())
+	if original.PersistenceDays != 30 {
+		t.Fatalf("default=%d", original.PersistenceDays)
+	}
+	if _, err := first.UpdateLoginSettings(u.ID, 7, "integration settings"); err != nil {
+		t.Fatal(err)
+	}
+	if second.RefreshTTL() != 7*24*time.Hour {
+		t.Fatal("settings hidden in a service cache")
+	}
+	token := first.NewRefreshToken(u)
+	var wg sync.WaitGroup
+	tokens := make([]string, 8)
+	errs := make([]error, 8)
+	for i := range tokens {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); _, tokens[i], errs[i] = open().RotateRefreshToken(token) }(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil || tokens[i] != tokens[0] {
+			t.Fatalf("concurrent rotation diverged: i=%d err=%v", i, err)
+		}
+	}
+	var sealed []byte
+	if err := db.DB.QueryRow(`SELECT successor_token FROM auth.sessions WHERE successor_token IS NOT NULL LIMIT 1`).Scan(&sealed); err != nil {
+		t.Fatal(err)
+	}
+	if string(sealed) == tokens[0] {
+		t.Fatal("raw refresh bearer credential stored in database")
+	}
+	second.RevokeRefreshToken(token)
+	for _, old := range []string{token, tokens[0]} {
+		if _, _, err := open().RotateRefreshToken(old); err == nil {
+			t.Fatal("logout left replayable session")
+		}
+	}
+	newToken := first.NewRefreshToken(u)
+	if err := first.ChangePassword(u.ID, "test-password-123", "changed-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := second.Login(u.Email, "test-password-123"); err == nil {
+		t.Fatal("password update lost")
+	}
+	if _, _, err := second.RotateRefreshToken(newToken); err == nil {
+		t.Fatal("password update left a live session")
+	}
+	name := "SQL profile"
+	if _, err := first.UpdateProfile(u.ID, auth.ProfileInput{DisplayName: &name, Reason: "profile test"}); err != nil {
+		t.Fatal(err)
+	}
+	profile, ok := second.PublicProfileByID(u.ID, u.ID)
+	if !ok || profile.DisplayName != name {
+		t.Fatal("profile update lost")
+	}
+	history, ok := second.ProfileHistory(u.ID)
+	if !ok || len(history) != 2 {
+		t.Fatal("profile history lost")
+	}
+	if _, err := second.RestoreProfile(u.ID, history[0].ID, "restore profile"); err != nil {
+		t.Fatal(err)
+	}
+	if history, ok := first.ProfileHistory(u.ID); !ok || len(history) != 3 {
+		t.Fatal("restore rewrote history")
+	}
+	if _, err := second.RestoreLoginSettings(u.ID, original.ID, "restore default"); err != nil {
+		t.Fatal(err)
+	}
+	if first.RefreshTTL() != 30*24*time.Hour || len(first.LoginSettingsHistory()) != settingsHistoryCount+2 {
+		t.Fatal("settings restore rewrote history")
+	}
+	if err := second.SetActive(u.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := first.Login(u.Email, "changed-password-123"); err == nil {
+		t.Fatal("suspended account logged in")
+	}
+}

@@ -3,9 +3,11 @@ package translate
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -13,7 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/store"
+	"hsoj/internal/problem"
 )
 
 // Translation subsystem: any logged-in user may queue a translation of a
@@ -96,36 +98,22 @@ type Job struct {
 	SourceLanguage string
 	TargetLanguage string
 	CreatedDay     string
-	Title          string
-	Overwrite      bool
-	// Sections is the source-locale statement content (markdown bodies and
-	// sample explanations — data fields like sample inputs are skipped).
-	Sections []Section
-}
-
-// Section is one translatable statement piece.  Markdown and Explanation
-// are prose (translated); Input/Output are sample data copied verbatim.
-type Section struct {
-	Title       string
-	Markdown    string
-	Explanation string
-	Input       string
-	Output      string
-	Sample      bool
+	// Content retains the statement mode, section order and immutable sample/PDF data.
+	Content problem.LocalizedContent
 }
 
 // Translator owns the configuration, task registry and worker pool.
 type Translator struct {
-	mu          sync.Mutex
-	config      Config
-	configDirty bool
-	tasks       map[uuid.UUID]*Task
-	dirty       map[string]struct{}
+	db     *sql.DB
+	mu     sync.Mutex
+	config Config
 
-	queue    chan uuid.UUID
-	apply    func(ctx context.Context, job Job) error
-	load     func(ctx context.Context, task *Task) (Job, error)
-	persist  persistFn
+	tasks map[uuid.UUID]*Task
+
+	queue chan uuid.UUID
+	apply func(ctx context.Context, job Job) error
+	load  func(ctx context.Context, task *Task) (Job, error)
+
 	workers  int
 	spawned  int
 	wg       sync.WaitGroup
@@ -133,30 +121,24 @@ type Translator struct {
 	stopOnce sync.Once
 }
 
-// New builds a translator with the given worker count.  apply commits the
-// translated locale through the problem service (recording the requesting
-// user as the revision author); load fetches the source-locale content;
-// persist saves task records through the entity store (nil keeps tasks
-// memory-only, e.g. unit tests).
-func New(workers int, apply func(context.Context, Job) error,
-	load func(context.Context, *Task) (Job, error),
-	persist persistFn) *Translator {
+func newTranslator(db *sql.DB, workers int, apply func(context.Context, Job) error, load func(context.Context, *Task) (Job, error)) *Translator {
 	if workers < 1 {
 		workers = 1
 	}
 	t := &Translator{
-		tasks:   map[uuid.UUID]*Task{},
-		dirty:   map[string]struct{}{},
-		queue:   make(chan uuid.UUID, 256),
-		apply:   apply,
-		load:    load,
-		persist: persist,
+		db:    db,
+		tasks: map[uuid.UUID]*Task{},
+
+		queue: make(chan uuid.UUID, 256),
+		apply: apply,
+		load:  load,
+
 		workers: workers,
+		spawned: workers,
 		stop:    make(chan struct{}),
 	}
+	t.wg.Add(workers)
 	for i := 0; i < workers; i++ {
-		t.wg.Add(1)
-		t.spawned++
 		go t.workerLoop()
 	}
 	return t
@@ -173,15 +155,20 @@ func (t *Translator) SetConcurrency(n int) {
 		n = MaxTranslatorConcurrency
 	}
 	t.mu.Lock()
-	target := n
-	delta := target - t.spawned
-	t.workers = target
+	select {
+	case <-t.stop:
+		t.mu.Unlock()
+		return
+	default:
+	}
+	delta := n - t.spawned
+	t.workers = n
+	if delta > 0 {
+		t.spawned += delta
+		t.wg.Add(delta)
+	}
 	t.mu.Unlock()
 	for ; delta > 0; delta-- {
-		t.wg.Add(1)
-		t.mu.Lock()
-		t.spawned++
-		t.mu.Unlock()
 		go t.workerLoop()
 	}
 }
@@ -193,10 +180,8 @@ func (t *Translator) Concurrency() int {
 	return t.spawned
 }
 
-type persistFn = func(context.Context, []store.EntityRecord) error
-
 func (t *Translator) Close() {
-	t.stopOnce.Do(func() { close(t.stop) })
+	t.stopOnce.Do(func() { t.mu.Lock(); close(t.stop); t.mu.Unlock() })
 	t.wg.Wait()
 }
 
@@ -205,6 +190,12 @@ func (t *Translator) Close() {
 // key — one echoed back by the GET endpoint and blindly re-saved by a
 // client — never overwrites the stored real key.
 func (t *Translator) SetConfig(config Config) {
+	if t.db != nil {
+		if err := t.UpdateConfig(uuid.Nil, config); err != nil {
+			panic(err)
+		}
+		return
+	}
 	config.Provider = strings.TrimSpace(config.Provider)
 	config.BaseURL = strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
 	config.Model = strings.TrimSpace(config.Model)
@@ -214,7 +205,7 @@ func (t *Translator) SetConfig(config Config) {
 		config.APIKey = t.config.APIKey
 	}
 	t.config = config
-	t.configDirty = true
+
 	t.mu.Unlock()
 	if config.Concurrency > 0 {
 		t.SetConcurrency(config.Concurrency)
@@ -225,9 +216,7 @@ func (t *Translator) SetConfig(config Config) {
 // provider so admins can tell a bad key (401) from a bad model (4xx with
 // provider message) from success.
 func (t *Translator) TestConnection(ctx context.Context) error {
-	t.mu.Lock()
-	config := t.config
-	t.mu.Unlock()
+	config := t.rawConfig()
 	if !t.hasConfigLocked(config) {
 		return ErrLLMNotConfigured
 	}
@@ -250,69 +239,21 @@ func (t *Translator) hasConfigLocked(config Config) bool {
 
 // Config returns the current configuration with the API key masked.
 func (t *Translator) Config() Config {
+	if t.db != nil {
+		return t.rawConfig().masked()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.config.masked()
 }
 
 func (t *Translator) hasConfig() bool {
+	if t.db != nil {
+		return t.hasConfigLocked(t.rawConfig())
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.hasConfigLocked(t.config)
-}
-
-func (t *Translator) markDirty(id string) {
-	t.mu.Lock()
-	t.dirty[id] = struct{}{}
-	t.mu.Unlock()
-}
-
-// TakeDirtyEntities exports and clears dirty task records.
-func (t *Translator) TakeDirtyEntities() []store.EntityRecord {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	records := make([]store.EntityRecord, 0, len(t.dirty))
-	for id := range t.dirty {
-		if task, ok := t.tasks[uuid.MustParse(id)]; ok {
-			records = append(records, store.EntityRecord{Type: "task", ID: id, Data: task})
-		}
-	}
-	t.dirty = map[string]struct{}{}
-	return records
-}
-
-// RestoreEntity reloads one task record at boot (pending tasks are
-// re-queued by RestoreFinalize).
-func (t *Translator) RestoreEntity(kind, id string, raw json.RawMessage) error {
-	if kind != "task" {
-		return fmt.Errorf("unknown translate entity %q", kind)
-	}
-	var task Task
-	if err := json.Unmarshal(raw, &task); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	t.tasks[task.ID] = &task
-	t.mu.Unlock()
-	return nil
-}
-
-// RestoreFinalize re-queues tasks that were pending/running when the
-// process stopped.
-func (t *Translator) RestoreFinalize() error {
-	t.mu.Lock()
-	var requeue []uuid.UUID
-	for id, task := range t.tasks {
-		if task.Status == StatusPending || task.Status == StatusRunning {
-			task.Status = StatusPending
-			requeue = append(requeue, id)
-		}
-	}
-	t.mu.Unlock()
-	for _, id := range requeue {
-		t.queue <- id
-	}
-	return nil
 }
 
 // Enqueue validates and queues a translation for actor.  sourceBranch is
@@ -322,6 +263,9 @@ func (t *Translator) RestoreFinalize() error {
 // the same day overwrites in place — no conflicts, and re-translation is
 // always allowed.
 func (t *Translator) Enqueue(slug, sourceBranch, targetLocale string, actor uuid.UUID) (Task, error) {
+	if t.db != nil {
+		return t.sqlEnqueue(slug, sourceBranch, targetLocale, actor)
+	}
 	if !t.hasConfig() {
 		return Task{}, ErrLLMNotConfigured
 	}
@@ -335,7 +279,7 @@ func (t *Translator) Enqueue(slug, sourceBranch, targetLocale string, actor uuid
 	t.tasks[task.ID] = task
 	snapshot := *task
 	t.mu.Unlock()
-	t.markDirty(task.ID.String())
+
 	select {
 	case t.queue <- task.ID:
 	default:
@@ -352,6 +296,13 @@ func (t *Translator) Enqueue(slug, sourceBranch, targetLocale string, actor uuid
 // CountRecentByActor counts the tasks actor started within window — the
 // per-user rate limit for non-admin users.
 func (t *Translator) CountRecentByActor(actor uuid.UUID, window time.Duration) int {
+	if t.db != nil {
+		var count int
+		if err := t.db.QueryRow(`SELECT count(*) FROM translate.tasks WHERE data->'task'->>'actor'=$1 AND (data->'task'->>'createdAt')::timestamptz >= $2`, actor.String(), time.Now().UTC().Add(-window)).Scan(&count); err != nil {
+			panic(err)
+		}
+		return count
+	}
 	since := time.Now().UTC().Add(-window)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -367,6 +318,9 @@ func (t *Translator) CountRecentByActor(actor uuid.UUID, window time.Duration) i
 // Snapshot lists every task newest-first with live queue positions for the
 // pending ones (position 1 = next to run).  The admin queue view.
 func (t *Translator) Snapshot() []TaskView {
+	if t.db != nil {
+		return t.sqlSnapshot()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := make([]TaskView, 0, len(t.tasks))
@@ -397,6 +351,9 @@ func (t *Translator) TaskWithPosition(id uuid.UUID) (TaskView, bool) {
 
 // Task returns one task record.
 func (t *Translator) Task(id uuid.UUID) (Task, bool) {
+	if t.db != nil {
+		return t.sqlTask(id)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	task, ok := t.tasks[id]
@@ -408,6 +365,10 @@ func (t *Translator) Task(id uuid.UUID) (Task, bool) {
 
 func (t *Translator) workerLoop() {
 	defer t.wg.Done()
+	if t.db != nil {
+		t.sqlWorkerLoop()
+		return
+	}
 	for {
 		t.mu.Lock()
 		surplus := t.spawned > t.workers
@@ -428,29 +389,8 @@ func (t *Translator) workerLoop() {
 			return
 		case id := <-t.queue:
 			t.runTask(id)
-			t.flushPersist()
-		}
-	}
-}
 
-// flushPersist hands dirty task records to the entity store.
-func (t *Translator) flushPersist() {
-	if t.persist == nil {
-		return
-	}
-	records := t.TakeDirtyEntities()
-	if len(records) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := t.persist(ctx, records); err != nil {
-		// Re-mark so the next flush retries; task state stays in memory.
-		t.mu.Lock()
-		for _, record := range records {
-			t.dirty[record.ID] = struct{}{}
 		}
-		t.mu.Unlock()
 	}
 }
 
@@ -458,7 +398,7 @@ func (t *Translator) setStatus(id uuid.UUID, mutate func(*Task)) {
 	t.mu.Lock()
 	if task, ok := t.tasks[id]; ok {
 		mutate(task)
-		t.dirty[id.String()] = struct{}{}
+
 	}
 	t.mu.Unlock()
 }
@@ -506,39 +446,11 @@ func (t *Translator) buildJob(ctx context.Context, task *Task, config Config) (J
 	}
 	job.TaskID = task.ID
 	job.TargetLanguage = task.TargetLocale
-	// 整题一次翻译：所有分节拼成完整题面（标题 + 正文 + 样例说明），
-	// 用统一翻译 prompt + 随机源数据包裹；codex/HTTP 两种 provider 同一入口。
-	statement := strings.TrimSpace(job.Title)
-	for _, section := range job.Sections {
-		if strings.TrimSpace(section.Markdown) != "" {
-			if statement != "" {
-				statement += "\n\n"
-			}
-			statement += section.Markdown
-		}
-		if section.Sample && strings.TrimSpace(section.Explanation) != "" {
-			statement += "\n\n> " + strings.ReplaceAll(section.Explanation, "\n", "\n> ")
-		}
-	}
-	if statement == "" {
-		return Job{}, errors.New("nothing to translate")
-	}
-	translated, err := t.translateOnce(ctx, config, statement)
-	if err != nil {
+	job.Content = problem.CloneContent(job.Content)
+	if err := t.translateContent(ctx, config, &job); err != nil {
 		return Job{}, err
 	}
-	job.Title = strings.TrimSpace(job.Title)
-	job.Sections = []Section{{Title: "", Markdown: translated}}
 	return job, nil
-}
-
-// translateOnce dispatches one statement translation to the configured provider.
-func (t *Translator) translateOnce(ctx context.Context, config Config, statement string) (string, error) {
-	user := buildUserPrompt(statement)
-	if config.Provider == ProviderCodex {
-		return translateViaCodex(ctx, config, user)
-	}
-	return t.translateText(ctx, config, translationPrompt, user)
 }
 
 // translateText performs one OpenAI-compatible chat completion.
@@ -600,22 +512,36 @@ func (t *Translator) translateText(ctx context.Context, config Config, system, u
 // queue view drops it.  In-flight LLM calls are not aborted mid-request; the
 // result of a finished apply is still recorded but the task stays failed.
 func (t *Translator) Cancel(id uuid.UUID, actor uuid.UUID) (TaskView, bool) {
+	if t.db != nil {
+		return t.sqlCancel(id, actor)
+	}
 	now := time.Now().UTC()
 	t.mu.Lock()
 	if task, ok := t.tasks[id]; ok && (task.Status == StatusPending || task.Status == StatusRunning) {
 		task.Status = StatusFailed
 		task.Error = "stopped by administrator"
 		task.FinishedAt = &now
-		t.dirty[id.String()] = struct{}{}
+
 	}
 	t.mu.Unlock()
 	return t.TaskWithPosition(id)
 }
 
-// Retry re-queues a failed (or stopped, or completed) translation as a NEW
-// task with the same problem/branch/locale, then forgets the old record so
-// the queue view shows one live entry per logical job.
+// Retry creates a new task with the same problem/branch/locale and preserves
+// the original task and its outcome.
 func (t *Translator) Retry(id uuid.UUID, actor uuid.UUID) (TaskView, error) {
+	if t.db != nil {
+		old, ok := t.sqlTask(id)
+		if !ok {
+			return TaskView{}, ErrTaskNotFound
+		}
+		task, err := t.sqlEnqueue(old.ProblemSlug, old.SourceBranch, old.TargetLocale, actor)
+		if err != nil {
+			return TaskView{}, err
+		}
+		view, _ := t.TaskWithPosition(task.ID)
+		return view, nil
+	}
 	t.mu.Lock()
 	old, ok := t.tasks[id]
 	if !ok {
@@ -630,9 +556,39 @@ func (t *Translator) Retry(id uuid.UUID, actor uuid.UUID) (TaskView, error) {
 	}
 	// 把旧记录指向新任务：队列视图按 ID 列表展示，这里直接替换。
 	t.mu.Lock()
-	delete(t.tasks, id)
-	t.dirty[id.String()] = struct{}{}
+	// The original task remains in history.
 	t.mu.Unlock()
 	view, _ := t.TaskWithPosition(task.ID)
 	return view, nil
+}
+
+func (t *Translator) sqlWorkerLoop() {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.stop:
+			return
+		case <-ticker.C:
+		}
+		config := t.rawConfig()
+		if config.Concurrency > 0 {
+			t.SetConcurrency(config.Concurrency)
+		}
+		t.mu.Lock()
+		surplus := t.spawned > t.workers
+		if surplus {
+			t.spawned--
+		}
+		t.mu.Unlock()
+		if surplus {
+			return
+		}
+		if !t.hasConfigLocked(config) {
+			continue
+		}
+		if err := t.runSQLNext(); err != nil {
+			slog.Error("translation worker failed", "error", err)
+		}
+	}
 }

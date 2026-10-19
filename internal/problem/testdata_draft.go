@@ -113,6 +113,19 @@ const draftCaseTypeMismatch = "all cases must use the page type %q (case %d of g
 // TestdataDraft returns the current working draft.  Requires edit rights;
 // readability of the problem never grants draft access.
 func (s *Service) TestdataDraft(actor uuid.UUID, slug string) (TestdataDraft, error) {
+	if s.db != nil {
+		var dbResult0 TestdataDraft
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "TestdataDraft", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.TestdataDraft(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -166,6 +179,19 @@ func cloneDraftGroups(in []DraftGroup) []DraftGroup {
 // inline text into new testdata files and appends one immutable history
 // entry.  expectedVersion must equal the current version (len(history)).
 func (s *Service) SaveTestdataDraft(actor uuid.UUID, slug string, input DraftInput) (TestdataDraft, error) {
+	if s.db != nil {
+		var dbResult0 TestdataDraft
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "SaveTestdataDraft", input.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SaveTestdataDraft(actor, slug, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	draft, _, err := s.saveDraftAppendLocked(actor, slug, input, nil)
 	return draft, err
 }
@@ -209,7 +235,7 @@ func (s *Service) saveDraftAppendLocked(actor uuid.UUID, slug string, input Draf
 		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
 	}
 	p.draftHistory = append(p.draftHistory, entry)
-	s.markDirty("problem", p.ID.String())
+
 	return storedDraftView(len(p.draftHistory), entry), len(p.draftHistory), nil
 }
 
@@ -262,6 +288,19 @@ func (s *Service) typeExists(code string) bool {
 
 // TestdataDraftHistory lists entries from newest to oldest.
 func (s *Service) TestdataDraftHistory(actor uuid.UUID, slug string) ([]DraftHistoryEntry, error) {
+	if s.db != nil {
+		var dbResult0 []DraftHistoryEntry
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "TestdataDraftHistory", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.TestdataDraftHistory(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -283,6 +322,19 @@ func (s *Service) TestdataDraftHistory(actor uuid.UUID, slug string) ([]DraftHis
 // RestoreTestdataDraft copies one history entry into a new current draft.
 // Old records are never modified or deleted; nothing is published.
 func (s *Service) RestoreTestdataDraft(actor uuid.UUID, slug string, version, expectedVersion int, reason string) (TestdataDraft, error) {
+	if s.db != nil {
+		var dbResult0 TestdataDraft
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "RestoreTestdataDraft", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreTestdataDraft(actor, slug, version, expectedVersion, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validDraftReason(reason) || version < 1 {
 		return TestdataDraft{}, ErrInvalidInput
 	}
@@ -309,6 +361,19 @@ func (s *Service) RestoreTestdataDraft(actor uuid.UUID, slug string, version, ex
 // revision (and, on a type switch, the new problem revision) and makes it
 // the current published data.  Any failure leaves everything untouched.
 func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input DraftInput) (PublishResult, error) {
+	if s.db != nil {
+		var dbResult0 PublishResult
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "PublishTestdataDraft", input.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.PublishTestdataDraft(actor, slug, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validDraftReason(input.Reason) {
 		return PublishResult{}, ErrInvalidInput
 	}
@@ -359,12 +424,12 @@ func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input Draft
 		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
 	}
 	p.draftHistory = append(p.draftHistory, entry)
-	s.markDirty("problem", p.ID.String())
+
 	// Immutable published revision becomes the current testdata.
 	revision := s.publishedRevisionFromDraftLocked(p, problemRevision.ID, input.SubtaskMode, normalized)
 	s.testdata[revision.ID] = revision
 	s.problemTestData[p.ID] = append(s.problemTestData[p.ID], revision.ID)
-	s.markDirty("testdata", revision.ID.String())
+
 	return PublishResult{Draft: storedDraftView(len(p.draftHistory), entry), PublishedRevisionID: revision.ID}, nil
 }
 
@@ -518,7 +583,7 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 		}
 		for _, testCase := range group.Cases {
 			draft.Cases = append(draft.Cases, DraftCase{
-				Type: testCase.Type,
+				Type:  testCase.Type,
 				Input: testCase.Input, ExpectedOutput: testCase.ExpectedOutput,
 			})
 		}
@@ -594,16 +659,29 @@ func validDraftReason(reason string) bool {
 // asset slot lives (draft or a published revision, group, case ordinal,
 // input/answer role).  A file may be referenced many times.
 type FileReference struct {
-	Source  string `json:"source"` // "draft" | "published"
-	Group   string `json:"group"`
-	CaseNo  int    `json:"caseNo"` // 1-based within the group
-	Role    string `json:"role"`   // "input" | "answer"
+	Source string `json:"source"` // "draft" | "published"
+	Group  string `json:"group"`
+	CaseNo int    `json:"caseNo"` // 1-based within the group
+	Role   string `json:"role"`   // "input" | "answer"
 }
 
 // FileReferences lists every testdata usage of a file: the current draft
 // plus every published testdata revision of the problem.  Read permission
 // is enough (viewers see references to guard against deleting live data).
 func (s *Service) FileReferences(actor uuid.UUID, slug string, fileID uuid.UUID) ([]FileReference, error) {
+	if s.db != nil {
+		var dbResult0 []FileReference
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "FileReferences", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.FileReferences(actor, slug, fileID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))

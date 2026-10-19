@@ -26,7 +26,7 @@ func TestStartupRejectsConfiguredDependencyFailures(t *testing.T) {
 		{"MinIO denied", config.Config{MinIOEndpoint: strings.TrimPrefix(denied.URL, "http://"), MinIOAccessKey: "test", MinIOSecretKey: "test"}, "minio bucket check"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, err := NewWithError(tc.cfg)
+			server, err := newServer(tc.cfg)
 			if server != nil || err == nil || !strings.Contains(err.Error(), tc.message) {
 				t.Fatalf("must fail startup rather than fall back to memory: server=%v error=%v", server != nil, err)
 			}
@@ -34,9 +34,8 @@ func TestStartupRejectsConfiguredDependencyFailures(t *testing.T) {
 	}
 }
 
-func TestStartupAllowsExplicitMemoryMode(t *testing.T) {
-	server, err := NewWithError(config.Config{})
-	if err != nil || server == nil || server.stateStore != nil {
-		t.Fatalf("explicit memory mode: %v", err)
+func TestStartupRequiresDatabase(t *testing.T) {
+	if server, err := NewWithError(config.Config{}); server != nil || err == nil {
+		t.Fatal("production startup allowed memory-only business state")
 	}
 }

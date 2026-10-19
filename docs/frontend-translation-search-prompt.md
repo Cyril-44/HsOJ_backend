@@ -17,20 +17,24 @@ UI 建议：搜索框旁加"高级"展开面板（难度下拉 + 标签多选）
 
 ## 2. 题目翻译（任意登录用户可用，双向）
 
-题目页对**缺失语言**提供"翻译此语言"按钮（题目编辑器里对已存在语言也可用，需带 `overwrite`）。**方向任意**：只要源语言标题非空、目标语言缺失即可——en-US → zh-CN 和 zh-CN → en-US 都支持，源语言自动选择。
+题目页支持 en-US → zh-CN、zh-CN → en-US，以及同语言润色。目标语言已存在时也可重译。使用用户当前打开的分支作为源分支；省略源分支时后端自动选择有标题的非 AI 分支。
 
-1. 发起：`POST /problems/{slug}/translate`，body `{"targetLocale": "zh-CN", "overwrite": false}`。
+1. 发起：`POST /problems/{slug}/translate`，body `{"targetLocale": "zh-CN", "sourceBranch": "English"}`。
    - 202 返回任务对象 `{id, status: "pending", actor, ...}`；
-   - 409：目标语言已存在（提示改用 overwrite 或直接编辑）；
+   - 400：目标语言无效或指定的源分支不存在；
+   - 429：非管理员每小时最多发起三个任务；
    - 503：翻译服务未配置（仅管理员可见配置入口时提示联系管理员）。
 2. 轮询：`GET /translate/tasks/{taskId}` 直到 `status` 变为 `done` / `failed`。
-   - `done`：刷新题目详情，新语言即出现。翻译范围包括：语言标题、各板块标题
-     （如 Statement → 题面）、正文 markdown 与样例解释；**样例输入输出保持原样**；
-   - `failed`：展示 `error` 字段并提供重试。
+   - `done`：刷新题目详情，显示新的 AI 分支。保留源题面的模式、板块类型、数量和顺序；
+     翻译题目标题、板块标题、正文、输入输出说明、约束与样例解释。
+     **样例输入输出由后端原样复制**，包括空字符串、空格和末尾换行；PDF 引用不变。
+     Markdown 围栏代码块使用只读占位符保护，并由后端原样恢复。
+   - `failed`：展示 `error` 字段并提供重试。返回内容缺失或无效时不会写入题目版本。
 3. **主体归属**：翻译产生的修订以**发起翻译的用户**为作者（`createdBy` = 操作人），
-   `reason` 标注 `translated from <source> (task <id>)`。历史时间线上按普通修订展示，
+   `reason` 标注 `AI translated from <sourceBranch> to <targetLocale> (task <id>)`。历史时间线上按普通修订展示，
    作者就是翻译发起人。
-4. `overwrite: true` 会覆盖已有语言内容（产生新修订，旧版本在历史中）——确认弹窗必须说明这一点。
+4. 产物分支名为 `AI-中译英-YYYYMMDD`、`AI-英译中-YYYYMMDD` 或 `AI-中润色-YYYYMMDD` 等。
+   同方向同日重译会在新修订中替换同名 AI 分支，旧版本保留在历史中；源分支保持不变。
 
 ## 3. 管理端：LLM 接入（/admin/llm）
 

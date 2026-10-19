@@ -8,9 +8,9 @@
 
 | 分类 | 对象路径 | 上传入口 | 上传 CAPTCHA |
 | --- | --- | --- | --- |
-| 测试数据 | `testdata/<uuid>` | `POST /files`，`category: "testdata"`，必须带 `problemSlug`，需要题目管理权限 | v3 `file_write` |
-| 题面图片、附件 | `assets/<uuid>` | `POST /files`，`category: "assets"` | 不需要 |
-| 用户文件 | `userdata/<uuid>` | `POST /drives/me/nodes`；带 `nodeId` 时创建新版本 | v3 `file_write` |
+| 测试数据 | `<uuid>` | `POST /files`，`category: "testdata"`，必须带 `problemSlug`，需要题目管理权限 | v3 `file_write` |
+| 题面图片、附件 | `<uuid>` | `POST /files`，`category: "assets"` | 不需要 |
+| 用户文件 | `<uuid>` | `POST /drives/me/nodes`；带 `nodeId` 时创建新版本 | v3 `file_write` |
 
 所有上传都必须带 `Authorization: Bearer <accessToken>`。`content`（文本）与 `contentBase64`（二进制，标准 base64，不含 data URL 前缀）必须且只能提供一个；可以指定 `contentType`。网盘新文件还需要 `name`。不要传入 ownerId、对象路径或自行选择文件 UUID。使用 `Idempotency-Key` 重试写请求时保持相同请求体；目前带该请求头的 JSON 总体积上限为 2 MiB，base64 的体积也计算在内。暂不支持分片上传。
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"hsoj/internal/audit"
 	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
 )
@@ -48,6 +49,7 @@ func (s *Server) createTeamDomain(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceTeam, "team_create", u.ID, "domain", team.ID.String(), "create team", "", map[string]any{"after": team})
 	httpx.Write(w, r, http.StatusCreated, team)
 }
 
@@ -138,6 +140,7 @@ func (s *Server) patchTeam(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceTeam, "team_update", u.ID, "domain", teamID.String(), "update team", input.Reason, map[string]any{"after": team})
 	httpx.Write(w, r, http.StatusOK, team)
 }
 
@@ -169,6 +172,7 @@ func (s *Server) removeTeamMember(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("team member removed", "teamId", teamID, "userId", userID,
 		"actor", u.ID, "alsoBlacklist", input.AlsoBlacklist)
+	s.auditLog.Record(audit.SourceTeam, "member_remove", u.ID, "domain", teamID.String(), "remove team member", input.Reason, map[string]any{"userId": userID, "blacklisted": input.AlsoBlacklist})
 	httpx.Write(w, r, http.StatusOK, map[string]any{"removed": true})
 }
 
@@ -224,6 +228,7 @@ func (s *Server) addBlacklist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("team blacklist added", "teamId", teamID, "userId", input.UserID, "actor", u.ID)
+	s.auditLog.Record(audit.SourceTeam, "blacklist_add", u.ID, "domain", teamID.String(), "blacklist user", input.Reason, map[string]any{"userId": input.UserID})
 	httpx.Write(w, r, http.StatusCreated, map[string]any{"blacklisted": true})
 }
 
@@ -252,6 +257,7 @@ func (s *Server) removeBlacklist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("team blacklist removed", "teamId", teamID, "userId", userID, "actor", u.ID)
+	s.auditLog.Record(audit.SourceTeam, "blacklist_remove", u.ID, "domain", teamID.String(), "remove blacklist entry", input.Reason, map[string]any{"userId": userID})
 	httpx.Write(w, r, http.StatusOK, map[string]any{"blacklisted": false})
 }
 
@@ -276,6 +282,7 @@ func (s *Server) contestRegister(w http.ResponseWriter, r *http.Request) {
 			s.writeDomainError(w, r, err)
 			return
 		}
+		s.auditLog.Record(audit.SourceContest, "contest_withdraw", u.ID, "contest", contestID.String(), "withdraw from contest", input.Reason, nil)
 		httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: false})
 		return
 	}
@@ -283,6 +290,7 @@ func (s *Server) contestRegister(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceContest, "contest_register", u.ID, "contest", contestID.String(), "register for contest", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: true})
 }
 
@@ -390,6 +398,7 @@ func (s *Server) addDomainTeamMember(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourcePermissions, "member_role_update", u.ID, "domain", teamID.String(), "change team member role", input.Reason, map[string]any{"userId": input.UserID, "role": role})
 	httpx.Write(w, r, http.StatusCreated, map[string]any{"userId": input.UserID, "role": role})
 }
 
@@ -450,6 +459,7 @@ func (s *Server) patchDomainProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("domain profile updated", "domainId", domainID, "actor", u.ID)
+	s.auditLog.Record(audit.SourceTeam, "domain_profile_update", u.ID, "domain", domainID.String(), "update domain profile", input.Reason, map[string]any{"after": profile})
 	httpx.Write(w, r, http.StatusOK, profile)
 }
 
@@ -555,6 +565,7 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceContest, "contest_create", u.ID, "contest", created.ID.String(), "create contest", "", map[string]any{"after": created})
 	httpx.Write(w, r, http.StatusCreated, created)
 }
 
@@ -606,6 +617,7 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceContest, "contest_update", u.ID, "contest", contestID.String(), "update contest", input.Reason, map[string]any{"after": updated})
 	httpx.Write(w, r, http.StatusOK, updated)
 }
 
@@ -627,6 +639,7 @@ func (s *Server) deleteContest(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceContest, "contest_delete", u.ID, "contest", contestID.String(), "hide contest", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -650,6 +663,7 @@ func (s *Server) exposeContest(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceContest, "contest_expose", u.ID, "contest", contestID.String(), "change contest exposure", input.Reason, map[string]any{"after": updated})
 	httpx.Write(w, r, http.StatusOK, updated)
 }
 

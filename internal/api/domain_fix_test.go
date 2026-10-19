@@ -19,6 +19,7 @@ import (
 func fixServer(t *testing.T) *Server {
 	t.Helper()
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	closeFixture(t, s)
 	sinkBootstrapAdmin(t, s)
 	return s
 }
@@ -476,8 +477,8 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+closedToken)
 	record = httptest.NewRecorder()
 	closed.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK {
-		t.Fatalf("GET /domains must stay captcha-free: %d", record.Code)
+	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "recaptcha_required") {
+		t.Fatalf("GET /domains must require read verification: %d", record.Code)
 	}
 }
 

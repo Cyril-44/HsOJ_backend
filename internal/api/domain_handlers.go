@@ -152,6 +152,7 @@ func (s *Server) joinTeamByUUID(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
+	s.auditLog.Record(audit.SourceTeam, "team_join", u.ID, "domain", teamID.String(), "join team", input.Message, map[string]any{"outcome": outcome})
 	httpx.Write(w, r, http.StatusOK, outcome)
 }
 

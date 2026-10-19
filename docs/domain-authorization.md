@@ -4,7 +4,7 @@ This document is the design contract for the domain/team system, the
 fine-grained permission engine and the anti-privilege-escalation rules of the
 administrative API.  Persistence lives in `domain.*`, `iam.*`, `contest.*` and
 `community.*` (see `db/schema.sql`); the runtime behavior is implemented by
-`internal/domain` (in-memory service mirroring the schema), wired into the
+`internal/domain` (database-backed service reading and writing entity/relation rows), wired into the
 HTTP API through `internal/api/domain_handlers.go`.  The implemented endpoints
 today are `POST /teams/join-by-uuid`,
 `POST /domains/{domainId}/admin/users/batch-permissions`,

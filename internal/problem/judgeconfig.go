@@ -65,8 +65,8 @@ type JudgeCommunication struct {
 	Mode    string      `json:"mode"`
 	Harness *JudgeAsset `json:"harness,omitempty"`
 	// Main/Partner 是双源通信题各自的编译包装片段（仅 dual_source 有效）。
-	Main    *JudgeWrap  `json:"main,omitempty"`
-	Partner *JudgeWrap  `json:"partner,omitempty"`
+	Main    *JudgeWrap `json:"main,omitempty"`
+	Partner *JudgeWrap `json:"partner,omitempty"`
 }
 
 type JudgeHeader struct {

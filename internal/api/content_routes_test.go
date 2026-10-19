@@ -389,9 +389,9 @@ func TestContentRoutesFailClosedOnCaptcha(t *testing.T) {
 			t.Fatalf("%s %s captcha fail-closed: %d %s", endpoint.method, endpoint.path, record.Code, record.Body.String())
 		}
 	}
-	// Read-only list endpoints stay captcha-free.
+	// Business lists also fail closed without read verification.
 	record := doJSON(t, s, http.MethodGet, "/posts?q=anything", token, "")
-	if record.Code == http.StatusForbidden && strings.Contains(record.Body.String(), "recaptcha") {
-		t.Fatalf("read-only /posts must not require captcha: %d %s", record.Code, record.Body.String())
+	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "recaptcha_required") {
+		t.Fatalf("/posts must require read verification: %d %s", record.Code, record.Body.String())
 	}
 }

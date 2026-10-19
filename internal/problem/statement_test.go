@@ -1,46 +1,61 @@
 package problem
 
 import (
-	"context"
 	"testing"
 
 	"github.com/google/uuid"
-	"hsoj/internal/store"
 )
 
 func statementProblem(locales []LocalizedContent) ProblemInput {
 	return ProblemInput{Slug: "statement-test", Branches: locales, TypeCode: "traditional", Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144}
 }
 
-func TestEmptyTitlesDisableTranslations(t *testing.T) {
+func TestBranchTitlesAreRequired(t *testing.T) {
 	s := NewService()
 	owner := uuid.New()
+	for _, title := range []string{"", " \n\t", "\u00a0\u3000"} {
+		if _, err := s.CreateProblem(owner, statementProblem([]LocalizedContent{
+			{Branch: "zh-CN", Title: "Valid"}, {Branch: "en-US", Title: title},
+		})); err != ErrInvalidInput {
+			t.Fatalf("blank title accepted alongside a titled branch: %q %v", title, err)
+		}
+	}
 	created, err := s.CreateProblem(owner, statementProblem([]LocalizedContent{
 		{Branch: "zh-CN", Title: "  测试  ", Statement: "正文"},
-		{Branch: "en-US", Title: " \n\t", StatementMode: "invalid-unused-mode"},
+		{Branch: "en-US", Title: "English", StatementMode: "markdown", Statement: "# Full statement"},
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := created.CurrentRevision.Branches; len(got) != 1 || got[0].Title != "测试" || got[0].StatementMode != "standard" {
+	if got := created.CurrentRevision.Branches; len(got) != 2 || got[0].Title != "测试" || got[0].StatementMode != "standard" {
 		t.Fatalf("languages not normalized: %+v", got)
 	}
-	added, err := s.PutBranch(owner, created.Slug, "en-US", LocalizedContent{Branch: "en-US", Title: "English", StatementMode: "markdown", Statement: "# Full statement"}, "")
-	if err != nil || len(added.CurrentRevision.Branches) != 2 {
-		t.Fatalf("enable translation: %v", err)
+	for _, title := range []string{"", " \n\t", "\u00a0\u3000"} {
+		if _, err := s.PutBranch(owner, created.Slug, "en-US", LocalizedContent{Branch: "en-US", Title: title}, "empty title"); err != ErrInvalidInput {
+			t.Fatalf("blank branch replacement accepted: %q %v", title, err)
+		}
+		branches := cloneBranches(created.CurrentRevision.Branches)
+		branches[1].Title = title
+		if _, err := s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &branches}); err != ErrInvalidInput {
+			t.Fatalf("blank title accepted in full update: %q %v", title, err)
+		}
 	}
-	disabled, err := s.PutBranch(owner, created.Slug, "en-US", LocalizedContent{Branch: "en-US", Title: ""}, "disable")
-	if err != nil || len(disabled.CurrentRevision.Branches) != 1 {
-		t.Fatalf("disable translation: %v", err)
+	current, err := s.Problem(owner, created.Slug)
+	if err != nil || len(current.Revisions) != 1 || len(current.CurrentRevision.Branches) != 2 || current.CurrentRevision.Branches[1].Statement != "# Full statement" {
+		t.Fatalf("rejected titles changed content or history: %+v %v", current, err)
 	}
-	if _, err = s.PutBranch(owner, created.Slug, "zh-CN", LocalizedContent{Branch: "zh-CN", Title: " "}, ""); err != ErrInvalidInput {
-		t.Fatalf("last translation removed: %v", err)
+	removed, err := s.DeleteBranch(owner, created.Slug, "en-US", "remove branch")
+	if err != nil || len(removed.CurrentRevision.Branches) != 1 {
+		t.Fatalf("explicit branch removal: %v", err)
 	}
-	restored, err := s.RestoreRevision(owner, created.Slug, added.CurrentRevision.ID, "restore translation")
-	if err != nil || len(restored.CurrentRevision.Branches) != 2 || restored.CurrentRevision.RevisionNo != 4 {
+	if _, err := s.DeleteBranch(owner, created.Slug, "zh-CN", "remove last branch"); err != ErrInvalidInput {
+		t.Fatalf("last branch removed: %v", err)
+	}
+	restored, err := s.RestoreRevision(owner, created.Slug, created.CurrentRevision.ID, "restore translation")
+	if err != nil || len(restored.CurrentRevision.Branches) != 2 || restored.CurrentRevision.RevisionNo != 3 {
 		t.Fatalf("translation history: %+v %v", restored, err)
 	}
-	empty := []LocalizedContent{{Branch: "en-US"}}
+	empty := []LocalizedContent{}
 	if _, err = s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &empty}); err != ErrInvalidInput {
 		t.Fatalf("all-empty patch: %v", err)
 	}
@@ -106,7 +121,7 @@ func TestStatementModesAndValidation(t *testing.T) {
 	}
 }
 
-func TestStatementHistoryAndCheckpointAreDeepCopies(t *testing.T) {
+func TestStatementHistoryIsDeeplyCopied(t *testing.T) {
 	s := NewService()
 	owner := uuid.New()
 	pdf := uuid.New()
@@ -135,25 +150,7 @@ func TestStatementHistoryAndCheckpointAreDeepCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	*reordered[0].Sections[2].Sample.Input = "late edit"
-	checkpoint := &store.MemStore{}
-	if records := s.TakeDirtyEntities(); len(records) == 0 {
-		t.Fatal("no dirty entities to checkpoint")
-	} else if err := checkpoint.SaveEntities(context.Background(), "problem", records); err != nil {
-		t.Fatal(err)
-	}
-	restarted := NewService()
-	rows, err := checkpoint.LoadEntities(context.Background(), "problem")
-	if err != nil || len(rows) == 0 {
-		t.Fatalf("load entities: %v (%d rows)", err, len(rows))
-	}
-	for _, row := range rows {
-		if err := restarted.RestoreEntity(row.Type, row.ID, row.Raw); err != nil {
-			t.Fatalf("restore %s/%s: %v", row.Type, row.ID, err)
-		}
-	}
-	if err := restarted.RestoreFinalize(); err != nil {
-		t.Fatal(err)
-	}
+	restarted := s
 	restored, err := restarted.RestoreRevision(owner, created.Slug, firstID, "restore original layout")
 	if err != nil {
 		t.Fatal(err)

@@ -387,7 +387,7 @@ func TestDraftGroupDependencies(t *testing.T) {
 		}
 		for i := 0; i < cases; i++ {
 			g.Cases = append(g.Cases, DraftCase{
-				Type: "traditional",
+				Type:  "traditional",
 				Input: Asset{Text: name}, ExpectedOutput: Asset{Text: "ok"},
 			})
 		}

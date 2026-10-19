@@ -22,6 +22,7 @@ import (
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/platform/redisconn"
 	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
@@ -56,12 +57,7 @@ type Server struct {
 	// importTransport overrides the external temp-host fetcher's transport
 	// in tests; the allowlist-enforcing redirect policy always stays.
 	importTransport http.RoundTripper
-	// entityFlush nudges the background entity checkpoint flusher (see
-	// startEntityFlusher); capacity 1 coalesces bursts into one flush.
-	entityFlush chan struct{}
-
-	// stateStore is the durable PostgreSQL checkpoint store (nil in tests /
-	// offline mode).  services implement ExportState/ImportState.
+	// Database repositories commit mutations and history together.
 	stateStore *store.Store
 }
 
@@ -95,28 +91,21 @@ func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, err
 	return a.service.Get(ctx, fileID)
 }
 
-// stateful services checkpoint through this interface.
-type statefulService interface {
-	ExportState() any
-	ImportState(any) error
-}
-
-// New is the convenience constructor for callers with known-good configuration.
-// Startup callers should use NewWithError to report dependency failures.
-func New(cfg config.Config) *Server {
-	server, err := NewWithError(cfg)
-	if err != nil {
-		panic(err)
+// NewWithError requires durable dependencies before serving requests.
+func NewWithError(cfg config.Config) (*Server, error) {
+	if cfg.DatabaseURL == "" {
+		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
-	return server
+	if cfg.MinIOEndpoint == "" {
+		return nil, fmt.Errorf("MINIO_ENDPOINT is required")
+	}
+	return newServer(cfg)
 }
 
-// NewWithError only uses memory when a dependency is intentionally unconfigured.
-// Configured dependencies must initialize successfully before serving requests.
-func NewWithError(cfg config.Config) (server *Server, err error) {
-	var client *redis.Client
-	if cfg.RedisURL != "" {
-		client = redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
+func newServer(cfg config.Config) (server *Server, err error) {
+	client, err := redisconn.New(cfg.RedisURL)
+	if err != nil {
+		return nil, err
 	}
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
 	domainService := domain.NewService(authService)
@@ -124,9 +113,7 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 	problemService.SetDomainPermissions(domainService)
 	contentService := content.NewService(domainService, authService)
 
-	// Durable persistence: PostgreSQL checkpoints (store.service_state) and
-	// the MinIO object store (files registry).  Both are optional — tests
-	// and offline runs stay purely in-memory.
+	// PostgreSQL is the business source of truth; MinIO stores immutable bytes.
 	var stateStore *store.Store
 	defer func() {
 		if server == nil {
@@ -192,25 +179,22 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 	})
 	auditService := audit.New()
 	if stateStore != nil {
-		if err := restoreAll(stateStore, "audit", auditService); err != nil {
+		auditService = audit.NewWithDB(stateStore.DB)
+		if err := authService.UseDatabase(stateStore.DB); err != nil {
+			return nil, fmt.Errorf("initialize accounts: %w", err)
+		}
+		if err := domainService.UseDatabase(stateStore.DB); err != nil {
 			return nil, err
 		}
-		if err := restoreAll(stateStore, "auth", authService); err != nil {
-			return nil, err
-		}
-		// Mirror the restored user directory into real auth.users rows once
-		// at startup so relational foreign keys (file owners, grants) hold;
-		// later user mutations re-sync through the auth document checkpoint.
-		(&Server{auth: authService, stateStore: stateStore}).syncAuthUsers(context.Background())
-		if err := restoreAll(stateStore, "domain", domainService); err != nil {
-			return nil, err
-		}
-		if err := restoreEntities(stateStore, "problem", problemService); err != nil {
+		if err := problemService.UseDatabase(stateStore.DB); err != nil {
 			return nil, err
 		}
 	} else {
 		slog.Warn("PostgreSQL not configured; business state and file registry are memory-only")
 	}
+	contentService.SetOperationSink(func(operation content.Operation) {
+		auditService.Record(audit.SourceBlog, operation.Action, operation.ActorID, operation.EntityType, operation.EntityID.String(), operation.Action+" "+operation.EntityType, operation.Reason, operation.Detail)
+	})
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
 	// problems while the contest runs.
@@ -235,36 +219,34 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		}
 		judgeService.SetStorageInfo(storageEndpoint, storageBucket, cfg.MinIOUseSSL)
 	}
+
+	if stateStore != nil {
+		if err := judgeService.UseDatabase(stateStore.DB); err != nil {
+			return nil, err
+		}
+		if err := contentService.UseDatabase(stateStore.DB); err != nil {
+			return nil, err
+		}
+	}
+	if stateStore != nil {
+		var ready bool
+		if err := stateStore.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM translate.config UNION ALL SELECT 1 FROM translate.tasks)`).Scan(&ready); err != nil {
+			return nil, err
+		}
+	}
 	// Translation subsystem: any logged-in user queues (rate-limited for
 	// non-admins); a 3-worker pool calls the admin-configured
 	// OpenAI-compatible provider and applies the result as a new locale
 	// authored by the requesting user.
-	translator := translate.New(3,
+	var businessDB *sql.DB
+	if stateStore != nil {
+		businessDB = stateStore.DB
+	}
+	translator := translate.NewDatabase(businessDB, 3,
 		func(ctx context.Context, job translate.Job) error {
-			sections := make([]problem.StatementSection, 0, len(job.Sections))
-			for _, section := range job.Sections {
-				if !section.Sample {
-					sections = append(sections, problem.StatementSection{
-						Type: "markdown", Title: section.Title, Markdown: section.Markdown,
-					})
-					continue
-				}
-				sections = append(sections, problem.StatementSection{
-					Type: "sample", Title: section.Title,
-					Sample: &problem.StatementSample{
-						Input:       ptrString(section.Input),
-						Output:      ptrString(section.Output),
-						Explanation: section.Explanation,
-					},
-				})
-			}
-			content := problem.LocalizedContent{
-				Branch:        aiBranchName(job.SourceLanguage, job.TargetLanguage, job.CreatedDay),
-				Language:      job.TargetLanguage,
-				Title:         job.Title,
-				StatementMode: "custom",
-				Sections:      sections,
-			}
+			content := job.Content
+			content.Branch = aiBranchName(job.SourceLanguage, job.TargetLanguage, job.CreatedDay)
+			content.Language = job.TargetLanguage
 			_, err := problemService.ApplyTranslatedBranch(job.Actor, job.ProblemSlug, content,
 				fmt.Sprintf("AI translated from %s to %s (task %s)", job.SourceBranch, job.TargetLanguage, job.TaskID))
 			return err
@@ -276,42 +258,8 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 			}
 			return newTranslationJob(detail, task)
 		},
-		func(ctx context.Context, records []store.EntityRecord) error {
-			if stateStore == nil {
-				return nil // memory-only runs keep task state in process
-			}
-			return stateStore.SaveEntities(ctx, "translate", records)
-		})
-	go func() {
-		if stateStore != nil {
-			// Reload config + task records persisted from previous runs.
-			if rows, err := stateStore.LoadEntities(context.Background(), "llm"); err == nil {
-				for _, row := range rows {
-					if row.Type == "config" {
-						var config translate.Config
-						if err := json.Unmarshal(row.Raw, &config); err == nil {
-							translator.SetConfig(config)
-						}
-					}
-				}
-			}
-			if rows, err := stateStore.LoadEntities(context.Background(), "translate"); err == nil {
-				for _, row := range rows {
-					_ = translator.RestoreEntity(row.Type, row.ID, row.Raw)
-				}
-				_ = translator.RestoreFinalize()
-			}
-		}
-	}()
+	)
 
-	if stateStore != nil {
-		if err := restoreEntities(stateStore, "judge", judgeService); err != nil {
-			return nil, err
-		}
-		if err := restoreAll(stateStore, "content", contentService); err != nil {
-			return nil, err
-		}
-	}
 	if cfg.MinIOEndpoint != "" {
 		slog.Info("MinIO file storage enabled", "bucket", cfg.MinIOBucket)
 	} else {
@@ -326,138 +274,12 @@ func NewWithError(cfg config.Config) (server *Server, err error) {
 		translator:     translator,
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
-		stateStore:  stateStore,
-		entityFlush: make(chan struct{}, 1),
-	}
-	if stateStore != nil {
-		server.startEntityFlusher()
+		stateStore: stateStore,
 	}
 	return server, nil
 }
-func restoreAll(stateStore *store.Store, name string, service statefulService) error {
-	found, err := stateStore.LoadStateInto(context.Background(), name, service)
-	if err != nil {
-		return fmt.Errorf("restore PostgreSQL state %s: %w", name, err)
-	}
-	if found {
-		slog.Info("state restored", "service", name)
-	}
-	return nil
-}
-
-// checkpoint persists every service state after a successful mutating
-// request.  Entity-backed services (problem, judge) flush through the
-// single background writer started by startEntityFlusher — the request
-// only nudges it, so a flush never sits on the request path (large
-// imports showed per-request synchronous flushes contending on the
-// shared catalog row and blowing the request latency budget).  The
-// low-volume document services (auth, domain, content) still checkpoint
-// synchronously: they are small and rarely dirty.  Failures are logged
-// but never fail the request.
-func (s *Server) checkpoint(r *http.Request) {
-	if s.stateStore == nil || (r.Method != http.MethodPost && r.Method != http.MethodPatch &&
-		r.Method != http.MethodPut && r.Method != http.MethodDelete) {
-		return
-	}
-	// Storage-only mutations already persist their rows directly (MinIO +
-	// the storage tables) and the in-memory registry rebuilds from the DB
-	// on restart; entity dirt left by other requests is picked up by the
-	// flusher's ticker regardless.
-	if strings.HasPrefix(r.URL.Path, "/files") || strings.HasPrefix(r.URL.Path, "/drives") {
-		return
-	}
-	// Nudge the background flusher (non-blocking; bursts coalesce).
-	select {
-	case s.entityFlush <- struct{}{}:
-	default:
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// Document-backed low-volume services: persist the whole document only
-	// when something changed.  Auth changes also re-sync the real user
-	// rows the foreign keys point at.
-	for name, service := range map[string]statefulService{
-		"auth": s.auth, "domain": s.domainService, "content": s.contentService,
-		"audit": s.auditLog,
-	} {
-		doc, dirty := service.(interface {
-			TakeDirtyDoc() (any, bool)
-		}).TakeDirtyDoc()
-		if !dirty {
-			continue
-		}
-		if name == "auth" {
-			s.syncAuthUsers(ctx)
-		}
-		if err := s.stateStore.SaveState(ctx, name, doc); err != nil {
-			slog.Error("state checkpoint failed", "service", name, "error", err)
-		}
-	}
-}
-
-// startEntityFlusher runs the single background writer for entity-backed
-// services.  One serialized flusher means no concurrent checkpoint
-// transactions contending on the same rows, mutations stop paying flush
-// latency, and failed flushes requeue their entities (TakeDirtyEntities
-// already cleared the dirty set) so the next tick retries them instead of
-// dropping the update.
-func (s *Server) startEntityFlusher() {
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.entityFlush:
-			case <-ticker.C:
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			for name, svc := range map[string]entityPersistable{
-				"problem": s.problemService, "judge": s.judgeService,
-			} {
-				records := svc.TakeDirtyEntities()
-				if len(records) == 0 {
-					continue
-				}
-				if err := s.stateStore.SaveEntities(ctx, name, records); err != nil {
-					slog.Error("entity checkpoint failed", "service", name,
-						"entities", len(records), "error", err)
-					svc.RequeueEntities(records)
-				}
-			}
-			cancel()
-		}
-	}()
-}
-
-// syncAuthUsers mirrors the in-memory directory into real auth.users rows
-// so relational foreign keys (drive owners, grants) hold.
-func (s *Server) syncAuthUsers(ctx context.Context) {
-	rows := s.auth.UserRows()
-	out := make([]store.AuthUserRow, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, store.AuthUserRow{
-			ID: row.ID.String(), Email: row.Email, DisplayName: row.DisplayName,
-			PreferredLocale: row.PreferredLocale, Role: row.Role, IsActive: row.IsActive,
-			DefaultCodeOpen: row.DefaultCodeOpen, PasswordHash: row.PasswordHash,
-		})
-	}
-	if err := s.stateStore.SyncAuthUsers(ctx, out); err != nil {
-		slog.Error("auth users sync failed", "error", err)
-	}
-}
-
-// withCheckpoint persists service state after every mutating request.
-func (s *Server) withCheckpoint(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
-		s.checkpoint(r)
-	})
-}
-
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
-	r.Use(s.withCheckpoint)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
@@ -468,9 +290,7 @@ func (s *Server) Router() http.Handler {
 			// refresh runs automatically in the background after the
 			// access-token TTL and cannot solve an interactive checkbox;
 			// logout is a harmless cookie clear.
-			r.Post("/auth/logout", func(w http.ResponseWriter, r *http.Request) {
-				httpx.Write(w, r, 200, map[string]any{"loggedOut": true})
-			})
+			r.Post("/auth/logout", s.logout)
 			r.Post("/auth/refresh", s.refresh)
 		})
 		r.Group(func(r chi.Router) {
@@ -485,18 +305,20 @@ func (s *Server) Router() http.Handler {
 		r.Get("/i18n/translations", s.translations)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
+			r.Use(s.protectBusinessReads)
+			r.Post("/security/recaptcha/{action}", s.recaptchaReadProof)
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
 			r.Get("/auth/profile/revisions", s.profileRevisions)
-		r.Group(func(r chi.Router) {
-			r.Use(s.withIdempotency)
-			r.Use(s.requireRecaptcha("auth", true))
-			r.Patch("/auth/profile", s.updateProfile)
-			r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
-			r.Patch("/auth/preferences", s.preferences)
-			r.Patch("/auth/email", s.changeEmail)
-			r.Patch("/auth/password", s.changePassword)
-		})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("auth", true))
+				r.Patch("/auth/profile", s.updateProfile)
+				r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
+				r.Patch("/auth/preferences", s.preferences)
+				r.Patch("/auth/email", s.changeEmail)
+				r.Patch("/auth/password", s.changePassword)
+			})
 			r.Get("/teams", s.listTeams)
 			r.Get("/teams/{teamId}/members", s.domainTeamMembers)
 			r.Get("/teams/{teamId}/blacklist", s.listBlacklist)
@@ -536,7 +358,9 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/testdata/draft", s.testdataDraftGet)
 			r.Get("/problems/{slug}/testdata/draft/history", s.testdataDraftHistory)
 			r.Get("/problems/{slug}/files", s.problemFileList)
-			r.With(s.requireRecaptcha("file_read", true)).Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
+			r.Get("/problems/{slug}/files/history", s.problemFileHistory)
+			r.Get("/problems/{slug}/files/{fileId}/history", s.problemFileMetadataHistory)
+			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("problem_write", true))
@@ -546,6 +370,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems/{slug}/files", s.problemFileUpload)
 				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
 				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
+				r.Post("/problems/{slug}/files/{fileId}/restore", s.problemFileRestore)
 				r.Post("/problems/{slug}/files/{fileId}/extract", s.problemFileExtract)
 				r.Post("/problems/{slug}/files/import", s.problemFileImport)
 				r.Post("/problems/{slug}/branches", s.createProblemBranch)
@@ -568,7 +393,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problem-banks", s.createProblemBank)
 			})
 			r.Get("/workspaces", s.workspaces)
-			r.With(s.authorizeFileDownload).Get("/files/{id}/download-url", s.downloadURL)
+			r.With(s.authorizeFileMetadata).Get("/files/{id}/download-url", s.downloadURL)
 			// Streaming multipart upload: same rules as POST /files but without
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
 			// it deliberately sits outside the withIdempotency group.
@@ -579,6 +404,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/files/import", s.importFile)
 			})
 
+			r.With(s.requireRecaptcha("file_download", true)).Post("/files/download-batch", s.downloadFileBatch)
 			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
 			// Cloud drive (MinIO-backed, per-user, versioned).
 			r.Get("/drives/me", s.driveMe)
@@ -586,7 +412,7 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
 			r.Get("/drives/me/nodes/{nodeId}/versions", s.driveVersions)
 			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
-			r.With(s.authorizeFileDownload).Get("/drives/me/files/{fileId}/download-url", s.downloadURL)
+			r.With(s.authorizeFileMetadata).Get("/drives/me/files/{fileId}/download-url", s.downloadURL)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUpload)
@@ -594,12 +420,23 @@ func (s *Server) Router() http.Handler {
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
-				r.Use(s.requireRecaptcha("admin", true))
 				r.Get("/admin/users", s.adminListUsers)
-				r.Patch("/admin/users/{userId}", s.adminPatchUser)
+				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)
 			})
 			// Site-wide audit log viewer: platform admin read, bearer-only.
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/auth/settings", s.loginSettings)
+				r.Get("/admin/auth/settings/revisions", s.loginSettingsHistory)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason)
+					r.Patch("/admin/auth/settings", s.updateLoginSettings)
+					r.Post("/admin/auth/settings/revisions/{revisionId}/restore", s.restoreLoginSettings)
+				})
+			})
 			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
+			r.With(s.requirePlatformAdmin).Get("/admin/operations", s.adminOperations)
+			r.With(s.requirePlatformAdmin, s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/operations/{changeId}/rollback", s.adminRollbackOperation)
 			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
@@ -822,11 +659,18 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 401, "unauthorized", "refresh token invalid or replayed", nil)
 		return
 	}
-	s.setRefreshCookie(w, u)
+	s.writeRefreshCookie(w, token)
 	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": s.auth.Refresh(u), "refreshTokenRotated": token != ""})
 }
 func (s *Server) setRefreshCookie(w http.ResponseWriter, u auth.User) {
-	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: s.auth.NewRefreshToken(u), Path: "/auth", HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: int(s.cfg.RefreshTokenTTL.Seconds())})
+	s.writeRefreshCookie(w, s.auth.NewRefreshToken(u))
+}
+func (s *Server) writeRefreshCookie(w http.ResponseWriter, token string) {
+	// The browser sees /api/auth/... behind the proxy. Root scope works with
+	// both direct API requests and deployments using any proxy prefix.
+	ttl := s.auth.RefreshTTL()
+	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()), Expires: time.Now().Add(ttl)})
+	s.expireRefreshCookie(w, "/auth")
 }
 func (s *Server) locales(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, []map[string]any{{"code": "zh-CN", "name": "简体中文", "isDefault": true}, {"code": "en-US", "name": "English", "isDefault": false}})
@@ -874,6 +718,14 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
 				return
 			}
+			if v3 && reusableReadAction(action) && r.Method == http.MethodGet && r.Header.Get("X-Recaptcha-Proof") != "" {
+				if s.validReadProof(r, action) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "read proof is invalid or expired", nil)
+				return
+			}
 			ip := clientIP(r)
 			if s.captchaFailureLimited(ip) {
 				httpx.Fail(w, r, http.StatusTooManyRequests, "rate_limited", "too many reCAPTCHA failures; retry later", nil)
@@ -889,14 +741,27 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			if ip != "" {
 				form.Set("remoteip", ip)
 			}
-			request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.cfg.RecaptchaVerifyURL, strings.NewReader(form.Encode()))
-			if err != nil {
-				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
-				return
-			}
-			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			response, err := client.Do(request)
-			if err != nil {
+			// 站点到 Google 的出网偶发抖动（超时/连接重置）不应把整个操作判成
+			// 503：同一 token 静默重试一次（siteverify 是幂等只读校验）。
+			var response *http.Response
+			for attempt := 0; ; attempt++ {
+				request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.cfg.RecaptchaVerifyURL, strings.NewReader(form.Encode()))
+				if err != nil {
+					httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
+					return
+				}
+				request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				response, err = client.Do(request)
+				if err == nil {
+					break
+				}
+				if attempt == 0 && r.Context().Err() == nil {
+					slog.Warn("recaptcha verify transport error; retrying",
+						"requestId", httpx.RequestID(r), "action", action, "error", err)
+					continue
+				}
+				slog.Warn("recaptcha verify unreachable",
+					"requestId", httpx.RequestID(r), "action", action, "error", err)
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
 				return
 			}
@@ -2091,6 +1956,7 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 }
 
 func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
+	go s.dispatchJudgeJobs(ctx)
 	return judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult)
 }
 
@@ -2108,8 +1974,7 @@ func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) er
 	case errors.Is(err, judge.ErrSubmissionNotFound):
 		// Online-IDE sample runs are not submissions; park their results
 		// for the polling waiter.
-		s.judgeService.StoreSampleResult(result)
-		return nil
+		return s.judgeService.StoreSampleResult(result)
 	case errors.Is(err, judge.ErrInvalidSubmission):
 		slog.Error("judge result rejected as invalid; skipping",
 			"jobId", result.JobID, "runId", result.RunID, "attempt", result.Attempt)
@@ -2138,15 +2003,10 @@ func (s *Server) adminPutLLMConfig(w http.ResponseWriter, r *http.Request) {
 			"baseUrl, model and apiKey are all required", map[string]any{"fields": []string{"baseUrl", "model", "apiKey"}, "reason": "format"})
 		return
 	}
-	s.translator.SetConfig(input)
-	if s.stateStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.stateStore.SaveEntities(ctx, "llm", []store.EntityRecord{
-			{Type: "config", ID: "active", Data: input},
-		}); err != nil {
-			slog.Error("llm config checkpoint failed", "error", err)
-		}
+	actor, _ := s.auth.ContextUser(r.Context())
+	if err := s.translator.UpdateConfig(actor.ID, input); err != nil {
+		httpx.Fail(w, r, 500, "database_error", "cannot save provider settings", nil)
+		return
 	}
 	httpx.Write(w, r, http.StatusOK, s.translator.Config())
 }
@@ -2272,17 +2132,12 @@ func (s *Server) adminPutTranslateConcurrency(w http.ResponseWriter, r *http.Req
 			fmt.Sprintf("concurrency must be an integer in [1, %d]", translate.MaxTranslatorConcurrency), nil)
 		return
 	}
-	s.translator.SetConcurrency(input.Concurrency)
-	if s.stateStore != nil {
-		config := s.translator.Config()
-		config.Concurrency = input.Concurrency
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.stateStore.SaveEntities(ctx, "llm", []store.EntityRecord{
-			{Type: "config", ID: "active", Data: config},
-		}); err != nil {
-			slog.Error("llm config checkpoint failed", "error", err)
-		}
+	actor, _ := s.auth.ContextUser(r.Context())
+	config := s.translator.Config()
+	config.Concurrency = input.Concurrency
+	if err := s.translator.UpdateConfig(actor.ID, config); err != nil {
+		httpx.Fail(w, r, 500, "database_error", "cannot save concurrency", nil)
+		return
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"concurrency": s.translator.Concurrency()})
 }
@@ -2335,10 +2190,6 @@ func (s *Server) adminTestLLMConfig(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
-// newTranslationJob assembles the translation work for one problem: the
-// source locale is the problem's primary titled locale; only prose pieces
-// (markdown bodies and sample explanations) are translated — sample
-// inputs/outputs are data and stay verbatim.
 // translationBranchByName returns the titled branch with the exact name —
 // the user-requested translation source (AI branches included: refining an
 // AI translation is legitimate).
@@ -2393,67 +2244,38 @@ func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (tran
 		SourceBranch: source.Branch, SourceLanguage: sourceLanguage,
 		TargetLanguage: task.TargetLocale,
 		CreatedDay:     day,
-		Title:          source.Title,
-	}
-	for _, section := range source.Sections {
-		switch section.Type {
-		case "markdown":
-			job.Sections = append(job.Sections, translate.Section{
-				Title: section.Title, Markdown: section.Markdown,
-			})
-		case "sample":
-			explanation, input, output := "", "", ""
-			if section.Sample != nil {
-				explanation = section.Sample.Explanation
-				if section.Sample.Input != nil {
-					input = *section.Sample.Input
-				}
-				if section.Sample.Output != nil {
-					output = *section.Sample.Output
-				}
-			}
-			job.Sections = append(job.Sections, translate.Section{
-				Title: section.Title, Explanation: explanation,
-				Sample: true, Input: input, Output: output,
-			})
-		}
-	}
-	// Standard-template fields ride as one synthetic markdown section.
-	if source.StatementMode == "standard" || source.Statement != "" {
-		job.Sections = append([]translate.Section{{Title: "Statement", Markdown: source.Statement}}, job.Sections...)
+		Content:        problem.CloneContent(*source),
 	}
 	return job, nil
 }
 
-func ptrString(v string) *string { return &v }
-
-// entityPersistable is the per-entity persistence contract for the
-// services that scale with problems and submissions: mutations mark
-// entities dirty under their own locks; the checkpoint flush persists
-// only those.
-type entityPersistable interface {
-	TakeDirtyEntities() []store.EntityRecord
-	// RequeueEntities re-marks failed-flush records for the next retry.
-	RequeueEntities(records []store.EntityRecord)
-	RestoreEntity(kind, id string, raw json.RawMessage) error
-	RestoreFinalize() error
-}
-
-func restoreEntities(stateStore *store.Store, name string, service entityPersistable) error {
-	rows, err := stateStore.LoadEntities(context.Background(), name)
-	if err != nil {
-		return fmt.Errorf("restore PostgreSQL entities %s: %w", name, err)
-	}
-	for _, row := range rows {
-		if err := service.RestoreEntity(row.Type, row.ID, row.Raw); err != nil {
-			return fmt.Errorf("restore %s entity %s/%s: %w", name, row.Type, row.ID, err)
+func (s *Server) dispatchJudgeJobs(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if err := s.judgeService.DispatchJobs(ctx, func(ctx context.Context, job judge.Job) error {
+			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
+			return err
+		}); err != nil && ctx.Err() == nil {
+			slog.Error("judge dispatch failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
-	if err := service.RestoreFinalize(); err != nil {
-		return fmt.Errorf("restore %s finalize: %w", name, err)
+}
+
+// Close releases worker and connection resources after request shutdown.
+func (s *Server) Close() {
+	if s.translator != nil {
+		s.translator.Close()
 	}
-	if len(rows) > 0 {
-		slog.Info("entities restored", "service", name, "count", len(rows))
+	if s.redis != nil {
+		_ = s.redis.Close()
 	}
-	return nil
+	if s.stateStore != nil {
+		_ = s.stateStore.DB.Close()
+	}
 }

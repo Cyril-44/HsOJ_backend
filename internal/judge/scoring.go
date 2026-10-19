@@ -219,7 +219,7 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *A
 				// Empty content: the bytes live in the object store; the
 				// registry row only anchors download visibility.
 				s.artifacts[parsed] = storedArtifact{SubmissionID: submissionID}
-				s.markDirty("artifact", parsed.String())
+
 				return &Artifact{Preview: preview, Truncated: truncated, Bytes: object.Bytes, FileID: parsed}
 			}
 		}
@@ -229,7 +229,7 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *A
 		s.artifacts = map[uuid.UUID]storedArtifact{}
 	}
 	s.artifacts[fileID] = storedArtifact{Content: content, SubmissionID: submissionID}
-	s.markDirty("artifact", fileID.String())
+
 	return &Artifact{
 		Preview: preview, Truncated: truncated,
 		Bytes: int64(len(content)), FileID: fileID,

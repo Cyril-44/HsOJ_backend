@@ -89,7 +89,7 @@ func TestMinIOCategoryKeysAndBinaryContent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if file.ObjectKey != string(category)+"/"+file.ID {
+		if file.ObjectKey != file.ID {
 			t.Fatalf("object key: %s", file.ObjectKey)
 		}
 		content, err := s.Get(context.Background(), file.ID)

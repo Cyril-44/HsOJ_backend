@@ -122,7 +122,9 @@ type Contest struct {
 }
 
 // Running reports whether now is inside the contest window [starts, ends).
-func (c Contest) Running(now time.Time) bool { return !now.Before(c.StartsAt) && now.Before(c.EndsAt) }
+func (c Contest) Running(now time.Time) bool {
+	return !now.Before(c.StartsAt) && now.Before(c.EndsAt)
+}
 
 // SubmissionSource feeds judge results into the derived scoreboard.
 type SubmissionSource interface {
@@ -172,6 +174,19 @@ var formatDefaults = map[ContestFormat]struct {
 // creator becomes its manager participant.  Requires contest.create in the
 // domain (or platform admin).
 func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, error) {
+	if s.db != nil {
+		var dbResult0 Contest
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, true, "CreateContest", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateContest(actor, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	now := input.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -296,6 +311,18 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 // scoreboard and publicly readable own scores (fully_open qualifies; csp/noi
 // hide scores, frozen acm boards seal the feed).
 func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ContestPubliclyVisible", "", func(rows *Service) error {
+			dbResult0 = rows.ContestPubliclyVisible(contestID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.contests[contestID]
@@ -310,6 +337,18 @@ func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
 // contests are open, domain contests go to members, registered participants,
 // the creator, and platform admins.
 func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase("", actor, false, "CanViewContest", "", func(rows *Service) error {
+			dbResult0 = rows.CanViewContest(actor, c)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if c.Visibility == VisibilityGlobal || c.DeletedAt != nil && false {
 		return c.Visibility == VisibilityGlobal
 	}
@@ -324,6 +363,19 @@ func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
 }
 
 func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
+	if s.db != nil {
+		var dbResult0 Contest
+		var dbResult1 bool
+		databaseError := s.runDatabase(id.String(), uuid.Nil, false, "Contest", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Contest(id)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.contests[id]
@@ -346,6 +398,19 @@ type ContestUpdate struct {
 }
 
 func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate) (Contest, error) {
+	if s.db != nil {
+		var dbResult0 Contest
+		var dbResult1 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "UpdateContest", update.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateContest(actor, contestID, update)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if strings.TrimSpace(update.Reason) == "" || len(update.Reason) > 2048 {
 		return Contest{}, ErrInvalidInput
 	}
@@ -397,6 +462,18 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 
 // DeleteContest retracts a contest logically; managers/domain admins only.
 func (s *Service) DeleteContest(actor, contestID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "DeleteContest", reason, func(rows *Service) error {
+			dbResult0 = rows.DeleteContest(actor, contestID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ErrInvalidInput
 	}
@@ -419,6 +496,19 @@ func (s *Service) DeleteContest(actor, contestID uuid.UUID, reason string) error
 // ExposeContest flips a contest between domain visibility and site-wide
 // visibility; platform administrators only (the 全域暴露 tier transition).
 func (s *Service) ExposeContest(actor, contestID uuid.UUID, exposed bool, reason string) (Contest, error) {
+	if s.db != nil {
+		var dbResult0 Contest
+		var dbResult1 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "ExposeContest", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ExposeContest(actor, contestID, exposed, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return Contest{}, ErrInvalidInput
 	}
@@ -474,6 +564,19 @@ type ContestPage struct {
 // contests plus domain contests where the caller is a member (or the
 // creator), sorted with cursor paging.
 func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFilter *uuid.UUID) (ContestPage, error) {
+	if s.db != nil {
+		var dbResult0 ContestPage
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, false, "ListContests", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ListContests(actor, query, domainFilter)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if query.Sort == "" {
 		query.Sort = "createdAt"
 	}
@@ -560,6 +663,19 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 // its linked problem so callers can count prior submissions before the
 // capped submit gate runs.
 func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (ContestProblem, bool) {
+	if s.db != nil {
+		var dbResult0 ContestProblem
+		var dbResult1 bool
+		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ContestProblemByLabel", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ContestProblemByLabel(contestID, label)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	label = strings.ToUpper(strings.TrimSpace(label))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -579,6 +695,19 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 // Contest in-contest reads (problem statements, submission configs) are
 // granted to contestants and managers; observers never qualify.
 func (s *Service) ContestParticipantRole(contestID, user uuid.UUID) (ParticipantRole, bool) {
+	if s.db != nil {
+		var dbResult0 ParticipantRole
+		var dbResult1 bool
+		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ContestParticipantRole", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ContestParticipantRole(contestID, user)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	role, registered := s.participants[contestID][user]
@@ -594,6 +723,18 @@ type RegisterRecord struct {
 }
 
 func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "Register", "", func(rows *Service) error {
+			dbResult0 = rows.Register(actor, contestID, inviteToken)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if !s.identities.IsActiveUser(actor) {
 		return ErrForbidden
 	}
@@ -647,6 +788,18 @@ func (s *Service) inviteAllowedLocked(c *Contest, actor uuid.UUID) bool {
 // Withdraw cancels the caller's registration; submitting afterwards requires
 // re-registering (open formats auto-register on first submit).
 func (s *Service) Withdraw(actor, contestID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "Withdraw", reason, func(rows *Service) error {
+			dbResult0 = rows.Withdraw(actor, contestID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ErrInvalidInput
 	}
@@ -665,6 +818,18 @@ func (s *Service) Withdraw(actor, contestID uuid.UUID, reason string) error {
 // SetParticipantRole manages observer/manager assignments (administrative
 // seam used by tests and future manager endpoints).
 func (s *Service) SetParticipantRole(actor, contestID, userID uuid.UUID, role ParticipantRole) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "SetParticipantRole", "", func(rows *Service) error {
+			dbResult0 = rows.SetParticipantRole(actor, contestID, userID, role)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if role != ParticipantContestant && role != ParticipantObserver && role != ParticipantManager {
 		return ErrInvalidInput
 	}
@@ -685,6 +850,19 @@ func (s *Service) SetParticipantRole(actor, contestID, userID uuid.UUID, role Pa
 }
 
 func (s *Service) ParticipantRole(contestID, userID uuid.UUID) (ParticipantRole, bool) {
+	if s.db != nil {
+		var dbResult0 ParticipantRole
+		var dbResult1 bool
+		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ParticipantRole", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ParticipantRole(contestID, userID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	role, ok := s.participants[contestID][userID]
@@ -706,6 +884,20 @@ func (s *Service) autoRegisterLocked(contestID, actor uuid.UUID) error {
 // while the contest runs; existing is the caller's submission count for the
 // target problem so caps are enforced before the judge pipeline starts.
 func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, existing int, now time.Time) (ContestProblem, Contest, error) {
+	if s.db != nil {
+		var dbResult0 ContestProblem
+		var dbResult1 Contest
+		var dbResult2 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "ResolveSubmitTarget", "", func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.ResolveSubmitTarget(actor, contestID, label, existing, now)
+			return dbResult2
+		})
+		if databaseError != nil {
+			return dbResult0, dbResult1, databaseError
+		}
+		return dbResult0, dbResult1, dbResult2
+	}
+
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return ContestProblem{}, Contest{}, ErrForbidden
 	}
@@ -753,6 +945,18 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 // registered for.  It grants exactly problem reading and submissions and
 // expires automatically when the window closes because nothing is persisted.
 func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now time.Time) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase("", actor, false, "ContestProblemBypass", "", func(rows *Service) error {
+			dbResult0 = rows.ContestProblemBypass(actor, problemSlug, now)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return false
 	}
@@ -781,6 +985,18 @@ func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now 
 
 // UnfreezeScoreboard lets contest managers reveal a frozen ACM board early.
 func (s *Service) UnfreezeScoreboard(actor, contestID uuid.UUID) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(contestID.String(), actor, true, "UnfreezeScoreboard", "", func(rows *Service) error {
+			dbResult0 = rows.UnfreezeScoreboard(actor, contestID)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.contests[contestID]
@@ -840,6 +1056,19 @@ type Scoreboard struct {
 // Scoreboard derives the format-aware ranking from the judge submission
 // feed; nothing is stored, so rejudges re-rank automatically.
 func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Time) (Scoreboard, error) {
+	if s.db != nil {
+		var dbResult0 Scoreboard
+		var dbResult1 error
+		databaseError := s.runDatabase(domainID.String(), viewer, false, "Scoreboard", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Scoreboard(viewer, domainID, contestID, now)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}

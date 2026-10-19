@@ -35,7 +35,7 @@ func (f *fakeObjectStore) Put(_ context.Context, _ uuid.UUID, slug string, conte
 	id := uuid.NewString()
 	sum := sha256.Sum256([]byte(content))
 	object := StoredObject{
-		ID: id, ObjectKey: "userdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
+		ID: id, ObjectKey: id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
 		Category: "userdata", ProblemSlug: slug,
 	}
 	f.mu.Lock()
@@ -51,7 +51,7 @@ func (f *fakeObjectStore) seedTestdata(slug, content string) StoredObject {
 	id := uuid.NewString()
 	sum := sha256.Sum256([]byte(content))
 	object := StoredObject{
-		ID: id, ObjectKey: "testdata/" + id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
+		ID: id, ObjectKey: id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
 		Category: "testdata", ProblemSlug: slug,
 	}
 	f.mu.Lock()

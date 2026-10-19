@@ -45,28 +45,31 @@ export_db_env() {
     url="postgres://postgres@127.0.0.1:5432/hsoj"
     echo "[backup] DATABASE_URL 未设置且 config.yaml 无 database_url，使用默认 $url" >&2
   fi
-  python3 - "$url" <<'PY' >/tmp/hsoj-backup-pgenv.$$ && . /tmp/hsoj-backup-pgenv.$$ && rm -f /tmp/hsoj-backup-pgenv.$$
-import sys, urllib.parse
-u = urllib.parse.urlparse(sys.argv[1])
+  local assignments
+  assignments="$(HSOJ_BACKUP_URL="$url" python3 - <<'PY'
+import os, urllib.parse, shlex
+u = urllib.parse.urlparse(os.environ["HSOJ_BACKUP_URL"])
 def q(k):
     v = urllib.parse.parse_qs(u.query).get(k, [""])[0]
     return v
-print(f'export PGHOST={u.hostname or "127.0.0.1"}')
+print('export PGHOST='+shlex.quote(u.hostname or '127.0.0.1'))
 print(f'export PGPORT={u.port or 5432}')
-print(f'export PGUSER={u.username or "postgres"}')
-pw = u.password or q("password")
+print('export PGUSER='+shlex.quote(urllib.parse.unquote(u.username or 'postgres')))
+pw = urllib.parse.unquote(u.password or q("password"))
 if pw:
-    print(f'export PGPASSWORD={pw}')
+    print('export PGPASSWORD='+shlex.quote(pw))
 name = (u.path or "/hsoj").lstrip("/") or "hsoj"
-print(f'export PGDATABASE={name}')
+print('export PGDATABASE='+shlex.quote(name))
 PY
+)"
+  eval "$assignments"
 }
 
 # 读取 config.yaml 的 minio: 小节 → MINIO_ENDPOINT/MINIO_ACCESS_KEY/MINIO_SECRET_KEY/MINIO_BUCKET/MINIO_USE_SSL
 export_minio_env() {
   [ -f "$CONFIG_FILE" ] || return 1
   eval "$(python3 - "$CONFIG_FILE" <<'PY'
-import re, sys
+import re, sys, os, shlex
 text = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'^minio:\s*\n((?:[ \t]+.*\n?)*)', text, re.M)
 if not m:
@@ -76,8 +79,8 @@ kv = dict(re.findall(r'^[ \t]+(\w+):\s*"?([^"\n]*)"?\s*$', block, re.M))
 mapping = {"endpoint": "MINIO_ENDPOINT", "access_key": "MINIO_ACCESS_KEY",
            "secret_key": "MINIO_SECRET_KEY", "bucket": "MINIO_BUCKET", "use_ssl": "MINIO_USE_SSL"}
 for src, dst in mapping.items():
-    if src in kv and kv[src].strip():
-        print(f'{dst}="{kv[src].strip()}"')
+    if dst not in os.environ and src in kv and kv[src].strip():
+        print("export "+dst+"="+shlex.quote(kv[src].strip()))
 PY
 )"
 }
@@ -125,12 +128,12 @@ mirror_minio() { # dir prefix...
   if ! command -v mc >/dev/null 2>&1; then
     cat > "$dir/MINIO-RESTORE.txt" <<EOF
 本备份只含数据库注册表；文件字节保存在 MinIO（$MINIO_ENDPOINT 的桶 ${MINIO_BUCKET:-hsoj-files}）。
-本机未安装 mc，未自动镜像对象。恢复前请用任意 S3 工具同步以下前缀：
+本机未安装 mc，未自动镜像对象。恢复前请用任意 S3 工具同步完整的 UUID 对象桶：
 EOF
     {
-      echo "  aws s3 sync --endpoint-url http://$MINIO_ENDPOINT s3://${MINIO_BUCKET:-hsoj-files}/<prefix> <本地目录>/<prefix>/"
+      echo "  aws s3 sync --endpoint-url http://$MINIO_ENDPOINT s3://${MINIO_BUCKET:-hsoj-files}/ <本地目录>/minio/"
       echo "  # 或安装 mc 后：mc alias set bak http://$MINIO_ENDPOINT \$MINIO_ACCESS_KEY \$MINIO_SECRET_KEY"
-      for p in "$@"; do echo "prefix: $p"; done
+      echo "对象键为 UUID，无 category 前缀。"
     } >> "$dir/MINIO-RESTORE.txt"
     return 0
   fi
@@ -138,10 +141,10 @@ EOF
   [ "${MINIO_USE_SSL:-false}" = "true" ] && scheme="https"
   # shellcheck disable=SC1090
   mc alias set hsojbackup "$scheme://$MINIO_ENDPOINT" "${MINIO_ACCESS_KEY:-}" "${MINIO_SECRET_KEY:-}" >/dev/null \
-    || { echo "[backup] mc alias 设置失败，跳过对象镜像" >&2; return 0; }
+    || { echo "[backup] mc alias 设置失败" >&2; return 1; }
   mkdir -p "$dir/minio"
   for p in "$@"; do
     mc mirror --overwrite "hsojbackup/${MINIO_BUCKET:-hsoj-files}/$p" "$dir/minio/$p/" \
-      || echo "[backup] 前缀 $p 镜像失败（继续）" >&2
+      || { echo "[backup] 对象镜像失败" >&2; return 1; }
   done
 }

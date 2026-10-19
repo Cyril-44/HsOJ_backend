@@ -26,6 +26,18 @@ type DeletedProblemSummary struct {
 // case-insensitive slug/title substring; acceptLanguage steers the title
 // locale selection (RFC 7231 Accept-Language, "*" and q-values honored).
 func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) []DeletedProblemSummary {
+	if s.db != nil {
+		var dbResult0 []DeletedProblemSummary
+		databaseError := s.runDatabase("", actor, false, "AdminProblemTrash", "", func(rows *Service) error {
+			dbResult0 = rows.AdminProblemTrash(actor, acceptLanguage, q)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if s.identities == nil || !s.identities.IsAdmin(actor) {
 		return nil
 	}

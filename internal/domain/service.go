@@ -1,16 +1,16 @@
 // Package domain implements the unified tenant model: the global root domain,
 // team domains, membership ranks, blacklists, join flows, the permission-bit
 // evaluator and the anti-escalation rules for administrative mutations.  The
-// persistence mirror of this package is the `domain`/`iam` schema in
-// db/schema.sql; bit assignments must stay in sync with db/seed.sql.
+// entity and relation tables are in the `domain` schema in db/schema.sql.
 package domain
 
 import (
+	"database/sql"
 	"errors"
-	"hsoj/internal/store"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,8 +77,7 @@ const (
 	JoinClosed JoinType = "closed"
 )
 
-// Permission is one bit of the override bitmaps; values mirror
-// iam.permissions.bit_position in db/seed.sql and must never be renumbered.
+// Permission is a stable bit in persisted override values.
 type Permission uint64
 
 const (
@@ -205,7 +204,8 @@ type personalProfile struct {
 }
 
 type Service struct {
-	mu         store.CheckpointMutex
+	db         *sql.DB
+	mu         sync.RWMutex
 	identities IdentitySource
 
 	domains      map[uuid.UUID]*Domain
@@ -271,6 +271,19 @@ type TeamInput struct {
 }
 
 func (s *Service) CreateTeam(actor uuid.UUID, input TeamInput) (Domain, error) {
+	if s.db != nil {
+		var dbResult0 Domain
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, true, "CreateTeam", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateTeam(actor, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	input.Name = strings.TrimSpace(input.Name)
 	if actor == uuid.Nil || input.Name == "" || len(input.Name) > 128 ||
 		(input.JoinType != JoinOpen && input.JoinType != JoinInvite && input.JoinType != JoinClosed) {
@@ -319,6 +332,19 @@ func validDomainSlug(slug string) bool {
 }
 
 func (s *Service) Domain(id uuid.UUID) (Domain, bool) {
+	if s.db != nil {
+		var dbResult0 Domain
+		var dbResult1 bool
+		databaseError := s.runDatabase(id.String(), uuid.Nil, false, "Domain", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Domain(id)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.domains[id]
@@ -329,6 +355,18 @@ func (s *Service) Domain(id uuid.UUID) (Domain, bool) {
 }
 
 func (s *Service) PublicTeams() []Domain {
+	if s.db != nil {
+		var dbResult0 []Domain
+		databaseError := s.runDatabase("", uuid.Nil, false, "PublicTeams", "", func(rows *Service) error {
+			dbResult0 = rows.PublicTeams()
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Domain, 0)
@@ -343,6 +381,18 @@ func (s *Service) PublicTeams() []Domain {
 
 // TeamsForUser returns every team domain the user belongs to, oldest first.
 func (s *Service) TeamsForUser(userID uuid.UUID) []Domain {
+	if s.db != nil {
+		var dbResult0 []Domain
+		databaseError := s.runDatabase("", uuid.Nil, false, "TeamsForUser", "", func(rows *Service) error {
+			dbResult0 = rows.TeamsForUser(userID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Domain, 0)
@@ -370,6 +420,19 @@ type TeamUpdate struct {
 }
 
 func (s *Service) UpdateTeam(actor, teamID uuid.UUID, update TeamUpdate) (Domain, error) {
+	if s.db != nil {
+		var dbResult0 Domain
+		var dbResult1 error
+		databaseError := s.runDatabase(teamID.String(), actor, true, "UpdateTeam", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateTeam(actor, teamID, update)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.domains[teamID]
@@ -443,6 +506,18 @@ func validIconURL(raw string) bool {
 
 // TeamView returns the team profile with viewer-computed fields filled.
 func (s *Service) TeamView(team Domain, actor uuid.UUID) Domain {
+	if s.db != nil {
+		var dbResult0 Domain
+		databaseError := s.runDatabase("", actor, false, "TeamView", "", func(rows *Service) error {
+			dbResult0 = rows.TeamView(team, actor)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.teamViewLocked(team, actor)
@@ -462,6 +537,18 @@ func (s *Service) teamViewLocked(team Domain, actor uuid.UUID) Domain {
 // simultaneously writes the permanent join blacklist and clears pending
 // join requests.
 func (s *Service) RemoveMember(actor, teamID, userID uuid.UUID, reason string, alsoBlacklist bool) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(teamID.String(), actor, true, "RemoveMember", reason, func(rows *Service) error {
+			dbResult0 = rows.RemoveMember(actor, teamID, userID, reason, alsoBlacklist)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ErrInvalidInput
 	}
@@ -503,6 +590,19 @@ func (s *Service) RemoveMember(actor, teamID, userID uuid.UUID, reason string, a
 
 // Blacklists lists the team blacklist (admins and above).
 func (s *Service) Blacklists(actor, teamID uuid.UUID) ([]BlacklistEntry, error) {
+	if s.db != nil {
+		var dbResult0 []BlacklistEntry
+		var dbResult1 error
+		databaseError := s.runDatabase(teamID.String(), actor, false, "Blacklists", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Blacklists(actor, teamID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.domains[teamID]
@@ -526,6 +626,18 @@ func (s *Service) Blacklists(actor, teamID uuid.UUID) ([]BlacklistEntry, error) 
 // Unblacklist removes a user from the permanent join blacklist; the user may
 // join again afterwards.
 func (s *Service) Unblacklist(actor, teamID, userID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(teamID.String(), actor, true, "Unblacklist", reason, func(rows *Service) error {
+			dbResult0 = rows.Unblacklist(actor, teamID, userID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ErrInvalidInput
 	}
@@ -552,6 +664,18 @@ func (s *Service) Unblacklist(actor, teamID, userID uuid.UUID, reason string) er
 // every public team, and the caller's private teams (including unlisted
 // membership).
 func (s *Service) ListDomains(actor uuid.UUID) []Domain {
+	if s.db != nil {
+		var dbResult0 []Domain
+		databaseError := s.runDatabase("", actor, false, "ListDomains", "", func(rows *Service) error {
+			dbResult0 = rows.ListDomains(actor)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	seen := map[uuid.UUID]struct{}{GlobalDomainID: {}}
@@ -575,9 +699,7 @@ func (s *Service) ListDomains(actor uuid.UUID) []Domain {
 
 // IsPlatformAdmin exposes the site-administrator check used by the expose
 // endpoints (problems/posts/contests global promotion).
-func (s *Service) IsPlatformAdmin(actor uuid.UUID) bool {
-	return s.identities.IsAdmin(actor)
-}
+func (s *Service) IsPlatformAdmin(actor uuid.UUID) bool { return s.identities.IsAdmin(actor) }
 
 // DomainProfile returns one domain's public profile.  Private teams are
 // visible to members and platform admins only.
@@ -595,6 +717,19 @@ type DomainProfileInput struct {
 // writable by their owner only; the root domain is description-only and
 // restricted to platform administrators.
 func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainProfileInput) (Domain, error) {
+	if s.db != nil {
+		var dbResult0 Domain
+		var dbResult1 error
+		databaseError := s.runDatabase(domainID.String(), actor, true, "UpdateDomainProfile", input.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateDomainProfile(actor, domainID, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !s.identities.IsActiveUser(actor) || len(input.Reason) > 2048 {
 		return Domain{}, ErrForbidden
 	}
@@ -679,6 +814,19 @@ func (s *Service) personalViewLocked(domainID, actor uuid.UUID) Domain {
 // fields.  The root domain and public teams are readable anonymously;
 // private teams need membership and personal domains are owner-only.
 func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
+	if s.db != nil {
+		var dbResult0 Domain
+		var dbResult1 error
+		databaseError := s.runDatabase(domainID.String(), actor, false, "DomainProfile", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.DomainProfile(actor, domainID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.domains[domainID]
@@ -700,6 +848,19 @@ func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
 }
 
 func (s *Service) RoleIn(domainID, userID uuid.UUID) (Role, bool) {
+	if s.db != nil {
+		var dbResult0 Role
+		var dbResult1 bool
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "RoleIn", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RoleIn(domainID, userID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	role, ok := s.members[domainID][userID]
@@ -707,11 +868,35 @@ func (s *Service) RoleIn(domainID, userID uuid.UUID) (Role, bool) {
 }
 
 func (s *Service) IsMember(domainID, userID uuid.UUID) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "IsMember", "", func(rows *Service) error {
+			dbResult0 = rows.IsMember(domainID, userID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	_, ok := s.RoleIn(domainID, userID)
 	return ok
 }
 
 func (s *Service) Members(domainID uuid.UUID) map[uuid.UUID]Role {
+	if s.db != nil {
+		var dbResult0 map[uuid.UUID]Role
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "Members", "", func(rows *Service) error {
+			dbResult0 = rows.Members(domainID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make(map[uuid.UUID]Role, len(s.members[domainID]))
@@ -732,6 +917,19 @@ type JoinOutcome struct {
 // JoinByUUID implements the team join contract: blacklist first (permanent,
 // regardless of later join-type changes), then join_type handling.
 func (s *Service) JoinByUUID(actor, teamID uuid.UUID, inviteToken, message string) (JoinOutcome, error) {
+	if s.db != nil {
+		var dbResult0 JoinOutcome
+		var dbResult1 error
+		databaseError := s.runDatabase(teamID.String(), actor, true, "JoinByUUID", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.JoinByUUID(actor, teamID, inviteToken, message)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if actor == uuid.Nil || teamID == uuid.Nil {
 		return JoinOutcome{}, ErrInvalidInput
 	}
@@ -792,6 +990,18 @@ func (s *Service) addMemberLocked(domainID, userID uuid.UUID, role Role) {
 // AddInviteToken registers a one-shot join token for invite-only teams
 // (administrative/testing seam; production issues tokens per invitation row).
 func (s *Service) AddInviteToken(domainID uuid.UUID, token string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, true, "AddInviteToken", "", func(rows *Service) error {
+			dbResult0 = rows.AddInviteToken(domainID, token)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return ErrInvalidInput
@@ -809,6 +1019,18 @@ func (s *Service) AddInviteToken(domainID uuid.UUID, token string) error {
 }
 
 func (s *Service) Blacklist(domainID, actor, userID uuid.UUID, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(domainID.String(), actor, true, "Blacklist", reason, func(rows *Service) error {
+			dbResult0 = rows.Blacklist(domainID, actor, userID, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.domains[domainID]; !ok {
@@ -837,6 +1059,18 @@ func (s *Service) Blacklist(domainID, actor, userID uuid.UUID, reason string) er
 // SetJoinType lets tests and administrators flip join policy; blacklisted
 // users remain excluded, which the join flow re-verifies on every attempt.
 func (s *Service) SetJoinType(domainID uuid.UUID, joinType JoinType) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, true, "SetJoinType", "", func(rows *Service) error {
+			dbResult0 = rows.SetJoinType(domainID, joinType)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if joinType != JoinOpen && joinType != JoinInvite && joinType != JoinClosed {
 		return ErrInvalidInput
 	}
@@ -871,6 +1105,18 @@ var creationPermissions = PermProblemCreate | PermContestCreate | PermBlogCreate
 // domain of a user (convention: personal domain UUID == user UUID; no row
 // exists in domain.domains).
 func (s *Service) IsPersonalDomain(domainID uuid.UUID) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "IsPersonalDomain", "", func(rows *Service) error {
+			dbResult0 = rows.IsPersonalDomain(domainID)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if domainID == uuid.Nil || domainID == GlobalDomainID {
 		return false
 	}
@@ -885,6 +1131,18 @@ func (s *Service) IsPersonalDomain(domainID uuid.UUID) bool {
 // hard gates -> personal-domain rules -> domain override -> global override
 // -> domain role -> global baseline -> fail closed.
 func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) Decision {
+	if s.db != nil {
+		var dbResult0 Decision
+		databaseError := s.runDatabase(domainID.String(), actor, false, "Authorize", "", func(rows *Service) error {
+			dbResult0 = rows.Authorize(actor, domainID, permission)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return deny("account_inactive")
 	}
@@ -928,6 +1186,18 @@ func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) De
 }
 
 func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(domainID.String(), actor, false, "Authorized", "", func(rows *Service) error {
+			dbResult0 = rows.Authorized(actor, domainID, permission)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	return s.Authorize(actor, domainID, permission).Allowed
 }
 
@@ -961,6 +1231,18 @@ func (s *Service) personalDomainLocked(actor, domainID uuid.UUID, permission Per
 // actions require membership (Authorized), global-domain personal actions
 // default-allow (AllowedByDefault).
 func (s *Service) AllowedByDefault(actor, domainID uuid.UUID, permission Permission) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(domainID.String(), actor, false, "AllowedByDefault", "", func(rows *Service) error {
+			dbResult0 = rows.AllowedByDefault(actor, domainID, permission)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return false
 	}
@@ -974,6 +1256,18 @@ func (s *Service) AllowedByDefault(actor, domainID uuid.UUID, permission Permiss
 // MayViewTeamSubmissions authorizes scope=team listings: team members,
 // team admins and above, and platform admins.
 func (s *Service) MayViewTeamSubmissions(teamID, actor uuid.UUID) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(teamID.String(), actor, false, "MayViewTeamSubmissions", "", func(rows *Service) error {
+			dbResult0 = rows.MayViewTeamSubmissions(teamID, actor)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if s.identities.IsAdmin(actor) {
 		return true
 	}
@@ -983,6 +1277,18 @@ func (s *Service) MayViewTeamSubmissions(teamID, actor uuid.UUID) bool {
 // IsDomainAdmin reports whether actor holds at least the admin rank inside
 // the domain (platform admins outrank every team hierarchy).
 func (s *Service) IsDomainAdmin(domainID, actor uuid.UUID) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(domainID.String(), actor, false, "IsDomainAdmin", "", func(rows *Service) error {
+			dbResult0 = rows.IsDomainAdmin(domainID, actor)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	if s.identities.IsAdmin(actor) {
 		return true
 	}
@@ -1025,6 +1331,7 @@ type RankError struct {
 }
 
 func (e *RankError) Error() string {
+
 	return "actor rank is insufficient for one or more targets"
 }
 
@@ -1033,6 +1340,19 @@ func (e *RankError) Error() string {
 // whole request, mirroring the transactional contract in
 // docs/domain-authorization.md.
 func (s *Service) BatchUpdatePermissions(actor, domainID uuid.UUID, scope string, updates []BatchPermissionUpdate, reason string) ([]OverrideView, error) {
+	if s.db != nil {
+		var dbResult0 []OverrideView
+		var dbResult1 error
+		databaseError := s.runDatabase(domainID.String(), actor, true, "BatchUpdatePermissions", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.BatchUpdatePermissions(actor, domainID, scope, updates, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return nil, ErrInvalidInput
 	}
@@ -1169,6 +1489,18 @@ func codesForMask(mask Permission) []string {
 
 // OverridesFor returns the effective override view for one user.
 func (s *Service) OverridesFor(domainID, userID uuid.UUID, global bool) OverrideView {
+	if s.db != nil {
+		var dbResult0 OverrideView
+		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "OverridesFor", "", func(rows *Service) error {
+			dbResult0 = rows.OverridesFor(domainID, userID, global)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var current Override
@@ -1191,6 +1523,18 @@ func (s *Service) OverridesFor(domainID, userID uuid.UUID, global bool) Override
 // lower ranks only, promotion to Admin or above requires SuperAdmin/Owner,
 // and the owner role moves only through TransferOwner.
 func (s *Service) ChangeMemberRole(actor, domainID, userID uuid.UUID, newRole Role) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(domainID.String(), actor, true, "ChangeMemberRole", "", func(rows *Service) error {
+			dbResult0 = rows.ChangeMemberRole(actor, domainID, userID, newRole)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if newRole != RoleMember && newRole != RoleAdmin && newRole != RoleSuperAdmin && newRole != RoleOwner {
 		return ErrInvalidInput
 	}
@@ -1238,6 +1582,18 @@ func (s *Service) ChangeMemberRole(actor, domainID, userID uuid.UUID, newRole Ro
 // admin.  The root-domain owner is database-managed and never transferable
 // through the API.
 func (s *Service) TransferOwner(actor, domainID, newOwner uuid.UUID) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(domainID.String(), actor, true, "TransferOwner", "", func(rows *Service) error {
+			dbResult0 = rows.TransferOwner(actor, domainID, newOwner)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.domains[domainID]

@@ -27,7 +27,13 @@ func fileParam(r *http.Request) string {
 
 // Every URL and byte request goes through this gate. No MinIO capability URL
 // or inline preview is exposed, so downloading never bypasses authentication.
+func (s *Server) authorizeFileMetadata(next http.Handler) http.Handler {
+	return s.fileDownloadGate(next, false)
+}
 func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
+	return s.fileDownloadGate(next, true)
+}
+func (s *Server) fileDownloadGate(next http.Handler, verify bool) http.Handler {
 	protected := s.requireRecaptcha("file_download", true)(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := s.auth.ContextUser(r.Context())
@@ -40,21 +46,10 @@ func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
 			httpx.Fail(w, r, 400, "invalid_input", "invalid file id", nil)
 			return
 		}
-		// Problem managers (owner, manage grants, platform admins) download
-		// their problem's testdata by default; ordinary readers are denied on
-		// the generic route (testdata bytes are served through problem-scoped
-		// preview endpoints that enforce problem visibility).
-		record, err := s.storageService.Record(id.String())
+		record, err := s.downloadableFile(actor.ID, id.String())
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
-		}
-		if record.Category != storage.TestData || !s.problemService.CanManage(actor.ID, record.ProblemSlug) {
-			record, err = s.storageService.AuthorizeDownload(actor.ID, id.String())
-			if err != nil {
-				s.writeStorageError(w, r, err)
-				return
-			}
 		}
 		// The personal-drive alias must not provide a second path to other categories.
 		if chi.URLParam(r, "fileId") != "" && record.Category != storage.UserData {
@@ -69,7 +64,7 @@ func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
 		r = r.WithContext(context.WithValue(r.Context(), downloadRecordKey{}, record))
-		if record.Category == storage.Assets {
+		if !verify || record.Category == storage.Assets {
 			next.ServeHTTP(w, r)
 		} else {
 			protected.ServeHTTP(w, r)
@@ -302,8 +297,8 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 }
 
 // cleanupReplacedPath implements cloud-drive replace semantics: after a
-// file lands on an occupied path, older records at the same path are hard
-// deleted — unless a testdata draft/published revision still references
+// file lands on an occupied path, older unreferenced records at the same path are hidden
+// while bytes and registry history remain — unless a testdata draft/published revision still references
 // them, in which case they stay (immutable history) and the caller's list
 // keeps both (the panel surfaces the newest).
 func (s *Server) cleanupReplacedPath(actorID uuid.UUID, slug string, keep storage.FileRecord) {

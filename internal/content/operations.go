@@ -9,7 +9,7 @@ import (
 // Operation is one immutable audit record for a content mutation — every
 // create/edit/retract/restore/moderation/lock/pin/exposure change writes
 // exactly one row.  Mirrors audit.events in the SQL contract; rides the
-// content service snapshot for durability.
+// independent SQL rows for durability.
 type Operation struct {
 	ID         uuid.UUID      `json:"id"`
 	EntityType string         `json:"entityType"` // post | comment | discussion | discussion_post
@@ -45,19 +45,20 @@ const (
 	EntityDiscussionPost = "discussion_post"
 )
 
-const maxOperationsPerEntity = 1000
-
 // recordOperationLocked appends one audit row; expects s.mu to be held.
 func (s *Service) recordOperationLocked(entityType string, entityID uuid.UUID, slug, action string, actor uuid.UUID, reason string, detail map[string]any) {
-	s.operations = append(s.operations, Operation{
+	operation := Operation{
 		ID: uuid.New(), EntityType: entityType, EntityID: entityID, Slug: slug,
 		Action: action, ActorID: actor, Reason: reason, Detail: detail,
 		OccurredAt: time.Now().UTC(),
-	})
+	}
+	if s.operationSink != nil {
+		s.operationSink(operation)
+	}
+	s.operations = append(s.operations, operation)
 }
 
-// operationsFor returns the audit rows for one entity, newest last, capped
-// at the most recent maxOperationsPerEntity entries; expects s.mu held.
+// operationsFor returns the complete audit trail, oldest first.
 func (s *Service) operationsForLocked(entityType string, entityID uuid.UUID) []Operation {
 	out := make([]Operation, 0, 16)
 	for _, op := range s.operations {
@@ -65,24 +66,25 @@ func (s *Service) operationsForLocked(entityType string, entityID uuid.UUID) []O
 			out = append(out, op)
 		}
 	}
-	if len(out) > maxOperationsPerEntity {
-		out = out[len(out)-maxOperationsPerEntity:]
-	}
 	return out
-}
-
-// trimOperationsLocked bounds the global log (oldest dropped first) so the
-// snapshot document cannot grow unbounded; expects s.mu held.
-func (s *Service) trimOperationsLocked() {
-	const globalCap = 20000
-	if len(s.operations) > globalCap {
-		s.operations = s.operations[len(s.operations)-globalCap:]
-	}
 }
 
 // PostOperations returns the audit trail of one blog; visibility follows
 // the blog itself (authors and moderators see moderated/retracted posts).
 func (s *Service) PostOperations(actor uuid.UUID, slug string) ([]Operation, error) {
+	if s.db != nil {
+		var dbResult0 []Operation
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "PostOperations", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.PostOperations(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	stored, err := s.postBySlugLocked(slug)
@@ -97,6 +99,19 @@ func (s *Service) PostOperations(actor uuid.UUID, slug string) ([]Operation, err
 
 // DiscussionOperations returns the audit trail of one thread.
 func (s *Service) DiscussionOperations(actor, discussionID uuid.UUID) ([]Operation, error) {
+	if s.db != nil {
+		var dbResult0 []Operation
+		var dbResult1 error
+		databaseError := s.runDatabase(discussionID.String(), actor, false, "DiscussionOperations", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.DiscussionOperations(actor, discussionID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	stored, ok := s.discussions[discussionID]
@@ -123,9 +138,41 @@ func (s *Service) ReplyOperations(store *replyStore, actor, replyID uuid.UUID) (
 
 // CommentOperations / FloorOperations are the typed wrappers.
 func (s *Service) CommentOperations(actor, commentID uuid.UUID) ([]Operation, error) {
+	if s.db != nil {
+		var dbResult0 []Operation
+		var dbResult1 error
+		databaseError := s.runDatabase(commentID.String(), actor, false, "CommentOperations", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CommentOperations(actor, commentID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.ReplyOperations(&s.commentStore, actor, commentID)
 }
 
 func (s *Service) FloorOperations(actor, floorID uuid.UUID) ([]Operation, error) {
+	if s.db != nil {
+		var dbResult0 []Operation
+		var dbResult1 error
+		databaseError := s.runDatabase(floorID.String(), actor, false, "FloorOperations", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.FloorOperations(actor, floorID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	return s.ReplyOperations(&s.floorStore, actor, floorID)
+}
+
+func (s *Service) SetOperationSink(sink func(Operation)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.operationSink = sink
 }

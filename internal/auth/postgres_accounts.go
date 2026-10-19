@@ -1,0 +1,289 @@
+package auth
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func (s *Service) sqlAdminUsers(query, role string, active *bool, page, pageSize int) ([]AdminUser, int) {
+	where := `WHERE ($1='' OR strpos(lower(email),$1)>0 OR strpos(lower(display_name),$1)>0) AND ($2='' OR role::text=$2) AND ($3::boolean IS NULL OR is_active=$3)`
+	query = strings.ToLower(strings.TrimSpace(query))
+	var total int
+	if err := s.db.QueryRow(`SELECT count(*) FROM auth.users `+where, query, role, active).Scan(&total); err != nil {
+		panic(err)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 50
+	}
+	rows, err := s.db.Query(`SELECT id,email,display_name,role::text,is_active,created_at FROM auth.users `+where+` ORDER BY created_at,id LIMIT $4 OFFSET $5`, query, role, active, pageSize, (page-1)*pageSize)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	out := []AdminUser{}
+	for rows.Next() {
+		var u AdminUser
+		if err := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.IsActive, &u.CreatedAt); err != nil {
+			panic(err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	return out, total
+}
+
+func (s *Service) sqlSearchUsers(query string, limit int) []UserSearchHit {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return []UserSearchHit{}
+	}
+	if limit < 1 || limit > 50 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,CASE WHEN lower(email)=lower($1) THEN email ELSE '' END FROM auth.users WHERE lower(email)=lower($1) OR strpos(lower(display_name),lower($1))>0 ORDER BY CASE WHEN lower(email)=lower($1) THEN 0 WHEN strpos(lower(display_name),lower($1))=1 THEN 1 ELSE 2 END,created_at DESC,id LIMIT $2`, query, limit)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	out := []UserSearchHit{}
+	for rows.Next() {
+		var u UserSearchHit
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.Email); err != nil {
+			panic(err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func (s *Service) sqlPublicUsers(query, cursor string, limit int) PublicUserPage {
+	query = strings.ToLower(strings.TrimSpace(query))
+	offset := 0
+	if raw, err := base64.URLEncoding.DecodeString(cursor); err == nil {
+		if value, err := strconv.Atoi(string(raw)); err == nil && value >= 0 {
+			offset = value
+		}
+	}
+	if limit < 1 || limit > 100 {
+		limit = 20
+	}
+	where := `WHERE ($1='' OR strpos(lower(display_name),$1)>0 OR strpos(lower(COALESCE(profile->>'signature','')),$1)>0)`
+	p := PublicUserPage{Items: []PublicUserSummary{}}
+	if err := s.db.QueryRow(`SELECT count(*) FROM auth.users `+where, query).Scan(&p.Total); err != nil {
+		panic(err)
+	}
+	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,created_at FROM auth.users `+where+` ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`, query, limit, offset)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u PublicUserSummary
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.CreatedAt); err != nil {
+			panic(err)
+		}
+		p.Items = append(p.Items, u)
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	if offset+len(p.Items) < p.Total {
+		p.NextCursor = base64.URLEncoding.EncodeToString([]byte(strconv.Itoa(offset + len(p.Items))))
+	}
+	return p
+}
+
+func (s *Service) sqlProfile(id, viewer uuid.UUID) (PublicProfile, bool) {
+	var raw []byte
+	err := s.db.QueryRow(`SELECT profile FROM auth.users WHERE id=$1`, id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PublicProfile{}, false
+	}
+	if err != nil {
+		panic(err)
+	}
+	var p PublicProfile
+	if err := json.Unmarshal(raw, &p); err != nil {
+		panic(err)
+	}
+	if p.ProfileVisibility == ProfileVisibilityPublic || viewer == id || (p.ProfileVisibility == ProfileVisibilityRegistered && viewer != uuid.Nil) {
+		return p, true
+	}
+	return PublicProfile{}, false
+}
+
+func (s *Service) sqlProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
+	if _, ok := s.sqlUser(id); !ok {
+		return nil, false
+	}
+	rows, err := s.db.Query(`SELECT data FROM auth.profile_revisions WHERE user_id=$1 ORDER BY revision_no`, id)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	out := []ProfileRevision{}
+	for rows.Next() {
+		var raw []byte
+		var r ProfileRevision
+		if err := rows.Scan(&raw); err != nil {
+			panic(err)
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			panic(err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	return out, true
+}
+
+func applyProfile(x *account, id uuid.UUID, input ProfileInput) error {
+	next := x.profile
+	if input.DisplayName != nil {
+		next.DisplayName = strings.TrimSpace(*input.DisplayName)
+	}
+	if input.Bio != nil {
+		next.Bio = strings.TrimSpace(*input.Bio)
+	}
+	if input.Signature != nil {
+		next.Signature = strings.TrimSpace(*input.Signature)
+	}
+	if input.AvatarURL != nil {
+		next.AvatarURL = strings.TrimSpace(*input.AvatarURL)
+	}
+	if input.ProfileVisibility != nil {
+		next.ProfileVisibility = *input.ProfileVisibility
+	}
+	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 || len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) || !validProfileVisibility(next.ProfileVisibility) || !validRevisionReason(input.Reason) {
+		return ErrInvalidProfile
+	}
+	if next == x.profile {
+		return nil
+	}
+	next.UserID = id
+	next.UpdatedAt = time.Now().UTC()
+	x.profile = next
+	x.user.DisplayName = next.DisplayName
+	x.revisions = append(x.revisions, ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: next, ChangedBy: id, Reason: strings.TrimSpace(input.Reason), CreatedAt: next.UpdatedAt})
+	return nil
+}
+
+func (s *Service) sqlUpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevision, error) {
+	x, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error { return applyProfile(x, id, input) })
+	if err != nil {
+		return ProfileRevision{}, err
+	}
+	return x.revisions[len(x.revisions)-1], nil
+}
+
+func (s *Service) sqlRestoreProfile(id, revisionID uuid.UUID, reason string) (ProfileRevision, error) {
+	x, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error {
+		if !validRevisionReason(reason) {
+			return ErrInvalidProfile
+		}
+		for _, revision := range x.revisions {
+			if revision.ID == revisionID {
+				p := revision.Profile
+				p.UpdatedAt = time.Now().UTC()
+				x.profile = p
+				x.user.DisplayName = p.DisplayName
+				x.revisions = append(x.revisions, ProfileRevision{ID: uuid.New(), RevisionNo: len(x.revisions) + 1, Profile: p, ChangedBy: id, Reason: strings.TrimSpace(reason), CreatedAt: p.UpdatedAt})
+				return nil
+			}
+		}
+		return ErrInvalidProfile
+	})
+	if err != nil {
+		return ProfileRevision{}, err
+	}
+	return x.revisions[len(x.revisions)-1], nil
+}
+
+func (s *Service) sqlPreferences(id uuid.UUID, input PreferencesInput) (User, error) {
+	x, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error {
+		if input.PreferredLocale != nil {
+			locale := strings.TrimSpace(*input.PreferredLocale)
+			if !validLocale(locale) {
+				return ErrInvalidProfile
+			}
+			x.user.PreferredLocale = locale
+		}
+		if input.DefaultCodeOpen != nil {
+			x.user.DefaultCodeOpen = *input.DefaultCodeOpen
+		}
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return x.user, nil
+}
+
+func (s *Service) sqlEmail(id uuid.UUID, password, email string) (User, error) {
+	x, err := s.sqlMutateAccount(id, func(x *account, tx *sql.Tx) error {
+		if bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
+			return ErrUnauthorized
+		}
+		normalized, err := normalizeEmail(email)
+		if err != nil {
+			return err
+		}
+		if x.user.Email != normalized {
+			x.user.Email = normalized
+			return revokeUserSessions(tx, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return x.user, nil
+}
+
+func (s *Service) sqlPassword(id uuid.UUID, current, next string) error {
+	_, err := s.sqlMutateAccount(id, func(x *account, tx *sql.Tx) error {
+		if bcrypt.CompareHashAndPassword(x.hash, []byte(current)) != nil {
+			return ErrUnauthorized
+		}
+		if err := validatePassword(next); err != nil {
+			return err
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+		x.hash = hash
+		return revokeUserSessions(tx, id)
+	})
+	return err
+}
+
+func (s *Service) sqlCaptcha(verification CaptchaVerification) {
+	verification.VerifiedAt = time.Now().UTC()
+	raw, err := json.Marshal(verification)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := s.db.ExecContext(context.Background(), `INSERT INTO auth.captcha_verifications(data) VALUES($1)`, raw); err != nil {
+		panic(err)
+	}
+}

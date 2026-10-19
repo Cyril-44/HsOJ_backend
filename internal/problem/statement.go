@@ -37,9 +37,8 @@ func (s *Service) normalizeBranches(in []LocalizedContent) ([]LocalizedContent, 
 	seen := map[string]bool{}
 	for _, content := range cloneBranches(in) {
 		content.Title = strings.TrimSpace(content.Title)
-		// Disabled branches do not validate stale editor body/template fields.
 		if content.Title == "" {
-			continue
+			return nil, ErrInvalidInput
 		}
 		content.Branch = strings.TrimSpace(content.Branch)
 		content.Language = canonicalLocale(content.Language)
@@ -169,6 +168,12 @@ func cloneBranches(in []LocalizedContent) []LocalizedContent {
 		out[i] = c
 	}
 	return out
+}
+
+// CloneContent preserves statement data while giving editors and translators
+// independent sample pointers and section slices.
+func CloneContent(content LocalizedContent) LocalizedContent {
+	return cloneBranches([]LocalizedContent{content})[0]
 }
 
 func cloneRevision(in Revision) Revision {

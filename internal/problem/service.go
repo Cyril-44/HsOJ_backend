@@ -1,7 +1,7 @@
 package problem
 
 import (
-	"unicode/utf8"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"hsoj/internal/domain"
@@ -338,6 +339,7 @@ func (s *Service) SetTestAssetStore(store TestAssetStore) {
 }
 
 type Service struct {
+	db                    *sql.DB
 	testAssetStore        TestAssetStore
 	statementPDFValidator func(uuid.UUID) error
 	mu                    sync.RWMutex
@@ -352,9 +354,9 @@ type Service struct {
 	testdata        map[uuid.UUID]TestDataRevision
 	problemTestData map[uuid.UUID][]uuid.UUID
 	tagsByKey       map[string]Tag
-	dirtyEntities   map[string]struct{}
-	identities      IdentityDirectory
-	domains         DomainPermissions
+
+	identities IdentityDirectory
+	domains    DomainPermissions
 }
 
 func NewService(identities ...IdentityDirectory) *Service {
@@ -392,6 +394,18 @@ func (s *Service) SetDomainPermissions(permissions DomainPermissions) {
 }
 
 func (s *Service) Banks() []Bank {
+	if s.db != nil {
+		var dbResult0 []Bank
+		databaseError := s.runDatabase("", uuid.Nil, false, "Banks", "", func(rows *Service) error {
+			dbResult0 = rows.Banks()
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Bank, 0, len(s.banks))
@@ -408,6 +422,19 @@ func (s *Service) Banks() []Bank {
 }
 
 func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
+	if s.db != nil {
+		var dbResult0 Bank
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, true, "CreateBank", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateBank(actor, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if actor == uuid.Nil {
@@ -444,11 +471,23 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 	}
 	s.banks[bank.ID] = bank
 	s.banksBySlug[bank.Slug] = bank.ID
-	s.markDirty("catalog", catalogID)
+
 	return bank, nil
 }
 
 func (s *Service) Types() []TypeDefinition {
+	if s.db != nil {
+		var dbResult0 []TypeDefinition
+		databaseError := s.runDatabase("", uuid.Nil, false, "Types", "", func(rows *Service) error {
+			dbResult0 = rows.Types()
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]TypeDefinition, 0, len(s.typeOrder))
@@ -459,6 +498,18 @@ func (s *Service) Types() []TypeDefinition {
 }
 
 func (s *Service) IntegrityIssues() []IntegrityIssue {
+	if s.db != nil {
+		var dbResult0 []IntegrityIssue
+		databaseError := s.runDatabase("", uuid.Nil, false, "IntegrityIssues", "", func(rows *Service) error {
+			dbResult0 = rows.IntegrityIssues()
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	issues := make([]IntegrityIssue, 0)
@@ -505,6 +556,18 @@ type ListFilter struct {
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
+	if s.db != nil {
+		var dbResult0 []ProblemSummary
+		databaseError := s.runDatabase("", actor, false, "ListProblems", "", func(rows *Service) error {
+			dbResult0 = rows.ListProblems(actor, filter...)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	var f ListFilter
 	if len(filter) != 0 {
 		f = filter[0]
@@ -563,6 +626,19 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 }
 
 func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase("", actor, true, "CreateProblem", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateProblem(actor, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if actor == uuid.Nil {
@@ -666,18 +742,31 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
-		Branches: locales,
+		Branches:  locales,
 		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	s.problems[p.ID] = p
 	s.problemsBySlug[p.Slug] = p.ID
-	s.markDirty("problem", p.ID.String())
+
 	return s.detailLocked(p), nil
 }
 
 func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "Problem", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Problem(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -693,6 +782,19 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 // wrap assets never leave the service for readers).  Internal pipelines
 // (judge, grants) keep using Problem for the full configuration.
 func (s *Service) ReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "ReaderProblem", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ReaderProblem(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -707,6 +809,19 @@ func (s *Service) ReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, er
 // visibility); the service still applies the reader projection unless the
 // actor holds edit rights on the problem itself.
 func (s *Service) SystemReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "SystemReaderProblem", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SystemReaderProblem(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -731,6 +846,19 @@ func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemD
 
 // ReaderRevisions is the projection counterpart of Revisions.
 func (s *Service) ReaderRevisions(actor uuid.UUID, slug string) ([]Revision, error) {
+	if s.db != nil {
+		var dbResult0 []Revision
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "ReaderRevisions", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ReaderRevisions(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -751,6 +879,19 @@ func (s *Service) ReaderRevisions(actor uuid.UUID, slug string) ([]Revision, err
 // bypass) that have already made their own authorization decision; it never
 // serves user-facing requests directly.
 func (s *Service) SystemProblem(slug string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, uuid.Nil, false, "SystemProblem", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SystemProblem(slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -761,6 +902,19 @@ func (s *Service) SystemProblem(slug string) (ProblemDetail, error) {
 }
 
 func (s *Service) UpdateProblem(actor uuid.UUID, slug string, update ProblemUpdate) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "UpdateProblem", update.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateProblem(actor, slug, update)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -822,6 +976,18 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 }
 
 func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
+	if s.db != nil {
+		var dbResult0 error
+		databaseError := s.runDatabase(slug, actor, true, "DeleteProblem", reason, func(rows *Service) error {
+			dbResult0 = rows.DeleteProblem(actor, slug, reason)
+			return dbResult0
+		})
+		if databaseError != nil {
+			return databaseError
+		}
+		return dbResult0
+	}
+
 	if !validRevisionReason(reason) {
 		return ErrInvalidInput
 	}
@@ -854,6 +1020,19 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
 }
 
 func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "RestoreProblem", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreProblem(actor, slug, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validRevisionReason(reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -894,6 +1073,19 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 }
 
 func (s *Service) Revisions(actor uuid.UUID, slug string) ([]Revision, error) {
+	if s.db != nil {
+		var dbResult0 []Revision
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "Revisions", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Revisions(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -904,6 +1096,19 @@ func (s *Service) Revisions(actor uuid.UUID, slug string) ([]Revision, error) {
 }
 
 func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "RestoreRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.RestoreRevision(actor, slug, revisionID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validRevisionReason(reason) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -932,6 +1137,19 @@ func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.
 }
 
 func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "PublishRevision", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.PublishRevision(actor, slug, revisionID, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if revisionID == uuid.Nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -965,6 +1183,19 @@ func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.
 }
 
 func (s *Service) Branches(actor uuid.UUID, slug string) ([]LocalizedContent, error) {
+	if s.db != nil {
+		var dbResult0 []LocalizedContent
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "Branches", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Branches(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	detail, err := s.Problem(actor, slug)
 	if err != nil {
 		return nil, err
@@ -973,6 +1204,19 @@ func (s *Service) Branches(actor uuid.UUID, slug string) ([]LocalizedContent, er
 }
 
 func (s *Service) PutBranch(actor uuid.UUID, slug string, branch string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "PutBranch", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.PutBranch(actor, slug, branch, content, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	branch = strings.TrimSpace(branch)
 	if !validRevisionReason(reason) || !validBranch(branch) || !validBranch(content.Branch) || branch != content.Branch {
 		return ProblemDetail{}, ErrInvalidInput
@@ -1003,6 +1247,19 @@ func (s *Service) PutBranch(actor uuid.UUID, slug string, branch string, content
 }
 
 func (s *Service) DeleteBranch(actor uuid.UUID, slug string, branch, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "DeleteBranch", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.DeleteBranch(actor, slug, branch, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if !validRevisionReason(reason) || !validBranch(branch) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -1030,6 +1287,19 @@ func (s *Service) DeleteBranch(actor uuid.UUID, slug string, branch, reason stri
 }
 
 func (s *Service) TestDataRevision(actor uuid.UUID, slug, id string) (TestDataRevision, error) {
+	if s.db != nil {
+		var dbResult0 TestDataRevision
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "TestDataRevision", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.TestDataRevision(actor, slug, id)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -1044,6 +1314,19 @@ func (s *Service) TestDataRevision(actor uuid.UUID, slug, id string) (TestDataRe
 	return revision, nil
 }
 func (s *Service) LatestPublishedTestData(actor uuid.UUID, slug string) (TestDataRevision, error) {
+	if s.db != nil {
+		var dbResult0 TestDataRevision
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "LatestPublishedTestData", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.LatestPublishedTestData(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -1060,6 +1343,19 @@ func (s *Service) LatestPublishedTestData(actor uuid.UUID, slug string) (TestDat
 // SystemLatestPublishedTestData is the SystemProblem counterpart for the
 // judge pipeline: no actor visibility filter, same published-revision rule.
 func (s *Service) SystemLatestPublishedTestData(slug string) (TestDataRevision, error) {
+	if s.db != nil {
+		var dbResult0 TestDataRevision
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, uuid.Nil, false, "SystemLatestPublishedTestData", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SystemLatestPublishedTestData(slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -1076,6 +1372,18 @@ func (s *Service) SystemLatestPublishedTestData(slug string) (TestDataRevision, 
 }
 
 func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(slug, actor, false, "Can", "", func(rows *Service) error {
+			dbResult0 = rows.Can(actor, slug, permission)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -1083,10 +1391,35 @@ func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool 
 }
 
 func (s *Service) CanManage(actor uuid.UUID, slug string) bool {
+	if s.db != nil {
+		var dbResult0 bool
+		databaseError := s.runDatabase(slug, actor, false, "CanManage", "", func(rows *Service) error {
+			dbResult0 = rows.CanManage(actor, slug)
+			return nil
+		})
+		if databaseError != nil {
+			panic(databaseError)
+		}
+		return dbResult0
+	}
+
 	return s.Can(actor, slug, PermissionManage)
 }
 
 func (s *Service) Grants(actor uuid.UUID, slug string) ([]Grant, error) {
+	if s.db != nil {
+		var dbResult0 []Grant
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, false, "Grants", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.Grants(actor, slug)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
@@ -1097,6 +1430,19 @@ func (s *Service) Grants(actor uuid.UUID, slug string) ([]Grant, error) {
 }
 
 func (s *Service) CreateGrant(actor uuid.UUID, slug string, input GrantInput) ([]Grant, error) {
+	if s.db != nil {
+		var dbResult0 []Grant
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "CreateGrant", input.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.CreateGrant(actor, slug, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -1125,6 +1471,19 @@ func (s *Service) CreateGrant(actor uuid.UUID, slug string, input GrantInput) ([
 }
 
 func (s *Service) UpdateGrant(actor uuid.UUID, slug, grantID string, input GrantInput) ([]Grant, error) {
+	if s.db != nil {
+		var dbResult0 []Grant
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "UpdateGrant", input.Reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.UpdateGrant(actor, slug, grantID, input)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -1150,6 +1509,19 @@ func (s *Service) UpdateGrant(actor uuid.UUID, slug, grantID string, input Grant
 }
 
 func (s *Service) DeleteGrant(actor uuid.UUID, slug, grantID string) ([]Grant, error) {
+	if s.db != nil {
+		var dbResult0 []Grant
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "DeleteGrant", "", func(rows *Service) error {
+			dbResult0, dbResult1 = rows.DeleteGrant(actor, slug, grantID)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(slug)
@@ -1244,7 +1616,7 @@ func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (Pro
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	p.UpdatedAt = revision.CreatedAt
-	s.markDirty("problem", p.ID.String())
+
 	return s.detailLocked(p), nil
 }
 
@@ -1298,6 +1670,19 @@ func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
 // names the branch (e.g. AI-中译英-20260930); an existing branch with the
 // same name is replaced (same-day re-translate overwrites in place).
 func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "ApplyTranslatedBranch", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.ApplyTranslatedBranch(actor, slug, content, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	content.Branch = strings.TrimSpace(content.Branch)
 	content.Language = canonicalLocale(content.Language)
 	if actor == uuid.Nil || !validBranch(content.Branch) || !validLanguage(content.Language) ||
@@ -1363,6 +1748,19 @@ func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
 // visibility.  Platform administrators only — this is the "管理员可提升为
 // 全域公开" tier transition, recorded with a mandatory reason.
 func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, reason string) (ProblemDetail, error) {
+	if s.db != nil {
+		var dbResult0 ProblemDetail
+		var dbResult1 error
+		databaseError := s.runDatabase(slug, actor, true, "SetGlobalExposure", reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.SetGlobalExposure(actor, slug, exposed, reason)
+			return dbResult1
+		})
+		if databaseError != nil {
+			return dbResult0, databaseError
+		}
+		return dbResult0, dbResult1
+	}
+
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -1377,7 +1775,7 @@ func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, 
 	}
 	p.IsGloballyExposed = exposed
 	p.UpdatedAt = time.Now().UTC()
-	s.markDirty("problem", p.ID.String())
+
 	return s.detailLocked(p), nil
 }
 
