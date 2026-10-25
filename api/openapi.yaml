@@ -1917,6 +1917,9 @@ paths:
         mirrored site-wide via expose); `ownerId` filters by creator. Both
         stack with the caller's visibility rules; without filters the
         behaviour is unchanged (all visible).
+        Branches in list summaries include only branch, language and title.
+        Statement bodies, samples, sections and PDFs are served by the detail
+        endpoint. Directory reads do not load drafts or testdata histories.
       security: [{bearerAuth: []}]
       parameters:
         - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}

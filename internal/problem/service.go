@@ -404,15 +404,11 @@ func (s *Service) SetDomainPermissions(permissions DomainPermissions) {
 
 func (s *Service) Banks() []Bank {
 	if s.db != nil {
-		var dbResult0 []Bank
-		databaseError := s.runDatabase("", uuid.Nil, false, "Banks", "", func(rows *Service) error {
-			dbResult0 = rows.Banks()
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
+		banks, err := s.databaseBanks()
+		if err != nil {
+			panic(err)
 		}
-		return dbResult0
+		return banks
 	}
 
 	s.mu.RLock()
@@ -566,15 +562,11 @@ type ListFilter struct {
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
 	if s.db != nil {
-		var dbResult0 []ProblemSummary
-		databaseError := s.runDatabase("", actor, false, "ListProblems", "", func(rows *Service) error {
-			dbResult0 = rows.ListProblems(actor, filter...)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
+		items, err := s.databaseProblemDirectory(actor, filter...)
+		if err != nil {
+			panic(err)
 		}
-		return dbResult0
+		return items
 	}
 
 	var f ListFilter
@@ -1624,6 +1616,9 @@ func (s *Service) summaryOptionsLocked(p *storedProblem, includeTemplates bool) 
 	if !includeTemplates {
 		for i := range summary.Languages {
 			summary.Languages[i].Template = ""
+		}
+		for i, branch := range summary.CurrentRevision.Branches {
+			summary.CurrentRevision.Branches[i] = LocalizedContent{Branch: branch.Branch, Language: branch.Language, Title: branch.Title}
 		}
 	}
 	return summary

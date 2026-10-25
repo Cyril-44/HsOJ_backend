@@ -181,15 +181,11 @@ func (s *Service) canonicalTagName(name string) (string, bool) {
 // (empty q returns the most used tags), ordered by usageCount descending.
 func (s *Service) ListTags(q string, limit int) []Tag {
 	if s.db != nil {
-		var dbResult0 []Tag
-		databaseError := s.runDatabase("", uuid.Nil, false, "ListTags", "", func(rows *Service) error {
-			dbResult0 = rows.ListTags(q, limit)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
+		tags, err := s.databaseTags(q, limit)
+		if err != nil {
+			panic(err)
 		}
-		return dbResult0
+		return tags
 	}
 
 	s.mu.RLock()

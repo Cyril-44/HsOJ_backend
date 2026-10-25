@@ -89,6 +89,12 @@ change.
     business caches, checkpoint tables or asynchronous business-state saves.
     Isolated test fixtures may exercise pure business validation.
 
+    Problem directories query banks and tag counts directly; listing projects
+    only the current and last published revision's titles and metadata. Never
+    hydrate unrelated draft, statement or testdata histories for a directory.
+    Permission facts may be shared only within the current read, never cached
+    between requests. List summaries omit full statement content.
+
 12. Every statement branch must have a non-empty trimmed title; a blank title
     rejects the entire write instead of omitting a branch. At least one branch
     must remain. Each language
