@@ -180,5 +180,6 @@ func cloneRevision(in Revision) Revision {
 	in.Branches = cloneBranches(in.Branches)
 	in.TypeConfig = cloneMap(in.TypeConfig)
 	in.PublishedAt = copyPointer(in.PublishedAt)
+	in.metadata = cloneMetadata(in.metadata)
 	return in
 }

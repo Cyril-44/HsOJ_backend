@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
 )
@@ -283,5 +284,61 @@ func TestImportFileNameDecodesPercentEncoding(t *testing.T) {
 	name := importFileName(&http.Response{}, target, "")
 	if name != "SCP2026 S1 全卷.pdf" {
 		t.Fatalf("percent-decoded name: %q", name)
+	}
+}
+
+func TestImportTmpfileArchiveCDN(t *testing.T) {
+	const direct = "https://zip4.tempfilestorage.link/public/2026-10-20/540beb4b-a4ba-49a8-b45e-3a97a7c4bc94/space_schemes_organizer_draft_v1.zip"
+	stub := &importStub{responses: map[string]stubResponse{
+		direct:                          {status: 200, headers: map[string]string{"Content-Type": "application/zip"}, body: "zip-fixture"},
+		"https://tmpfile.link/archive":  {status: 302, headers: map[string]string{"Location": direct}},
+		"https://tmpfile.link/bad-port": {status: 302, headers: map[string]string{"Location": "https://zip4.tempfilestorage.link:444/file.zip"}},
+		"https://tmpfile.link/bad-user": {status: 302, headers: map[string]string{"Location": "https://user:secret@zip4.tempfilestorage.link/file.zip"}},
+	}}
+	s, token := importFixture(t, stub, false)
+	for _, link := range []string{direct, "https://tmpfile.link/archive"} {
+		w := importRequest(t, s, token, "", `{"category":"assets","url":"`+link+`"}`)
+		if w.Code != 201 {
+			t.Fatalf("CDN import: %d %s", w.Code, w.Body.String())
+		}
+		record := importEnvelope(t, w)
+		if record["contentType"] != "application/zip" {
+			t.Fatal(record)
+		}
+		content, err := s.storageService.Get(context.Background(), record["id"].(string))
+		if err != nil || content != "zip-fixture" {
+			t.Fatalf("CDN content lost: %q %v", content, err)
+		}
+	}
+	for _, link := range []string{"https://tmpfile.link/bad-port", "https://tmpfile.link/bad-user", "https://zip4.tempfilestorage.link.example/file.zip"} {
+		w := importRequest(t, s, token, "", `{"category":"assets","url":"`+link+`"}`)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "import_invalid_url") {
+			t.Fatalf("invalid link accepted: %d %s", w.Code, w.Body.String())
+		}
+	}
+	fetched, err := s.fetchImport(context.Background(), "https://tmpfile.link/archive", "")
+	if err != nil || fetched.Name != "space_schemes_organizer_draft_v1.zip" {
+		t.Fatalf("redirect filename lost: %+v %v", fetched, err)
+	}
+}
+
+func TestImportVerifiesBeforeConsumingProviderLink(t *testing.T) {
+	stub := &importStub{responses: map[string]stubResponse{
+		"https://file.io/once": {status: 200, body: "fixture"},
+	}}
+	s, token := importFixture(t, stub, true)
+	owner, err := s.auth.ParseAccess(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCreateProblem(t, s, owner, "import-once", uuid.Nil, problem.VisibilityPrivate, false)
+	body := `{"category":"testdata","problemSlug":"import-once","url":"https://file.io/once"}`
+	w := importRequest(t, s, token, "", body)
+	if w.Code != 403 || len(stub.calls) != 0 {
+		t.Fatalf("unverified request consumed provider link: %d calls=%d", w.Code, len(stub.calls))
+	}
+	w = importRequest(t, s, token, "file_write", body)
+	if w.Code != 201 || len(stub.calls) != 1 {
+		t.Fatalf("verified import: %d calls=%d: %s", w.Code, len(stub.calls), w.Body.String())
 	}
 }

@@ -162,7 +162,8 @@ func TestAllProblemTypesRoundTrip(t *testing.T) {
 	checkerID := newID()
 	outputOnly.Config = JobConfig{Checker: &CheckerConfig{Kind: "testlib", Source: ref(checkerID)}}
 	outputOnly.Files = append(baseFiles(), fileEntry(checkerID, "checker", "#include \"testlib.h\"\nint main(){}"))
-	outputOnly.Tests = []Test{{CaseID: newID(), Answer: answerID}}
+	outputOnly.Sources = []Source{}
+	outputOnly.Tests = []Test{{CaseID: newID(), Answer: answerID, Submission: sourceID}}
 
 	for name, job := range map[string]Job{
 		"traditional":                      traditional,
@@ -237,12 +238,7 @@ func TestJobValidationRejectsProtocolViolations(t *testing.T) {
 			j.Config = JobConfig{Interactor: ref(id), Communication: &CommunicationConfig{Mode: "dual_source"}}
 			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
 		}},
-		{"single communication without harness", func(j *Job) {
-			j.ProblemType = "communication"
-			id := uuid.NewString()
-			j.Config = JobConfig{Interactor: ref(id), Communication: &CommunicationConfig{Mode: "single_source"}}
-			j.Files = append(j.Files, fileEntry(id, "interactor", "x"))
-		}},
+
 		{"header with path in name", func(j *Job) {
 			id := newID()
 			j.Config.Headers = []HeaderFile{{Name: "../evil.h", FileID: id}}

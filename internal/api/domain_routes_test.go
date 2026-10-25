@@ -209,6 +209,7 @@ func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibi
 	t.Helper()
 	created, err := s.problemService.CreateProblem(mustUUID(ownerID), problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Task " + slug}}, TypeCode: "traditional",
+		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
 		Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {

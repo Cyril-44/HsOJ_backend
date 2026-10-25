@@ -306,14 +306,22 @@ func (s *Server) domainTeamMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type memberView struct {
-		UserID   uuid.UUID   `json:"userId"`
-		Role     domain.Role `json:"role"`
-		JoinedAt time.Time   `json:"-"`
-		Name     string      `json:"displayName,omitempty"`
+		AllowPermissions []string    `json:"allowPermissions"`
+		DenyPermissions  []string    `json:"denyPermissions"`
+		UserID           uuid.UUID   `json:"userId"`
+		Role             domain.Role `json:"role"`
+		JoinedAt         time.Time   `json:"-"`
+		Name             string      `json:"displayName,omitempty"`
 	}
 	items := make([]memberView, 0)
-	for userID, role := range s.domainService.Members(teamID) {
-		items = append(items, memberView{UserID: userID, Role: role, Name: s.auth.DisplayName(userID)})
+	members := s.domainService.Members(teamID)
+	ids := make([]uuid.UUID, 0, len(members))
+	for id := range members {
+		ids = append(ids, id)
+	}
+	overrides := s.domainService.OverridesForUsers(teamID, ids)
+	for userID, role := range members {
+		items = append(items, memberView{UserID: userID, Role: role, Name: s.auth.DisplayName(userID), AllowPermissions: overrides[userID].AllowPermissions, DenyPermissions: overrides[userID].DenyPermissions})
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
@@ -410,9 +418,18 @@ func (s *Server) listDomains(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.domainService.ListDomains(u.ID)})
 }
 
+func (s *Server) homepageProfile(w http.ResponseWriter, r *http.Request) {
+	profile, err := s.domainService.DomainProfile(s.optionalViewerID(r), domain.GlobalDomainID)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, profile)
+}
+
 func (s *Server) domainProfile(w http.ResponseWriter, r *http.Request) {
-	// Public homepage profiles: the root domain and public teams are
-	// readable without authentication (anonymous viewers get isMember=false).
+	// This generic domain route requires login; the service also enforces
+	// team membership and personal-profile visibility.
 	u := s.optionalViewerID(r)
 	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
 	if err != nil {
@@ -429,7 +446,7 @@ func (s *Server) domainProfile(w http.ResponseWriter, r *http.Request) {
 
 // patchDomainProfile updates the domain homepage markdown intro (and, for
 // team/personal domains, the icon).  Tier rules live in the service:
-// root = platform admin + description-only; team = owner/super_admin;
+// root = platform admin + description/countdowns; team = owner/super_admin;
 // personal = the owner user.
 func (s *Server) patchDomainProfile(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -439,20 +456,21 @@ func (s *Server) patchDomainProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Description *string `json:"description"`
-		IconURL     *string `json:"iconUrl"`
-		Reason      string  `json:"reason"`
+		Description *string             `json:"description"`
+		IconURL     *string             `json:"iconUrl"`
+		Countdowns  *[]domain.Countdown `json:"countdowns"`
+		Reason      string              `json:"reason"`
 	}
 	if decode(r, &input) != nil || len(input.Reason) > 2048 {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain profile request", nil)
 		return
 	}
-	if input.Description == nil && input.IconURL == nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "description or iconUrl is required", nil)
+	if input.Description == nil && input.IconURL == nil && input.Countdowns == nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "description, iconUrl or countdowns is required", nil)
 		return
 	}
 	profile, err := s.domainService.UpdateDomainProfile(u.ID, domainID, domain.DomainProfileInput{
-		Description: input.Description, IconURL: input.IconURL, Reason: input.Reason,
+		Description: input.Description, IconURL: input.IconURL, Countdowns: input.Countdowns, Reason: input.Reason,
 	})
 	if err != nil {
 		s.writeDomainError(w, r, err)

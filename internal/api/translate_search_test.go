@@ -146,9 +146,13 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		InputSpec: "输入两个整数。", OutputSpec: "输出它们的和。", Constraints: "$0 \\le n \\le 10$。",
 		Samples: []problem.StatementSample{{Input: &input, Output: &output, Explanation: "两个整数之和是五。"}, {Input: &empty, Output: &empty}},
 	}
-	if _, err := s.problemService.UpdateProblem(ownerID, "tr-task", problem.ProblemUpdate{
+	sourceDraft, err := s.problemService.UpdateProblem(ownerID, "tr-task", problem.ProblemUpdate{
 		Branches: &[]problem.LocalizedContent{source},
-	}); err != nil {
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(ownerID, "tr-task", sourceDraft.CurrentRevisionID, "publish translation source"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -183,8 +187,13 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 		t.Fatalf("one complete problem should use one LLM request, got %d", requests.Load())
 	}
 
-	// The en-US locale now exists, authored by the requesting user.
-	detail := doJSON(t, s, http.MethodGet, "/problems/tr-task", userToken, "")
+	// Translation is a draft: its author can trigger the work, while only
+	// editors can inspect the unpublished branch before explicit publication.
+	reader := doJSON(t, s, http.MethodGet, "/problems/tr-task", userToken, "")
+	if strings.Contains(reader.Body.String(), "AI-中译英-") {
+		t.Fatal("translation draft was published automatically")
+	}
+	detail := doJSON(t, s, http.MethodGet, "/problems/tr-task", ownerToken, "")
 	body := detail.Body.String()
 	if !strings.Contains(body, `"language":"en-US"`) || !strings.Contains(body, "AI-中译英-") ||
 		!strings.Contains(body, "Translated statement body.") {
@@ -416,7 +425,7 @@ func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	detail := doJSON(t, s, http.MethodGet, "/problems/src-task", userToken, "")
+	detail := doJSON(t, s, http.MethodGet, "/problems/src-task", adminToken, "")
 	if body := detail.Body.String(); !strings.Contains(body, "AI-英润色-") {
 		t.Fatalf("same-language polish branch missing: %s", body)
 	}

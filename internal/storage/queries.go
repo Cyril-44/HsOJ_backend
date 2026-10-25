@@ -30,26 +30,6 @@ func (s *Service) fileRow(ctx context.Context, id string) (FileRecord, error) {
 	return scanFile(s.db.QueryRowContext(ctx, `SELECT `+fileColumns+` FROM storage.files WHERE id=$1`, id))
 }
 
-func (s *Service) sqlProblemFiles(slug string) []FileRecord {
-	rows, err := s.db.Query(`SELECT DISTINCT ON(path) `+fileColumns+` FROM storage.files WHERE category='problem_file' AND problem_slug=$1 AND deleted_at IS NULL ORDER BY path,updated_at DESC,id DESC`, slug)
-	if err != nil {
-		panic(err)
-	}
-	defer rows.Close()
-	files := []FileRecord{}
-	for rows.Next() {
-		f, err := scanFile(rows)
-		if err != nil {
-			panic(err)
-		}
-		files = append(files, f)
-	}
-	if err := rows.Err(); err != nil {
-		panic(err)
-	}
-	return files
-}
-
 func (s *Service) sqlDrive(ctx context.Context, owner uuid.UUID, name string) (Drive, error) {
 	var d Drive
 	err := s.db.QueryRowContext(ctx, `INSERT INTO storage.drives(id,name,bucket,owner_id) VALUES($1,$2,$3,$4)
@@ -160,85 +140,6 @@ func (s *Service) sqlDeleteNode(ctx context.Context, owner, id uuid.UUID) error 
 		return ErrNotFound
 	}
 	return err
-}
-
-func (s *Service) RestoreProblemFile(ctx context.Context, slug, id string) (FileRecord, error) {
-	if s.db != nil {
-		return scanFile(s.db.QueryRowContext(ctx, `UPDATE storage.files SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND category='problem_file' AND problem_slug=$2 RETURNING `+fileColumns, id, slug))
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f := s.files[id]
-	if f == nil || f.Category != ProblemFile || f.ProblemSlug != slug {
-		return FileRecord{}, ErrNotFound
-	}
-	f.Deleted = false
-	return *f, nil
-}
-
-func (s *Service) ProblemFileHistory(slug string) ([]FileRecord, error) {
-	if s.db == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		out := []FileRecord{}
-		for _, f := range s.files {
-			if f.ProblemSlug == slug && f.Category == ProblemFile {
-				out = append(out, *f)
-			}
-		}
-		return out, nil
-	}
-	rows, err := s.db.Query(`SELECT `+fileColumns+` FROM storage.files WHERE category='problem_file' AND problem_slug=$1 ORDER BY created_at DESC,id`, slug)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []FileRecord{}
-	for rows.Next() {
-		f, err := scanFile(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, rows.Err()
-}
-
-type FileMetadataRevision struct {
-	Revision   int64     `json:"revision"`
-	FileID     string    `json:"fileId"`
-	Path       string    `json:"path"`
-	Hidden     bool      `json:"hidden"`
-	OccurredAt time.Time `json:"occurredAt"`
-}
-
-func (s *Service) ProblemFileMetadataHistory(ctx context.Context, slug, id string) ([]FileMetadataRevision, error) {
-	if s.db == nil {
-		return []FileMetadataRevision{}, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT h.revision,h.file_id::text,h.data->>'path',h.data->>'deleted_at' IS NOT NULL,h.occurred_at FROM storage.file_history h JOIN storage.files f ON f.id=h.file_id WHERE f.category='problem_file' AND f.problem_slug=$1 AND f.id=$2 ORDER BY h.revision DESC`, slug, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []FileMetadataRevision{}
-	for rows.Next() {
-		var revision FileMetadataRevision
-		if err := rows.Scan(&revision.Revision, &revision.FileID, &revision.Path, &revision.Hidden, &revision.OccurredAt); err != nil {
-			return nil, err
-		}
-		out = append(out, revision)
-	}
-	return out, rows.Err()
-}
-func (s *Service) RestoreProblemFileMetadata(ctx context.Context, slug, id string, revision int64) (FileRecord, error) {
-	if revision == 0 {
-		return s.RestoreProblemFile(ctx, slug, id)
-	}
-	if s.db == nil {
-		return FileRecord{}, ErrNotFound
-	}
-	return scanFile(s.db.QueryRowContext(ctx, `UPDATE storage.files f SET path=h.data->>'path',deleted_at=NULL,updated_at=now() FROM storage.file_history h WHERE h.file_id=f.id AND h.revision=$3 AND f.id=$1 AND f.problem_slug=$2 AND f.category='problem_file' RETURNING `+fileColumns, id, slug, revision))
 }
 
 func qualifiedFileColumns(alias string) string {

@@ -142,16 +142,17 @@ var roleBaselines = map[Role]Permission{
 }
 
 type Domain struct {
-	ID          uuid.UUID `json:"id"`
-	Kind        Kind      `json:"kind"`
-	Slug        string    `json:"slug,omitempty"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	IconURL     string    `json:"iconUrl,omitempty"`
-	OwnerID     uuid.UUID `json:"ownerId,omitempty"`
-	IsPublic    bool      `json:"isPublic"`
-	JoinType    JoinType  `json:"joinType"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID          uuid.UUID   `json:"id"`
+	Kind        Kind        `json:"kind"`
+	Slug        string      `json:"slug,omitempty"`
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Countdowns  []Countdown `json:"countdowns,omitempty"`
+	IconURL     string      `json:"iconUrl,omitempty"`
+	OwnerID     uuid.UUID   `json:"ownerId,omitempty"`
+	IsPublic    bool        `json:"isPublic"`
+	JoinType    JoinType    `json:"joinType"`
+	CreatedAt   time.Time   `json:"createdAt"`
 
 	// Viewer-computed fields, filled by TeamView on read; explicit false is
 	// meaningful for the frontend filters, so they never use omitempty.
@@ -240,11 +241,11 @@ func NewService(identities IdentitySource) *Service {
 		bySlug:           map[string]uuid.UUID{},
 		participants:     map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
 	}
-	// The root domain is structural, mirrors the seeded row in db/seed.sql,
-	// and can never be created or deleted through the API.
+	// The root domain is structural and cannot be created or deleted through
+	// the API. Leave its intro empty until a site administrator writes it.
 	s.domains[GlobalDomainID] = &Domain{
 		ID: GlobalDomainID, Kind: KindGlobal, Slug: "global", Name: "Global",
-		Description: "System-wide root domain", IsPublic: true, JoinType: JoinClosed,
+		IsPublic: true, JoinType: JoinClosed,
 		CreatedAt: time.Now().UTC(),
 	}
 	return s
@@ -525,6 +526,7 @@ func (s *Service) TeamView(team Domain, actor uuid.UUID) Domain {
 
 // teamViewLocked expects s.mu to be held.
 func (s *Service) teamViewLocked(team Domain, actor uuid.UUID) Domain {
+	team.Countdowns = append([]Countdown(nil), team.Countdowns...)
 	team.MemberCount = len(s.members[team.ID])
 	role, isMember := s.members[team.ID][actor]
 	team.IsMember = isMember
@@ -709,12 +711,13 @@ func (s *Service) IsPlatformAdmin(actor uuid.UUID) bool { return s.identities.Is
 type DomainProfileInput struct {
 	Description *string
 	IconURL     *string
+	Countdowns  *[]Countdown
 	Reason      string
 }
 
 // UpdateDomainProfile applies tier-scoped homepage updates: team domains
 // need owner/super_admin (platform admins bypass); personal domains are
-// writable by their owner only; the root domain is description-only and
+// writable by their owner only; the root supports description/countdowns and is
 // restricted to platform administrators.
 func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainProfileInput) (Domain, error) {
 	if s.db != nil {
@@ -740,6 +743,17 @@ func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainPro
 			return Domain{}, ErrInvalidInput
 		}
 	}
+	var countdowns []Countdown
+	if input.Countdowns != nil {
+		if domainID != GlobalDomainID {
+			return Domain{}, ErrInvalidInput
+		}
+		var err error
+		countdowns, err = normalizeCountdowns(*input.Countdowns)
+		if err != nil {
+			return Domain{}, err
+		}
+	}
 	icon := ""
 	if input.IconURL != nil {
 		icon = strings.TrimSpace(*input.IconURL)
@@ -759,6 +773,9 @@ func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainPro
 		root := s.domains[GlobalDomainID]
 		if input.Description != nil {
 			root.Description = description
+		}
+		if input.Countdowns != nil {
+			root.Countdowns = countdowns
 		}
 		s.domains[GlobalDomainID] = root
 		return s.teamViewLocked(*root, actor), nil
@@ -1614,4 +1631,25 @@ func (s *Service) TransferOwner(actor, domainID, newOwner uuid.UUID) error {
 	s.addMemberLocked(domainID, actor, RoleSuperAdmin)
 	s.addMemberLocked(domainID, newOwner, RoleOwner)
 	return nil
+}
+
+// OverridesForUsers reads the current explicit overrides in one database unit.
+// Management lists use this instead of issuing one database query per row.
+func (s *Service) OverridesForUsers(domainID uuid.UUID, users []uuid.UUID) map[uuid.UUID]OverrideView {
+	if s.db != nil {
+		var result map[uuid.UUID]OverrideView
+		err := s.runDatabase(domainID.String(), uuid.Nil, false, "OverridesForUsers", "", func(rows *Service) error { result = rows.OverridesForUsers(domainID, users); return nil })
+		if err != nil {
+			panic(err)
+		}
+		return result
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make(map[uuid.UUID]OverrideView, len(users))
+	for _, id := range users {
+		value := s.domainOverrides[domainID][id]
+		result[id] = OverrideView{UserID: id, AllowPermissions: codesForMask(value.Allow), DenyPermissions: codesForMask(value.Deny)}
+	}
+	return result
 }

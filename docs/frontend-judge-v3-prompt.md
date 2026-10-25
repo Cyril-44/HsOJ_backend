@@ -19,6 +19,8 @@
 - 仅 `testlib` 必须提供 `source`；其他 kind 带上 source 会被 400 拒绝。
 - 建议在编辑器中以 C++ 代码框呈现 checker 源码，或提供"上传 checker.cpp"按钮（fileId 形态）。
 
+提交答案题按 `ProblemDetail.submissionFiles` 生成输入选项卡，支持逐个或多文件导入、根目录 ZIP 导入；超出 1 KiB 仅预览，提交完整原文件。提交使用一次 multipart 请求（`metadata` JSON 字符串与多个 `answers` 文件），不传语言和源码。测试点可设置 `config.submissionFile`，缺省按发布顺序生成 `answerN.out`。详见 `docs/output-only.md`。
+
 ### interactive（必填 interactor）
 
 ```json
@@ -41,8 +43,10 @@
 }
 ```
 
-- `communication.mode`：`dual_source`（两份代码两个 main，用户提交两份源码）或 `single_source`（一份代码两个函数，题目提供 harness）。
-- `single_source` 必须提供 `communication.harness`（harness.cpp）；`dual_source` 带上 harness 会被拒绝。
+- `communication.mode`：`dual_source`（两份代码两个 main，用户提交两份源码）、`single_source`（一份完整程序只运行一次，按普通交互题处理）或 `shared_source`（一份完整程序运行两次）。
+- 前两种模式每点只启动一个 interactor，使用独立的 A/B 管道，A 进程结束后才启动 B；同源码模式只编译一次。第三种使用普通交互协议，可选链接 harness，但仍只执行一次。
+- `communication.interactors` 按三种 mode 保留独立文件，切换只启用目标文件；各模式的包装片段和 harness 引用保留，只有当前模式的配置进入任务。
+- 测试点与完成进度返回 A/B 独立 CPU 耗时，`timeMs` 等于两者之和；详情展示 A、B 和总和。
 - 旧字段 `participants` 已废除。
 
 ### headers 与 wrap（所有题型可用）
@@ -110,6 +114,8 @@ GET /contests/{contestId}/problems/{problemLabel}
 
 ## 错误处理
 
-- typeConfig 校验失败统一 400 `invalid_input`：请检查未知键、text/fileId 二选一、testlib checker 缺 source、interactive 缺 interactor、communication 缺 mode、single_source 缺 harness、header 名不合法或重复。
+- typeConfig 校验失败统一 400 `invalid_input`：请检查未知键、text/fileId 二选一、testlib checker 缺 source、interactive 缺 interactor、communication 缺 mode、header 名不合法或重复。
 - 提交 400 且带 `partnerSource` 时优先提示双源要求；不带时提示"本题不需两份代码"。
 - 代码资产上传（checker.cpp/interactor.cpp/harness/头文件/wrap 片段）必须用 `category=testdata` 且带 `problemSlug`；`assets` 分类的文件会被 typeConfig 校验拒绝（400）。
+
+通信题六类文件、记录截断及直接错误信息见 [两阶段通信协议](communication.md)。

@@ -17,4 +17,4 @@ print(urlunsplit(url._replace(path='/' + sys.argv[1])))
 PY
 )"
 psql "$LIVE_DATABASE_URL" -v ON_ERROR_STOP=1 -qf db/schema.sql
-go test -race -p 1 ./ci/integration ./internal/storage -count=1
+go test -race -p 1 ./ci/integration ./internal/storage ./cmd/update-problem-file-history -count=1

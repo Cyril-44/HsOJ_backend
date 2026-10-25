@@ -299,10 +299,11 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
 			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
 		})
-		// Domain homepage profiles are publicly readable (root + public
-		// teams); the service enforces visibility for private teams.
+		// Public site bootstrap and the root homepage.
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
+		// Only the root homepage is public; other domain profiles require login.
+		r.Get("/domains/0", s.homepageProfile)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
 			r.Use(s.protectBusinessReads)
@@ -359,18 +360,21 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/testdata/draft/history", s.testdataDraftHistory)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/files/history", s.problemFileHistory)
-			r.Get("/problems/{slug}/files/{fileId}/history", s.problemFileMetadataHistory)
+			r.Get("/problems/{slug}/files/history/{operationId}", s.problemFileHistoryDetail)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
+			// Multipart batches are bounded separately and never cached by idempotency.
+			r.With(s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("problem_write", true))
 				r.Post("/problems", s.createProblem)
 				r.Patch("/problems/{slug}", s.updateProblem)
 				r.Patch("/problems/{slug}/meta", s.problemMetaPatch)
-				r.Post("/problems/{slug}/files", s.problemFileUpload)
 				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
 				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
-				r.Post("/problems/{slug}/files/{fileId}/restore", s.problemFileRestore)
+				r.Post("/problems/{slug}/files/delete-batch", s.problemFileDeleteBatch)
+				r.Post("/problems/{slug}/files/history/{operationId}/restore", s.problemFileRestore)
+				r.Post("/problems/{slug}/files/move-batch", s.problemFileMoveBatch)
 				r.Post("/problems/{slug}/files/{fileId}/extract", s.problemFileExtract)
 				r.Post("/problems/{slug}/files/import", s.problemFileImport)
 				r.Post("/problems/{slug}/branches", s.createProblemBranch)
@@ -387,6 +391,7 @@ func (s *Server) Router() http.Handler {
 					r.Post("/problems/{slug}/publish", s.publishProblemRevision)
 					r.Post("/problems/{slug}/expose", s.exposeProblem)
 					r.Post("/problems/{slug}/grants", s.createProblemGrant)
+					r.Post("/problems/{slug}/grants/batch", s.batchProblemGrants)
 					r.Patch("/problems/{slug}/grants/{grantId}", s.updateProblemGrant)
 					r.Delete("/problems/{slug}/grants/{grantId}", s.deleteProblemGrant)
 				})
@@ -412,11 +417,9 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
 			r.Get("/drives/me/nodes/{nodeId}/versions", s.driveVersions)
 			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
+			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/delete-batch", s.driveDeleteBatch)
 			r.With(s.authorizeFileMetadata).Get("/drives/me/files/{fileId}/download-url", s.downloadURL)
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUpload)
-			})
+			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUploadRequest)
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
@@ -464,6 +467,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
 			r.Get("/submissions/{submissionId}/revisions", s.submissionRevisions)
+			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/previews", s.submissionCasePreviews)
 			r.Get("/submissions/{submissionId}/events", s.submissionEvents)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -472,6 +476,7 @@ func (s *Server) Router() http.Handler {
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
+					r.With(s.requirePlatformAdmin).Post("/problems/{slug}/rejudge", s.rejudgeProblem)
 				})
 			})
 			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
@@ -1160,6 +1165,11 @@ func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	if detail.CurrentRevision.TypeCode == "output_only" {
+		if data, err := s.problemService.LatestPublishedTestData(u.ID, detail.Slug); err == nil {
+			detail.SubmissionFiles, _ = problem.OutputFiles(data)
+		}
+	}
 	withDetail := []problem.ProblemSummary{detail.ProblemSummary}
 	s.fillProblemStats(u.ID, withDetail)
 	detail.ProblemSummary = withDetail[0]
@@ -1764,6 +1774,8 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	writeEvent(w, flusher, "stream.open", map[string]any{"submissionId": id.String()})
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
 	view, err := s.judgeService.View(u.ID, id)
 	if err == nil {
 		writeEvent(w, flusher, "submission.snapshot", view)
@@ -1772,6 +1784,17 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-heartbeat.C:
+			// Keep the connection alive through proxies and recheck permissions.
+			if _, err := s.judgeService.View(u.ID, id); err != nil {
+				return
+			}
+			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
 		case _, ok := <-events:
 			if !ok {
 				return
@@ -1798,17 +1821,9 @@ func writeEvent(w http.ResponseWriter, flusher http.Flusher, name string, data a
 
 func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	var input struct {
-		ProblemSlug   string     `json:"problemSlug"`
-		TeamID        *uuid.UUID `json:"teamId,omitempty"`
-		Language      string     `json:"language"`
-		Source        string     `json:"source"`
-		PartnerSource string     `json:"partnerSource,omitempty"`
-		OpenSource    *bool      `json:"openSource,omitempty"`
-		Reason        string     `json:"reason,omitempty"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "problemSlug, language and source are required", map[string]any{"fields": []string{"problemSlug", "language", "source"}, "reason": "format"})
+	var input submissionRequest
+	if decodeSubmission(w, r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
 		return
 	}
 	teamID := uuid.Nil
@@ -1845,7 +1860,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ProblemSlug: input.ProblemSlug, Language: input.Language,
-		SourceText: input.Source, PartnerSourceText: input.PartnerSource, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
+		Answers: input.Answers, SourceText: input.Source, PartnerSourceText: input.PartnerSource, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
 		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	}, publisher)
@@ -1885,6 +1900,23 @@ func (s *Server) rejudgeSubmission(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusAccepted, updated)
 }
 
+func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid rejudge request", nil)
+		return
+	}
+	count, err := s.judgeService.RejudgeProblem(r.Context(), u.ID, chi.URLParam(r, "slug"), input.Reason)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusAccepted, map[string]int{"queued": count})
+}
+
 // ideRun serves POST /problems/{slug}/ide/run: the online IDE compile-and-
 // run.  Body {language, source, input, expect?}; returns stdout/stderr plus
 // the input echoed back wrapped in TopCoder brace notation when it parses
@@ -1915,7 +1947,7 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 		s.writeJudgeError(w, r, err)
 		return
 	}
-	result, err := s.judgeService.WaitSample(r.Context(), jobID, 60*time.Second)
+	result, err := s.judgeService.WaitSample(r.Context(), jobID)
 	if err != nil {
 		s.writeJudgeError(w, r, err)
 		return
@@ -1945,7 +1977,7 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission request", nil)
 	case errors.Is(err, judge.ErrSubmissionForbidden):
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "submission permission denied", nil)
-	case errors.Is(err, judge.ErrSubmissionNotFound):
+	case errors.Is(err, judge.ErrSubmissionNotFound), errors.Is(err, problem.ErrNotFound):
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "submission not found", nil)
 	case errors.Is(err, judge.ErrJudgeUnavailable):
 		httpx.Fail(w, r, http.StatusServiceUnavailable, "judge_unavailable", "judge queue is unavailable", nil)
@@ -1957,7 +1989,27 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 
 func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
 	go s.dispatchJudgeJobs(ctx)
-	return judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult)
+	for ctx.Err() == nil {
+		err := judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult, s.handleJudgeProgress)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Error("judge delivery interrupted; retrying pending messages", "error", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Server) handleJudgeProgress(_ context.Context, version string, event judge.JobProgress) error {
+	err := s.judgeService.ApplyProgress(version, event)
+	if errors.Is(err, judge.ErrSubmissionNotFound) || errors.Is(err, judge.ErrInvalidSubmission) {
+		return nil
+	}
+	return err
 }
 
 // handleJudgeResult applies one judge result.  Unknown submissions and
@@ -1971,7 +2023,7 @@ func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) er
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, judge.ErrSubmissionNotFound):
+	case errors.Is(err, judge.ErrSubmissionNotFound), errors.Is(err, problem.ErrNotFound):
 		// Online-IDE sample runs are not submissions; park their results
 		// for the polling waiter.
 		return s.judgeService.StoreSampleResult(result)
@@ -2253,9 +2305,8 @@ func (s *Server) dispatchJudgeJobs(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if err := s.judgeService.DispatchJobs(ctx, func(ctx context.Context, job judge.Job) error {
-			_, err := judge.PublishJob(ctx, s.redis, s.cfg.JudgeJobsStream, job)
-			return err
+		if err := s.judgeService.DispatchJobs(ctx, func(ctx context.Context, jobs []judge.Job) error {
+			return judge.PublishJobs(ctx, s.redis, s.cfg.JudgeJobsStream, jobs)
 		}); err != nil && ctx.Err() == nil {
 			slog.Error("judge dispatch failed", "error", err)
 		}

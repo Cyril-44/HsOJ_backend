@@ -128,40 +128,43 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteProblemFile(ctx, "history-problem", problemFile.ID); err != nil {
+	original, err := s.ProblemFileHistory(ctx, "history-problem", 0, 10)
+	if err != nil || len(original.Items) != 1 {
+		t.Fatalf("initial history: %+v %v", original, err)
+	}
+	if err := s.DeleteProblemFiles(ctx, owner, "history-problem", []string{problemFile.ID}, "hide file", nil); err != nil {
 		t.Fatal(err)
 	}
-	if items := open().ProblemFiles("history-problem"); len(items) != 0 {
+	if len(open().ProblemFiles("history-problem")) != 0 {
 		t.Fatal("deleted file still listed")
 	}
-
-	revisions, err := open().ProblemFileMetadataHistory(ctx, "history-problem", problemFile.ID)
-	if err != nil || len(revisions) < 2 {
-		t.Fatalf("metadata history=%d err=%v", len(revisions), err)
-	}
-	if _, err := open().MoveProblemFile("history-problem", problemFile.ID, "renamed/old.in"); err == nil {
-		t.Fatal("hidden file was renamed")
-	}
-	history, err := open().ProblemFileHistory("history-problem")
-	if err != nil || len(history) != 1 || !history[0].Deleted {
-		t.Fatalf("file history lost: %+v %v", history, err)
-	}
-	if _, err := open().RestoreProblemFile(ctx, "history-problem", problemFile.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Historical objects stay readable by pinned testdata and judges.
 	if raw, err := open().Get(ctx, problemFile.ID); err != nil || raw != "original" {
-		t.Fatalf("restored bytes: %q %v", raw, err)
+		t.Fatalf("historical bytes lost: %q %v", raw, err)
 	}
-
-	if _, err := open().MoveProblemFile("history-problem", problemFile.ID, "renamed/old.in"); err != nil {
+	if err := open().MoveProblemFiles(ctx, owner, "history-problem", []FileMove{{FileID: problemFile.ID, Path: "renamed/old.in"}}, "move", nil); err == nil {
+		t.Fatal("hidden entry was moved")
+	}
+	history, err := open().ProblemFileHistory(ctx, "history-problem", 0, 10)
+	if err != nil || len(history.Items) != 2 {
+		t.Fatalf("history lost: %+v %v", history, err)
+	}
+	if err := open().RestoreProblemFiles(ctx, owner, "history-problem", original.Items[0].ID, history.CurrentRevision, "restore", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := open().RestoreProblemFileMetadata(ctx, "history-problem", problemFile.ID, revisions[len(revisions)-1].Revision); err != nil {
+	if err := open().MoveProblemFiles(ctx, owner, "history-problem", []FileMove{{FileID: problemFile.ID, Path: "renamed/old.in"}}, "move", nil); err != nil {
 		t.Fatal(err)
 	}
-	restoredPath, err := open().Record(problemFile.ID)
-	if err != nil || restoredPath.Path != "cases/1.in" {
-		t.Fatalf("path restore failed: %+v %v", restoredPath, err)
+	history, err = open().ProblemFileHistory(ctx, "history-problem", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := open().RestoreProblemFiles(ctx, owner, "history-problem", original.Items[0].ID, history.CurrentRevision, "restore path", nil); err != nil {
+		t.Fatal(err)
+	}
+	filesNow := open().ProblemFiles("history-problem")
+	if len(filesNow) != 1 || filesNow[0].Path != "cases/1.in" {
+		t.Fatalf("path restore failed: %+v", filesNow)
 	}
 	if _, err := st.DB.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, problemFile.ID); err == nil {
 		t.Fatal("physical file deletion allowed")

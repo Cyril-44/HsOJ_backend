@@ -29,7 +29,7 @@
 | pixeldrain | `https://pixeldrain.com/u/{id}`、`/l/{id}` | **分享页链接可直接粘贴**，后端自动解析为 `api/file/{id}` 直链 |
 | file.io | `https://file.io/{key}` | 直链；**一次性下载**，导入成功后原链接即失效，前端不要对同一链接重试两次（改用 Idempotency-Key，失败后需用户重新上传） |
 | s.ee | 直链 | 若粘贴的是网页页链接会得到 `import_html_page`（见下） |
-| tmpfile.link | `https://tmpfile.link/...` 或其 CDN `d.tmpfile.link`、`d1-d10.tfdl.net` 直链 | 7 天过期 |
+| tmpfile.link | `https://tmpfile.link/...` 或其 CDN `d.tmpfile.link`、`d1-d10.tfdl.net`、`zip*.tempfilestorage.link` 直链 | 7 天过期 |
 
 上传入口建议在文件上传组件加一个 Tab/按钮「从链接导入」，旁边放"先上传到 0x0.st / pixeldrain 等免费文件站，然后把链接粘贴到这里"的说明文字。
 
@@ -54,7 +54,7 @@
 
 ## 4. 交互细节
 
-1. 粘贴链接后、提交前，前端可做一次本地预检：必须是 `https://`，host 等于白名单域名（0x0.st / pixeldrain.com / file.io / s.ee / tmpfile.link 及其子域，含 *.tfdl.net），否则直接提示，不发请求。
+1. 粘贴链接后、提交前，前端可做一次本地预检：必须是 `https://`，host 等于白名单域名（0x0.st / pixeldrain.com / file.io / s.ee / tmpfile.link 及其子域，含 *.tfdl.net 与 *.tempfilestorage.link），否则直接提示，不发请求。
 2. 成功后把返回的文件记录并入现有上传列表（与直传同样展示 checksum/size/contentType），testdata 流程继续走草稿工作区引用该 fileId。
 3. 不要对同一 url 静默自动重试超过 1 次；对 file.io 这类一次性链接，重试必然得到 `import_not_found`，应提示用户重新生成链接。
 4. 白名单由服务端维护（新增文件站是后端配置变更），前端预检列表只是 UX 优化，不要写死为唯一校验——以后端返回的 `import_invalid_url` 为准。

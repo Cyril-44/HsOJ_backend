@@ -9,8 +9,8 @@ import (
 // Language versions available for submissions.  Each entry pairs a stable
 // language slug (the judge worker's executor) with a human version label;
 // submissions reference "lang/version" ("cpp/11", "java/8", "pascal/fpc"),
-// and problems pin the exact set they accept (TopCoder-class problems list
-// every version they support; traditional problems keep their legacy slugs).
+// and problems list the exact set they accept. An empty list disables
+// submissions and online IDE runs.
 type LanguageVersion struct {
 	Language string `json:"language"` // cpp | java | pascal | python | go | c
 	Version  string `json:"version"`  // 11 | 17 | 20 | 23 | 8 | 11 | 17 | 21 | 25 | fpc | 3 | ...
@@ -35,13 +35,15 @@ var languageVersions = []LanguageVersion{
 	{Language: "c", Version: "", DisplayName: "C"},
 }
 
-var languagesBySlug = func() map[string][]LanguageVersion {
-	m := map[string][]LanguageVersion{}
-	for _, v := range languageVersions {
-		m[v.Language] = append(m[v.Language], v)
+// DefaultProblemLanguages applies only when creating a problem without an
+// explicit language list. Existing problems never inherit language defaults.
+func DefaultProblemLanguages() []ProblemLanguage {
+	return []ProblemLanguage{
+		{Language: "cpp", Version: "14"},
+		{Language: "cpp", Version: "17"},
+		{Language: "cpp", Version: "20"},
 	}
-	return m
-}()
+}
 
 // LanguageVersions returns the two-level selector model: languages in
 // stable order with their available versions.
@@ -108,11 +110,8 @@ var languageOptionsPattern = regexp.MustCompile(`^[A-Za-z0-9+=.,:_@/ \-]*$`)
 func ValidateProblemLanguages(languages []ProblemLanguage) error {
 	seen := map[string]bool{}
 	for _, entry := range languages {
-		if entry.Version == "" && entry.Language != "" {
-			if _, _, ok := SplitLanguageRef(entry.Language); !ok {
-				return fmt.Errorf("unknown language %q", entry.Ref())
-			}
-		} else if _, _, ok := SplitLanguageRef(entry.Ref()); !ok {
+		language, version, ok := SplitLanguageRef(entry.Ref())
+		if !ok || entry.Language != language || entry.Version != version {
 			return fmt.Errorf("unknown language %q", entry.Ref())
 		}
 		ref := entry.Ref()

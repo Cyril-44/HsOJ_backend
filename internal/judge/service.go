@@ -59,6 +59,7 @@ type SubmissionInput struct {
 	ProblemSlug string
 	Language    string
 	SourceText  string
+	Answers     []AnswerInput
 	// PartnerSourceText carries the second program of dual-source
 	// communication submissions; required there, forbidden elsewhere.
 	PartnerSourceText string
@@ -87,14 +88,18 @@ type SubmissionRevision struct {
 	Score              float64          `json:"score"`
 	MaxScore           *float64         `json:"maxScore,omitempty"`
 	SubtaskResults     []SubtaskResult  `json:"subtaskResults,omitempty"`
+	Message            string           `json:"message,omitempty"`
 	CompileOutput      *Artifact        `json:"compileOutput,omitempty"`
 	TotalTimeMS        int64            `json:"totalTimeMs"`
-	PeakMemoryKB       int64            `json:"peakMemoryKb"`
-	CaseResults        []CaseRecord     `json:"cases"`
-	ExpectedCaseIDs    []string         `json:"-"`
-	scoreMeta          *scoreSnapshot   `json:"-"`
-	CreatedAt          time.Time        `json:"createdAt"`
-	FinishedAt         *time.Time       `json:"finishedAt,omitempty"`
+	// Derived on read, so historical rows do not need to be rewritten.
+	MaxTimeMS       int64               `json:"maxTimeMs,omitempty"`
+	PeakMemoryKB    int64               `json:"peakMemoryKb"`
+	CaseResults     []CaseRecord        `json:"cases"`
+	ExpectedCaseIDs []string            `json:"-"`
+	Progress        *SubmissionProgress `json:"progress,omitempty"`
+	scoreMeta       *scoreSnapshot      `json:"-"`
+	CreatedAt       time.Time           `json:"createdAt"`
+	FinishedAt      *time.Time          `json:"finishedAt,omitempty"`
 }
 
 type CaseRecord struct {
@@ -107,10 +112,13 @@ type CaseRecord struct {
 	MaxScore       *float64   `json:"maxScore,omitempty"`
 	GroupName      string     `json:"groupName,omitempty"`
 	GroupOrdinal   int        `json:"groupOrdinal,omitempty"`
+	StageATimeMS   *int64     `json:"stageATimeMs,omitempty"`
+	StageBTimeMS   *int64     `json:"stageBTimeMs,omitempty"`
 	TimeMS         int64      `json:"timeMs"`
 	WallTimeMS     int64      `json:"wallTimeMs"`
 	MemoryKB       int64      `json:"memoryKb"`
 	ExitCode       int        `json:"exitCode"`
+	Message        string     `json:"message,omitempty"`
 	CheckerMessage string     `json:"checkerMessage,omitempty"`
 	Sandbox        string     `json:"sandbox,omitempty"`
 	Artifacts      *Artifacts `json:"artifacts,omitempty"`
@@ -131,6 +139,7 @@ type Submission struct {
 }
 
 type SubmissionView struct {
+	Answers []SubmittedAnswer `json:"answers,omitempty"`
 	Submission
 	Source          *string              `json:"source,omitempty"`
 	SourceAvailable bool                 `json:"sourceAvailable"`
@@ -143,6 +152,7 @@ type StoredSubmission struct {
 	Submission
 	source        string
 	partnerSource string
+	answers       []SubmittedAnswer
 	revisions     []SubmissionRevision
 	jobs          map[uuid.UUID]uuid.UUID
 }
@@ -212,8 +222,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 
 	input.ProblemSlug = strings.ToLower(strings.TrimSpace(input.ProblemSlug))
 	input.Language = strings.ToLower(strings.TrimSpace(input.Language))
-	if input.Actor == uuid.Nil || input.ProblemSlug == "" || !validSubmissionLanguage(input.Language) ||
-		len(input.SourceText) == 0 || len(input.SourceText) > 1024*1024 || !validRevisionReason(input.Reason) {
+	if input.Actor == uuid.Nil || input.ProblemSlug == "" || len(input.SourceText) > 1024*1024 || !validRevisionReason(input.Reason) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	if s.problems == nil || s.identities == nil {
@@ -226,32 +235,43 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if err != nil {
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
-	if detail.DeletedAt != nil || detail.CurrentRevision.PublishedAt == nil || detail.CurrentRevision.State != problem.StateActive {
+	detail, ready := problem.PublishedDetail(detail)
+	if !ready {
 		return SubmissionView{}, ErrProblemNotReady
 	}
-	// Per-problem language pinning: problems with a pinned list accept
-	// exactly the listed language/version entries; unpinned problems accept
-	// any canonical "lang/version" reference.
-	if len(detail.Languages) > 0 {
-		ref := normalizeLanguageRef(input.Language)
-		if _, pinned := problem.FindProblemLanguage(detail.Languages, ref); !pinned {
+	outputOnly := detail.CurrentRevision.TypeCode == "output_only"
+	if outputOnly {
+		if input.Language != "" || input.SourceText != "" || input.PartnerSourceText != "" {
 			return SubmissionView{}, ErrInvalidSubmission
+		}
+		input.Language = "output_only"
+	} else {
+		if !validSubmissionLanguage(input.Language) || len(input.SourceText) == 0 || len(input.Answers) > 0 {
+			return SubmissionView{}, ErrInvalidSubmission
+		}
+		if _, allowed := problem.FindProblemLanguage(detail.Languages, input.Language); !allowed {
+			return SubmissionView{}, ErrUnsupportedLanguage
 		}
 	}
 	judgeConfig, err := problem.ParseJudgeConfig(detail.CurrentRevision.TypeConfig)
 	if err != nil || problem.ValidateJudgeConfig(detail.CurrentRevision.TypeCode, judgeConfig) != nil {
-		return SubmissionView{}, ErrInvalidSubmission
+		return SubmissionView{}, ErrJudgeConfigInvalid
 	}
 	dualCommunication := judgeConfig.Communication != nil && judgeConfig.Communication.Mode == "dual_source"
 	if dualCommunication != (strings.TrimSpace(input.PartnerSourceText) != "") {
-		return SubmissionView{}, ErrInvalidSubmission
+		return SubmissionView{}, ErrPartnerSourceMismatch
 	}
 	if len(input.PartnerSourceText) > 1024*1024 {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	testdata, err := s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
-		return SubmissionView{}, ErrInvalidSubmission
+		return SubmissionView{}, ErrTestdataUnpublished
+	}
+	if outputOnly {
+		if err := validateAnswers(input.Answers, testdata); err != nil {
+			return SubmissionView{}, err
+		}
 	}
 	isOpen := input.DefaultOpen
 	if input.OpenSource != nil {
@@ -309,6 +329,12 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if err != nil {
 		return SubmissionView{}, err
 	}
+	if outputOnly {
+		if err := storeAnswers(ctx, objects, stored, input.Answers); err != nil {
+			return SubmissionView{}, err
+		}
+		revision.SourceSHA256 = answerDigest(input.Answers)
+	}
 	_, languageOptions := resolveLanguageOptions(detail.Languages, stored.Language)
 	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText, languageOptions)
 	if err != nil {
@@ -316,7 +342,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	revision.RunID = job.RunID
 	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
-	revision.scoreMeta = buildScoreSnapshot(detail.CurrentRevision.TypeCode, testdata)
+	revision.scoreMeta = problemScoreSnapshot(detail.CurrentRevision, testdata)
 	revision.VerdictCode = VerdictCode(revision.Verdict)
 	stored.revisions = []SubmissionRevision{revision}
 	if publish != nil {
@@ -454,6 +480,7 @@ func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]Submission
 			// Lists report whether source is readable but do not dump up to 1 MiB
 			// of source for every open submission.
 			view.Source = nil
+			view.Answers = nil
 			out = append(out, view)
 			if query.Limit > 0 && len(out) >= query.Limit && i+1 < len(items) {
 				next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", i+1)))
@@ -501,6 +528,7 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 		if view, err := s.viewLocked(actor, &items[i]); err == nil {
 			// Lists report whether source is readable but never dump it.
 			view.Source = nil
+			view.Answers = nil
 			out = append(out, view)
 		}
 	}
@@ -755,51 +783,23 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
-	old := stored.currentRevision()
-	testdata, err := s.problems.TestDataRevision(actor, stored.ProblemSlug, old.TestdataRevisionID.String())
-	if err != nil {
-		s.mu.Unlock()
-		return SubmissionView{}, ErrInvalidSubmission
-	}
-	jobID := uuid.New()
-	now := time.Now().UTC()
-	revision := SubmissionRevision{
-		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Trigger: "rejudge", JobID: jobID,
-		ProblemRevisionID: old.ProblemRevisionID, TestdataRevisionID: old.TestdataRevisionID,
-		SourceSHA256: old.SourceSHA256, IsOpenSource: old.IsOpenSource,
-		RequestedBy: actor, Reason: strings.TrimSpace(reason),
-		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
-	}
-	problemRevision, ok := s.problemRevisionByID(actor, stored, old.ProblemRevisionID)
-	if !ok {
-		s.mu.Unlock()
-		return SubmissionView{}, ErrInvalidSubmission
-	}
-	// A rejudge snapshots the scoring model afresh: historical revisions
-	// keep the weights they were judged under.
-	rejudgeSnapshot := buildScoreSnapshot(problemRevision.TypeCode, testdata)
-	problemDetail, _ := s.problems.Problem(actor, stored.ProblemSlug)
-	_, languageOptions := resolveLanguageOptions(problemDetail.Languages, stored.Language)
-	job, err := buildJob(ctx, objects, storage, stored, problemRevision, testdata, revision, stored.source, stored.partnerSource, languageOptions)
+	detail, testdata, err := s.rejudgeInputs(actor, stored.ProblemSlug)
 	if err != nil {
 		s.mu.Unlock()
 		return SubmissionView{}, err
 	}
-	revision.RunID = job.RunID
-	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
-	revision.scoreMeta = rejudgeSnapshot
-	revision.VerdictCode = VerdictCode(revision.Verdict)
+	revision, job, err := s.prepareRejudge(ctx, actor, stored, reason, objects, storage, detail, testdata)
+	if err != nil {
+		s.mu.Unlock()
+		return SubmissionView{}, err
+	}
 	if publish != nil {
 		if err = publish(ctx, job); err != nil {
 			s.mu.Unlock()
 			return SubmissionView{}, ErrJudgeUnavailable
 		}
 	}
-	stored.revisions = append(stored.revisions, revision)
-	stored.CurrentRevisionID = revision.ID
-	stored.UpdatedAt = now
-	stored.jobs[jobID] = stored.ID
-	s.byJob[jobID] = stored.ID
+	s.appendRejudge(stored, revision)
 
 	view, err := s.viewLocked(actor, stored)
 	s.mu.Unlock()
@@ -914,7 +914,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 		if stored.revisions[i].JobID != jobID {
 			continue
 		}
-		if !validJobResult(result, stored.revisions[i].ExpectedCaseIDs) {
+		if result.RunID != stored.revisions[i].RunID || result.Attempt != stored.revisions[i].RevisionNo || !validJobResult(result, stored.revisions[i].ExpectedCaseIDs) {
 			s.mu.Unlock()
 			return ErrInvalidSubmission
 		}
@@ -922,6 +922,15 @@ func (s *Service) ApplyResult(result JobResult) error {
 		stored.revisions[i].Status = statusFromVerdict(result.Verdict)
 		stored.revisions[i].Verdict = normalizeVerdict(result.Verdict)
 		stored.revisions[i].VerdictCode = VerdictCode(result.Verdict)
+		stored.revisions[i].Message = result.Message
+		if stored.revisions[i].Message == "" && (VerdictCode(result.Verdict) == "system_error" || VerdictCode(result.Verdict) == "uke" || VerdictCode(result.Verdict) == "compile_error") {
+			for _, c := range result.CaseResults {
+				if c.Message != "" {
+					stored.revisions[i].Message = c.Message
+					break
+				}
+			}
+		}
 		stored.revisions[i].Score = result.Score
 		stored.revisions[i].TotalTimeMS = result.TotalTimeMS
 		stored.revisions[i].PeakMemoryKB = result.PeakMemoryKB
@@ -955,14 +964,17 @@ func (s *Service) ApplyResult(result JobResult) error {
 				compileLog = result.Message
 			}
 			if compileLog == "" && len(result.CaseResults) > 0 {
-				compileLog = result.CaseResults[0].CheckerMessage
-				if compileLog == "" {
-					compileLog = result.CaseResults[0].Message
-				}
+				compileLog = result.CaseResults[0].Message
 			}
+
 			stored.revisions[i].CompileOutput = s.storeArtifactLocked(stored.ID, compileLog)
 		}
 		stored.revisions[i].FinishedAt = &now
+		if progress := stored.revisions[i].Progress; progress != nil {
+			finished := *progress
+			finished.Phase, finished.Completed = "finished", finished.Total
+			stored.revisions[i].Progress = &finished
+		}
 		stored.UpdatedAt = now
 
 		break
@@ -1034,7 +1046,18 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 		CurrentRevision: stored.currentRevision(),
 		Revisions:       append([]SubmissionRevision(nil), stored.revisions...),
 	}
+	// Views and queued SSE notifications must not share mutable progress rows.
+	for i := range view.Revisions {
+		view.Revisions[i].CaseResults = append([]CaseRecord(nil), view.Revisions[i].CaseResults...)
+		for _, record := range view.Revisions[i].CaseResults {
+			view.Revisions[i].MaxTimeMS = max(view.Revisions[i].MaxTimeMS, record.TimeMS)
+		}
+		if view.Revisions[i].ID == view.CurrentRevisionID {
+			view.CurrentRevision = view.Revisions[i]
+		}
+	}
 	if canSeeCode {
+		view.Answers = append([]SubmittedAnswer(nil), stored.answers...)
 		source := stored.source
 		view.Source = &source
 	}
@@ -1064,19 +1087,6 @@ func (s *Service) isSubmissionSubject(actor uuid.UUID, stored *StoredSubmission)
 
 func (s *Service) canManageProblem(actor uuid.UUID, slug string) bool {
 	return s.problems.Can(actor, slug, problem.PermissionEdit)
-}
-
-func (s *Service) problemRevisionByID(actor uuid.UUID, stored *StoredSubmission, id uuid.UUID) (problem.Revision, bool) {
-	detail, err := s.problems.Problem(actor, stored.ProblemSlug)
-	if err != nil {
-		return problem.Revision{}, false
-	}
-	for _, revision := range detail.Revisions {
-		if revision.ID == id {
-			return revision, true
-		}
-	}
-	return problem.Revision{}, false
 }
 
 func (stored *StoredSubmission) currentRevision() SubmissionRevision {
@@ -1179,7 +1189,7 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 // written to the API host's filesystem.
 func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint, stored *StoredSubmission, problemRevision problem.Revision, testdata problem.TestDataRevision, revision SubmissionRevision, source, partnerSource, languageOptions string) (Job, error) {
 	language, ok := WireLanguage(stored.Language)
-	if !ok {
+	if !ok && problemRevision.TypeCode != "output_only" {
 		return Job{}, ErrUnsupportedLanguage
 	}
 	judgeConfig, err := problem.ParseJudgeConfig(problemRevision.TypeConfig)
@@ -1203,47 +1213,65 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 			Processes: 64,
 		},
 	}
-	mainID, err := m.text(ctx, source, "source", "text/plain; charset=utf-8")
-	if err != nil {
-		return Job{}, err
-	}
-	mainEntry := Source{Role: SourceRoleMain, FileID: mainID}
-	if dualCommunication && judgeConfig.Communication.Main != nil {
-		if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Prepend != nil && err == nil {
-			mainEntry.PrependFileID = id
-		} else if judgeConfig.Communication.Main.Prepend != nil && err != nil {
-			return Job{}, err
-		}
-		if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Append != nil && err == nil {
-			mainEntry.AppendFileID = id
-		} else if judgeConfig.Communication.Main.Append != nil && err != nil {
-			return Job{}, err
-		}
-	}
-	job.Sources = append(job.Sources, mainEntry)
-	if dualCommunication {
-		partnerID, err := m.text(ctx, partnerSource, "source", "text/plain; charset=utf-8")
+	job.Sources = []Source{}
+	if job.ProblemType != "output_only" {
+		mainID, err := m.text(ctx, source, "source", "text/plain; charset=utf-8")
 		if err != nil {
 			return Job{}, err
 		}
-		partnerEntry := Source{Role: SourceRolePartner, FileID: partnerID}
-		if judgeConfig.Communication.Partner != nil {
-			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Prepend != nil && err == nil {
-				partnerEntry.PrependFileID = id
-			} else if judgeConfig.Communication.Partner.Prepend != nil && err != nil {
+		mainEntry := Source{Role: SourceRoleMain, FileID: mainID}
+		if dualCommunication && judgeConfig.Communication.Main != nil {
+			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Prepend != nil && err == nil {
+				mainEntry.PrependFileID = id
+			} else if judgeConfig.Communication.Main.Prepend != nil && err != nil {
 				return Job{}, err
 			}
-			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Append != nil && err == nil {
-				partnerEntry.AppendFileID = id
-			} else if judgeConfig.Communication.Partner.Append != nil && err != nil {
+			if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Main.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Main.Append != nil && err == nil {
+				mainEntry.AppendFileID = id
+			} else if judgeConfig.Communication.Main.Append != nil && err != nil {
 				return Job{}, err
 			}
 		}
-		job.Sources = append(job.Sources, partnerEntry)
+		job.Sources = append(job.Sources, mainEntry)
+		if dualCommunication {
+			partnerID, err := m.text(ctx, partnerSource, "source", "text/plain; charset=utf-8")
+			if err != nil {
+				return Job{}, err
+			}
+			partnerEntry := Source{Role: SourceRolePartner, FileID: partnerID}
+			if judgeConfig.Communication.Partner != nil {
+				if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Prepend, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Prepend != nil && err == nil {
+					partnerEntry.PrependFileID = id
+				} else if judgeConfig.Communication.Partner.Prepend != nil && err != nil {
+					return Job{}, err
+				}
+				if id, err := m.judgeAsset(ctx, *judgeConfig.Communication.Partner.Append, FileWrap, "text/plain; charset=utf-8"); judgeConfig.Communication.Partner.Append != nil && err == nil {
+					partnerEntry.AppendFileID = id
+				} else if judgeConfig.Communication.Partner.Append != nil && err != nil {
+					return Job{}, err
+				}
+			}
+			job.Sources = append(job.Sources, partnerEntry)
+		}
+	}
+	_, submissionNames := problem.OutputFiles(testdata)
+	submitted := map[string]string{}
+	if job.ProblemType == "output_only" {
+		job.Language, job.LanguageVersion, job.LanguageOptions = "", "", ""
+		for _, file := range stored.answers {
+			object, ok := objects.Record(file.FileID)
+			if !ok || object.SHA256 != file.SHA256 || object.Bytes != file.Bytes {
+				return Job{}, ErrInvalidSubmission
+			}
+			if _, err := m.add(object, "source"); err != nil {
+				return Job{}, err
+			}
+			submitted[file.Name] = file.FileID
+		}
 	}
 	baseLimits := job.Limits
-	// 组按依赖拓扑序进入 tests：worker 顺序执行即依赖组先出结果，被依赖
-	// 组未全对时其下游组可直接跳过；循环依赖（SCC）成员相邻排列。
+	// Include every subtask in the same batch. The stable ordering is only for
+	// case numbering; Worker schedules cases independently of dependencies.
 	for _, group := range topoOrderGroups(testdata.Groups) {
 		// 组级时空覆盖（0 = 继承题目修订）；同一组内所有测试点共用。
 		groupLimits := baseLimits
@@ -1260,9 +1288,20 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 			scoring = "min"
 		}
 		for _, testCase := range group.Cases {
+			var recordInteraction *bool
+			if value, ok := testCase.Config["recordInteraction"].(bool); ok {
+				recordInteraction = &value
+			}
 			remoteCase := Test{
-				CaseID: testCase.ID.String(),
-				Group:  group.Ordinal, Scoring: scoring,
+				RecordInteraction: recordInteraction,
+				CaseID:            testCase.ID.String(),
+				Group:             group.Ordinal, Scoring: scoring,
+			}
+			if job.ProblemType == "output_only" {
+				remoteCase.Submission = submitted[submissionNames[testCase.ID.String()]]
+				if remoteCase.Submission == "" {
+					return Job{}, ErrInvalidSubmission
+				}
 			}
 			if deps := groupDependsOnOrdinals(group, testdata.Groups); len(deps) > 0 {
 				remoteCase.DependsOn = deps
@@ -1390,6 +1429,9 @@ func groupDependsOnOrdinals(group problem.Group, groups []problem.Group) []int {
 // applyJobConfig materializes the problem's judge configuration into the
 // wire config, uploading or reusing assets as needed.
 func applyJobConfig(ctx context.Context, m *materializer, job *Job, config problem.JudgeConfig) error {
+	if (job.ProblemType == "interactive" || job.ProblemType == "communication") && config.ScoreMax > 0 {
+		job.Config.Judge = &JudgeOptions{ScoreMax: config.ScoreMax}
+	}
 	switch job.ProblemType {
 	case "traditional", "output_only":
 		checker := &CheckerConfig{Kind: "default"}
@@ -1412,7 +1454,7 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 		job.Config.Interactor = &FileRef{FileID: interactorID}
 		if config.Communication != nil {
 			communication := &CommunicationConfig{Mode: config.Communication.Mode}
-			if config.Communication.Mode == "single_source" {
+			if config.Communication.Mode == "single_source" && config.Communication.Harness != nil {
 				harnessID, err := m.judgeAsset(ctx, *config.Communication.Harness, "harness", "text/x-c++src")
 				if err != nil {
 					return err
@@ -1455,12 +1497,11 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 
 // WaitSample polls for one IDE sample-run result.  The results consumer
 // stores results by job id; sample jobs are registered on demand.
-func (s *Service) WaitSample(ctx context.Context, jobID string, timeout time.Duration) (JobResult, error) {
+func (s *Service) WaitSample(ctx context.Context, jobID string) (JobResult, error) {
 	id, err := uuid.Parse(jobID)
 	if err != nil {
 		return JobResult{}, ErrInvalidSubmission
 	}
-	deadline := time.Now().Add(timeout)
 	for {
 		var result JobResult
 		var ok bool
@@ -1483,7 +1524,7 @@ func (s *Service) WaitSample(ctx context.Context, jobID string, timeout time.Dur
 		if ok {
 			return result, nil
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return JobResult{}, ErrJudgeUnavailable
 		}
 		select {
@@ -1598,11 +1639,11 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	if err != nil {
 		return "", "", ErrSubmissionForbidden
 	}
-	if len(detail.Languages) > 0 {
-		ref := normalizeLanguageRef(language)
-		if _, pinned := problem.FindProblemLanguage(detail.Languages, ref); !pinned {
-			return "", "", ErrInvalidSubmission
-		}
+	if published, ok := problem.PublishedDetail(detail); ok {
+		detail = published
+	}
+	if _, allowed := problem.FindProblemLanguage(detail.Languages, language); !allowed {
+		return "", "", ErrUnsupportedLanguage
 	}
 	objects, storage, err := s.objectPipeline()
 	if err != nil {
@@ -1688,33 +1729,25 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.SourceText))
 	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(answerDigest(input.Answers)))
 	_, _ = sum.Write([]byte(input.PartnerSourceText))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(fmt.Sprintf("%t", isOpen)))
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-// validSubmissionLanguage accepts every registered language/version ref
-// (bare "go" or "cpp/11"); per-problem allow-lists gate further in Create.
 // resolveLanguageOptions finds the pinned compile options for a stored
-// language ref ("cpp/11" or legacy "cpp17").
+// language ref ("cpp/11", "go", etc.).
 func resolveLanguageOptions(languages []problem.ProblemLanguage, stored string) (problem.ProblemLanguage, string) {
-	entry, ok := problem.FindProblemLanguage(languages, normalizeLanguageRef(stored))
+	entry, ok := problem.FindProblemLanguage(languages, stored)
 	if !ok {
-		return ProblemLanguageZero, ""
+		return problem.ProblemLanguage{}, ""
 	}
 	return entry, entry.Options
 }
 
-// ProblemLanguageZero avoids importing a zero-value literal at call sites.
-var ProblemLanguageZero = problem.ProblemLanguage{}
-
-// normalizeLanguageRef maps legacy slugs onto "language/version" refs so
-// old clients keep submitting against pinned lists.
-func normalizeLanguageRef(raw string) string {
-	return strings.ToLower(strings.TrimSpace(raw))
-}
-
+// validSubmissionLanguage accepts registered language/version refs;
+// per-problem allow-lists gate further in Create and RunSample.
 func validSubmissionLanguage(language string) bool {
 	return problem.ValidLanguageRef(language)
 }
@@ -1749,9 +1782,9 @@ func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *
 	}
 	out := make([]CaseRecord, 0, len(results))
 	for _, result := range results {
-		message := result.CheckerMessage
-		if message == "" {
-			message = result.Message
+		checkerMessage := result.CheckerMessage
+		if code := VerdictCode(result.Verdict); code == "compile_error" || code == "system_error" || code == "uke" {
+			checkerMessage = ""
 		}
 		record := CaseRecord{
 			CaseID: result.CaseID, CaseNo: result.CaseNo,
@@ -1759,7 +1792,8 @@ func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *
 			Verdict: normalizeVerdict(result.Verdict), VerdictCode: VerdictCode(result.Verdict),
 			Score:  result.Score,
 			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.PeakMemoryKB,
-			ExitCode: result.ExitCode, CheckerMessage: message, Sandbox: result.Sandbox,
+			StageATimeMS: result.StageATimeMS, StageBTimeMS: result.StageBTimeMS,
+			ExitCode: result.ExitCode, Message: result.Message, CheckerMessage: checkerMessage, Sandbox: result.Sandbox,
 		}
 		if snapshot != nil {
 			if meta, ok := snapshot.Cases[result.CaseID]; ok {
@@ -1783,9 +1817,15 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 	if _, err := uuid.Parse(result.RunID); err != nil || result.Attempt < 1 {
 		return false
 	}
+	if len(result.Message) > 4096 || len(result.CompileError) > 16<<10 {
+		return false
+	}
 	if !validVerdict(result.Verdict) || result.Score < 0 || result.Score > 100 ||
 		result.TotalTimeMS < 0 || result.PeakMemoryKB < 0 {
 		return false
+	}
+	if VerdictCode(result.Verdict) == "uke" {
+		return result.CaseCount == 0 && len(result.CaseResults) == 0 && result.Score == 0 && result.TotalTimeMS == 0 && result.PeakMemoryKB == 0 && result.Message != ""
 	}
 	if result.CaseCount < 1 || len(result.CaseResults) != result.CaseCount ||
 		len(expectedCaseIDs) != len(result.CaseResults) {
@@ -1796,7 +1836,10 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 			item.CaseNo != i+1 || item.CaseID != expectedCaseIDs[i] ||
 			!validVerdict(item.Verdict) ||
 			item.Score < 0 || item.Score > 100 || item.TimeMS < 0 ||
-			item.WallTimeMS < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 {
+			item.WallTimeMS < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 || !validStageTimes(item.TimeMS, item.StageATimeMS, item.StageBTimeMS) {
+			return false
+		}
+		if len(item.Stderr) > 4096 {
 			return false
 		}
 		if len(item.CheckerMessage) > 4096 || len(item.Message) > 4096 || len(item.Sandbox) > 128 {

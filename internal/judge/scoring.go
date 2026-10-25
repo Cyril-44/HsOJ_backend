@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"hsoj/internal/problem"
@@ -47,16 +48,18 @@ func VerdictCode(verdict string) string {
 // first 1 KiB of the content; fileId downloads the full copy through
 // GET /files/{id}/download-url.
 type Artifact struct {
-	Preview   string    `json:"preview,omitempty"`
-	Truncated bool      `json:"truncated"`
-	Bytes     int64     `json:"bytes,omitempty"`
-	FileID    uuid.UUID `json:"fileId,omitempty"`
+	CaptureTruncated bool      `json:"captureTruncated,omitempty"`
+	Preview          string    `json:"preview,omitempty"`
+	Truncated        bool      `json:"truncated"`
+	Bytes            int64     `json:"bytes,omitempty"`
+	FileID           uuid.UUID `json:"fileId,omitempty"`
 }
 
 // Artifacts are per-case files, present per problem type: traditional —
 // input/output/answer/stderr/checkerOutput; interactive — feed/output/
 // stderr/checkerOutput; output_only — answer/output/checkerOutput.
 type Artifacts struct {
+	StageAOutput  *Artifact `json:"stageAOutput,omitempty"`
 	Input         *Artifact `json:"input,omitempty"`
 	Feed          *Artifact `json:"feed,omitempty"`
 	Output        *Artifact `json:"output,omitempty"`
@@ -115,10 +118,11 @@ type scoreGroupMeta struct {
 // Later testdata edits never rewrite historical scores; a rejudge snapshots
 // anew.
 type scoreSnapshot struct {
-	ProblemType string
-	TotalMax    float64
-	Cases       map[string]scoreCaseMeta
-	Groups      []scoreGroupMeta
+	CommunicationMode string
+	ProblemType       string
+	TotalMax          float64
+	Cases             map[string]scoreCaseMeta
+	Groups            []scoreGroupMeta
 }
 
 // buildScoreSnapshot derives per-case and per-subtask full scores.  Score
@@ -131,6 +135,15 @@ type scoreSnapshot struct {
 // groupWeight x caseWeight — identical to the legacy model whenever no
 // direct scores exist.  The submission's maxScore is the sum of the subtask
 // maxima.
+func problemScoreSnapshot(revision problem.Revision, data problem.TestDataRevision) *scoreSnapshot {
+	snapshot := buildScoreSnapshot(revision.TypeCode, data)
+	config, err := problem.ParseJudgeConfig(revision.TypeConfig)
+	if err == nil && config.Communication != nil {
+		snapshot.CommunicationMode = config.Communication.Mode
+	}
+	return snapshot
+}
+
 func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *scoreSnapshot {
 	snapshot := &scoreSnapshot{
 		ProblemType: problemType,
@@ -196,7 +209,11 @@ func buildScoreSnapshot(problemType string, testdata problem.TestDataRevision) *
 // previewOf clips a preview to the artifact preview budget.
 func previewOf(content string) (string, bool) {
 	if len(content) > artifactPreviewLimit {
-		return content[:artifactPreviewLimit], true
+		end := artifactPreviewLimit
+		for end > 0 && !utf8.RuneStart(content[end]) {
+			end--
+		}
+		return content[:end], true
 	}
 	return content, false
 }
@@ -237,11 +254,9 @@ func (s *Service) storeArtifactLocked(submissionID uuid.UUID, content string) *A
 }
 
 // materializeArtifacts builds the per-type artifact subset for one case:
-// input/answer texts come from the pinned snapshot; output/stderr/feed/
-// checker output come from the worker's case report.  Test-data file
-// references carry a preview read back from the object store (clipped to
-// the preview budget); downloads of the full file keep the original
-// testdata download policy — the artifact only anchors the file id.
+// Input and answer expose metadata from the pinned snapshot, retaining the
+// original testdata download policy. Output, stderr, feed and checker output
+// come from the worker report and are stored as submission artifacts.
 func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *scoreSnapshot, caseReport CaseResult) *Artifacts {
 	if snapshot == nil {
 		return nil
@@ -252,34 +267,42 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 			*target = stored
 		}
 	}
-	var fetchCtx context.Context
-	var fetchCancel context.CancelFunc
-	if s.objects != nil {
-		fetchCtx, fetchCancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer fetchCancel()
-	}
+	// Input/answer retain the original testdata policy. Never inline their
+	// contents or copy them into a more permissive userdata artifact.
 	putTestData := func(target **Artifact, id uuid.UUID, content string) {
 		if id == uuid.Nil {
-			// Legacy inline-text snapshots keep their own artifact copy.
-			put(target, content)
+			if content != "" {
+				*target = &Artifact{Bytes: int64(len(content))}
+			}
 			return
 		}
 		artifact := &Artifact{FileID: id}
 		if s.objects != nil {
-			if fetched, err := s.objects.Get(fetchCtx, id.String()); err == nil {
-				artifact.Bytes = int64(len(fetched))
-				artifact.Preview, artifact.Truncated = previewOf(fetched)
+			if record, ok := s.objects.Record(id.String()); ok {
+				artifact.Bytes = record.Bytes
 			}
 		}
 		*target = artifact
 	}
 	checkerMessage := caseReport.CheckerMessage
-	if checkerMessage == "" {
-		checkerMessage = caseReport.Message
+	if code := VerdictCode(caseReport.Verdict); code == "compile_error" || code == "system_error" || code == "uke" {
+		checkerMessage = ""
 	}
-	switch snapshot.ProblemType {
+	problemType := snapshot.ProblemType
+	if problemType == "communication" && snapshot.CommunicationMode == "single_source" {
+		problemType = "interactive"
+	}
+	switch problemType {
 	case "interactive":
 		put(&artifacts.Feed, caseReport.Feed)
+		put(&artifacts.Output, caseReport.Output)
+		put(&artifacts.Stderr, caseReport.Stderr)
+		put(&artifacts.CheckerOutput, checkerMessage)
+	case "communication":
+		meta := snapshot.Cases[caseReport.CaseID]
+		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText)
+		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
+		put(&artifacts.StageAOutput, caseReport.StageAOutput)
 		put(&artifacts.Output, caseReport.Output)
 		put(&artifacts.Stderr, caseReport.Stderr)
 		put(&artifacts.CheckerOutput, checkerMessage)
@@ -294,6 +317,17 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
 		put(&artifacts.Stderr, caseReport.Stderr)
 		put(&artifacts.CheckerOutput, checkerMessage)
+	}
+	for _, entry := range []struct {
+		artifact  **Artifact
+		truncated bool
+	}{{&artifacts.Output, caseReport.OutputTruncated}, {&artifacts.Feed, caseReport.FeedTruncated}, {&artifacts.StageAOutput, caseReport.StageAOutputTruncated}} {
+		if entry.truncated {
+			if *entry.artifact == nil {
+				*entry.artifact = &Artifact{}
+			}
+			(*entry.artifact).CaptureTruncated = true
+		}
 	}
 	return artifacts
 }

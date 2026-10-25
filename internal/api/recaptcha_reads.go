@@ -60,6 +60,9 @@ func (s *Server) recaptchaReadProof(w http.ResponseWriter, r *http.Request) {
 
 func readRecaptchaPolicy(path string) string {
 	p := strings.Split(strings.Trim(path, "/"), "/")
+	if len(p) == 7 && p[0] == "submissions" && p[2] == "revisions" && p[4] == "cases" && p[6] == "previews" {
+		return "file_read"
+	}
 	if len(p) == 6 && p[0] == "problems" && p[2] == "testdata" && p[3] == "files" && p[5] == "preview" {
 		return "file_read"
 	}

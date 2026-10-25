@@ -35,6 +35,14 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create problem: %d %s", created.Code, created.Body.String())
 	}
+	var response struct{ Data problem.ProblemDetail }
+	if err := json.Unmarshal(created.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPost, "/problems/projection-task/publish", ownerToken,
+		`{"revisionId":"`+response.Data.CurrentRevisionID.String()+`","reason":"publish fixture"}`); record.Code != http.StatusOK {
+		t.Fatalf("publish: %d %s", record.Code, record.Body.String())
+	}
 
 	// Authoring normalizes inline code into problem-bound testdata files:
 	// the editor's own response carries file ids, never the source text.

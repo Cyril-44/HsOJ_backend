@@ -107,16 +107,16 @@ type Source struct {
 }
 
 type Test struct {
-	CaseID string `json:"case_id"`
-	Input  string `json:"input,omitempty"`  // file table id
-	Answer string `json:"answer,omitempty"` // file table id
+	Submission        string `json:"submission,omitempty"`
+	RecordInteraction *bool  `json:"record_interaction,omitempty"`
+	CaseID            string `json:"case_id"`
+	Input             string `json:"input,omitempty"`  // file table id
+	Answer            string `json:"answer,omitempty"` // file table id
 	// Limits 覆盖该测试点的 job 级限制（组级时空）；nil = 沿用
-	// job 级。旧 worker 忽略未知字段，升级后自动生效。
+	// job 级。Worker 严格校验任务字段，协议变更需同步发布。
 	Limits *Limits `json:"limits,omitempty"`
-	// 组语义提示（worker 执行顺序与跳过策略；tests 数组已按组拓扑序排列）：
-	// Group 为 1 起组序号；Scoring "min" 表示该组取最弱——worker 遇到
-	// 0 分测试点应直接跳过同组后续测试点；DependsOn 列出该组依赖的组
-	// 序号——被依赖组未全对时整组跳过（拓扑序保证依赖组先出结果）。
+	// Group identifies the subtask for fair case scheduling. Scoring and
+	// dependencies are metadata; only API aggregation applies these policies.
 	Group     int    `json:"group,omitempty"`
 	Scoring   string `json:"scoring,omitempty"`
 	DependsOn []int  `json:"depends_on,omitempty"`
@@ -144,12 +144,11 @@ type CheckerConfig struct {
 }
 
 // CommunicationConfig selects the communication layout: single_source means
-// one user submission with two functions wired into the problem harness;
-// dual_source means two submissions (main + partner), each with its own
-// main, talking through the testlib interactor.
+// one user program run once, with an optional linked harness; dual_source
+// and shared_source run A then B with one live interactor and separate streams.
 type CommunicationConfig struct {
 	Mode    string   `json:"mode"`              // single_source | dual_source
-	Harness *FileRef `json:"harness,omitempty"` // required iff mode=single_source
+	Harness *FileRef `json:"harness,omitempty"` // optional linked harness in single_source
 }
 
 type HeaderFile struct {
@@ -219,25 +218,31 @@ type Job struct {
 // outcome, memory arrives as peak_memory_kb, output_bytes/message are
 // informational.
 type CaseResult struct {
-	JobID          string  `json:"job_id"`
-	RunID          string  `json:"run_id"`
-	CaseID         string  `json:"case_id"`
-	CaseNo         int     `json:"case_no"`
-	CPUId          int     `json:"cpu_id,omitempty"`
-	Verdict        string  `json:"verdict"`
-	Score          float64 `json:"score"`
-	TimeMS         int64   `json:"time_ms"`
-	WallTimeMS     int64   `json:"wall_time_ms,omitempty"`
-	PeakMemoryKB   int64   `json:"peak_memory_kb,omitempty"`
-	OutputBytes    int64   `json:"output_bytes,omitempty"`
-	ExitCode       int     `json:"exit_code,omitempty"`
-	Input          string  `json:"input,omitempty"`
-	Output         string  `json:"output,omitempty"`
-	Stderr         string  `json:"stderr,omitempty"`
-	CheckerMessage string  `json:"checker_message,omitempty"`
-	Message        string  `json:"message,omitempty"`
-	Feed           string  `json:"feed,omitempty"`
-	Sandbox        string  `json:"sandbox,omitempty"`
+	StageAOutput          string  `json:"stage_a_output,omitempty"`
+	OutputTruncated       bool    `json:"output_truncated,omitempty"`
+	FeedTruncated         bool    `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool    `json:"stage_a_output_truncated,omitempty"`
+	JobID                 string  `json:"job_id"`
+	RunID                 string  `json:"run_id"`
+	CaseID                string  `json:"case_id"`
+	CaseNo                int     `json:"case_no"`
+	CPUId                 int     `json:"cpu_id,omitempty"`
+	Verdict               string  `json:"verdict"`
+	Score                 float64 `json:"score"`
+	StageATimeMS          *int64  `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS          *int64  `json:"stage_b_time_ms,omitempty"`
+	TimeMS                int64   `json:"time_ms"`
+	WallTimeMS            int64   `json:"wall_time_ms,omitempty"`
+	PeakMemoryKB          int64   `json:"peak_memory_kb,omitempty"`
+	OutputBytes           int64   `json:"output_bytes,omitempty"`
+	ExitCode              int     `json:"exit_code,omitempty"`
+	Input                 string  `json:"input,omitempty"`
+	Output                string  `json:"output,omitempty"`
+	Stderr                string  `json:"stderr,omitempty"`
+	CheckerMessage        string  `json:"checker_message,omitempty"`
+	Message               string  `json:"message,omitempty"`
+	Feed                  string  `json:"feed,omitempty"`
+	Sandbox               string  `json:"sandbox,omitempty"`
 }
 
 type JobResult struct {
@@ -300,7 +305,7 @@ func (j Job) Validate() error {
 	if !ProblemTypes[j.ProblemType] {
 		return fmt.Errorf("problem_type %q is not one of traditional/interactive/communication/output_only", j.ProblemType)
 	}
-	if !WireLanguages[j.Language] {
+	if j.ProblemType != "output_only" && !WireLanguages[j.Language] {
 		return fmt.Errorf("language %q is not in the worker language table (go/cpp/c/python)", j.Language)
 	}
 	if j.LanguageOptions != "" && len(j.LanguageOptions) > 256 {
@@ -347,6 +352,13 @@ func (j Job) Validate() error {
 	}
 	seenCases := make(map[string]struct{}, len(j.Tests))
 	for i, test := range j.Tests {
+		if j.ProblemType == "output_only" {
+			if err := validFileRef(table, &FileRef{FileID: test.Submission}, "source", "test submission"); err != nil {
+				return err
+			}
+		} else if test.Submission != "" {
+			return errors.New("submission file references are only valid for output-only problems")
+		}
 		if !safeIDPattern.MatchString(test.CaseID) {
 			return fmt.Errorf("tests[%d].case_id is invalid", i)
 		}
@@ -376,6 +388,12 @@ func (j Job) Validate() error {
 }
 
 func (j Job) validateSources(table map[string]File) error {
+	if j.ProblemType == "output_only" {
+		if len(j.Sources) != 0 {
+			return errors.New("output-only submissions use per-test submission files, not program sources")
+		}
+		return nil
+	}
 	if len(j.Sources) == 0 {
 		return errors.New("at least one source is required")
 	}
@@ -458,15 +476,12 @@ func (j Job) validateConfig(table map[string]File) error {
 			if err := validFileRef(table, j.Config.Communication.Harness, "harness", "config.communication.harness"); err != nil {
 				return err
 			}
-			if j.Config.Communication.Harness == nil {
-				return errors.New("communication mode=single_source requires a harness")
-			}
-		case "dual_source":
+		case "dual_source", "shared_source":
 			if j.Config.Communication.Harness != nil {
 				return errors.New("communication harness is only valid with mode=single_source")
 			}
 		default:
-			return errors.New("communication.mode must be single_source or dual_source")
+			return errors.New("communication.mode must be single_source, dual_source or shared_source")
 		}
 	default:
 		if j.Config.Interactor != nil || j.Config.Communication != nil {
@@ -604,6 +619,34 @@ func PublishJob(ctx context.Context, client *redis.Client, stream string, job Jo
 		return "", err
 	}
 	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: values}).Result()
+}
+
+// PublishJobs pipelines complete submission batches in one Redis round trip.
+// Validate every payload before sending any of them.
+func PublishJobs(ctx context.Context, client *redis.Client, stream string, jobs []Job) error {
+	if client == nil {
+		return errors.New("redis client is not configured")
+	}
+	values := make([]map[string]any, len(jobs))
+	for i, job := range jobs {
+		if err := job.Validate(); err != nil {
+			return err
+		}
+		var err error
+		values[i], err = jobXAddValues(job)
+		if err != nil {
+			return err
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	pipe := client.Pipeline()
+	for _, value := range values {
+		pipe.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: value})
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // PublishResult XADDs one judge.job_result message (same envelope rules).

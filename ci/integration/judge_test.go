@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,9 +66,12 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "judge-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Visibility: problem.VisibilityPublic, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(detail.Languages) != 3 || detail.Languages[0].Ref() != "cpp/14" || detail.Languages[1].Ref() != "cpp/17" || detail.Languages[2].Ref() != "cpp/20" {
+		t.Fatalf("default languages not persisted: %+v", detail.Languages)
 	}
 	if _, err := problems.PublishRevision(owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
@@ -86,7 +90,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	}
 	first, second := open(), open()
 	ctx := context.Background()
-	request := judge.SubmissionInput{Actor: owner.ID, ProblemSlug: slug, Language: "python/3", SourceText: "print(2)", IdempotencyKey: uuid.NewString()}
+	request := judge.SubmissionInput{Actor: owner.ID, ProblemSlug: slug, Language: "cpp/17", SourceText: "int main(){}", IdempotencyKey: uuid.NewString()}
 	view, err := first.Create(ctx, request, func(context.Context, judge.Job) error { t.Fatal("publish before database commit"); return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -96,14 +100,17 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatalf("persistent idempotency failed: %v", err)
 	}
 	unavailable := errors.New("queue unavailable")
-	if err := second.DispatchJobs(ctx, func(context.Context, judge.Job) error { return unavailable }); !errors.Is(err, unavailable) {
+	if err := second.DispatchJobs(ctx, func(context.Context, []judge.Job) error { return unavailable }); !errors.Is(err, unavailable) {
 		t.Fatal("failed publish disappeared")
 	}
 	var sent judge.Job
 	count := 0
-	if err := open().DispatchJobs(ctx, func(_ context.Context, job judge.Job) error {
-		count++
-		sent = job
+	if err := open().DispatchJobs(ctx, func(_ context.Context, jobs []judge.Job) error {
+		if len(jobs) != 1 {
+			t.Fatalf("outbox batch has %d jobs", len(jobs))
+		}
+		count += len(jobs)
+		sent = jobs[0]
 		var exists bool
 		if err := db.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM judge.submissions WHERE id=$1)`, view.ID.String()).Scan(&exists); err != nil || !exists {
 			t.Fatal("queue saw an uncommitted submission")
@@ -115,7 +122,42 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if count != 1 || sent.JobID != view.CurrentRevision.JobID.String() {
 		t.Fatalf("outbox count=%d", count)
 	}
+	if sent.Language != "cpp" || sent.LanguageVersion != "17" {
+		t.Fatalf("selected version did not reach job: %+v", sent)
+	}
+
+	if sent.Limits.CPUMs != 120_000 || sent.Limits.WallMs != 240_000 {
+		t.Fatal("long time limit did not reach queued job")
+	}
+	live := judge.JobProgress{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, Phase: judge.ProgressCompiling}
+	if err := first.ApplyProgress("1-1", live); err != nil {
+		t.Fatal(err)
+	}
+	live.Phase = judge.ProgressCaseStarted
+	live.Case = &judge.CaseProgress{CaseID: sent.Tests[0].CaseID, CaseNo: 1}
+	if err := second.ApplyProgress("1-2", live); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := open().View(owner.ID, view.ID)
+	if err != nil || snapshot.CurrentRevision.Progress == nil || snapshot.CurrentRevision.Progress.Total != 1 || snapshot.CurrentRevision.CaseResults[0].Status != "running" {
+		t.Fatalf("live snapshot lost on restart: %+v %v", snapshot.CurrentRevision, err)
+	}
+	live.Phase = judge.ProgressCaseFinished
+	live.Case.Verdict = "accepted"
+	live.Case.Score = 100
+	if err := open().ApplyProgress("1-3", live); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = open().View(owner.ID, view.ID)
+	if err != nil || snapshot.CurrentRevision.Score != 200 || snapshot.CurrentRevision.Progress.Completed != 1 {
+		t.Fatal("live scoring did not persist")
+	}
+	var progressHistory int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.revisions' AND entity_id=$1 AND action='ApplyProgress'`, view.CurrentRevision.ID.String()).Scan(&progressHistory); err != nil || progressHistory != 3 {
+		t.Fatalf("missing immutable progress history: %d %v", progressHistory, err)
+	}
 	results := judge.JobResult{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseCount: 1, Verdict: "accepted", Score: 100, CaseResults: []judge.CaseResult{{JobID: sent.JobID, RunID: sent.RunID, CaseID: sent.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
+	results.CaseResults[0].Output = strings.Repeat("x", 2<<20) + "END"
 	bad := results
 	bad.RunID = "wrong-run"
 	if err := open().ApplyResult(bad); !errors.Is(err, judge.ErrInvalidSubmission) {
@@ -128,6 +170,22 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err != nil || current.CurrentRevision.Score != 200 || current.CurrentRevision.MaxScore == nil || *current.CurrentRevision.MaxScore != 200 {
 		t.Fatalf("scoring snapshot lost across restart: %+v %v", current.CurrentRevision, err)
 	}
+	artifact := current.CurrentRevision.CaseResults[0].Artifacts.Output
+	if artifact == nil || len(artifact.Preview) != 1024 || !artifact.Truncated || artifact.CaptureTruncated || artifact.Bytes != int64(len(results.CaseResults[0].Output)) {
+		t.Fatal("large output metadata did not persist across service instances")
+	}
+	files, err := open().CaseFiles(owner.ID, view.ID, view.CurrentRevision.ID, sent.Tests[0].CaseID)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("case file descriptors did not survive SQL reload: %+v %v", files, err)
+	}
+	for _, file := range files {
+		if file.Kind == "input" && (file.Inline == nil || *file.Inline != "1") {
+			t.Fatal("pinned inline input was not available to the authorized preview handler")
+		}
+		if file.Kind == "output" && len(file.Artifact.Preview) != 1024 {
+			t.Fatal("output preview did not survive SQL reload")
+		}
+	}
 	finished := *current.CurrentRevision.FinishedAt
 	if err := first.ApplyResult(results); err != nil {
 		t.Fatal(err)
@@ -136,11 +194,161 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err != nil || !current.CurrentRevision.FinishedAt.Equal(finished) {
 		t.Fatal("replayed result rewrote history")
 	}
+	// A later publication must drive new submissions and rejudges after SQL reload.
+	latest, err := problems.PublishTestdataDraft(owner.ID, slug, problem.DraftInput{ExpectedVersion: 1, TypeCode: "traditional", Reason: "correct subtask score", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 10, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, getter := range []func() (problem.TestDataRevision, error){
+		func() (problem.TestDataRevision, error) { return problems.LatestPublishedTestData(owner.ID, slug) },
+		func() (problem.TestDataRevision, error) { return problems.SystemLatestPublishedTestData(slug) },
+	} {
+		data, err := getter()
+		if err != nil || data.ID != latest.PublishedRevisionID || data.Groups[0].Score != 10 {
+			t.Fatal("SQL reload selected stale test data")
+		}
+	}
+	newRequest := request
+	newRequest.IdempotencyKey = uuid.NewString()
+	fresh, err := open().Create(ctx, newRequest, nil)
+	if err != nil || fresh.CurrentRevision.TestdataRevisionID != latest.PublishedRevisionID {
+		t.Fatal("new submission used old scoring after SQL reload")
+	}
 	if _, err := second.Rejudge(ctx, owner.ID, view.ID, "rejudge", nil); err != nil {
 		t.Fatal(err)
 	}
 	current, err = open().View(owner.ID, view.ID)
 	if err != nil || len(current.Revisions) != 2 || current.CurrentRevision.RevisionNo != 2 {
 		t.Fatal("rejudge history lost")
+	}
+	if current.CurrentRevision.TestdataRevisionID != latest.PublishedRevisionID || current.Revisions[0].TestdataRevisionID == latest.PublishedRevisionID {
+		t.Fatal("rejudge did not use latest data while preserving the previous run")
+	}
+	if files, err := open().CaseFiles(owner.ID, view.ID, view.CurrentRevision.ID, sent.Tests[0].CaseID); err != nil || len(files) != 3 {
+		t.Fatal("rejudge made the original testcase files unavailable")
+	}
+	queuedRejudges := map[string]bool{fresh.CurrentRevision.JobID.String(): true, current.CurrentRevision.JobID.String(): true}
+	if err := accounts.SetRole(owner.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	events, stopEvents, err := first.Subscribe(owner.ID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopEvents()
+	count, err = first.RejudgeProblem(ctx, owner.ID, slug, "rejudge all SQL submissions")
+	if err != nil || count != 2 {
+		t.Fatalf("persistent batch: count=%d err=%v", count, err)
+	}
+	select {
+	case event := <-events:
+		if event.Type != "submission.rejudge_queued" {
+			t.Fatal("wrong post-commit batch event")
+		}
+	default:
+		t.Fatal("committed batch did not notify existing viewers")
+	}
+	for _, id := range []uuid.UUID{view.ID, fresh.ID} {
+		current, err := open().View(owner.ID, id)
+		if err != nil || current.CurrentRevision.TestdataRevisionID != latest.PublishedRevisionID {
+			t.Fatal("batch revision missing across service instances")
+		}
+		queuedRejudges[current.CurrentRevision.JobID.String()] = true
+	}
+
+	// Empty lists stay empty across service instances and reject both entry
+	// points without storing submissions/outbox rows. Restoration is audited.
+	if _, err := problems.ProblemMetaUpdateRequest(owner.ID, slug, problem.ProblemMetaUpdate{Languages: &[]problem.ProblemLanguage{}}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := problem.NewService(sqlProblemIdentities{accounts, domains})
+	if err := reloaded.UseDatabase(db.DB); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := reloaded.Problem(owner.ID, slug)
+	if err != nil || len(disabled.Languages) != 0 {
+		t.Fatalf("empty list regained defaults: %+v %v", disabled.Languages, err)
+	}
+	if published, ok := problem.PublishedDetail(disabled); !ok || len(published.Languages) == 0 {
+		t.Fatal("saving a language draft changed the published configuration")
+	}
+	if _, err := reloaded.PublishRevision(owner.ID, slug, disabled.CurrentRevisionID, "publish disabled languages"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"cpp/14", "cpp/17", "cpp/20", "python/3", "go"} {
+		request.Language, request.IdempotencyKey = ref, uuid.NewString()
+		if _, err := second.Create(ctx, request, nil); !errors.Is(err, judge.ErrUnsupportedLanguage) {
+			t.Fatalf("disabled submission %s: %v", ref, err)
+		}
+		if _, _, err := second.RunSample(ctx, judge.SampleRunRequest{Actor: owner.ID, ProblemSlug: slug, Language: ref, Source: "int main(){}"}, nil); !errors.Is(err, judge.ErrUnsupportedLanguage) {
+			t.Fatalf("disabled IDE run %s: %v", ref, err)
+		}
+	}
+	var submissions int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'problemSlug'=$1`, slug).Scan(&submissions); err != nil || submissions != 2 {
+		t.Fatalf("rejected submissions changed SQL rows: %d %v", submissions, err)
+	}
+	var change uuid.UUID
+	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='ProblemMetaUpdateRequest' ORDER BY id DESC LIMIT 1`, detail.ID.String()).Scan(&change); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RollbackChange(ctx, change, owner.ID, "outdated language draft"); !errors.Is(err, store.ErrHistoryConflict) {
+		t.Fatalf("rollback must not overwrite the later publication: %v", err)
+	}
+	restoredDraft, err := reloaded.RestoreRevision(owner.ID, slug, detail.CurrentRevisionID, "restore published language list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.PublishRevision(owner.ID, slug, restoredDraft.CurrentRevisionID, "publish restored language list"); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := reloaded.Problem(owner.ID, slug)
+	if err != nil || len(restored.Languages) != 3 {
+		t.Fatalf("language history restoration failed: %+v %v", restored.Languages, err)
+	}
+
+	// Queue publication batches committed submissions, never waits for results,
+	// and leaves every outbox row retryable if the publisher reports a failure.
+	expected := queuedRejudges
+	for range 65 {
+		request.Language, request.IdempotencyKey = "cpp/17", uuid.NewString()
+		next, err := first.Create(ctx, request, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected[next.CurrentRevision.JobID.String()] = true
+	}
+	failedCalls := 0
+	if err := second.DispatchJobs(ctx, func(_ context.Context, jobs []judge.Job) error {
+		failedCalls++
+		if len(jobs) != 64 {
+			t.Fatalf("first batch has %d jobs", len(jobs))
+		}
+		return unavailable
+	}); !errors.Is(err, unavailable) || failedCalls != 1 {
+		t.Fatal("failed batch did not remain retryable")
+	}
+	batchSizes := []int{}
+	seen := map[string]bool{}
+	if err := open().DispatchJobs(ctx, func(_ context.Context, jobs []judge.Job) error {
+		batchSizes = append(batchSizes, len(jobs))
+		for _, job := range jobs {
+			if !expected[job.JobID] || seen[job.JobID] || len(job.Tests) != 1 {
+				t.Fatal("batch lost or duplicated committed work")
+			}
+			seen[job.JobID] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 69 || len(batchSizes) != 2 || batchSizes[0] != 64 || batchSizes[1] != 5 {
+		t.Fatalf("published=%d batches=%v", len(seen), batchSizes)
+	}
+	if err := open().DispatchJobs(ctx, func(context.Context, []judge.Job) error {
+		t.Error("published batch was replayed after service restart")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

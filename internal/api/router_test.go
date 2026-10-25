@@ -324,6 +324,9 @@ func TestProblemResourcePermissions(t *testing.T) {
 	if record.Code != http.StatusCreated {
 		t.Fatalf("create grant: %d %s", record.Code, record.Body.String())
 	}
+	if _, err := s.problemService.PublishRevision(owner.ID, created.Slug, created.CurrentRevisionID, "publish view fixture"); err != nil {
+		t.Fatal(err)
+	}
 	request = httptest.NewRequest(http.MethodGet, "/problems/private-problem", nil)
 	request.Header.Set("Authorization", "Bearer "+viewerToken)
 	record = httptest.NewRecorder()
@@ -523,7 +526,7 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 		t.Fatalf("patch after publish: status=%d body=%s", record.Code, record.Body.String())
 	}
 	current := activePatch.CurrentRevision
-	if current.State != "active" || current.Visibility != "public" || current.TimeLimitMS != 3000 ||
+	if current.State != "draft" || current.Visibility != "public" || current.TimeLimitMS != 3000 ||
 		current.MemoryLimitKB != 524288 || current.Branches[0].Title != "第三版" ||
 		current.Branches[0].Statement != "第三版新描述" || current.Branches[0].Branch != "zh-CN" ||
 		current.Branches[1].Branch != "en-US" {
@@ -534,21 +537,21 @@ func TestProblemRevisionLifecycleHTTPRegression(t *testing.T) {
 		"branches":[{"branch":"zh-CN","title":"第四版","statement":"第四版描述"}]
 	}`)
 	if record.Code != http.StatusOK || nextPatch.CurrentRevision.RevisionNo != 5 ||
-		nextPatch.CurrentRevision.State != "active" || nextPatch.CurrentRevisionID != nextPatch.CurrentRevision.ID {
+		nextPatch.CurrentRevision.State != "draft" || nextPatch.CurrentRevisionID != nextPatch.CurrentRevision.ID {
 		t.Fatalf("active repeated patch: status=%d body=%s", record.Code, record.Body.String())
 	}
 
 	restorePath := "/problems/lifecycle-problem/revisions/" + activePatch.CurrentRevision.ID + "/restore"
 	record, restored := do(http.MethodPost, restorePath, `{"reason":"restore lifecycle regression"}`)
 	if record.Code != http.StatusOK || restored.CurrentRevision.RevisionNo != 6 ||
-		restored.CurrentRevision.State != "active" || restored.CurrentRevisionID != restored.CurrentRevision.ID ||
+		restored.CurrentRevision.State != "draft" || restored.CurrentRevisionID != restored.CurrentRevision.ID ||
 		restored.CurrentRevision.Branches[0].Title != "第三版" {
 		t.Fatalf("restore historical revision: status=%d body=%s", record.Code, record.Body.String())
 	}
 
 	record, fetched := do(http.MethodGet, "/problems/lifecycle-problem", "")
 	if record.Code != http.StatusOK || fetched.CurrentRevisionID != fetched.CurrentRevision.ID ||
-		fetched.CurrentRevision.ID != restored.CurrentRevision.ID || fetched.CurrentRevision.State != "active" {
+		fetched.CurrentRevision.ID != restored.CurrentRevision.ID || fetched.CurrentRevision.State != "draft" {
 		t.Fatalf("GET after lifecycle mutations: status=%d body=%s", record.Code, record.Body.String())
 	}
 	seen := map[string]bool{}
@@ -598,6 +601,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	}
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "submission-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Submission"}}, TypeCode: "traditional",
+		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -727,6 +731,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "team-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}}, TypeCode: "traditional",
+		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -799,6 +804,7 @@ func TestRevisionAuthorAndReasonMetadataRegression(t *testing.T) {
 		"slug":"metadata-problem","branches":[{"branch":"zh-CN","title":"Metadata"}],"typeCode":"traditional",
 		"visibility":"private","timeLimitMs":1000,"memoryLimitKb":262144,
 		"reason":"problem creation regression"
+		,"languages":[{"language":"python","version":"3"}]
 	}`)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("problem create reason: status=%d body=%s", record.Code, record.Body.String())

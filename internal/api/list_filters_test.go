@@ -150,6 +150,7 @@ func mustCreateProblem(t *testing.T, s *Server, owner uuid.UUID, slug string, do
 	t.Helper()
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
 		DomainID: domainID, Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: slug}}, TypeCode: "traditional",
+		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}),
 		Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {

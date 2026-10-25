@@ -13,8 +13,8 @@ import (
 // ---------------------------------------------------------------------------
 // Problem metadata: curated tags and difficulty.
 //
-// Tags and difficulty are curation data, not revision content: updating them
-// never creates a problem revision.  Tags follow "reference creates": an
+// Tags, difficulty and languages belong to the problem draft and are captured
+// in its revision history. Tags follow "reference creates": an
 // unknown name submitted on problem create or the meta update is inserted
 // into the dictionary automatically; there is no dedicated create endpoint.
 
@@ -40,7 +40,7 @@ type Tag struct {
 }
 
 // ProblemMetaUpdate is the PATCH /problems/{slug}/meta body: at least one
-// field required, tags and languages are full replacements.
+// field required, tags and languages are full replacements saved as a draft.
 type ProblemMetaUpdate struct {
 	Tags       *[]string          `json:"tags,omitempty"`
 	Difficulty *Difficulty        `json:"difficulty,omitempty"`
@@ -70,10 +70,9 @@ func validDifficulty(d Difficulty) bool {
 	return d >= 0
 }
 
-// problemMeta is the mutable per-problem metadata block.  TagNames stores
+// problemMeta is the current draft's metadata block. TagNames stores
 // the canonical spellings; the dictionary (tagsByKey) is authoritative.
-// Every write records the operating user (the revision chain does not
-// cover metadata, so the meta block carries its own subject).
+// Every write records the operating user and is captured in the revision chain.
 type problemMeta struct {
 	TagNames   []string   `json:"tagNames"`
 	Difficulty Difficulty `json:"difficulty"`
@@ -105,8 +104,8 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	}
 	if update.Languages != nil {
 		// Pinned language list: known refs, shell-safe options, bounded
-		// templates (same rules as problem create). Empty array reverts the
-		// problem to the legacy "any known language" semantics.
+		// templates (same rules as problem create). Empty arrays disable
+		// submissions and online IDE runs.
 		if err := ValidateProblemLanguages(*update.Languages); err != nil {
 			return ProblemDetail{}, ErrInvalidInput
 		}
@@ -137,6 +136,10 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, ErrNotFound
 	}
+	if _, ok := p.currentRevision(); !ok {
+		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	p.preservePublishedMetadata()
 	if update.Tags != nil {
 		for i, name := range names {
 			names[i] = s.ensureTagLocked(name)
@@ -151,8 +154,7 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	}
 	p.meta.UpdatedBy = actor
 	p.meta.UpdatedAt = time.Now().UTC()
-
-	return s.detailLocked(p), nil
+	return s.updateProblemLocked(actor, p, ProblemUpdate{Reason: "保存题目配置草稿"})
 }
 
 // ensureTagLocked resolves a tag reference to the dictionary entry,

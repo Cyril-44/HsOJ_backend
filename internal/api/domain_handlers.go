@@ -209,17 +209,9 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
 		return
 	}
-	var input struct {
-		ProblemLabel  string     `json:"problemLabel"`
-		Language      string     `json:"language"`
-		Source        string     `json:"source"`
-		PartnerSource string     `json:"partnerSource,omitempty"`
-		OpenSource    *bool      `json:"openSource"`
-		TeamID        *uuid.UUID `json:"teamId"`
-		Reason        string     `json:"reason"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "problemLabel, language and source are required", map[string]any{"fields": []string{"problemLabel", "language", "source"}, "reason": "format"})
+	var input submissionRequest
+	if decodeSubmission(w, r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
 		return
 	}
 	now := time.Now().UTC()
@@ -251,7 +243,7 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ContestID: contestID, ProblemSlug: target.ProblemSlug,
-		Language: input.Language, SourceText: input.Source, PartnerSourceText: input.PartnerSource,
+		Language: input.Language, Answers: input.Answers, SourceText: input.Source, PartnerSourceText: input.PartnerSource,
 		DefaultOpen:    u.DefaultCodeOpen,
 		OpenSource:     input.OpenSource,
 		Reason:         input.Reason,
@@ -300,14 +292,19 @@ func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	problem, err := s.problemService.SystemReaderProblem(u.ID, target.ProblemSlug)
+	detail, err := s.problemService.SystemReaderProblem(u.ID, target.ProblemSlug)
 	if err != nil {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
 		return
 	}
+	if detail.CurrentRevision.TypeCode == "output_only" {
+		if data, err := s.problemService.SystemLatestPublishedTestData(target.ProblemSlug); err == nil {
+			detail.SubmissionFiles, _ = problem.OutputFiles(data)
+		}
+	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"contestId": contestID, "label": target.Label, "points": target.Points,
-		"maxSubmissions": target.MaxSubmissions, "problem": problem,
+		"maxSubmissions": target.MaxSubmissions, "problem": detail,
 	})
 }
 

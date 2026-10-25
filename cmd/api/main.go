@@ -5,6 +5,7 @@ import (
 	"hsoj/internal/api"
 	"hsoj/internal/platform/config"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,7 +33,12 @@ func main() {
 		}
 	}()
 	slog.Info("api listening", "addr", cfg.HTTPAddr)
-	server := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{
+		Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 10 * time.Second,
+		// End long-lived event streams when stopping so clients can reconnect
+		// without holding graceful shutdown until its deadline.
+		BaseContext: func(net.Listener) context.Context { return runContext },
+	}
 	serverError := make(chan error, 1)
 	go func() { serverError <- server.ListenAndServe() }()
 	select {

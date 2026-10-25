@@ -12,9 +12,10 @@ import (
 )
 
 type submissionRow struct {
-	Submission    Submission `json:"submission"`
-	Source        string     `json:"source"`
-	PartnerSource string     `json:"partnerSource"`
+	Answers       []SubmittedAnswer `json:"answers,omitempty"`
+	Submission    Submission        `json:"submission"`
+	Source        string            `json:"source"`
+	PartnerSource string            `json:"partnerSource"`
 }
 type revisionRow struct {
 	Revision        SubmissionRevision `json:"revision"`
@@ -83,7 +84,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		if err != nil {
 			return err
 		}
-		next.items[value.Submission.ID] = &StoredSubmission{Submission: value.Submission, source: value.Source, partnerSource: value.PartnerSource, jobs: map[uuid.UUID]uuid.UUID{}}
+		next.items[value.Submission.ID] = &StoredSubmission{Submission: value.Submission, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
 		return nil
 	}); err != nil {
 		return err
@@ -160,7 +161,7 @@ func (s *Service) databaseRows() []store.Row {
 	rows := []store.Row{}
 	add := func(table, parent, id string, value any) { rows = append(rows, store.NewRow(table, parent, id, value)) }
 	for id, value := range s.items {
-		add("judge.submissions", "", id.String(), submissionRow{value.Submission, value.source, value.partnerSource})
+		add("judge.submissions", "", id.String(), submissionRow{Submission: value.Submission, Source: value.source, PartnerSource: value.partnerSource, Answers: value.answers})
 		for _, revision := range value.revisions {
 			add("judge.revisions", id.String(), revision.ID.String(), revisionRow{revision, revision.ExpectedCaseIDs, revision.scoreMeta})
 		}
@@ -191,52 +192,79 @@ func (s *Service) captureSampleJob(_ context.Context, job Job) error {
 	return nil
 }
 
-// DispatchJobs sends committed work. A crash after publish can replay the same
-// job UUID; result application is idempotent. The database retains every job.
-func (s *Service) DispatchJobs(ctx context.Context, publish JobPublisher) error {
+// DispatchJobs publishes already committed batches without waiting for
+// judgement. Every batch contains all subtasks/cases of its submissions.
+// Partial publication can replay on retry; worker results remain idempotent.
+func (s *Service) DispatchJobs(ctx context.Context, publish func(context.Context, []Job) error) error {
 	if s.db == nil || publish == nil {
 		return nil
 	}
 	for {
-		tx, err := s.db.BeginTx(ctx, nil)
+		count, err := s.dispatchJobBatch(ctx, publish)
 		if err != nil {
 			return err
 		}
-		var id string
-		var raw []byte
-		err = tx.QueryRowContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&id, &raw)
-		if err == sql.ErrNoRows {
-			tx.Rollback()
+		if count == 0 {
 			return nil
 		}
-		if err != nil {
-			tx.Rollback()
-			return err
+	}
+}
+
+func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Context, []Job) error) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 64`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	var entries []queuedJob
+	var jobs []Job
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err = rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return 0, err
 		}
 		var entry queuedJob
 		if err = json.Unmarshal(raw, &entry); err != nil {
-			tx.Rollback()
-			return err
+			rows.Close()
+			return 0, err
 		}
-		if err = publish(ctx, entry.Job); err != nil {
-			tx.Rollback()
-			return err
-		}
-		now := time.Now().UTC()
+		ids = append(ids, id)
+		entries = append(entries, entry)
+		jobs = append(jobs, entry.Job)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, err
+	}
+	if len(jobs) == 0 {
+		return 0, nil
+	}
+	if err = publish(ctx, jobs); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	for i, entry := range entries {
 		entry.PublishedAt = &now
-		raw, err = json.Marshal(entry)
+		raw, err := json.Marshal(entry)
 		if err != nil {
-			tx.Rollback()
-			return err
+			return 0, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, id, raw); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err = tx.Commit(); err != nil {
-			return err
+		if _, err = tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
+			return 0, err
 		}
 	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(jobs), nil
 }
 
 func (s *Service) storeSQLSampleResult(result JobResult) error {

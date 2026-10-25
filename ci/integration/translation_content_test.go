@@ -196,8 +196,11 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 		t.Run(source.StatementMode, func(t *testing.T) {
 			slug := "translation-" + uuid.NewString()
 			slugs[i] = slug
-			_, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+			created, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.PublishRevision(owner.ID, slug, created.CurrentRevisionID, "publish translation source"); err != nil {
 				t.Fatal(err)
 			}
 			before := requests.Load()
@@ -222,7 +225,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 			if len(branches) != 2 || !reflect.DeepEqual(branches[0], source) || !reflect.DeepEqual(branches[1], want) {
 				t.Fatalf("statement data changed:\n got: %#v\nwant: %#v", branches, []problem.LocalizedContent{source, want})
 			}
-			if len(detail.Revisions) != 2 || detail.CurrentRevision.CreatedBy != operator.ID {
+			if len(detail.Revisions) != 3 || detail.CurrentRevision.CreatedBy != operator.ID || detail.CurrentRevision.State != problem.StateDraft {
 				t.Fatalf("translation revision or author missing: %+v", detail.CurrentRevision)
 			}
 		})

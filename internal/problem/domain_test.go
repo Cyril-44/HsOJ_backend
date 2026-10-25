@@ -68,6 +68,9 @@ func TestProblemDomainTiers(t *testing.T) {
 	if created.DomainID != team.ID || created.CurrentRevision.Visibility != VisibilityPublic || created.IsGloballyExposed {
 		t.Fatalf("team problem defaults: %+v", created.Problem)
 	}
+	if _, err := service.PublishRevision(member, created.Slug, created.CurrentRevisionID, "publish team fixture"); err != nil {
+		t.Fatal(err)
+	}
 	// Domain members read it; outsiders cannot.
 	if _, err := service.Problem(owner, "team-task"); err != nil {
 		t.Fatalf("domain member must read: %v", err)
@@ -107,10 +110,14 @@ func TestProblemGlobalExposure(t *testing.T) {
 	platform := directory.add("platform")
 	directory.admins[platform] = true
 
-	if _, err := service.CreateProblem(member, ProblemInput{
+	created, err := service.CreateProblem(member, ProblemInput{
 		DomainID: team.ID, Slug: "exposable", Branches: []LocalizedContent{{Branch: "en-US", Title: "T"}},
 		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
-	}); err != nil {
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.PublishRevision(member, created.Slug, created.CurrentRevisionID, "publish exposure fixture"); err != nil {
 		t.Fatal(err)
 	}
 

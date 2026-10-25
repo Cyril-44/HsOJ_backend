@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
 
@@ -21,7 +22,7 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 		return record, err
 	}
 	if record.Category == storage.TestData || record.Category == storage.ProblemFile {
-		if !s.problemService.CanManage(actor, record.ProblemSlug) {
+		if !s.problemService.Can(actor, record.ProblemSlug, problem.PermissionEdit) {
 			return record, storage.ErrForbidden
 		}
 		if _, err := s.problemService.Problem(actor, record.ProblemSlug); err != nil {

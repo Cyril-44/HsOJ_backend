@@ -132,12 +132,34 @@ CREATE TABLE IF NOT EXISTS storage.file_history (
 CREATE OR REPLACE FUNCTION storage.record_file_history() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN INSERT INTO storage.file_history(file_id,data) VALUES(NEW.id,to_jsonb(NEW)); RETURN NEW; END $$;
 CREATE OR REPLACE TRIGGER record_file_history AFTER INSERT OR UPDATE ON storage.files
- FOR EACH ROW EXECUTE FUNCTION storage.record_file_history();
+ FOR EACH ROW WHEN (NEW.category <> 'problem_file') EXECUTE FUNCTION storage.record_file_history();
 CREATE OR REPLACE TRIGGER immutable_file_history BEFORE UPDATE OR DELETE ON storage.file_history
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_file_objects BEFORE DELETE ON storage.files
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_file_versions BEFORE UPDATE OR DELETE ON storage.file_versions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+-- A problem's file space is versioned as a whole. Every request commits one
+-- immutable snapshot; chunks of one upload share an operation_id in the log.
+CREATE TABLE IF NOT EXISTS storage.problem_file_revisions (
+ id uuid PRIMARY KEY, problem_slug text NOT NULL,
+ revision_no bigint NOT NULL CHECK(revision_no > 0), operation_id uuid NOT NULL,
+ action text NOT NULL CHECK(action IN ('upload','import','extract','move','delete','restore','baseline')),
+ actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ reason text NOT NULL DEFAULT '', restored_from uuid,
+ file_count integer NOT NULL CHECK(file_count >= 0), changes jsonb NOT NULL CHECK(jsonb_typeof(changes)='array'),
+ created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(problem_slug,revision_no)
+);
+CREATE INDEX IF NOT EXISTS problem_file_operation ON storage.problem_file_revisions(problem_slug,operation_id,revision_no DESC);
+CREATE TABLE IF NOT EXISTS storage.problem_file_entries (
+ revision_id uuid NOT NULL REFERENCES storage.problem_file_revisions(id) ON DELETE RESTRICT,
+ file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT, path text NOT NULL,
+ PRIMARY KEY(revision_id,path), UNIQUE(revision_id,file_id)
+);
+CREATE OR REPLACE TRIGGER immutable_problem_file_revisions BEFORE UPDATE OR DELETE ON storage.problem_file_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_problem_file_entries BEFORE UPDATE OR DELETE ON storage.problem_file_entries
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 

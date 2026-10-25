@@ -118,6 +118,7 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities,
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "judge-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Judge task"}}, TypeCode: "traditional",
+		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}, problem.ProblemLanguage{Language: "go"}),
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -437,14 +438,14 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 	// Missing partner source is rejected.
 	if _, err := service.Create(context.Background(), SubmissionInput{
 		Actor: commOwner, ProblemSlug: "comm-task", Language: "cpp/17", SourceText: "int main(){}",
-	}, nil); !errors.Is(err, ErrInvalidSubmission) {
+	}, nil); !errors.Is(err, ErrPartnerSourceMismatch) {
 		t.Fatalf("dual_source without partner must be rejected: %v", err)
 	}
 	// Partner source on a traditional problem is rejected.
 	if _, err := service.Create(context.Background(), SubmissionInput{
 		Actor: commOwner, ProblemSlug: "judge-task", Language: "cpp/17",
 		SourceText: "int main(){}", PartnerSourceText: "int main(){}",
-	}, nil); !errors.Is(err, ErrInvalidSubmission) {
+	}, nil); !errors.Is(err, ErrPartnerSourceMismatch) {
 		t.Fatalf("partner on traditional must be rejected: %v", err)
 	}
 

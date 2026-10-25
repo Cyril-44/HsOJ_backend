@@ -23,10 +23,19 @@ func scoredFixture(t *testing.T, problemType string, groups []problem.DraftGroup
 	if err != nil {
 		t.Fatal(err)
 	}
-	view, err := service.Create(context.Background(), SubmissionInput{
-		Actor: owner, ProblemSlug: slug, Language: "python/3",
-		SourceText: "print(2)", IdempotencyKey: "scored-" + uuid.NewString(),
-	}, nil)
+	input := SubmissionInput{Actor: owner, ProblemSlug: slug, Language: "python/3", SourceText: "print(2)", IdempotencyKey: "scored-" + uuid.NewString()}
+	if problemType == "output_only" {
+		input.Language, input.SourceText = "", ""
+		data, err := service.problems.LatestPublishedTestData(owner, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, _ := problem.OutputFiles(data)
+		for _, name := range names {
+			input.Answers = append(input.Answers, AnswerInput{Name: name, Data: []byte("42\n")})
+		}
+	}
+	view, err := service.Create(context.Background(), input, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +52,7 @@ func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, probl
 	})
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Scored " + slug}}, TypeCode: problemType,
+		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}),
 		TypeConfig: typeConfig, Visibility: problem.VisibilityPublic,
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -202,7 +212,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		CaseResults: []CaseResult{{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
 			CaseID: caseID, CaseNo: 1, Verdict: "wrong_answer",
-			Output: longOutput, Stderr: "boom", Message: "output differs",
+			Output: longOutput, Stderr: "boom", CheckerMessage: "output differs",
 			TimeMS: 3, PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
 	}); err != nil {
@@ -223,13 +233,11 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	if artifacts.Stderr.Preview != "boom" || artifacts.Stderr.Truncated {
 		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
 	}
-	// Input/answer file references must carry previews read back from the
-	// object store (fileId-backed since the draft workspace materializes
-	// every test asset), plus true byte sizes.
-	if artifacts.Input.FileID == uuid.Nil || artifacts.Input.Preview != "1" || artifacts.Input.Bytes != 1 || artifacts.Input.Truncated {
+	// Input/answer expose metadata only; their content still requires the original testdata download policy.
+	if artifacts.Input.FileID == uuid.Nil || artifacts.Input.Preview != "" || artifacts.Input.Bytes != 1 || artifacts.Input.Truncated {
 		t.Fatalf("input artifact preview: %+v", artifacts.Input)
 	}
-	if artifacts.Answer.FileID == uuid.Nil || artifacts.Answer.Preview != "2\n" || artifacts.Answer.Bytes != 2 {
+	if artifacts.Answer.FileID == uuid.Nil || artifacts.Answer.Preview != "" || artifacts.Answer.Bytes != 2 {
 		t.Fatalf("answer artifact preview: %+v", artifacts.Answer)
 	}
 	// 完整内容的可见性下载走 HTTP /files/{id}/raw（domain_tiers_test 覆盖）。
@@ -271,7 +279,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
 	ooartifacts := ooresult.CurrentRevision.CaseResults[0].Artifacts
-	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "42\n" || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
+	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "" || ooartifacts.Answer.Bytes != 3 || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
 		ooartifacts.Input != nil || ooartifacts.Stderr != nil {
 		t.Fatalf("output-only artifacts: %+v", ooartifacts)
 	}
@@ -494,15 +502,10 @@ func TestUKEVerdictRecognized(t *testing.T) {
 		t.Fatalf("UKE must be terminal-done, got %v", statusFromVerdict("UKE"))
 	}
 
-	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
+	service, _, view, _ := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
 	if err := service.ApplyResult(JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
-		Verdict: "UKE", Score: 0, CaseCount: 1,
-		CaseResults: []CaseResult{{
-			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
-			CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "UKE", Score: 0,
-			TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
-		}},
+		Verdict: "UKE", Score: 0, CaseCount: 0, Message: "job configuration invalid",
 	}); err != nil {
 		t.Fatalf("UKE result rejected: %v", err)
 	}
@@ -510,7 +513,7 @@ func TestUKEVerdictRecognized(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if finished.CurrentRevision.VerdictCode != "uke" || finished.CurrentRevision.Status != SubmissionStatusDone {
+	if finished.CurrentRevision.Message != "job configuration invalid" || len(finished.CurrentRevision.CaseResults) != 0 || finished.CurrentRevision.VerdictCode != "uke" || finished.CurrentRevision.Status != SubmissionStatusDone {
 		t.Fatalf("UKE not persisted: %+v", finished.CurrentRevision)
 	}
 }

@@ -40,10 +40,14 @@ Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + �
    - 测试点 `input`（作为 inf 输入文件）与 `answer` 可选。
 3. `communication`
    - 必有 `config.interactor`（裁判）+ `config.communication.mode`：
-     - `dual_source`：`sources` 恰好两份（`main` + `partner`），两份都是完整程序（各有 main），由 interactor 经管道编排两进程。
-     - `single_source`：`sources` 恰好一份，另传 `config.communication.harness`（kind=harness 的 harness.cpp，自带 main，与用户源码中实现约定好的两个函数链接编译）。
+     - `dual_source`：`sources` 恰好两份（`main` + `partner`），两份都是完整程序（各有 main），按 A、B 两个独立进程依次运行；一个 interactor 保持内存状态，通过独立管道分别交互，A 退出后才启动 B。
+     - `shared_source`：一份完整程序编译一次，在独立沙箱中运行两次。
+     - `single_source`：`sources` 恰好一份，按普通交互题只运行一次。可选 `config.communication.harness` 链接函数源码，链接后的程序仍只运行一次。
+   - 前两种 interactor 使用标准输入输出与 A 交互，`argv[4]` / `argv[5]` 分别读取 B 输出和写入 B 输入；不再使用阶段编号参数。参见 `docs/communication.md`。
+   - A/B 的 CPU 时间单独返回，测试点时间及 CPU 限制按 A+B 计算；B 的墙钟时限从实际启动计算。
 4. `output_only`
-   - 不编译运行用户程序；提交源码即答案文本，与 `answer` 按比对策略判分。
+   - 不编译运行用户程序；`sources` 为空，`tests[].submission` 引用该测试点对应的用户答案文件 UUID（kind=source），与 `answer` 按比对策略判分。
+   - 提交页支持按文件名的选项卡输入、多文件和 ZIP 导入；完整内容存入对象，预览最多 1 KiB，重测复用原文件。详见 `docs/output-only.md`。
    - checker 同 traditional（`default`/`token`/`testlib`）。
 
 通用装配能力（所有题型可用）：
@@ -86,3 +90,5 @@ API 是唯一权限边界。Worker 不能根据 open-source、团队或 admin �
 5. 资源统计、取消、重试、reclaim 和幂等保护。
 6. 结构化日志、指标与死信处理，不记录源码/测试数据内容。
 7. 集成测试覆盖四种题型、双源/单源通信、headers/wrap、三种 checker、超时、内存超限、输出超限、checker 失败、checksum 不匹配。
+
+通信题参数、阶段计分、交互记录和错误字段以 [两阶段通信协议](communication.md) 为准。

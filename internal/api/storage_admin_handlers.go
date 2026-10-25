@@ -10,6 +10,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"hsoj/internal/audit"
+	"hsoj/internal/auth"
+	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/storage"
 )
@@ -36,8 +38,23 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	page, pageSize := parsePageParams(r, 50, 100)
 	users, total := s.auth.ListAdminUsersPage(r.URL.Query().Get("q"), r.URL.Query().Get("role"), active, page, pageSize)
+	ids := make([]uuid.UUID, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.ID)
+	}
+	overrides := s.domainService.OverridesForUsers(domain.GlobalDomainID, ids)
+	type adminUserView struct {
+		auth.AdminUser
+		AllowPermissions []string `json:"allowPermissions"`
+		DenyPermissions  []string `json:"denyPermissions"`
+	}
+	items := make([]adminUserView, 0, len(users))
+	for _, user := range users {
+		value := overrides[user.ID]
+		items = append(items, adminUserView{user, value.AllowPermissions, value.DenyPermissions})
+	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{
-		"items": users, "total": total, "page": page, "pageSize": pageSize,
+		"items": items, "total": total, "page": page, "pageSize": pageSize,
 	})
 }
 
@@ -136,7 +153,6 @@ func (s *Server) driveNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
 		Name          string  `json:"name"`
 		ContentType   string  `json:"contentType"`
@@ -183,45 +199,19 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if input.NodeID != "" {
-		nodeID, err := uuid.Parse(input.NodeID)
-		if err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid nodeId", nil)
-			return
-		}
-		node, err := s.storageService.NewVersion(r.Context(), u.ID, nodeID.String(), input.ContentType, content)
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		httpx.Write(w, r, http.StatusCreated, node)
-		return
-	}
-	node, err := s.storageService.Upload(r.Context(), u.ID, input.Name, input.ContentType, content)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusCreated, node)
+	s.saveDriveUpload(w, r, input.Name, input.NodeID, input.ContentType, content)
 }
 
 func (s *Server) driveDelete(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	nodeID, err := uuid.Parse(chi.URLParam(r, "nodeId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid node id", nil)
-		return
-	}
 	var input struct {
 		Reason string `json:"reason"`
 	}
 	_ = decode(r, &input)
-	if err := s.storageService.Delete(r.Context(), u.ID, nodeID); err != nil {
-		s.writeStorageError(w, r, err)
+	if len(input.Reason) > 2048 {
+		s.writeStorageError(w, r, storage.ErrInvalid)
 		return
 	}
-	slog.Info("drive file deleted", "nodeId", nodeID, "actor", u.ID, "reason", input.Reason)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+	s.deleteDriveSelection(w, r, []string{chi.URLParam(r, "nodeId")}, input.Reason)
 }
 
 func (s *Server) driveVersions(w http.ResponseWriter, r *http.Request) {
@@ -268,6 +258,8 @@ func (s *Server) driveRestoreVersion(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
 	switch err {
+	case storage.ErrHistoryConflict:
+		httpx.Fail(w, r, http.StatusConflict, "file_history_conflict", "文件列表已变化，请刷新文件历史后重试", nil)
 	case storage.ErrNotFound:
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "file not found", nil)
 	case storage.ErrForbidden:

@@ -91,13 +91,18 @@ func (s *Server) problemFileExtract(w http.ResponseWriter, r *http.Request) {
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
-		stored, err := s.storageService.PutNamed(r.Context(), storage.ProblemFile, actor.ID, slug, target, string(entry.content), strings.Split(contentType, ";")[0])
+		stored, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, target, string(entry.content), strings.Split(contentType, ";")[0])
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
 		}
-		s.cleanupReplacedPath(actor.ID, slug, *stored)
 		created = append(created, *stored)
+	}
+	if len(created) > 0 {
+		if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "extract", "解压题目文件", created, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
 	}
 	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": created, "skipped": skippedDirs})
 }

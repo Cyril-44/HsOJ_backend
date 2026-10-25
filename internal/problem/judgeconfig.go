@@ -18,8 +18,7 @@ import (
 //
 //	traditional / output_only: checker optional (built-in default when absent)
 //	interactive:               interactor source required
-//	communication:             mode single_source|dual_source + interactor;
-//	                           single_source additionally requires the harness
+//	communication:             mode single_source|dual_source|shared_source + interactor
 //
 // Every code asset (checker.cpp, interactor.cpp, harness, headers, wrap
 // fragments) is authored inline (text) or as an uploaded file id; the judge
@@ -58,12 +57,13 @@ type JudgeChecker struct {
 }
 
 // JudgeCommunication configures communication problems.  Mode
-// "single_source" means one user submission containing two functions wired
-// into the problem harness; "dual_source" means two submissions, each with
-// its own main, talking through the interactor.
+// "single_source" runs one contestant process like an interactive problem.
+// Other modes run A then B with one live interactor and independent streams.
+// Interactors and optional wrappers for inactive modes remain revisioned.
 type JudgeCommunication struct {
-	Mode    string      `json:"mode"`
-	Harness *JudgeAsset `json:"harness,omitempty"`
+	Mode        string                `json:"mode"`
+	Interactors map[string]JudgeAsset `json:"interactors,omitempty"`
+	Harness     *JudgeAsset           `json:"harness,omitempty"`
 	// Main/Partner 是双源通信题各自的编译包装片段（仅 dual_source 有效）。
 	Main    *JudgeWrap `json:"main,omitempty"`
 	Partner *JudgeWrap `json:"partner,omitempty"`
@@ -138,16 +138,24 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 	}
 	if config.Communication != nil {
 		switch config.Communication.Mode {
-		case "single_source":
-			if err := config.Communication.Harness.present(); err != nil {
-				return fmt.Errorf("communication mode=single_source requires a harness: %w", err)
-			}
-		case "dual_source":
-			if config.Communication.Harness != nil {
-				return errors.New("communication harness is only valid with mode=single_source")
-			}
+		case "single_source", "dual_source", "shared_source":
 		default:
-			return errors.New("communication.mode must be single_source or dual_source")
+			return errors.New("communication.mode must be single_source, dual_source or shared_source")
+		}
+		if config.Communication.Harness != nil {
+			if err := config.Communication.Harness.present(); err != nil {
+				return fmt.Errorf("communication.harness: %w", err)
+			}
+		}
+		for mode, interactor := range config.Communication.Interactors {
+			switch mode {
+			case "single_source", "dual_source", "shared_source":
+			default:
+				return errors.New("unknown communication interactor mode")
+			}
+			if err := interactor.present(); err != nil {
+				return fmt.Errorf("communication.interactors.%s: %w", mode, err)
+			}
 		}
 	}
 	seenHeaders := map[string]struct{}{}
@@ -221,7 +229,7 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 		if config.Communication == nil {
 			return errors.New("communication problems require a communication mode")
 		}
-		if config.Communication.Mode == "dual_source" {
+		{
 			for name, wrap := range map[string]*JudgeWrap{"main": config.Communication.Main, "partner": config.Communication.Partner} {
 				if wrap == nil {
 					continue
@@ -236,8 +244,6 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 					return fmt.Errorf("communication.%s wrap.append: %w", name, err)
 				}
 			}
-		} else if config.Communication.Main != nil || config.Communication.Partner != nil {
-			return errors.New("communication per-source wrap is only valid with mode=dual_source")
 		}
 	default:
 		return errors.New("unknown problem type")

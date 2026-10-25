@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
 
@@ -31,7 +32,8 @@ var importHostAllowlist = []string{
 	"file.io",
 	"s.ee",
 	"tmpfile.link",
-	"tfdl.net", // d1..d10.tfdl.net — tmpfile.link's per-filetype CDN
+	"tempfilestorage.link", // tmpfile archive CDN (zip*.tempfilestorage.link)
+	"tfdl.net",             // d1..d10.tfdl.net — tmpfile.link's per-filetype CDN
 }
 
 const (
@@ -91,7 +93,7 @@ func importClientWith(transport http.RoundTripper) *http.Client {
 			if len(via) >= importMaxRedirects {
 				return fmt.Errorf("more than %d redirects", importMaxRedirects)
 			}
-			if req.URL.Scheme != "https" || !hostAllowed(req.URL.Hostname()) {
+			if req.URL.Scheme != "https" || req.URL.User != nil || (req.URL.Port() != "" && req.URL.Port() != "443") || !hostAllowed(req.URL.Hostname()) {
 				return &importError{400, "import_invalid_url",
 					fmt.Sprintf("provider redirects to host %q which is not on the import allowlist", req.URL.Hostname()),
 					map[string]any{"field": "url", "host": req.URL.Hostname(), "reason": "redirect"}}
@@ -147,6 +149,9 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 		return nil, &importError{502, "import_unreachable", "provider unreachable: " + err.Error(), map[string]any{"field": "url"}}
 	}
 	defer resp.Body.Close()
+	if resp.Request != nil && resp.Request.URL != nil {
+		target = resp.Request.URL
+	}
 	host := target.Hostname()
 	upstream := map[string]any{"field": "url", "host": host, "status": resp.StatusCode}
 	switch {
@@ -274,9 +279,16 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "category must be assets or testdata; url is required", nil)
 		return
 	}
-	if input.Category == storage.TestData && (input.ProblemSlug == "" || !s.problemService.CanManage(actor.ID, input.ProblemSlug)) {
+	if input.Category == storage.TestData && (input.ProblemSlug == "" || !s.problemService.Can(actor.ID, input.ProblemSlug, problem.PermissionEdit)) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return
+	}
+	if input.Category == storage.TestData {
+		verified := false
+		s.requireRecaptcha("file_write", true)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { verified = true })).ServeHTTP(w, r)
+		if !verified {
+			return
+		}
 	}
 	fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
 	if err != nil {
@@ -292,17 +304,10 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = fetched.ContentType
 	}
-	save := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		record, err := s.storageService.Put(r.Context(), input.Category, actor.ID, input.ProblemSlug, fetched.Content, contentType)
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		httpx.Write(w, r, http.StatusCreated, record)
-	})
-	if input.Category == storage.Assets {
-		save.ServeHTTP(w, r)
-	} else {
-		s.requireRecaptcha("file_write", true)(save).ServeHTTP(w, r)
+	record, err := s.storageService.Put(r.Context(), input.Category, actor.ID, input.ProblemSlug, fetched.Content, contentType)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
 	}
+	httpx.Write(w, r, http.StatusCreated, record)
 }

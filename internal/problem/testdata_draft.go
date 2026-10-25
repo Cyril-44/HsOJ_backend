@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,9 +37,10 @@ func (e *DraftValidationError) Error() string { return e.Message }
 // incomplete cases (empty assets) are legal draft states.  时间/内存/分数
 // 全部记录在组上，测试点不携带。
 type DraftCase struct {
-	Type           string `json:"type"`
-	Input          Asset  `json:"input,omitempty"`
-	ExpectedOutput Asset  `json:"expectedOutput,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
+	Type           string         `json:"type"`
+	Input          Asset          `json:"input,omitempty"`
+	ExpectedOutput Asset          `json:"expectedOutput,omitempty"`
 }
 
 // DraftGroup keeps the user's array order; ordinal mirrors the position.
@@ -71,14 +73,24 @@ type TestdataDraft struct {
 	UpdatedBy   uuid.UUID    `json:"updatedBy"`
 }
 
-// DraftHistoryEntry is one immutable save; groups are never included.
+// DraftGroupSummary exposes scoring history without test file contents.
+type DraftGroupSummary struct {
+	Name                 string   `json:"name"`
+	ScoringType          string   `json:"scoringType"`
+	Score                float64  `json:"score"`
+	CaseCount            int      `json:"caseCount"`
+	DependencyGroupNames []string `json:"dependencyGroupNames,omitempty"`
+}
+
+// DraftHistoryEntry is one immutable save with a bounded per-group summary.
 type DraftHistoryEntry struct {
-	Version     int       `json:"version"`
-	TypeCode    string    `json:"typeCode"`
-	SubtaskMode bool      `json:"subtaskMode"`
-	Reason      string    `json:"reason,omitempty"`
-	UpdatedAt   time.Time `json:"updatedAt"`
-	UpdatedBy   uuid.UUID `json:"updatedBy"`
+	Version     int                 `json:"version"`
+	TypeCode    string              `json:"typeCode"`
+	SubtaskMode bool                `json:"subtaskMode"`
+	Reason      string              `json:"reason,omitempty"`
+	UpdatedAt   time.Time           `json:"updatedAt"`
+	UpdatedBy   uuid.UUID           `json:"updatedBy"`
+	Groups      []DraftGroupSummary `json:"groups"`
 }
 
 // DraftInput is the write shape for save/restore-and-publish.  Field types,
@@ -171,6 +183,9 @@ func cloneDraftGroups(in []DraftGroup) []DraftGroup {
 	copy(out, in)
 	for i := range in {
 		out[i].Cases = append([]DraftCase(nil), in[i].Cases...)
+		for j := range out[i].Cases {
+			out[i].Cases[j].Config = cloneMap(out[i].Cases[j].Config)
+		}
 	}
 	return out
 }
@@ -258,7 +273,10 @@ func (s *Service) normalizeDraftAssetsLocked(actor uuid.UUID, slug, typeCode str
 			DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
 		}
 		for _, draftCase := range group.Cases {
-			normalized := DraftCase{Type: draftCase.Type}
+			if err := validateCaseConfig(draftCase.Config); err != nil {
+				return nil, err
+			}
+			normalized := DraftCase{Type: draftCase.Type, Config: cloneMap(draftCase.Config)}
 			for _, slot := range []*Asset{&draftCase.Input, &draftCase.ExpectedOutput} {
 				asset := *slot
 				if asset.FileID == uuid.Nil && strings.TrimSpace(asset.Text) == "" {
@@ -311,9 +329,17 @@ func (s *Service) TestdataDraftHistory(actor uuid.UUID, slug string) ([]DraftHis
 	out := make([]DraftHistoryEntry, 0, len(history))
 	for i := len(history) - 1; i >= 0; i-- {
 		entry := history[i]
+		groups := make([]DraftGroupSummary, 0, len(entry.Groups))
+		for _, group := range entry.Groups {
+			groups = append(groups, DraftGroupSummary{
+				Name: group.Name, ScoringType: group.ScoringType, Score: group.Score,
+				CaseCount: len(group.Cases), DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
+			})
+		}
 		out = append(out, DraftHistoryEntry{
 			Version: i + 1, TypeCode: entry.TypeCode, SubtaskMode: entry.SubtaskMode,
 			Reason: entry.Reason, UpdatedAt: entry.UpdatedAt, UpdatedBy: entry.UpdatedBy,
+			Groups: groups,
 		})
 	}
 	return out, nil
@@ -413,7 +439,7 @@ func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input Draft
 		next.PublishedAt = &published
 		next.State = StateActive
 		next.Branches = cloneBranches(problemRevision.Branches)
-		if _, err := s.commitRevisionLocked(p, next); err != nil {
+		if _, err := s.commitRevisionLocked(actor, p, next); err != nil {
 			return PublishResult{}, err
 		}
 		problemRevision = next
@@ -478,9 +504,12 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 			return fmt.Errorf("分组 %q 的分值必须是 0 到 %g 之间的正数", group.Name, maxExplicitScore)
 		}
 		if !validCaseLimits(group.TimeLimitMS, group.MemoryLimitKB) {
-			return fmt.Errorf("分组 %q 的时空限制超范围（时间 100-60000ms、内存 1024-8388608KB，留空表示继承题目级）", group.Name)
+			return fmt.Errorf("分组 %q 的时空限制超范围（时间至少 100ms、内存 1024-8388608KB，留空表示继承题目级）", group.Name)
 		}
 		for ci, draftCase := range group.Cases {
+			if err := validateCaseConfig(draftCase.Config); err != nil {
+				return err
+			}
 			caseCount++
 			if draftCase.Type != typeCode {
 				return &DraftValidationError{Message: fmt.Errorf(draftCaseTypeMismatch, typeCode, ci+1, group.Name, draftCase.Type).Error()}
@@ -492,8 +521,8 @@ func (s *Service) validateDraftForPublishLocked(p *storedProblem, typeCode strin
 					return fmt.Errorf("分组 %q 用例 #%d 需要 input 与 expectedOutput", group.Name, ci+1)
 				}
 			case "output_only":
-				if hasInput || !hasAnswer {
-					return fmt.Errorf("分组 %q 用例 #%d 只允许 expectedOutput", group.Name, ci+1)
+				if !hasAnswer {
+					return fmt.Errorf("分组 %q 用例 #%d 需要 expectedOutput", group.Name, ci+1)
 				}
 			}
 		}
@@ -551,7 +580,7 @@ func (s *Service) publishedRevisionFromDraftLocked(p *storedProblem, problemRevi
 		for ci, draftCase := range group.Cases {
 			stored.Cases = append(stored.Cases, Case{
 				ID: uuid.New(), TestdataID: revision.ID, GroupID: stored.ID, Ordinal: ci + 1,
-				Type: draftCase.Type, Input: draftCase.Input, ExpectedOutput: draftCase.ExpectedOutput,
+				Type: draftCase.Type, Input: draftCase.Input, ExpectedOutput: draftCase.ExpectedOutput, Config: cloneMap(draftCase.Config),
 			})
 		}
 		revision.Groups = append(revision.Groups, stored)
@@ -583,7 +612,7 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 		}
 		for _, testCase := range group.Cases {
 			draft.Cases = append(draft.Cases, DraftCase{
-				Type:  testCase.Type,
+				Type: testCase.Type, Config: cloneMap(testCase.Config),
 				Input: testCase.Input, ExpectedOutput: testCase.ExpectedOutput,
 			})
 		}
@@ -593,13 +622,17 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 }
 
 func (s *Service) latestPublishedTestdataLocked(problemID uuid.UUID) (TestDataRevision, bool) {
-	ids := s.problemTestData[problemID]
-	for i := len(ids) - 1; i >= 0; i-- {
-		if revision, ok := s.testdata[ids[i]]; ok && revision.PublishedAt != nil {
-			return revision, true
+	// SQL loads rows by UUID, which has no relationship to revision order.
+	var latest TestDataRevision
+	found := false
+	for _, id := range s.problemTestData[problemID] {
+		if revision, ok := s.testdata[id]; ok && revision.PublishedAt != nil {
+			if !found || revision.RevisionNo > latest.RevisionNo {
+				latest, found = revision, true
+			}
 		}
 	}
-	return TestDataRevision{}, false
+	return latest, found
 }
 
 // draftAssetPresent reports a complete case asset ({fileId} after
@@ -641,7 +674,7 @@ func validateDraftGroupDependencies(groups []DraftGroup) error {
 
 // validCaseLimits mirrors the problem-revision ranges; zero means inherit.
 func validCaseLimits(timeLimitMS, memoryLimitKB int) bool {
-	if timeLimitMS != 0 && (timeLimitMS < 100 || timeLimitMS > 60000) {
+	if timeLimitMS != 0 && (timeLimitMS < 100 || timeLimitMS > MaxTimeLimitMS) {
 		return false
 	}
 	if memoryLimitKB != 0 && (memoryLimitKB < 1024 || memoryLimitKB > 8388608) {
@@ -659,46 +692,56 @@ func validDraftReason(reason string) bool {
 // asset slot lives (draft or a published revision, group, case ordinal,
 // input/answer role).  A file may be referenced many times.
 type FileReference struct {
-	Source string `json:"source"` // "draft" | "published"
+	Source string `json:"source"` // "draft" | "published" | "revision"
 	Group  string `json:"group"`
 	CaseNo int    `json:"caseNo"` // 1-based within the group
-	Role   string `json:"role"`   // "input" | "answer"
+	Role   string `json:"role"`   // "input" | "answer" | "asset"
 }
 
-// FileReferences lists every testdata usage of a file: the current draft
-// plus every published testdata revision of the problem.  Read permission
-// is enough (viewers see references to guard against deleting live data).
+// FileReferences includes current drafts, published testdata and immutable
+// statement/judge revisions. A batch scans each source once, not once per file.
 func (s *Service) FileReferences(actor uuid.UUID, slug string, fileID uuid.UUID) ([]FileReference, error) {
-	if s.db != nil {
-		var dbResult0 []FileReference
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, false, "FileReferences", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.FileReferences(actor, slug, fileID)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
+	refs, err := s.fileReferences(actor, slug, []uuid.UUID{fileID}, PermissionView)
+	return refs[fileID], err
+}
 
+// EditableFileReferences rechecks edit permission while the deletion holds the
+// business-write lock. This keeps permission/reference checks ahead of hiding.
+func (s *Service) EditableFileReferences(actor uuid.UUID, slug string, ids []uuid.UUID) (map[uuid.UUID][]FileReference, error) {
+	return s.fileReferences(actor, slug, ids, PermissionEdit)
+}
+
+func (s *Service) fileReferences(actor uuid.UUID, slug string, ids []uuid.UUID, permission Permission) (map[uuid.UUID][]FileReference, error) {
+	if s.db != nil {
+		var result map[uuid.UUID][]FileReference
+		err := s.runDatabase(slug, actor, false, "FileReferences", "", func(rows *Service) error {
+			var err error
+			result, err = rows.fileReferences(actor, slug, ids, permission)
+			return err
+		})
+		return result, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionView) {
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, permission) {
 		return nil, ErrNotFound
 	}
-	var refs []FileReference
-	slot := func(source, group string, caseNo int, role string, asset Asset) {
-		if asset.FileID == fileID {
-			refs = append(refs, FileReference{Source: source, Group: group, CaseNo: caseNo, Role: role})
+	selected := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	refs := map[uuid.UUID][]FileReference{}
+	slot := func(source, group string, caseNo int, role string, id uuid.UUID) {
+		if selected[id] {
+			refs[id] = append(refs[id], FileReference{Source: source, Group: group, CaseNo: caseNo, Role: role})
 		}
 	}
 	if n := len(p.draftHistory); n > 0 {
 		for _, group := range p.draftHistory[n-1].Groups {
 			for ci, c := range group.Cases {
-				slot("draft", group.Name, ci+1, "input", c.Input)
-				slot("draft", group.Name, ci+1, "answer", c.ExpectedOutput)
+				slot("draft", group.Name, ci+1, "input", c.Input.FileID)
+				slot("draft", group.Name, ci+1, "answer", c.ExpectedOutput.FileID)
 			}
 		}
 	}
@@ -709,10 +752,60 @@ func (s *Service) FileReferences(actor uuid.UUID, slug string, fileID uuid.UUID)
 		}
 		for _, group := range revision.Groups {
 			for ci, c := range group.Cases {
-				slot("published", group.Name, ci+1, "input", c.Input)
-				slot("published", group.Name, ci+1, "answer", c.ExpectedOutput)
+				slot("published", group.Name, ci+1, "input", c.Input.FileID)
+				slot("published", group.Name, ci+1, "answer", c.ExpectedOutput.FileID)
 			}
 		}
 	}
+	// Code fragments, headers and PDF statements also need their immutable files.
+	for _, revision := range p.revisions {
+		var walk func(any)
+		walk = func(value any) {
+			switch v := value.(type) {
+			case map[string]any:
+				for key, child := range v {
+					if key == "fileId" || key == "pdfFileId" {
+						if text, ok := child.(string); ok {
+							if id, err := uuid.Parse(text); err == nil {
+								slot("revision", fmt.Sprintf("v%d", revision.RevisionNo), 0, "asset", id)
+							}
+						}
+					}
+					walk(child)
+				}
+			case []any:
+				for _, child := range v {
+					walk(child)
+				}
+			}
+		}
+		raw, err := json.Marshal(struct {
+			Config   map[string]any     `json:"config"`
+			Branches []LocalizedContent `json:"branches"`
+		}{revision.TypeConfig, revision.Branches})
+		if err != nil {
+			return nil, err
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		walk(value)
+	}
 	return refs, nil
+}
+
+func validateCaseConfig(config map[string]any) error {
+	if value, exists := config["submissionFile"]; exists {
+		name, ok := value.(string)
+		if !ok || !ValidSubmissionFileName(name) {
+			return fmt.Errorf("submissionFile must be a plain filename (letters, digits, ._-; at most 128 bytes)")
+		}
+	}
+	if value, exists := config["recordInteraction"]; exists {
+		if _, ok := value.(bool); !ok {
+			return fmt.Errorf("recordInteraction must be a boolean")
+		}
+	}
+	return nil
 }

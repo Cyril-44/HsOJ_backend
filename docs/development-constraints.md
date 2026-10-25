@@ -35,10 +35,34 @@ change.
    directly, including incompatible changes and broad refactors. Keep the current
    frontend/backend/judger contracts coherent; do not add compatibility layers
    solely for old database or API formats. Development databases may be rebuilt.
+
+   Problem file history is a whole-problem snapshot per operation; multipart
+   chunks share an operation UUID. Runtime code reads only the new snapshot
+   tables. Legacy file-history conversion belongs exclusively to the offline
+   update command; never add runtime format detection or fallback reads.
 9. Judge jobs use the versioned Redis/MinIO adapter. File UUIDs, checksums,
    byte sizes and path/escape checks are mandatory. Workers hold their own
    storage credentials; jobs never carry secrets. Submission and outbox rows
    commit before publishing; result rows commit before stream ACK.
+
+   Output-only submissions retain immutable per-filename objects and bounded
+   previews. Each testcase references its corresponding submitted file; no
+   source-language fallback or shared single answer text. Rejudges reuse the
+   original object references. Output-only and traditional problems share the
+   same comparison/SPJ configuration.
+
+   Communication dual_source/shared_source use one interactor per testcase.
+   A must exit before B starts, with separate contestant sandboxes and streams.
+   shared_source compiles once; single_source runs once like ordinary interaction.
+   Report each participant's CPU time and use A+B for testcase CPU accounting;
+   interactor CPU is excluded. Retain independent interactor assets per mode and
+   preserve inactive references when switching. Never rewrite old submissions.
+
+   Publish all subtasks of a submission together. Workers schedule individual
+   test cases across subtasks and submissions within one configured global
+   execution/CPU budget; compilation shares that budget. Subtask scoring modes
+   and dependencies affect API score aggregation only, never execution order or
+   whether a case runs. Preserve original case numbers and per-case progress.
 
 10. Store immutable objects in the configured private MinIO bucket under
     `<uuid>` only. Categories, virtual paths and versions live in PostgreSQL. Every public file
@@ -48,7 +72,10 @@ change.
     download policy plus problem visibility. Policy changes append history and
     require problem management permission and a reason. Assets require login
     but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
-    Test input/answer bytes must not leak through testcase JSON or result previews.
+    Test input/answer bytes never appear in ordinary testcase/result JSON or progress.
+    The separate testcase-preview endpoint may return at most 1 KiB per file after
+    checking submission visibility and problem edit permission, using bounded object
+    reads and reusable file_read verification. Preview reads never rewrite history.
 
 11. Production requires PostgreSQL and MinIO and must fail startup on
     initialization/schema errors. Business operations query and update rows

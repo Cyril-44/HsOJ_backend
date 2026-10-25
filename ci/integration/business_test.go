@@ -129,6 +129,33 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if updated.CurrentRevision.RevisionNo != 2 {
 		t.Fatal("revision not appended")
 	}
+	published, err := p1.PublishRevision(owner.ID, slug, updated.CurrentRevisionID, "publish original configuration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataDraft, err := p2.ProblemMetaUpdateRequest(owner.ID, slug, problem.ProblemMetaUpdate{Languages: &[]problem.ProblemLanguage{}, Tags: &[]string{"unpublished-tag"}})
+	if err != nil || metadataDraft.CurrentRevision.State != problem.StateDraft || len(metadataDraft.Languages) != 0 {
+		t.Fatalf("metadata was not saved as a draft: %+v %v", metadataDraft, err)
+	}
+	reloadedDraft, err := p1.Problem(owner.ID, slug)
+	if err != nil || reloadedDraft.CurrentRevisionID != metadataDraft.CurrentRevisionID || len(reloadedDraft.Languages) != 0 {
+		t.Fatalf("draft metadata lost across instances: %+v %v", reloadedDraft, err)
+	}
+	active, ok := problem.PublishedDetail(reloadedDraft)
+	if !ok || active.CurrentRevisionID != published.CurrentRevisionID || len(active.Languages) != 3 || len(active.Tags) != 0 {
+		t.Fatal("published snapshot changed when a draft was saved")
+	}
+	readerView, err := p2.SystemReaderProblem(member.ID, slug)
+	if err != nil || readerView.CurrentRevisionID != published.CurrentRevisionID || len(readerView.Languages) != 3 {
+		t.Fatalf("reader received an unpublished SQL configuration: %+v %v", readerView, err)
+	}
+	if _, err := p1.PublishRevision(owner.ID, slug, metadataDraft.CurrentRevisionID, "publish updated configuration"); err != nil {
+		t.Fatal(err)
+	}
+	readerView, err = p2.SystemReaderProblem(member.ID, slug)
+	if err != nil || len(readerView.Languages) != 0 || len(readerView.Tags) != 1 {
+		t.Fatalf("published metadata snapshot was not persisted: %+v %v", readerView, err)
+	}
 	if _, err := p1.RestoreRevision(owner.ID, slug, created.CurrentRevision.ID, "restore"); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +169,44 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil || detail.DeletedAt != nil || len(detail.Revisions) < 3 {
 		t.Fatalf("problem history lost: %+v %v", detail, err)
 	}
+	// A mixed personal/team assignment is one transaction with restorable history.
+	batch := problem.BatchGrantInput{Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: member.ID}, {Kind: problem.SubjectTeam, ID: team.ID}}, Permissions: []problem.Permission{problem.PermissionView, problem.PermissionEdit}, Effect: "allow", Reason: "SQL batch grant"}
+	grants, err := p1.BatchGrants(owner.ID, slug, batch)
+	if err != nil || len(grants) != 4 {
+		t.Fatalf("SQL batch grants: %+v %v", grants, err)
+	}
+	reader, err := p2.ReaderProblem(member.ID, slug)
+	if err != nil || reader.Permissions == nil || !reader.Permissions.Edit || reader.Permissions.AssignPermissions {
+		t.Fatalf("SQL capabilities: %+v %v", reader.Permissions, err)
+	}
+	if _, err := p2.BatchGrants(member.ID, slug, batch); err == nil {
+		t.Fatal("SQL editor assigned grants")
+	}
+	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.grants' AND parent_id=$1 AND action='BatchGrants' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&changeID); err != nil {
+		t.Fatal(err)
+	}
+	var historyCount int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE change_id=$1 AND table_name='problem.grants'`, changeID).Scan(&historyCount); err != nil || historyCount != 4 {
+		t.Fatalf("incomplete batch history: %d %v", historyCount, err)
+	}
+	invalid := batch
+	invalid.Subjects = append(append([]problem.GrantSubject{}, batch.Subjects...), problem.GrantSubject{Kind: problem.SubjectUser, ID: uuid.Nil})
+	if _, err := p2.BatchGrants(owner.ID, slug, invalid); err == nil {
+		t.Fatal("invalid SQL batch accepted")
+	}
+	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 4 || current[0].ID != grants[0].ID && current[0].ID != grants[1].ID && current[0].ID != grants[2].ID && current[0].ID != grants[3].ID {
+		t.Fatal("invalid SQL batch changed grants")
+	}
+	if err := db.RollbackChange(context.Background(), changeID, owner.ID, "restore batch assignment"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.ReaderProblem(member.ID, slug); err == nil {
+		t.Fatal("batch rollback left delegated access")
+	}
+	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 0 {
+		t.Fatalf("batch rollback left grants: %+v %v", current, err)
+	}
+
 	openContent := func() *content.Service {
 		s := content.NewService(second, accounts)
 		if err := s.UseDatabase(db.DB); err != nil {

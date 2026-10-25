@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -99,12 +98,13 @@ type Service struct {
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
-	files       map[string]*FileRecord
-	drives      map[string]*Drive
-	nodes       map[string]*DriveNode // nodeID -> node
-	byDrive     map[string][]string   // driveID -> nodeIDs (insertion order)
-	ownerDrives map[string]string     // ownerID -> driveID
-	versions    map[string][]Version  // fileID -> versions
+	files          map[string]*FileRecord
+	drives         map[string]*Drive
+	nodes          map[string]*DriveNode            // nodeID -> node
+	byDrive        map[string][]string              // driveID -> nodeIDs (insertion order)
+	ownerDrives    map[string]string                // ownerID -> driveID
+	versions       map[string][]Version             // fileID -> versions
+	problemHistory map[string][]problemFileSnapshot // isolated fixtures only
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for
@@ -118,6 +118,7 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		files: map[string]*FileRecord{}, drives: map[string]*Drive{},
 		nodes: map[string]*DriveNode{}, byDrive: map[string][]string{},
 		ownerDrives: map[string]string{}, versions: map[string][]Version{},
+		problemHistory:  map[string][]problemFileSnapshot{},
 		durableFallback: db == nil,
 	}
 	if s.bucket == "" {
@@ -148,6 +149,9 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM storage.files)`).Scan(&ready); err != nil {
 			return nil, fmt.Errorf("initialize file registry: %w", err)
 		}
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM storage.problem_file_revisions)`).Scan(&ready); err != nil {
+			return nil, fmt.Errorf("initialize problem file revisions: %w", err)
+		}
 	}
 	return s, nil
 }
@@ -162,6 +166,38 @@ func (s *Service) Put(ctx context.Context, category Category, ownerID uuid.UUID,
 // PutNamed stores a file carrying its original filename (problem file
 // space).  The name lives in the registry path column and FileRecord.Name.
 func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, name, content, contentType string) (*FileRecord, error) {
+	if category == ProblemFile {
+		record, err := s.PrepareProblemFile(ctx, ownerID, problemSlug, name, content, contentType)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.CommitProblemFiles(ctx, ownerID, problemSlug, uuid.New(), "upload", "上传题目文件", []FileRecord{*record}, nil); err != nil {
+			return nil, err
+		}
+		return record, nil
+	}
+	record, err := s.prepareObject(ctx, category, ownerID, problemSlug, name, content, contentType)
+	if err != nil {
+		return nil, err
+	}
+	if s.db != nil {
+		if err := insertFile(ctx, s.db, *record); err != nil {
+			return nil, err
+		}
+	} else {
+		s.mu.Lock()
+		s.files[record.ID] = record
+		s.mu.Unlock()
+	}
+	return record, nil
+}
+
+// Preparing immutable bytes never publishes a partially completed file batch.
+func (s *Service) PrepareProblemFile(ctx context.Context, owner uuid.UUID, slug, path, content, contentType string) (*FileRecord, error) {
+	return s.prepareObject(ctx, ProblemFile, owner, slug, path, content, contentType)
+}
+
+func (s *Service) prepareObject(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, name, content, contentType string) (*FileRecord, error) {
 	// Empty content is legal (zero-byte testdata files); only the category
 	// and ownership invariants are enforced here.
 	if category != TestData && category != UserData && category != Assets && category != ProblemFile ||
@@ -181,10 +217,6 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 			return nil, err
 		}
 	}
-	registryPath := ""
-	if category == ProblemFile {
-		registryPath = name
-	}
 	record := &FileRecord{
 		ID: fileID, ObjectKey: key, ContentType: contentType, Category: category, OwnerID: ownerID, ProblemSlug: problemSlug,
 		Name: name, Checksum: hex.EncodeToString(sum[:]), Size: int64(len(content)),
@@ -195,21 +227,6 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 	}
 	if s.client == nil {
 		record.content = content
-	}
-	if s.db != nil {
-		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO storage.files (id, path, object_key,
-			                           content_type, size_bytes, checksum_sha256, created_by, updated_at, category, owner_id, problem_slug)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $7, $9)`,
-			fileID, registryPath, key, contentType, record.Size, record.Checksum, ownerID, category, problemSlug)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if s.db == nil {
-		s.mu.Lock()
-		s.files[fileID] = record
-		s.mu.Unlock()
 	}
 	return record, nil
 }
@@ -272,62 +289,16 @@ func (s *Service) SoftDelete(ctx context.Context, fileID string) error {
 // ---------------------------------------------------------------------------
 // Cloud drive
 
+// ProblemFiles reads only the current whole-problem snapshot.
+func (s *Service) ProblemFiles(slug string) []FileRecord {
+	files, err := s.currentProblemFiles(context.Background(), slug)
+	if err != nil {
+		panic(err)
+	}
+	return files
+}
+
 // EnsureUserDrive lazily provisions the caller's personal drive.
-// ProblemFiles lists one problem's file space (uploaded originals), newest last.
-func (s *Service) ProblemFiles(problemSlug string) []FileRecord {
-	if s.db != nil {
-		return s.sqlProblemFiles(problemSlug)
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]FileRecord, 0)
-	for _, record := range s.files {
-		if record.Category == ProblemFile && record.ProblemSlug == problemSlug && !record.Deleted {
-			out = append(out, *record)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out
-}
-
-// DeleteProblemFile hides the current entry. Object bytes and registry history stay.
-func (s *Service) DeleteProblemFile(ctx context.Context, problemSlug, fileID string) error {
-	record, err := s.Record(fileID)
-	if err != nil || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
-		return ErrNotFound
-	}
-	return s.SoftDelete(ctx, fileID)
-}
-
-// MoveProblemFile renames / relocates one problem file (virtual directory:
-// the registry path IS the location). Same-path semantics for edits are done
-// by the caller uploading a fresh record and deleting the old one.
-func (s *Service) MoveProblemFile(problemSlug, fileID, newPath string) (FileRecord, error) {
-	if s.db != nil {
-		return scanFile(s.db.QueryRow(`UPDATE storage.files SET path=$1,updated_at=now() WHERE id=$2 AND category='problem_file' AND problem_slug=$3 AND deleted_at IS NULL RETURNING `+fileColumns, newPath, fileID, problemSlug))
-	}
-	s.mu.Lock()
-	record, ok := s.files[fileID]
-	if !ok || record.Category != ProblemFile || record.ProblemSlug != problemSlug {
-		s.mu.Unlock()
-		return FileRecord{}, ErrNotFound
-	}
-	registryPath := newPath
-	previous := *record
-	record.Name = newPath
-	record.Path = newPath
-	s.mu.Unlock()
-	if s.db != nil {
-		if _, err := s.db.Exec(`UPDATE storage.files SET path=$1, updated_at=now() WHERE id=$2`, registryPath, fileID); err != nil {
-			s.mu.Lock()
-			*record = previous
-			s.mu.Unlock()
-			return FileRecord{}, err
-		}
-	}
-	return *record, nil
-}
-
 func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displayName string) (Drive, error) {
 	if s.db != nil {
 		return s.sqlDrive(ctx, ownerID, displayName)

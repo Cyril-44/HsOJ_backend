@@ -75,6 +75,13 @@ func TestTagsAndProblemMeta(t *testing.T) {
 	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", ownerToken, `{"tags":[]}`); record.Code != http.StatusOK {
 		t.Fatalf("tag clear: %d %s", record.Code, record.Body.String())
 	}
+	draft, err := s.problemService.Problem(ownerID, "meta-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(ownerID, draft.Slug, draft.CurrentRevisionID, "publish metadata fixture"); err != nil {
+		t.Fatal(err)
+	}
 	if record := doJSON(t, s, http.MethodGet, "/problems/meta-task", otherToken, ""); !strings.Contains(record.Body.String(), `"tags":[]`) {
 		t.Fatalf("tags must read back empty after clearing: %s", record.Body.String())
 	}
@@ -145,6 +152,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "stats-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "stats-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Stats"}}, TypeCode: "traditional",
+		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
 		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
@@ -166,7 +174,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 
 	// Two judged submissions: one accepted, one wrong; a queued one counts
 	// toward neither.
-	for i, verdict := range []string{"accepted", "wrong_answer", ""} {
+	for _, verdict := range []string{"accepted", "wrong_answer", ""} {
 		submit := doJSON(t, s, http.MethodPost, "/submissions", ownerToken,
 			`{"problemSlug":"stats-task","language":"python/3","source":"print(2)","openSource":true}`)
 		if submit.Code != http.StatusAccepted {
@@ -201,7 +209,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 		caseID := published.Groups[0].Cases[0].ID.String()
-		result := jobResultFor(queued.Data.CurrentRevision.JobID, queued.Data.CurrentRevision.RunID, i+1, verdict, score)
+		result := jobResultFor(queued.Data.CurrentRevision.JobID, queued.Data.CurrentRevision.RunID, 1, verdict, score)
 		result.CaseResults[0].CaseID = caseID
 		if err := s.judgeService.ApplyResult(result); err != nil {
 			t.Fatal(err)
@@ -489,7 +497,7 @@ func TestProblemMetaPatchLanguages(t *testing.T) {
 		t.Fatalf("unsafe options: %d", code)
 	}
 
-	// Empty array clears the pin (back to legacy any-language semantics).
+	// Empty array disables submissions and IDE runs.
 	if code, langs = patch(`{"languages":[]}`); code != http.StatusOK || len(langs) != 0 {
 		t.Fatalf("clear languages: %d %v", code, langs)
 	}

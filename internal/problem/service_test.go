@@ -279,8 +279,12 @@ func TestReaderProjectionHidesSecretAssets(t *testing.T) {
 		"wrap":          map[string]any{"prepend": map[string]any{"text": "SECRET-PREPEND"}},
 	}
 	// communication problem so interactor/communication are valid together.
-	if _, err := service.CreateProblem(owner, problemInput("comm-proj", "communication", full)); err != nil {
+	created, err := service.CreateProblem(owner, problemInput("comm-proj", "communication", full))
+	if err != nil {
 		t.Fatalf("create: %v", err)
+	}
+	if _, err := service.PublishRevision(owner, "comm-proj", created.CurrentRevisionID, "publish original"); err != nil {
+		t.Fatal(err)
 	}
 	// A second revision with a different checker keeps history varied.
 	updated := map[string]any{
@@ -292,8 +296,12 @@ func TestReaderProjectionHidesSecretAssets(t *testing.T) {
 		},
 		"wrap": map[string]any{"prepend": map[string]any{"text": "P"}, "append": map[string]any{"text": "S"}},
 	}
-	if _, err := service.UpdateProblem(owner, "comm-proj", ProblemUpdate{TypeConfig: &updated}); err != nil {
+	draft, err := service.UpdateProblem(owner, "comm-proj", ProblemUpdate{TypeConfig: &updated})
+	if err != nil {
 		t.Fatalf("update: %v", err)
+	}
+	if _, err := service.PublishRevision(owner, "comm-proj", draft.CurrentRevisionID, "publish changed"); err != nil {
+		t.Fatal(err)
 	}
 
 	reader := uuid.New()
@@ -479,3 +487,31 @@ func TestDraftGroupDependencies(t *testing.T) {
 // Direct scores on testcases and subtasks: publish validation (range,
 // group/case consistency, weight required only when weight-derived),
 // revision roundtrip and the draft re-seed.
+
+func TestProblemAndSubtaskAcceptTimeLimitsOverOneMinute(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	created, err := service.CreateProblem(owner, ProblemInput{Slug: "long-running", TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Long running"}}, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.CurrentRevision.TimeLimitMS != 120_000 {
+		t.Fatal("time setting lost")
+	}
+	limit := 600_001
+	updated, err := service.UpdateProblem(owner, created.Slug, ProblemUpdate{TimeLimitMS: &limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.CurrentRevision.TimeLimitMS != limit {
+		t.Fatal("time update lost")
+	}
+	for _, value := range []int{120_000, 600_001, MaxTimeLimitMS} {
+		if !validCaseLimits(value, 0) {
+			t.Fatalf("Subtask time %d rejected", value)
+		}
+	}
+	if validLimits(MaxTimeLimitMS+1, 262144) || validCaseLimits(MaxTimeLimitMS+1, 0) {
+		t.Fatal("overflow duration accepted")
+	}
+}

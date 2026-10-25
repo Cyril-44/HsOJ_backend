@@ -12,8 +12,13 @@ import (
 )
 
 type problemRow struct {
-	Problem Problem     `json:"problem"`
-	Meta    problemMeta `json:"meta"`
+	Problem           Problem            `json:"problem"`
+	Meta              problemMeta        `json:"meta"`
+	PublishedBaseline *publishedBaseline `json:"publishedBaseline,omitempty"`
+}
+type revisionRow struct {
+	Revision
+	Metadata *revisionMetadata `json:"metadata,omitempty"`
 }
 type typeRow struct {
 	Definition TypeDefinition `json:"definition"`
@@ -135,7 +140,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		if err != nil {
 			return err
 		}
-		p := &storedProblem{Problem: value.Problem, meta: value.Meta}
+		p := &storedProblem{Problem: value.Problem, meta: value.Meta, publishedBaseline: value.PublishedBaseline}
 		next.problems[p.ID] = p
 		next.problemsBySlug[p.Slug] = p.ID
 		return nil
@@ -155,11 +160,12 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 			}
 			switch table {
 			case "problem.revisions":
-				value, err := store.DecodeRow[Revision](row)
+				value, err := store.DecodeRow[revisionRow](row)
 				if err != nil {
 					return err
 				}
-				p.revisions = append(p.revisions, value)
+				value.Revision.metadata = value.Metadata
+				p.revisions = append(p.revisions, value.Revision)
 			case "problem.grants":
 				value, err := store.DecodeRow[Grant](row)
 				if err != nil {
@@ -211,9 +217,9 @@ func (s *Service) databaseRows() []store.Row {
 		add("problem.tags", "", key, value)
 	}
 	for id, p := range s.problems {
-		add("problem.problems", "", id.String(), problemRow{p.Problem, p.meta})
+		add("problem.problems", "", id.String(), problemRow{Problem: p.Problem, Meta: p.meta, PublishedBaseline: p.publishedBaseline})
 		for _, value := range p.revisions {
-			add("problem.revisions", id.String(), value.ID.String(), value)
+			add("problem.revisions", id.String(), value.ID.String(), revisionRow{Revision: value, Metadata: value.metadata})
 		}
 		for _, value := range p.grants {
 			add("problem.grants", id.String(), value.ID.String(), value)

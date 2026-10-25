@@ -114,6 +114,7 @@ type Revision struct {
 	CreatedAt     time.Time          `json:"createdAt"`
 	PublishedAt   *time.Time         `json:"publishedAt,omitempty"`
 	State         State              `json:"state"`
+	metadata      *revisionMetadata
 }
 
 type Problem struct {
@@ -125,10 +126,10 @@ type Problem struct {
 	Slug              string    `json:"slug"`
 	OwnerID           uuid.UUID `json:"ownerId"`
 	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
-	// Curation metadata (mutable, never part of a revision).  Tags
+	// Draft metadata, snapshotted privately alongside each revision. Tags
 	// serialize explicitly (possibly empty) so clients can distinguish
 	// "no tags" from an old build.  MetaUpdatedBy records the operating
-	// user (the revision chain does not cover metadata).
+	// user. Reader views use the last published metadata snapshot.
 	Tags          []string   `json:"tags"`
 	Difficulty    Difficulty `json:"difficulty,omitempty"`
 	MetaUpdatedBy uuid.UUID  `json:"metaUpdatedBy,omitempty"`
@@ -159,9 +160,16 @@ type ProblemSummary struct {
 }
 
 type ProblemDetail struct {
+	SubmissionFiles []string `json:"submissionFiles,omitempty"`
 	ProblemSummary
-	Revisions []Revision `json:"revisions"`
-	Grants    []Grant    `json:"grants"`
+	Revisions   []Revision          `json:"revisions"`
+	Grants      []Grant             `json:"grants"`
+	Permissions *ProblemPermissions `json:"permissions,omitempty"`
+}
+
+type ProblemPermissions struct {
+	Edit              bool `json:"edit"`
+	AssignPermissions bool `json:"assignPermissions"`
 }
 
 type IntegrityIssue struct {
@@ -310,10 +318,11 @@ type GrantInput struct {
 
 type storedProblem struct {
 	Problem
-	revisions    []Revision
-	grants       []Grant
-	draftHistory []storedDraft
-	meta         problemMeta
+	revisions         []Revision
+	grants            []Grant
+	draftHistory      []storedDraft
+	meta              problemMeta
+	publishedBaseline *publishedBaseline
 }
 
 type IdentityDirectory interface {
@@ -579,6 +588,10 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 		if p.DeletedAt != nil {
 			continue
 		}
+		p = s.readerRevisionLocked(actor, p)
+		if p == nil {
+			continue
+		}
 		if f.DomainID != nil && !problemInDomainScope(p, *f.DomainID) {
 			continue
 		}
@@ -714,6 +727,9 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if input.Difficulty != nil && !validDifficulty(*input.Difficulty) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	if input.Languages == nil {
+		input.Languages = DefaultProblemLanguages()
+	}
 	if err := ValidateProblemLanguages(input.Languages); err != nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
@@ -744,13 +760,14 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
 		Branches:  locales,
 		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
+		metadata: metadataOf(p),
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	s.problems[p.ID] = p
 	s.problemsBySlug[p.Slug] = p.ID
 
-	return s.detailLocked(p), nil
+	return s.actorDetailLocked(actor, p), nil
 }
 
 func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
@@ -773,7 +790,12 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 	if p == nil || p.DeletedAt != nil || !s.canReadLocked(actor, p) {
 		return ProblemDetail{}, ErrNotFound
 	}
-	return s.detailLocked(p), nil
+	detail := s.actorDetailLocked(actor, p)
+	if !s.canLocked(actor, p, PermissionEdit) {
+		detail, _ = PublishedDetail(detail)
+		detail.Revisions = publishedRevisions(detail.Revisions)
+	}
+	return detail, nil
 }
 
 // ReaderProblem is the HTTP-facing read: same visibility rule as Problem,
@@ -825,7 +847,7 @@ func (s *Service) SystemReaderProblem(actor uuid.UUID, slug string) (ProblemDeta
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil {
+	if p == nil || p.DeletedAt != nil || s.readerRevisionLocked(actor, p) == nil {
 		return ProblemDetail{}, ErrNotFound
 	}
 	return s.readerDetailLocked(actor, p), nil
@@ -833,10 +855,14 @@ func (s *Service) SystemReaderProblem(actor uuid.UUID, slug string) (ProblemDeta
 
 // readerDetailLocked projects every revision's typeConfig for non-editors.
 func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemDetail {
-	detail := s.detailLocked(p)
+	detail := s.actorDetailLocked(actor, p)
 	if s.canLocked(actor, p, PermissionEdit) {
 		return detail
 	}
+	if published, ok := PublishedDetail(detail); ok {
+		detail = published
+	}
+	detail.Revisions = publishedRevisions(detail.Revisions)
 	detail.CurrentRevision.TypeConfig = projectedTypeConfig(detail.CurrentRevision.TypeConfig)
 	for i := range detail.Revisions {
 		detail.Revisions[i].TypeConfig = projectedTypeConfig(detail.Revisions[i].TypeConfig)
@@ -867,9 +893,15 @@ func (s *Service) ReaderRevisions(actor uuid.UUID, slug string) ([]Revision, err
 	}
 	revisions := cloneRevisionsDescending(p.revisions)
 	if !s.canLocked(actor, p, PermissionEdit) {
+		published := make([]Revision, 0, len(revisions))
 		for i := range revisions {
+			if revisions[i].State != StateActive || revisions[i].PublishedAt == nil {
+				continue
+			}
 			revisions[i].TypeConfig = projectedTypeConfig(revisions[i].TypeConfig)
+			published = append(published, revisions[i])
 		}
+		revisions = published
 	}
 	return revisions, nil
 }
@@ -929,16 +961,15 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 	if !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
+	p.preservePublishedMetadata()
 	now := time.Now().UTC()
 	next := Revision{
 		ID: uuid.New(), ProblemID: p.ID, RevisionNo: len(p.revisions) + 1, Visibility: current.Visibility,
 		TypeCode: current.TypeCode, TypeConfig: cloneMap(current.TypeConfig),
 		TimeLimitMS: current.TimeLimitMS, MemoryLimitKB: current.MemoryLimitKB,
 		Branches: cloneBranches(current.Branches), CreatedBy: actor,
-		Reason: normalizeRevisionReason(update.Reason), CreatedAt: now, State: current.State,
-	}
-	if current.State == StateActive {
-		next.PublishedAt = &now
+		Reason: normalizeRevisionReason(update.Reason), CreatedAt: now, State: StateDraft,
+		metadata: metadataOf(p),
 	}
 	if update.Visibility != nil {
 		next.Visibility = *update.Visibility
@@ -972,7 +1003,7 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 		return ProblemDetail{}, err
 	}
 	next.Branches = locales
-	return s.commitRevisionLocked(p, next)
+	return s.commitRevisionLocked(actor, p, next)
 }
 
 func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
@@ -1011,7 +1042,7 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
 	current.State = StateRetracted
 	current.Branches = cloneBranches(current.Branches)
 	current.TypeConfig = cloneMap(current.TypeConfig)
-	if _, err := s.commitRevisionLocked(p, current); err != nil {
+	if _, err := s.commitRevisionLocked(actor, p, current); err != nil {
 		return err
 	}
 	p.DeletedAt = &now
@@ -1054,6 +1085,7 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	if source.ID == uuid.Nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
+	source.metadata = cloneMetadata(p.metadataFor(source))
 	now := time.Now().UTC()
 	source.ID = uuid.New()
 	source.RevisionNo = len(p.revisions) + 1
@@ -1064,12 +1096,12 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	source.PublishedAt = &now
 	source.Branches = cloneBranches(source.Branches)
 	source.TypeConfig = cloneMap(source.TypeConfig)
-	if _, err := s.commitRevisionLocked(p, source); err != nil {
+	if _, err := s.commitRevisionLocked(actor, p, source); err != nil {
 		return ProblemDetail{}, err
 	}
 	p.DeletedAt = nil
 	p.UpdatedAt = now
-	return s.detailLocked(p), nil
+	return s.actorDetailLocked(actor, p), nil
 }
 
 func (s *Service) Revisions(actor uuid.UUID, slug string) ([]Revision, error) {
@@ -1121,16 +1153,17 @@ func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.
 	for _, old := range p.revisions {
 		if old.ID == revisionID {
 			next := old
+			next.metadata = cloneMetadata(p.metadataFor(old))
 			next.ID = uuid.New()
 			next.RevisionNo = len(p.revisions) + 1
 			next.CreatedBy = actor
 			next.Reason = normalizeRevisionReason(reason)
 			next.CreatedAt = time.Now().UTC()
-			next.PublishedAt = &next.CreatedAt
-			next.State = StateActive
+			next.PublishedAt = nil
+			next.State = StateDraft
 			next.Branches = cloneBranches(old.Branches)
 			next.TypeConfig = cloneMap(old.TypeConfig)
-			return s.commitRevisionLocked(p, next)
+			return s.commitRevisionLocked(actor, p, next)
 		}
 	}
 	return ProblemDetail{}, ErrNotFound
@@ -1168,6 +1201,7 @@ func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.
 		}
 		now := time.Now().UTC()
 		next := old
+		next.metadata = cloneMetadata(p.metadataFor(old))
 		next.ID = uuid.New()
 		next.RevisionNo = len(p.revisions) + 1
 		next.CreatedBy = actor
@@ -1177,7 +1211,7 @@ func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.
 		next.State = StateActive
 		next.Branches = cloneBranches(old.Branches)
 		next.TypeConfig = cloneMap(old.TypeConfig)
-		return s.commitRevisionLocked(p, next)
+		return s.commitRevisionLocked(actor, p, next)
 	}
 	return ProblemDetail{}, ErrNotFound
 }
@@ -1362,11 +1396,8 @@ func (s *Service) SystemLatestPublishedTestData(slug string) (TestDataRevision, 
 	if p == nil || p.DeletedAt != nil {
 		return TestDataRevision{}, ErrNotFound
 	}
-	for i := len(s.problemTestData[p.ID]) - 1; i >= 0; i-- {
-		revision := s.testdata[s.problemTestData[p.ID][i]]
-		if revision.PublishedAt != nil {
-			return revision, nil
-		}
+	if revision, ok := s.latestPublishedTestdataLocked(p.ID); ok {
+		return revision, nil
 	}
 	return TestDataRevision{}, ErrNotFound
 }
@@ -1599,25 +1630,43 @@ func (s *Service) summaryOptionsLocked(p *storedProblem, includeTemplates bool) 
 }
 
 func (s *Service) detailLocked(p *storedProblem) ProblemDetail {
-	return ProblemDetail{
+	detail := ProblemDetail{
 		ProblemSummary: s.summaryOptionsLocked(p, true),
 		Revisions:      cloneRevisionsDescending(p.revisions),
 		Grants:         append(make([]Grant, 0, len(p.grants)), p.grants...),
 	}
+	detail.CurrentRevision.metadata = cloneMetadata(p.metadataFor(detail.CurrentRevision))
+	for i := range detail.Revisions {
+		detail.Revisions[i].metadata = cloneMetadata(p.metadataFor(detail.Revisions[i]))
+	}
+	return detail
 }
 
-func (s *Service) commitRevisionLocked(p *storedProblem, revision Revision) (ProblemDetail, error) {
+func (s *Service) actorDetailLocked(actor uuid.UUID, p *storedProblem) ProblemDetail {
+	detail := s.detailLocked(p)
+	detail.Permissions = &ProblemPermissions{Edit: s.canLocked(actor, p, PermissionEdit), AssignPermissions: s.canLocked(actor, p, PermissionManage)}
+	return detail
+}
+
+func (s *Service) commitRevisionLocked(actor uuid.UUID, p *storedProblem, revision Revision) (ProblemDetail, error) {
 	// This operation is the in-memory transaction boundary: both fields are
 	// mutated together while the service write lock is held. A real ID is
 	// allocated before the current pointer can reference it.
 	if revision.ID == uuid.Nil || revision.ProblemID != p.ID || revision.RevisionNo != len(p.revisions)+1 {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
+	if revision.metadata == nil {
+		revision.metadata = metadataOf(p)
+	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	p.UpdatedAt = revision.CreatedAt
+	if metadata := revision.metadata; metadata != nil {
+		p.meta = cloneMetadata(metadata).Meta
+		p.Languages = append([]ProblemLanguage(nil), metadata.Languages...)
+	}
 
-	return s.detailLocked(p), nil
+	return s.actorDetailLocked(actor, p), nil
 }
 
 // problemMatchesSearch applies the advanced-search filters: q is a
@@ -1730,6 +1779,10 @@ func problemInDomainScope(p *storedProblem, domainID uuid.UUID) bool {
 }
 
 func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
+	p = s.readerRevisionLocked(actor, p)
+	if p == nil {
+		return false
+	}
 	if p.Current().Visibility == VisibilityPublic || p.Current().Visibility == VisibilityUnlisted {
 		// Global promotion overrides domain ownership; otherwise public means
 		// "public inside the owning domain": team problems stay readable by
@@ -1776,7 +1829,7 @@ func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, 
 	p.IsGloballyExposed = exposed
 	p.UpdatedAt = time.Now().UTC()
 
-	return s.detailLocked(p), nil
+	return s.actorDetailLocked(actor, p), nil
 }
 
 func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permission) bool {
@@ -1785,6 +1838,11 @@ func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permis
 	}
 	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) {
 		return true
+	}
+	// Permission administration is reserved to the author and site admins.
+	// Even a historical manage grant must never delegate this authority.
+	if permission == PermissionManage {
+		return false
 	}
 	teams := make(map[uuid.UUID]struct{})
 	if s.identities != nil {
@@ -1863,6 +1921,18 @@ func (s *Service) materializeTypeConfigLocked(actor uuid.UUID, slug string, raw 
 		if config.Communication.Harness, err = materialize(config.Communication.Harness); err != nil {
 			return nil, err
 		}
+
+		for mode, value := range config.Communication.Interactors {
+			if mode == config.Communication.Mode && config.Interactor != nil {
+				config.Communication.Interactors[mode] = *config.Interactor
+				continue
+			}
+			stored, err := materialize(&value)
+			if err != nil {
+				return nil, err
+			}
+			config.Communication.Interactors[mode] = *stored
+		}
 	}
 	for i := range config.Headers {
 		stored, err := materialize(&config.Headers[i].Source)
@@ -1871,11 +1941,18 @@ func (s *Service) materializeTypeConfigLocked(actor uuid.UUID, slug string, raw 
 		}
 		config.Headers[i].Source = *stored
 	}
-	if config.Wrap != nil {
-		if config.Wrap.Prepend, err = materialize(config.Wrap.Prepend); err != nil {
+	wraps := []*JudgeWrap{config.Wrap}
+	if config.Communication != nil {
+		wraps = append(wraps, config.Communication.Main, config.Communication.Partner)
+	}
+	for _, wrap := range wraps {
+		if wrap == nil {
+			continue
+		}
+		if wrap.Prepend, err = materialize(wrap.Prepend); err != nil {
 			return nil, err
 		}
-		if config.Wrap.Append, err = materialize(config.Wrap.Append); err != nil {
+		if wrap.Append, err = materialize(wrap.Append); err != nil {
 			return nil, err
 		}
 	}
@@ -1921,8 +1998,11 @@ func validVisibility(v Visibility) bool {
 	return v == VisibilityPublic || v == VisibilityUnlisted || v == VisibilityPrivate || v == VisibilityArchived
 }
 
+// MaxTimeLimitMS only prevents overflow when forming the 2*CPU wall duration.
+const MaxTimeLimitMS = 4_611_686_018_427
+
 func validLimits(timeLimit, memoryLimit int) bool {
-	return timeLimit >= 100 && timeLimit <= 60000 && memoryLimit >= 1024 && memoryLimit <= 8*1024*1024
+	return timeLimit >= 100 && timeLimit <= MaxTimeLimitMS && memoryLimit >= 1024 && memoryLimit <= 8*1024*1024
 }
 
 // canonicalLocale normalizes user input to the stored locale codes
@@ -1973,11 +2053,11 @@ func normalizeRevisionReason(reason string) string {
 }
 
 func validSubject(subject SubjectKind) bool {
-	return subject == SubjectUser || subject == SubjectTeam || subject == SubjectWorkspaceRole || subject == SubjectSystemRole
+	return subject == SubjectUser || subject == SubjectTeam
 }
 
 func validPermission(permission Permission) bool {
-	return permission == PermissionView || permission == PermissionEdit || permission == PermissionManage
+	return permission == PermissionView || permission == PermissionEdit
 }
 
 func validEffect(effect Effect) bool { return effect == EffectAllow || effect == EffectDeny }

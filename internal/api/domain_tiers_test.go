@@ -45,6 +45,13 @@ func TestProblemDomainTiersAndExposeHTTP(t *testing.T) {
 	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"domainId":"`+team.ID.String()+`"`) {
 		t.Fatalf("create team problem: %d %s", record.Code, record.Body.String())
 	}
+	draft, err := s.problemService.Problem(memberID, "team-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.problemService.PublishRevision(memberID, draft.Slug, draft.CurrentRevisionID, "publish domain fixture"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Domain members read it; outsiders get 404.
 	request = httptest.NewRequest(http.MethodGet, "/problems/team-only", nil)
@@ -321,8 +328,8 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 		t.Fatalf("artifacts missing from /result: %s", record.Body.String())
 	}
 	input := cases[0].Artifacts.Input
-	if input == nil || input.Preview != "1" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
-		t.Fatalf("test input must reference the original file and preview its content: %+v", input)
+	if input == nil || input.Preview != "" || input.FileID != testdata.Groups[0].Cases[0].Input.FileID.String() {
+		t.Fatalf("test input must reference the original file without inlining private content: %+v", input)
 	}
 	// Problem managers download testdata by default; strangers stay gated
 	// by the per-file download policy.

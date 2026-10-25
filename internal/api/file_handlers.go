@@ -7,12 +7,14 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
 
@@ -128,11 +130,11 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 // problemFileSpace resolves the slug's file-space permission guard: the
-// caller must manage the problem (mirrors managedTestdata's check).
+// caller must have problem edit permission, including delegated editors.
 func (s *Server) problemFileSpace(w http.ResponseWriter, r *http.Request) (string, bool) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
-	if slug == "" || !s.problemService.CanManage(actor.ID, slug) {
+	if slug == "" || !s.problemService.Can(actor.ID, slug, problem.PermissionEdit) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return "", false
 	}
@@ -148,91 +150,156 @@ func (s *Server) problemFileList(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.storageService.ProblemFiles(slug)})
 }
 
-// problemFileUpload accepts multipart/form-data into the problem file space;
-// streaming like /files/upload but relative paths are preserved (folder
-// upload), optionally rooted under the `path` form field (target directory).
+const (
+	maxUploadFiles    = 500
+	maxMultipartBytes = importMaxBytes + 4<<20
+)
+
+// Validate and stage the whole multipart batch before publishing any records.
+// Each request uses one V3 check, regardless of its number of files.
 func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 	slug, ok := s.problemFileSpace(w, r)
 	if !ok {
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "expected multipart/form-data with a file part", nil)
+		httpx.Fail(w, r, 400, "invalid_input", "expected multipart/form-data", nil)
 		return
 	}
-	uploaded := make([]storage.FileRecord, 0, 1)
+	directory, err := os.MkdirTemp("", "hsoj-upload-*")
+	if err != nil {
+		httpx.Fail(w, r, 503, "storage_error", "cannot stage upload", nil)
+		return
+	}
+	defer os.RemoveAll(directory)
+	type stagedFile struct{ name, contentType, temporary string }
+	staged := make([]stagedFile, 0)
+	names := make(map[string]bool)
 	prefix := ""
-	for {
+	operationID := uuid.New()
+	var total int64
+	readFailure := func(err error) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.Fail(w, r, 413, "request_too_large", "multipart request exceeds the limit", nil)
+		} else {
+			httpx.Fail(w, r, 400, "invalid_input", "incomplete or malformed multipart upload", nil)
+		}
+	}
+	for parts := 0; ; parts++ {
 		part, err := reader.NextRawPart()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "malformed multipart body: "+err.Error(), nil)
+			readFailure(err)
 			return
 		}
+		if parts >= maxUploadFiles*2+2 {
+			httpx.Fail(w, r, 413, "request_too_large", "too many multipart fields", nil)
+			return
+		}
+		if part.FormName() == "operationId" {
+			value, err := io.ReadAll(io.LimitReader(part, 37))
+			if err != nil {
+				readFailure(err)
+				return
+			}
+			parsed, err := uuid.Parse(string(value))
+			if err != nil || parsed == uuid.Nil {
+				s.writeStorageError(w, r, storage.ErrInvalid)
+				return
+			}
+			operationID = parsed
+			continue
+		}
 		if part.FormName() == "path" {
-			value, _ := io.ReadAll(io.LimitReader(part, 4096))
-			trimmed := strings.TrimSpace(string(value))
-			if trimmed != "" {
+			value, err := io.ReadAll(io.LimitReader(part, 4097))
+			if err != nil {
+				readFailure(err)
+				return
+			}
+			if len(value) > 4096 {
+				httpx.Fail(w, r, 400, "invalid_input", "path field exceeds 4096 bytes", nil)
+				return
+			}
+			prefix = ""
+			if trimmed := strings.TrimSpace(string(value)); trimmed != "" {
 				clean, err := SanitizeRelPath(trimmed)
 				if err != nil {
-					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", err.Error(), map[string]any{"field": "path", "reason": "format"})
+					httpx.Fail(w, r, 400, "invalid_input", err.Error(), map[string]any{"field": "path"})
 					return
 				}
 				prefix = clean + "/"
 			}
 			continue
 		}
-		if part.FormName() != "file" {
-			_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
-			continue
+		if part.FormName() != "file" || len(staged) >= maxUploadFiles {
+			httpx.Fail(w, r, 400, "invalid_input", "expected 1 to 500 file parts and optional path fields", nil)
+			return
 		}
 		name, err := SanitizeRelPath(prefix + part.FileName())
+		if err != nil || part.FileName() == "" || names[name] {
+			httpx.Fail(w, r, 400, "invalid_input", "file paths must be valid and unique within a batch", nil)
+			return
+		}
+		names[name] = true
+		file, err := os.CreateTemp(directory, "part-*")
 		if err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "file part requires a valid path: "+err.Error(), nil)
+			httpx.Fail(w, r, 503, "storage_error", "cannot stage upload", nil)
+			return
+		}
+		size, readErr := io.Copy(file, io.LimitReader(part, importMaxBytes-total+1))
+		closeErr := file.Close()
+		if readErr != nil {
+			readFailure(readErr)
+			return
+		}
+		if closeErr != nil {
+			httpx.Fail(w, r, 503, "storage_error", "cannot finish staging upload", nil)
+			return
+		}
+		total += size
+		if total > importMaxBytes {
+			httpx.Fail(w, r, 413, "request_too_large", "batch file content exceeds 200 MiB", map[string]any{"limit": importMaxBytes})
 			return
 		}
 		contentType := strings.TrimSpace(strings.Split(part.Header.Get("Content-Type"), ";")[0])
-		content, err := io.ReadAll(io.LimitReader(part, importMaxBytes+1))
-		if err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "file part could not be read: "+err.Error(), nil)
-			return
-		}
-		if int64(len(content)) > importMaxBytes {
-			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "file exceeds the 200 MiB limit", map[string]any{"limit": importMaxBytes, "size": int64(len(content))})
-			return
-		}
-		if contentType == "" || strings.HasPrefix(strings.ToLower(contentType), "application/octet-stream") {
-			if guessed := mime.TypeByExtension(strings.ToLower(path.Ext(name))); guessed != "" {
-				contentType = strings.Split(guessed, ";")[0]
-			}
-		}
-		if contentType == "" && len(content) > 0 {
-			sniff := len(content)
-			if sniff > 512 {
-				sniff = 512
-			}
-			contentType = strings.Split(http.DetectContentType(content[:sniff]), ";")[0]
-		}
-		if contentType == "" {
-			contentType = "application/octet-stream"
-		}
-		record, err := s.storageService.PutNamed(r.Context(), storage.ProblemFile, actor.ID, slug, name, string(content), contentType)
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		uploaded = append(uploaded, *record)
+		staged = append(staged, stagedFile{name, contentType, file.Name()})
 	}
-	if len(uploaded) == 0 {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "a file part is required", nil)
+	if len(staged) == 0 {
+		httpx.Fail(w, r, 400, "invalid_input", "a file part is required", nil)
 		return
 	}
-	for _, record := range uploaded {
-		s.cleanupReplacedPath(actor.ID, slug, record)
+	uploaded := make([]storage.FileRecord, 0, len(staged))
+	for _, staged := range staged {
+		content, err := os.ReadFile(staged.temporary)
+		contentType := staged.contentType
+		if contentType == "" || strings.EqualFold(contentType, "application/octet-stream") {
+			if guessed := mime.TypeByExtension(strings.ToLower(path.Ext(staged.name))); guessed != "" {
+				contentType = strings.Split(guessed, ";")[0]
+			} else if len(content) > 0 {
+				contentType = strings.Split(http.DetectContentType(content), ";")[0]
+			}
+		}
+		if err == nil {
+			var record *storage.FileRecord
+			record, err = s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, staged.name, string(content), contentType)
+			if err == nil {
+				uploaded = append(uploaded, *record)
+			}
+		}
+		if err != nil {
+			httpx.Fail(w, r, 503, "storage_error", "upload failed; no files were published", nil)
+			return
+		}
+	}
+	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, operationID, "upload", "批量上传题目文件", uploaded, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
+		s.writeStorageError(w, r, err)
+		return
 	}
 	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": uploaded})
 }
@@ -276,7 +343,7 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
-		name = path.Base(strings.TrimSpace(input.URL))
+		name = fetched.Name
 	}
 	full, err := SanitizeRelPath(strings.TrimSuffix(dir, "/") + "/" + name)
 	if err != nil {
@@ -287,35 +354,16 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	record, err := s.storageService.PutNamed(r.Context(), storage.ProblemFile, actor.ID, slug, full, fetched.Content, contentType)
+	record, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, full, fetched.Content, contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	s.cleanupReplacedPath(actor.ID, slug, *record)
-	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": []storage.FileRecord{*record}})
-}
-
-// cleanupReplacedPath implements cloud-drive replace semantics: after a
-// file lands on an occupied path, older unreferenced records at the same path are hidden
-// while bytes and registry history remain — unless a testdata draft/published revision still references
-// them, in which case they stay (immutable history) and the caller's list
-// keeps both (the panel surfaces the newest).
-func (s *Server) cleanupReplacedPath(actorID uuid.UUID, slug string, keep storage.FileRecord) {
-	items := s.storageService.ProblemFiles(slug)
-	for _, item := range items {
-		if item.ID == keep.ID || item.Name != keep.Name {
-			continue
-		}
-		id, err := uuid.Parse(item.ID)
-		if err != nil {
-			continue
-		}
-		if refs, err := s.problemService.FileReferences(actorID, slug, id); err != nil || len(refs) > 0 {
-			continue
-		}
-		_ = s.storageService.DeleteProblemFile(context.Background(), slug, item.ID)
+	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "import", "从链接导入题目文件", []storage.FileRecord{*record}, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
+		s.writeStorageError(w, r, err)
+		return
 	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": []storage.FileRecord{*record}})
 }
 
 // problemFileMove renames / relocates one problem file (PATCH {path}).
@@ -337,13 +385,12 @@ func (s *Server) problemFileMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
-	record, err := s.storageService.MoveProblemFile(slug, fileParam(r), target)
+	err = s.storageService.MoveProblemFiles(r.Context(), actor.ID, slug, []storage.FileMove{{FileID: fileParam(r), Path: target}}, "移动题目文件", s.problemFileWriteGuard(actor.ID, slug))
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	s.cleanupReplacedPath(actor.ID, slug, record)
-	httpx.Write(w, r, http.StatusOK, record)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"moved": true})
 }
 
 // problemFileDelete removes one file from the problem space.
@@ -352,26 +399,7 @@ func (s *Server) problemFileDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	actor, _ := s.auth.ContextUser(r.Context())
-	fileID, err := uuid.Parse(fileParam(r))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid file id", nil)
-		return
-	}
-	refs, err := s.problemService.FileReferences(actor.ID, slug, fileID)
-	if err != nil {
-		s.writeProblemError(w, r, err)
-		return
-	}
-	if len(refs) > 0 {
-		httpx.Fail(w, r, http.StatusConflict, "file_in_use", "file is referenced by testdata", map[string]any{"references": refs})
-		return
-	}
-	if err := s.storageService.DeleteProblemFile(r.Context(), slug, fileParam(r)); err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+	s.deleteProblemFileSelection(w, r, slug, []string{fileParam(r)}, "删除题目文件（软删，保留历史）")
 }
 
 // uploadFileMultipart handles POST /files/upload (multipart/form-data):
@@ -383,6 +411,7 @@ func (s *Server) problemFileDelete(w http.ResponseWriter, r *http.Request) {
 // user-driven.
 func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "expected multipart/form-data with a file part", nil)
@@ -410,6 +439,10 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 		}
 		field := part.FormName()
 		if field != "file" {
+			if fileSeen && (field == "category" || field == "problemSlug") {
+				httpx.Fail(w, r, 400, "invalid_input", "category and problemSlug must precede the file", nil)
+				return
+			}
 			value, _ := io.ReadAll(io.LimitReader(part, 4096))
 			switch field {
 			case "category":
@@ -423,6 +456,21 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		if fileSeen || (category != storage.Assets && category != storage.TestData) {
+			httpx.Fail(w, r, 400, "invalid_input", "category must precede exactly one file part", nil)
+			return
+		}
+		if category == storage.TestData {
+			if problemSlug == "" || !s.problemService.Can(actor.ID, problemSlug, problem.PermissionEdit) {
+				s.writeStorageError(w, r, storage.ErrForbidden)
+				return
+			}
+			verified := false
+			s.requireRecaptcha("file_write", true)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { verified = true })).ServeHTTP(w, r)
+			if !verified {
+				return
+			}
+		}
 		fileSeen = true
 		if hint := part.FileName(); hint != "" && nameHint == "" {
 			nameHint = importSanitizeName(hint)
@@ -434,6 +482,10 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 			contentType = strings.TrimSpace(strings.Split(declared, ";")[0])
 		}
 		content, err = io.ReadAll(io.LimitReader(part, importMaxBytes+1))
+		if len(content) > importMaxBytes {
+			httpx.Fail(w, r, 413, "request_too_large", "uploaded file exceeds the 200 MiB limit", nil)
+			return
+		}
 		if err != nil {
 			httpx.Fail(w, r, 400, "invalid_input", "file part could not be read: "+err.Error(), nil)
 			return
@@ -447,7 +499,7 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 413, "request_too_large", "uploaded file exceeds the 200 MiB limit", map[string]any{"limit": importMaxBytes, "size": int64(len(content))})
 		return
 	}
-	if category == storage.TestData && (problemSlug == "" || !s.problemService.CanManage(actor.ID, problemSlug)) {
+	if category == storage.TestData && (problemSlug == "" || !s.problemService.Can(actor.ID, problemSlug, problem.PermissionEdit)) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return
 	}
@@ -466,38 +518,12 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	save := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		record, err := s.storageService.Put(r.Context(), category, actor.ID, problemSlug, string(content), contentType)
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		httpx.Write(w, r, http.StatusCreated, record)
-	})
-	if category == storage.Assets {
-		save.ServeHTTP(w, r)
-	} else {
-		s.requireRecaptcha("file_write", true)(save).ServeHTTP(w, r)
-	}
-}
-
-func (s *Server) managedTestdata(w http.ResponseWriter, r *http.Request) (storage.FileRecord, bool) {
-	actor, _ := s.auth.ContextUser(r.Context())
-	id, err := uuid.Parse(fileParam(r))
-	if err != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid file id", nil)
-		return storage.FileRecord{}, false
-	}
-	record, err := s.storageService.Record(id.String())
+	record, err := s.storageService.Put(r.Context(), category, actor.ID, problemSlug, string(content), contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
-		return storage.FileRecord{}, false
+		return
 	}
-	if record.Category != storage.TestData || !s.problemService.CanManage(actor.ID, record.ProblemSlug) {
-		s.writeStorageError(w, r, storage.ErrForbidden)
-		return storage.FileRecord{}, false
-	}
-	return record, true
+	httpx.Write(w, r, http.StatusCreated, record)
 }
 
 func fileContent(text, encoded *string) (string, error) {
