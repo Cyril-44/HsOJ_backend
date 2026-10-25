@@ -45,30 +45,54 @@ tenant root (the global site is the zero-UUID root domain, teams are
 -> domain override -> global override -> domain role -> global baseline ->
 fail closed, and deny always wins inside a layer.
 
-The client sends `X-Recaptcha-Token`; the server verifies it before executing
-the handler and writes an `auth.recaptcha_verifications` record.  Policies are
-prefix-inherited from `auth.recaptcha_policies`, with the longest route prefix
-winning.  Initial policy rows are:
+The server-owned ordered operation catalog in
+[`internal/recaptcha/catalog.go`](../internal/recaptcha/catalog.go) defines
+method/path matching, version, action and initial enabled selections. First
+match wins. Platform administrators select categories or individual operations
+in the dedicated verification tab; authentication and permissions continue to
+apply to operations with verification disabled.
 
-| Prefix | Requirement |
+| Category | Operation scope |
 | --- | --- |
-| `/auth` | reCAPTCHA v2 checkbox (register, login, password recovery, refresh-sensitive actions) |
-| `/problems` | reCAPTCHA v3 action `problem_write`, score >= configured threshold |
-| `/submissions` | reCAPTCHA v3 action `submission`, score >= configured threshold |
-| `/posts`, `/comments`, `/discussions`, `/clipboard` | reCAPTCHA v3 action for publishing/sharing/deleting |
-| `/admin` | reCAPTCHA v2 checkbox plus admin authorization |
-| `/domains` | reCAPTCHA v2 checkbox for domain administrative writes (member/permission management) |
-| `/contests` | reCAPTCHA v3 action `contest_submission` for contest writes |
-| `/teams/join` | reCAPTCHA v3 action `team_join` (join-by-uuid and join requests) |
-| `/teams` | reCAPTCHA v3 action `team_write` for team create/member writes |
-| `/discussion-posts` | reCAPTCHA v3 action `discussion_publish` for floor edits/retracts |
+| `account` | Login, registration, profile/preferences, email and password |
+| `search` | Problem, user, team, domain, contest and content lists; nested lists |
+| `read` | Content, revisions, registries, submissions and task status |
+| `problems` | Creation, branches, metadata, testdata and translation |
+| `judge` | Submissions, rejudges, contest submissions and IDE runs |
+| `files` | Previews, downloads, uploads/imports, problem files and drive changes |
+| `content` | Blogs, comments, discussions and replies |
+| `teams` | Team/member management, joining, contests and domain profiles |
+| `admin` | Account/role administration, grants, settings, task management and rollback |
 
-Read-only calls normally do not require a CAPTCHA token. File downloads are an
-exception: non-assets use v3 action `file_download`; testdata policy inspection
-uses `file_read`. File uploads, drive writes and policy changes use `file_write`.
-Assets are exempt from CAPTCHA but always require login.  The verifier must bind the expected v3 action and hostname, reject
-expired/replayed tokens, rate-limit failures, and record only provider metadata
-that is safe to retain.
+Immutable selections live in `auth.recaptcha_settings`. Saving or restoring
+appends a revision and audit event in the same transaction, checks the supplied
+`baseRevisionNo`, and never overwrites history. The first write preserves the
+original defaults as a baseline revision. API requests read the current policy
+from PostgreSQL; there is no server policy cache. The public
+`GET /security/recaptcha-policy` publishes only selections and catalog metadata;
+operator identity and reasons require a platform administrator. Browser
+transports share this policy, refresh their bootstrap within 30 seconds and
+immediately refresh on explicit verification rejection. The deployment-level
+`RecaptchaEnabled` switch still applies.
+
+Enabled login/register use V2 checkbox tokens; other enabled operations use
+V3 with their catalog action and configured score threshold. Initial selections
+retain existing verification behavior. Session refresh/logout, public bootstrap,
+live event streams and category-authorized asset file gates remain exempt.
+Other file downloads use `file_download`; testdata previews use `file_read`.
+The server verifies `X-Recaptcha-Token` before executing the operation and
+records only safe provider metadata in `auth.captcha_verifications`.
+Concurrent reads may exchange a Google token for a 60-second,
+user/action/IP/host-bound `X-Recaptcha-Proof` that authorizes GET only.
+Mutations and downloads never reuse it. Verification and policy read errors
+never fail open.
+
+Audit and reversible-operation lists accept category selections or qualified
+`source:action` selections (a union), combined with operator UUIDs and an
+inclusive `from`/exclusive `to` RFC3339 interval. Their action catalogs include
+historical codes independently of the current page and filters. Reversible
+operations retain all transaction rows when one category matches; filtering
+never changes the scope of a rollback.
 
 ## Endpoint inventory
 
@@ -78,7 +102,7 @@ the revision/restore operations described above.
 
 | Area | Endpoints |
 | --- | --- |
-| System | `GET /healthz`, `GET /readyz`, `GET /version`, `GET /ws`, `GET /i18n/locales`, `GET /i18n/translations` |
+| System | `GET /healthz`, `GET /readyz`, `GET /version`, `GET /ws`, `GET /i18n/locales`, `GET /i18n/translations`, `GET /security/recaptcha-policy`, `POST /security/recaptcha/{action}` |
 | Auth and personal homepage | `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/refresh`, `GET /auth/me`, `PATCH /auth/profile` (R), `GET /auth/profile/revisions`, `POST /auth/profile/revisions/{revisionId}/restore`, `PATCH /auth/preferences`, `PATCH /auth/email` (current password), `PATCH /auth/password` (current password), `POST /auth/password/forgot`, `POST /auth/password/reset`, `POST /auth/email/verify`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `GET /users/{id}/profile` (visibility-aware homepage with signature; never exposes email) |
 | Workspaces/teams | `GET,POST /workspaces`, `GET,PATCH,DELETE /workspaces/{id}`, `GET,POST /workspaces/{id}/members`, `PATCH,DELETE /workspaces/{id}/members/{userId}`, `GET,POST /workspaces/{id}/invites`, `DELETE /workspaces/{id}/invites/{inviteId}`, `GET,POST /teams`, `GET,POST /teams/{id}/members`, `PATCH,DELETE /teams/{id}/members/{userId}` |
 | Roles/grants | `GET /roles`, `GET,POST /roles` (admin), `PATCH,DELETE /roles/{id}` (admin), `GET,POST /resources/{type}/{id}/grants`, `PATCH,DELETE /resources/{type}/{id}/grants/{grantId}` |
@@ -94,7 +118,7 @@ the revision/restore operations described above.
 | Discussions | `GET,POST /discussions`, `GET,PATCH,DELETE /discussions/{id}` (R), `POST /discussions/{id}/restore`, `GET /discussions/{id}/revisions`, `POST /discussions/{id}/revisions/{revisionId}/restore`, `POST /discussions/{id}/lock`, `POST /discussions/{id}/pin`, `POST /discussions/{id}/moderate`, `GET /discussions/{id}/operations` (immutable audit trail incl. lock/pin/moderate), `GET,POST /discussions/{id}/posts` (same comment search/sort contract), `PATCH,DELETE /discussion-posts/{id}` (R), `POST /discussion-posts/{id}/restore`, `GET /discussion-posts/{id}/revisions`, `GET /discussion-posts/{id}/operations`, `POST /discussion-posts/{id}/revisions/{revisionId}/restore` |
 | Markdown clipboard | `GET,POST /clipboard`, `GET,PATCH,DELETE /clipboard/{id}` (R), `GET /clipboard/{id}/revisions`, `POST /clipboard/{id}/revisions/{revisionId}/restore`, `POST /clipboard/{id}/attachments`, `GET,POST /clipboard/{id}/shares`, `PATCH,DELETE /clipboard/{id}/shares/{shareId}`, `GET /shared/clipboard/{token}` |
 | Social/chat | `POST,DELETE /users/{id}/follow`, `PUT,DELETE /votes/{type}/{id}`, `GET,POST /chat/rooms`, `GET,POST /chat/rooms/{id}/members`, `GET,POST /chat/rooms/{id}/messages`, `PATCH,DELETE /chat/messages/{id}` |
-| Administration/audit | `GET /admin/users`, `GET,PATCH /admin/users/{id}`, `POST /admin/users/{id}/suspend`, `POST /admin/users/{id}/activate`, `GET /admin/login-events`, `GET /admin/audit/events`, `GET /admin/audit/requests`, `GET /admin/audit/entity-revisions`, `GET /admin/admin-actions`, `GET,POST,PATCH /admin/recaptcha-policies`, `GET,POST,PATCH /admin/roles`, `GET /admin/judge/jobs`, `POST /admin/judge/jobs/{id}/retry`, `GET /admin/storage/uploads`, `POST /admin/retention/purge` |
+| Administration/audit | `GET /admin/users`, `GET,PATCH /admin/users/{id}`, `POST /admin/users/{id}/suspend`, `POST /admin/users/{id}/activate`, `GET /admin/login-events`, `GET /admin/audit/events`, `GET /admin/audit/requests`, `GET /admin/audit/entity-revisions`, `GET /admin/admin-actions`, `GET,PUT /admin/recaptcha`, `GET /admin/recaptcha/revisions`, `POST /admin/recaptcha/revisions/{revisionId}/restore`, `GET /admin/logs`, `GET /admin/operations`, `POST /admin/operations/{changeId}/rollback`, `GET,POST,PATCH /admin/roles`, `GET /admin/judge/jobs`, `POST /admin/judge/jobs/{id}/retry`, `GET /admin/storage/uploads`, `POST /admin/retention/purge` |
 
 `POST /submissions` creates both `judge.submissions` and immutable
 `judge.submission_revisions(revision_no=1)`.  Every rejudge creates another

@@ -61,12 +61,16 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 // adminLogs serves the site-wide audit log: one random-access page plus the
 // total, optionally filtered to a comma-separated source list.
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
-	sources := strings.Split(r.URL.Query().Get("sources"), ",")
+	filter, err := parseLogFilter(r)
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", err.Error(), nil)
+		return
+	}
 	page, pageSize := parsePageParams(r, 50, 100)
-	items, total := s.auditLog.Query(sources, page, pageSize)
+	items, total := s.auditLog.QueryFiltered(filter, page, pageSize)
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"items": items, "total": total, "page": page, "pageSize": pageSize,
-		"availableSources": audit.Sources,
+		"availableSources": audit.Sources, "availableActions": s.auditLog.ActionOptions(),
 	})
 }
 

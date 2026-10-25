@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/recaptcha"
 )
 
 type readProof struct {
@@ -58,35 +59,15 @@ func (s *Server) recaptchaReadProof(w http.ResponseWriter, r *http.Request) {
 	})).ServeHTTP(w, r)
 }
 
-func readRecaptchaPolicy(path string) string {
-	p := strings.Split(strings.Trim(path, "/"), "/")
-	if len(p) == 7 && p[0] == "submissions" && p[2] == "revisions" && p[4] == "cases" && p[6] == "previews" {
-		return "file_read"
-	}
-	if len(p) == 6 && p[0] == "problems" && p[2] == "testdata" && p[3] == "files" && p[5] == "preview" {
-		return "file_read"
-	}
-	if len(p) >= 2 && p[0] == "admin" && p[1] == "users" {
-		return "search"
-	}
-	business := p[0] == "problems" || p[0] == "posts" || p[0] == "discussions" || p[0] == "contests" || p[0] == "teams" || p[0] == "domains" || p[0] == "users"
-	last := p[len(p)-1]
-	if (len(p) == 1 && (business || last == "tags" || last == "problem-banks")) || last == "search" || last == "members" || last == "users" || last == "comments" || last == "posts" || last == "files" {
-		return "search"
-	}
-	if business && len(p) > 1 && last != "me" && last != "scoreboard" {
-		return "read"
-	}
-	return ""
-}
-
-func (s *Server) protectBusinessReads(next http.Handler) http.Handler {
+// Route protection uses the same catalog published to all request transports.
+// Category-dependent file gates retain the asset exemption after authorization.
+func (s *Server) protectApiRecaptcha(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			if action := readRecaptchaPolicy(r.URL.Path); action != "" {
-				s.requireRecaptcha(action, true)(next).ServeHTTP(w, r)
-				return
-			}
+		path := r.URL.Path
+		deferredFileGate := path == "/files" || path == "/files/upload" || path == "/files/import" || (r.Method == "GET" && strings.HasSuffix(path, "/raw"))
+		if op := recaptcha.Match(r.Method, path); op != nil && !deferredFileGate {
+			s.requireRecaptcha(op.Action, op.Version == 3)(next).ServeHTTP(w, r)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

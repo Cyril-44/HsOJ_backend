@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS audit.events (
  occurred_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS audit_events_source_time ON audit.events(source,occurred_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS audit_events_actor_time ON audit.events(actor_id,occurred_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS audit_events_action_time ON audit.events(source,action,occurred_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS audit_events_target ON audit.events(target_type,target_id,occurred_at DESC);
 
 CREATE OR REPLACE FUNCTION audit.reject_history_change() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -72,6 +74,12 @@ CREATE TABLE IF NOT EXISTS auth.login_settings (
  revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
  changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS auth.recaptcha_settings (
+ revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, enabled jsonb NOT NULL,
+ changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE TRIGGER immutable_recaptcha_settings BEFORE UPDATE OR DELETE ON auth.recaptcha_settings
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS auth.sessions (
  token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  expires_at timestamptz NOT NULL, revoked_at timestamptz,

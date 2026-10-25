@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"hsoj/internal/recaptcha"
 	"net/http"
 	"strings"
 	"testing"
@@ -88,7 +89,7 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 			t.Fatalf("unrelated case was accepted: %d", r.Code)
 		}
 	}
-	if readRecaptchaPolicy(path) != "file_read" {
+	if op := recaptcha.Match("GET", path); op == nil || op.Action != "file_read" {
 		t.Fatal("preview lacks reusable read verification")
 	}
 }

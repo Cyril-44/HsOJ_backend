@@ -25,6 +25,7 @@ import (
 	"hsoj/internal/platform/redisconn"
 	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
+	"hsoj/internal/recaptcha"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
 	"net"
@@ -50,6 +51,7 @@ type Server struct {
 	storageService *storage.Service
 	hub            *ws.Hub
 	translator     *translate.Translator
+	recaptcha      *recaptcha.Service
 	redis          *redis.Client
 	idempotency    *idempotencyCache
 	captchaMu      sync.Mutex
@@ -242,6 +244,10 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	if stateStore != nil {
 		businessDB = stateStore.DB
 	}
+	captchaSettings := recaptcha.New(businessDB)
+	if _, err := captchaSettings.Current(context.Background()); err != nil {
+		return nil, fmt.Errorf("initialize recaptcha settings: %w", err)
+	}
 	translator := translate.NewDatabase(businessDB, 3,
 		func(ctx context.Context, job translate.Job) error {
 			content := job.Content
@@ -266,7 +272,8 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		slog.Warn("MinIO not configured; file bytes are memory-only")
 	}
 	server = &Server{
-		cfg: cfg, auth: authService, auditLog: auditService, problemService: problemService,
+		recaptcha: captchaSettings,
+		cfg:       cfg, auth: authService, auditLog: auditService, problemService: problemService,
 		judgeService:   judgeService,
 		domainService:  domainService,
 		contentService: contentService,
@@ -300,13 +307,14 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
 		})
 		// Public site bootstrap and the root homepage.
+		r.Get("/security/recaptcha-policy", s.recaptchaPolicy)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
 		// Only the root homepage is public; other domain profiles require login.
 		r.Get("/domains/0", s.homepageProfile)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
-			r.Use(s.protectBusinessReads)
+			r.Use(s.protectApiRecaptcha)
 			r.Post("/security/recaptcha/{action}", s.recaptchaReadProof)
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
@@ -436,6 +444,13 @@ func (s *Server) Router() http.Handler {
 					r.Patch("/admin/auth/settings", s.updateLoginSettings)
 					r.Post("/admin/auth/settings/revisions/{revisionId}/restore", s.restoreLoginSettings)
 				})
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/recaptcha", s.recaptchaPolicy)
+				r.Get("/admin/recaptcha/revisions", s.recaptchaHistory)
+				r.With(s.withIdempotency, s.requireReason).Put("/admin/recaptcha", s.updateRecaptcha)
+				r.With(s.withIdempotency, s.requireReason).Post("/admin/recaptcha/revisions/{revisionId}/restore", s.restoreRecaptcha)
 			})
 			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
 			r.With(s.requirePlatformAdmin).Get("/admin/operations", s.adminOperations)
@@ -715,9 +730,24 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 	secret := s.cfg.RecaptchaSecret(v3)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Context().Value(captchaVerifiedKey{}) == true {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if !s.cfg.RecaptchaEnabled {
 				next.ServeHTTP(w, r)
 				return
+			}
+			if op := recaptcha.Match(r.Method, r.URL.Path); op != nil && s.recaptcha != nil {
+				revision, err := s.recaptcha.Current(r.Context())
+				if err != nil {
+					httpx.Fail(w, r, 503, "database_error", "cannot read verification policy", nil)
+					return
+				}
+				if !revision.Enabled[op.ID] {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
 			if secret == "" || proxyErr != nil {
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
@@ -725,7 +755,7 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			}
 			if v3 && reusableReadAction(action) && r.Method == http.MethodGet && r.Header.Get("X-Recaptcha-Proof") != "" {
 				if s.validReadProof(r, action) {
-					next.ServeHTTP(w, r)
+					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
 					return
 				}
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "read proof is invalid or expired", nil)
@@ -808,7 +838,7 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			s.auth.RecordCaptchaVerification(auth.CaptchaVerification{
 				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
 			})
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
 		})
 	}
 }
@@ -2049,10 +2079,23 @@ func (s *Server) adminPutLLMConfig(w http.ResponseWriter, r *http.Request) {
 			"body must be an object with provider, baseUrl, model and apiKey", map[string]any{"reason": "format"})
 		return
 	}
-	if input.Provider != translate.ProviderCodex &&
-		(strings.TrimSpace(input.BaseURL) == "" || strings.TrimSpace(input.Model) == "" || strings.TrimSpace(input.APIKey) == "") {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input",
-			"baseUrl, model and apiKey are all required", map[string]any{"fields": []string{"baseUrl", "model", "apiKey"}, "reason": "format"})
+	input.Provider = strings.TrimSpace(input.Provider)
+	missing := []string{}
+	for _, field := range []struct{ name, value string }{{"provider", input.Provider}, {"model", input.Model}} {
+		if strings.TrimSpace(field.value) == "" {
+			missing = append(missing, field.name)
+		}
+	}
+	if input.Provider != translate.ProviderCodex {
+		if strings.TrimSpace(input.BaseURL) == "" {
+			missing = append(missing, "baseUrl")
+		}
+		if strings.TrimSpace(input.APIKey) == "" {
+			missing = append(missing, "apiKey")
+		}
+	}
+	if len(missing) > 0 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provider and model are required; HTTP providers also require baseUrl and apiKey", map[string]any{"fields": missing, "reason": "format"})
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())

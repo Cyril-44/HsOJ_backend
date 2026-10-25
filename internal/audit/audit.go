@@ -2,7 +2,7 @@ package audit
 
 import (
 	"database/sql"
-	"strings"
+	"sort"
 	"sync"
 	"time"
 
@@ -73,24 +73,20 @@ func (s *Service) Record(source, action string, actor uuid.UUID, targetType, tar
 // Query returns one page (1-based, newest first) plus the total, filtered to
 // the requested sources (empty = all sources).
 func (s *Service) Query(sources []string, page, pageSize int) ([]Event, int) {
+	return s.QueryFiltered(Filter{Sources: sources}, page, pageSize)
+}
+
+func (s *Service) QueryFiltered(filter Filter, page, pageSize int) ([]Event, int) {
 	if s.db != nil {
-		return s.querySQL(sources, page, pageSize)
+		return s.querySQL(filter, page, pageSize)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	want := map[string]struct{}{}
-	for _, source := range sources {
-		if source = strings.TrimSpace(source); source != "" {
-			want[strings.ToLower(source)] = struct{}{}
-		}
-	}
 	filtered := make([]Event, 0, len(s.events))
 	for i := len(s.events) - 1; i >= 0; i-- { // newest first
 		event := s.events[i]
-		if len(want) > 0 {
-			if _, ok := want[event.Source]; !ok {
-				continue
-			}
+		if !filter.Matches(event.Source, event.Action, event.ActorID.String(), event.OccurredAt) {
+			continue
 		}
 		filtered = append(filtered, event)
 	}
@@ -110,4 +106,30 @@ func (s *Service) Query(sources []string, page, pageSize int) ([]Event, int) {
 		end = total
 	}
 	return filtered[start:end], total
+}
+
+// ActionOptions is independent of the current page and filters, including
+// historical action codes no longer emitted by the current application.
+func (s *Service) ActionOptions() []ActionOption {
+	if s.db != nil {
+		return s.actionOptionsSQL()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[ActionOption]bool{}
+	out := []ActionOption{}
+	for _, e := range s.events {
+		o := ActionOption{e.Source, e.Action}
+		if !seen[o] {
+			seen[o] = true
+			out = append(out, o)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return out[i].Action < out[j].Action
+	})
+	return out
 }

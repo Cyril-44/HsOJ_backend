@@ -11,8 +11,14 @@ change.
    support restore by creating a new revision: problems and test data,
    submission rejudges, user profile changes, blogs/comments, discussions and
    clipboard documents.
-3. Login/register use reCAPTCHA v2. Business reads, search/list requests,
-   submissions and writes use v3. Concurrent reads exchange a Google token
+3. API reCAPTCHA verification is selected per operation in nine administrator
+   categories; the server-owned ordered catalog is shared with browser transports.
+   PostgreSQL stores immutable policy revisions; restore appends a new revision,
+   and stale settings writes conflict instead of overwriting newer selections.
+   Existing defaults are preserved. Enabled login/register use reCAPTCHA v2;
+   other enabled operations use v3. Disabling verification never disables
+   authentication or resource permissions. Session/public bootstrap, live event
+   streams and asset file gates remain exempt. Concurrent reads exchange a Google token
    once for a short-lived, action/user/IP/host-bound GET-only proof.
    Verification must never fail open.
 4. Problems support localized content, extensible types (traditional,

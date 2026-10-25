@@ -8,10 +8,17 @@ info:
     are normative in docs/structure.md and will be promoted here alongside
     each implementation module.
     JSON writes support Idempotency-Key; archive downloads do not cache responses.
-    Login/register use V2. Business reads/search/lists, submissions and writes
-    use V3. Same-action GET requests may share a 60-second read proof through
+    reCAPTCHA verification is configurable per catalog operation in nine groups.
+    GET /security/recaptcha-policy publishes the authoritative non-secret catalog,
+    defaults, deployment switch and current selections. Catalog rules are ordered;
+    first matching method/path wins. Each API uses its published enabled flag;
+    all authentication, authorization and asset exemptions remain in force.
+    Login/register use V2. Other enabled operations use V3. Existing per-route
+    CAPTCHA annotations describe version/action when enabled, not unconditional
+    verification requirements. Verification errors never fail open. Same-action GET requests may share a 60-second read proof through
     X-Recaptcha-Proof; a proof cannot authorize mutations or downloads.
-    Refresh/logout and live result polling are CAPTCHA-exempt.
+    Refresh/logout, public bootstrap and live event streams are CAPTCHA-exempt.
+    Result polling is disabled by default and configurable as submission_read.
     Google tokens are acquired at operation time and verified once.
     The business database is read/written directly; mutations commit history
     before success. MinIO object keys are immutable UUIDs equal to file ids.
@@ -22,6 +29,87 @@ x-hsoj-contract:
   revisionSemantics: ../docs/structure.md#scope-and-conventions
   captchaPolicy: ../docs/structure.md#authentication-authorization-and-recaptcha
 paths:
+  /security/recaptcha-policy:
+    get:
+      summary: Public non-secret CAPTCHA policy bootstrap (no CAPTCHA)
+      security: []
+      description: Returns revisionNo/enabled only; operator and reason are visible only to platform administrators. Cache-Control no-store.
+      responses:
+        "200": {description: Public policy, content: {application/json: {schema: {$ref: '#/components/schemas/PublicRecaptchaEnvelope'}}}}
+        "503": {description: Policy database unavailable, never treated as a verification exemption}
+  /admin/recaptcha:
+    get:
+      summary: Read verification policy and nine-group operation catalog
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Admin policy, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaSettingsEnvelope'}}}}
+        "403": {description: Platform administrator required}
+    put:
+      summary: Append an immutable verification policy revision
+      description: Verification uses the current policy before the update; a changed base revision returns history_conflict. Every catalog operation must have a boolean selection. Authentication and permissions are unaffected.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: admin, operation: recaptcha_settings}
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled, baseRevisionNo, reason]
+              properties:
+                enabled: {type: object, additionalProperties: {type: boolean}}
+                baseRevisionNo: {type: integer, minimum: 0}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200": {description: Saved revision, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaRevisionEnvelope'}}}}
+        "400": {description: Invalid selections or reason}
+        "403": {description: Administrator or verification required}
+        "409": {description: history_conflict — reload the current policy}
+  /admin/recaptcha/revisions:
+    get:
+      summary: Read complete immutable verification policy history
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Newest revision first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/RecaptchaRevision'}}
+        "403": {description: Platform administrator required}
+  /admin/recaptcha/revisions/{revisionId}/restore:
+    post:
+      summary: Restore selections by appending a new policy revision
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: admin, operation: recaptcha_settings}
+      parameters:
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseRevisionNo, reason]
+              properties:
+                baseRevisionNo: {type: integer, minimum: 0}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200": {description: New revision, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaRevisionEnvelope'}}}}
+        "400": {description: Invalid revision ID or reason}
+        "403": {description: Administrator or verification required}
+        "404": {description: Revision not found}
+        "409": {description: history_conflict — current revision changed}
   /security/recaptcha/{action}:
     post:
       summary: Exchange one verified V3 token for a short-lived read proof
@@ -63,7 +151,7 @@ paths:
         No idempotency response cache is used for archive bytes.
       security: [{bearerAuth: []}]
       parameters:
-        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+        - {name: X-Recaptcha-Token, in: header, required: false, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -93,9 +181,15 @@ paths:
       summary: List reversible business transactions (platform administrators)
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/LogSources'}
+        - {$ref: '#/components/parameters/LogActions'}
+        - {$ref: '#/components/parameters/LogActors'}
+        - {$ref: '#/components/parameters/LogFrom'}
+        - {$ref: '#/components/parameters/LogTo'}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
-        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
+        "400": {description: Invalid filter or date range}
         "200":
           description: Immutable operation summaries
           content:
@@ -106,6 +200,10 @@ paths:
                   data:
                     type: object
                     properties:
+                      availableSources: {type: array, items: {type: string}}
+                      availableActions: {type: array, items: {$ref: '#/components/schemas/LogActionOption'}}
+                      page: {type: integer}
+                      pageSize: {type: integer}
                       total: {type: integer}
                       items: {type: array, items: {$ref: '#/components/schemas/BusinessOperation'}}
         "403": {description: Platform administrator required}
@@ -121,7 +219,7 @@ paths:
       parameters:
         - {name: changeId, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: '#/components/parameters/IdempotencyKey'}
-        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+        - {name: X-Recaptcha-Token, in: header, required: false, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -136,7 +234,7 @@ paths:
       - {name: slug, in: path, required: true, schema: {type: string}}
     get:
       summary: List current files in a problem file space
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: search}
       responses:
         "200": {description: Standard data envelope containing items of stored file records with path}
@@ -157,7 +255,7 @@ paths:
         A network interruption may leave an unknown outcome: refresh the file
         listing before retrying. No automatic retry or idempotency body cache.
         Old bytes, versions and history are retained when replacing a path.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
       requestBody:
         required: true
@@ -191,7 +289,7 @@ paths:
       - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
     patch:
       summary: Move one current file and append a whole-problem snapshot
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write}
       requestBody:
         required: true
@@ -206,7 +304,7 @@ paths:
         "200": {description: Standard data envelope with moved=true}
     delete:
       summary: Hide one problem file using the same atomic reference checks as batch deletion
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write}
       responses:
         "200": {description: Standard data envelope with deleted=true, fileIds and count=1}
@@ -227,7 +325,7 @@ paths:
         business writes. Immutable bytes and whole-problem snapshots remain;
         restoring history restores the complete file list. Repeating
         an already hidden selection does not append duplicate deletion history.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -253,7 +351,7 @@ paths:
     post:
       summary: Atomically move or rename files, including an entire directory
       description: One verification, transaction and history operation. Duplicate targets, foreign/hidden files or occupied destinations reject the whole selection. Swapping selected paths is allowed.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -287,7 +385,7 @@ paths:
     get:
       summary: List whole-problem file operations, newest first
       description: Problem edit permission required. All chunks sharing an operation UUID are combined; entries describe the complete file space after the operation. No file contents returned.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: read}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -312,7 +410,7 @@ paths:
   /problems/{slug}/files/history/{operationId}:
     get:
       summary: Inspect one file operation and its complete file snapshot
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: read}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -337,7 +435,7 @@ paths:
     post:
       summary: Restore the entire problem file space by appending a new snapshot
       description: Restores the complete file list after the selected operation. Testcase configuration is independent. Existing object UUIDs/bytes and previous snapshots stay immutable, including references pinned by submissions. A stale expectedRevision rejects the whole restore.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -399,7 +497,7 @@ paths:
         existing tokens retain their original expiry until rotation.
         Requires platform administrator, v3 CAPTCHA action admin and a reason.
       security: [{bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}, {name: X-Recaptcha-Token, in: header, required: false, schema: {type: string}}]
       requestBody:
         required: true
         content:
@@ -444,7 +542,7 @@ paths:
       parameters:
         - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
         - {$ref: '#/components/parameters/IdempotencyKey'}
-        - {name: X-Recaptcha-Token, in: header, required: true, schema: {type: string}}
+        - {name: X-Recaptcha-Token, in: header, required: false, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -470,36 +568,28 @@ paths:
         problem (problem lifecycle — meta/delete/restore/expose).
       security: [{bearerAuth: []}]
       parameters:
-        - {name: sources, in: query, schema: {type: string}, description: Comma-separated source filter; empty = all sources.}
+        - {$ref: '#/components/parameters/LogSources'}
+        - {$ref: '#/components/parameters/LogActions'}
+        - {$ref: '#/components/parameters/LogActors'}
+        - {$ref: '#/components/parameters/LogFrom'}
+        - {$ref: '#/components/parameters/LogTo'}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
         - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
+        "400": {description: Invalid filter or date range}
         "200":
-          description: One page of audit events plus the match total
+          description: One page of audit events and complete category/action catalog, inside the standard data envelope
           content:
             application/json:
               schema:
-                allOf:
-                  - type: object
+                type: object
+                properties:
+                  data:
+                    type: object
                     properties:
-                      items:
-                        type: array
-                        items:
-                          type: object
-                          properties:
-                            id: {type: string, format: uuid}
-                            source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest]}
-                            action: {type: string}
-                            actorId: {type: string, format: uuid}
-                            targetType: {type: string}
-                            targetId: {type: string}
-                            summary: {type: string, description: Short human-readable zh line.}
-                            reason: {type: string}
-                            detail: {type: object, additionalProperties: true}
-                            occurredAt: {type: string, format: date-time}
+                      items: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}
                       availableSources: {type: array, items: {type: string}}
-                  - type: object
-                    properties:
+                      availableActions: {type: array, items: {$ref: '#/components/schemas/LogActionOption'}}
                       total: {type: integer}
                       page: {type: integer}
                       pageSize: {type: integer}
@@ -507,7 +597,7 @@ paths:
   /admin/users:
     get:
       summary: List the user directory (platform administrators)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: admin, minScore: 0.50}
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Email/display-name substring}
@@ -529,7 +619,7 @@ paths:
         Exactly one of role/isActive per call with a mandatory reason.
         Administrators cannot modify their own account here. Suspending
         revokes all refresh sessions immediately.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: admin, minScore: 0.50}
       parameters:
         - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -580,7 +670,7 @@ paths:
         direct link on a vetted temp-file host — the server pulls it (same
         allowlist, 200 MiB bound and import_* error codes as /files/import)
         and stores the fetched bytes as the node/version.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -616,7 +706,7 @@ paths:
         are accepted without adding another history entry. Node history and all
         immutable file versions remain available for existing version restoration.
         A successful mutation and its batch audit event commit together.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -638,7 +728,7 @@ paths:
   /drives/me/nodes/{nodeId}:
     delete:
       summary: Soft-delete a drive file (history is kept)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -663,7 +753,7 @@ paths:
   /drives/me/nodes/{nodeId}/versions/{versionNo}/restore:
     post:
       summary: Roll the file forward to a historical version (new version, history untouched)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -758,7 +848,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Register a user
-      security: [{recaptchaToken: []}]
+      security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
         content:
@@ -789,7 +879,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Login
-      security: [{recaptchaToken: []}]
+      security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
         content:
@@ -874,7 +964,7 @@ paths:
   /auth/profile:
     patch:
       summary: Create a profile revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -921,7 +1011,7 @@ paths:
   /auth/profile/revisions/{revisionId}/restore:
     post:
       summary: Restore a profile revision by creating a new revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: revisionId
           in: path
@@ -960,7 +1050,7 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
   /auth/preferences:
     patch:
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       summary: Update the caller's localization preference
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -992,7 +1082,7 @@ paths:
   /auth/email:
     patch:
       summary: Change email after current-password verification
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1029,7 +1119,7 @@ paths:
   /auth/password:
     patch:
       summary: Change password after current-password verification
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1161,7 +1251,7 @@ paths:
         private-team access handle. Owner/super_admin/admin/member role
         defaults carry the content-creation bits (problem.create,
         contest.create, discussion.create, blog.create) inside the team.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /teams, action: team_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1195,7 +1285,7 @@ paths:
     post:
       summary: Add or role-assign a member (rank-checked invitation)
       description: Admins and above may invite members; promotions to Admin+ require SuperAdmin (see the hierarchy rules in docs/domain-authorization.md).
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /teams, action: team_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1244,7 +1334,7 @@ paths:
         personal domains are visible to their owner and platform administrators.
         Personal domains are addressed by the user UUID and carry the
         persisted description/icon overrides.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/DomainId'
       responses:
@@ -1324,7 +1414,7 @@ paths:
         At least one of description/iconUrl/countdowns is required; every change is
         audited.  Response carries the updated DomainProfile including the
         viewer flags.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /domains, action: domain_admin, minScore: 0.50}
       parameters:
         - $ref: '#/components/parameters/DomainId'
@@ -1346,7 +1436,7 @@ paths:
       summary: Update the team profile (name, signature, icon, join policy)
       description: Owner and super_admins may update; admins and above may
         toggle join policy. Every change is audited.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1367,7 +1457,7 @@ paths:
       summary: Remove a member from a team domain (rank-checked)
       description: Admins and above may remove members below their rank; the
         owner cannot be removed. Optionally moves the user to the blacklist.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
         - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1396,7 +1486,7 @@ paths:
       summary: Blacklist a user (admins and above, reason required)
       description: Blacklisted users are permanently rejected from joining
         (and from pending join requests) regardless of join policy.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -1409,7 +1499,7 @@ paths:
   /teams/{teamId}/blacklist/{userId}:
     delete:
       summary: Remove a user from the blacklist (give a second chance)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: teamId, in: path, required: true, schema: {type: string, format: uuid}}
         - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1429,7 +1519,7 @@ paths:
         `open` (open contests may auto-register on first submission).
         `domain_members` contests register any current domain member;
         `invite` contests require the contest manager or a domain admin.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1459,7 +1549,7 @@ paths:
         `join_type=open` joins immediately; `invite` requires a valid invite
         token (or creates a pending join request when the deployment prefers
         moderation); `closed` rejects the join.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /teams/join, action: team_join, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1494,7 +1584,7 @@ paths:
         is rank-checked per entry — an Admin cannot manage SuperAdmins or the
         Owner, and promoting anyone to Admin or above requires at least
         SuperAdmin. Every applied entry writes an audit.admin_actions row.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /domains, action: domain_admin, minScore: 0.50}
       parameters:
         - $ref: '#/components/parameters/DomainId'
@@ -1550,7 +1640,7 @@ paths:
         Format defaults (score basis, scoreboard visibility, freeze) follow
         docs/domain-authorization.md. The creator becomes the contest
         manager.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1581,7 +1671,7 @@ paths:
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     patch:
       summary: Update contest rules (managers, domain admins)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1598,7 +1688,7 @@ paths:
         "403": {description: Manager permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     delete:
       summary: Retract a contest (managers, domain admins; reason required)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -1612,7 +1702,7 @@ paths:
     post:
       summary: Promote or demote a contest between domain and site-wide visibility
       description: Platform administrators only; exposed=true sets visibility=global, false restores the domain wall.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
         - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1674,7 +1764,7 @@ paths:
         private ones; the privilege expires automatically at ends_at.
         Format-specific limits apply before queueing: NOI per-problem
         submission caps and ACM/CSP rule checks.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
         - name: contestId
@@ -1758,7 +1848,7 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
     post:
       summary: Admin-only creation of another built-in local bank; remote adapters are reserved
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -1854,7 +1944,7 @@ paths:
                       pageSize: {type: integer}
     post:
       summary: Create a problem and its first immutable draft revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -1894,7 +1984,7 @@ paths:
         Statement, limits and judge configuration changes stay unpublished.
         Readers and judging continue to use the last published revision until
         an explicit POST to /problems/{slug}/publish. Editors read the current draft.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -1910,7 +2000,7 @@ paths:
         "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     delete:
       summary: Retract a problem by creating a retracted revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -1922,7 +2012,7 @@ paths:
   /problems/{slug}/restore:
     post:
       summary: Restore a retracted problem as a new active revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
           in: path
@@ -1957,7 +2047,7 @@ paths:
   /problems/{slug}/revisions/{revisionId}/restore:
     post:
       summary: Restore problem content and configuration into a new draft revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
           in: path
@@ -1982,7 +2072,7 @@ paths:
   /problems/{slug}/publish:
     post:
       summary: Publish a revision as a new immutable active revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
           in: path
@@ -2009,7 +2099,7 @@ paths:
         `exposed=false` restores the domain boundary. Requires a non-empty
         reason; the flag outranks domain visibility but never changes the
         revision content.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -2041,7 +2131,7 @@ paths:
         POST /files/import) stored into the file tree at `{dir}/{name}`
         (name defaults to the URL basename; paths are sanitized — traversal
         rejected). Same-path replace semantics apply.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
       requestBody:
@@ -2068,7 +2158,7 @@ paths:
         extension>/`; entry paths are sanitized (zip-slip rejected; invalid
         entries are skipped and counted). Limits: 5000 entries, 200 MiB per
         entry, 1 GiB total. Same-path replace semantics apply per entry.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
         - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -2087,7 +2177,7 @@ paths:
         until explicit publication. `tags` and `languages` are full replacements;
         unknown tags are created in the dictionary on the fly. Omitted fields
         keep their current values. Request and response shapes are unchanged.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -2369,7 +2459,7 @@ paths:
     post:
       summary: Add or replace a statement branch in a new problem revision
       description: Every branch requires a non-blank title. Empty titles are rejected and never remove branches. Each branch can use a different statement mode.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2395,7 +2485,7 @@ paths:
     patch:
       summary: Replace statement branch content
       description: The body branch must equal the path branch and its title must not be blank. Branch names are free-form (unique per revision, no path separators, ≤64 chars).
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2410,7 +2500,7 @@ paths:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
     delete:
       summary: Remove one branch by creating a new revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2455,7 +2545,7 @@ paths:
         Every successful save appends one immutable history entry.  Same
         Idempotency-Key + same body replays the first response; a reused key
         with a different body is a conflict.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2503,7 +2593,7 @@ paths:
         references) of the given history version into a new current draft
         with a new version.  Old records are never modified or deleted and
         nothing is published.  expectedVersion is checked atomically.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2536,7 +2626,7 @@ paths:
         in the same transaction; an incompatible config is a readable 400 and
         everything rolls back.  Failures never leave a saved draft without
         the matching publish, and idempotent retries never publish twice.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2572,7 +2662,7 @@ paths:
         non-UTF-8 returns editable=false with no content whatsoever.  This
         is a management capability independent of the student download
         policies — it never enables downloads.  Cache-Control: no-store.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       responses:
         "200":
           description: File preview metadata (text only when editable)
@@ -2600,7 +2690,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
     post:
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2622,7 +2712,7 @@ paths:
     post:
       summary: Atomically assign or revoke problem permissions for up to 100 people and teams
       description: Only the problem author and site administrators may assign permissions. Edit includes view but never permission assignment. Explicit denial takes priority. Every change records immutable history and a reason.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2650,7 +2740,7 @@ paths:
         required: true
         schema: {type: string, format: uuid}
     patch:
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2664,7 +2754,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
     delete:
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2919,7 +3009,7 @@ paths:
         "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
       summary: Submit code or answer files and create immutable submission revision 1
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -2990,7 +3080,7 @@ paths:
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.
         Old evaluations read their original file UUIDs; the stored revision is never modified.
         Empty files return preview=""; denied or missing files return an explicit status.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
       parameters:
         - {name: submissionId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3025,7 +3115,7 @@ paths:
     post:
       summary: Administrator rejudges every submission of a problem
       description: Includes personal, team and contest submissions. Pins the latest published problem and test data, retaining all previous runs. Revisions and outbox jobs commit atomically; any preparation failure queues nothing. Requires one submission-action v3 verification and an explicit reason. Draft edits are excluded.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
           in: path
@@ -3060,7 +3150,7 @@ paths:
     post:
       summary: Rejudge with the latest published problem configuration and test data
       description: Creates a new pinned revision using the original source/files and language. Earlier runs retain their original scoring snapshots.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: submissionId
           in: path
@@ -3133,7 +3223,7 @@ paths:
         active users (site-wide deny overrides still block); blogs inside a
         team domain require the blog.create role bit. Visibility is public
         (site-wide), domain (domain members) or private (author only).
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3165,7 +3255,7 @@ paths:
         "404": {description: Blog not found or invisible to the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     patch:
       summary: Edit the blog by creating a new immutable revision (author only)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3182,7 +3272,7 @@ paths:
         "403": {description: Only the author may edit, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     delete:
       summary: Retract the blog (logical delete, privileged reason)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3195,7 +3285,7 @@ paths:
   /posts/{slug}/restore:
     post:
       summary: Restore a retracted blog as a new active revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -3226,7 +3316,7 @@ paths:
   /posts/{slug}/revisions/{revisionId}/restore:
     post:
       summary: Roll the blog forward to a historical revision (history is never rewritten)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -3250,7 +3340,7 @@ paths:
         Requires blog.moderate in the owning domain (or platform admin).
         Moderation overrides author visibility choices but never edits
         content; every call requires a non-empty reason and is audited.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -3274,7 +3364,7 @@ paths:
         Platform administrators only. exposed=true lifts a domain/personal
         blog past the domain wall into the all-site list; false restores the
         boundary. Reason required; the moderation state is untouched.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
@@ -3319,7 +3409,7 @@ paths:
         "403": {description: Blog not readable in the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
       summary: Post a comment floor (blog.comment tier)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3339,7 +3429,7 @@ paths:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     patch:
       summary: Edit a comment by creating a new revision (author only)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3355,7 +3445,7 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
     delete:
       summary: Retract a comment (author or moderator, reason required)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3368,7 +3458,7 @@ paths:
   /comments/{id}/restore:
     post:
       summary: Restore a retracted comment
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3400,7 +3490,7 @@ paths:
   /comments/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll a comment forward to a historical revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /comments, action: comment_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3441,7 +3531,7 @@ paths:
       description: |
         Tier gates mirror blogs: global-domain threads default-allow
         (discussion.create), team-domain threads require the role bit.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3471,7 +3561,7 @@ paths:
         "404": {description: Thread not found or hidden from the caller tier, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     patch:
       summary: Edit the OP by creating a new revision (author only)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3487,7 +3577,7 @@ paths:
               schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
     delete:
       summary: Retract a thread (author or moderator, reason required)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3500,7 +3590,7 @@ paths:
   /discussions/{id}/restore:
     post:
       summary: Restore a retracted thread as a new revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3531,7 +3621,7 @@ paths:
   /discussions/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll the OP forward to a historical revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3552,7 +3642,7 @@ paths:
     post:
       summary: Lock or unlock replies (moderators only)
       description: Locked threads stay readable and existing floors editable, but reject new floors with 409 discussion_locked.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3572,7 +3662,7 @@ paths:
   /discussions/{id}/pin:
     post:
       summary: Pin or unpin a thread (moderators only); pinned threads float to the list top
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3591,7 +3681,7 @@ paths:
   /discussions/{id}/moderate:
     post:
       summary: Force a thread into hidden/removed/published (moderators only)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3635,7 +3725,7 @@ paths:
     post:
       summary: Post a floor reply (discussion.reply tier)
       description: Locked threads reject new floors with 409 discussion_locked.
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussions, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3655,7 +3745,7 @@ paths:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     patch:
       summary: Edit a floor by creating a new revision (author only)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3671,7 +3761,7 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
     delete:
       summary: Retract a floor (author or moderator, reason required)
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3684,7 +3774,7 @@ paths:
   /discussion-posts/{id}/restore:
     post:
       summary: Restore a retracted floor
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3715,7 +3805,7 @@ paths:
   /discussion-posts/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll a floor forward to a historical revision
-      security: [{bearerAuth: [], recaptchaToken: []}]
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /discussion-posts, action: discussion_publish, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3734,6 +3824,31 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
 components:
   parameters:
+    LogSources:
+      name: sources
+      in: query
+      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest). OR with selected actions; neither supplied means all.
+      schema: {type: string}
+    LogActions:
+      name: actions
+      in: query
+      description: Comma-separated source:action pairs, case-sensitive. OR with whole categories. Raw action codes come from availableActions, independent of current filters/page.
+      schema: {type: string}
+    LogActors:
+      name: actorIds
+      in: query
+      description: Comma-separated operator UUIDs. AND with category/action and date filters.
+      schema: {type: string}
+    LogFrom:
+      name: from
+      in: query
+      description: Inclusive RFC3339 timestamp. Viewer calendar dates convert from local midnight.
+      schema: {type: string, format: date-time}
+    LogTo:
+      name: to
+      in: query
+      description: Exclusive RFC3339 timestamp, strictly after from. A through-date becomes the next local midnight.
+      schema: {type: string, format: date-time}
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -3762,8 +3877,80 @@ components:
       type: apiKey
       in: header
       name: X-Recaptcha-Token
-      description: Required only when the inherited auth.recaptcha_policies rule applies.
+      description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+    AuditEvent:
+      type: object
+      required: [id, source, action, actorId, summary, occurredAt]
+      properties:
+        id: {type: string, format: uuid}
+        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest]}
+        action: {type: string, description: Untranslated code name}
+        actorId: {type: string, format: uuid}
+        targetType: {type: string}
+        targetId: {type: string}
+        summary: {type: string}
+        reason: {type: string}
+        detail: {type: object, additionalProperties: true}
+        occurredAt: {type: string, format: date-time}
+    LogActionOption:
+      type: object
+      required: [source, action]
+      properties:
+        source: {type: string}
+        action: {type: string, description: Untranslated code name}
+    RecaptchaSelection:
+      type: object
+      required: [revisionNo, enabled]
+      properties:
+        revisionNo: {type: integer, minimum: 0}
+        enabled: {type: object, additionalProperties: {type: boolean}}
+    RecaptchaRevision:
+      allOf:
+        - {$ref: '#/components/schemas/RecaptchaSelection'}
+        - type: object
+          required: [id, changedBy, reason, createdAt]
+          properties:
+            id: {type: string, format: uuid}
+            changedBy: {type: string, format: uuid}
+            reason: {type: string}
+            createdAt: {type: string, format: date-time}
+    RecaptchaOperation:
+      type: object
+      required: [id, group, action, version, methods, pattern, defaultEnabled]
+      properties:
+        id: {type: string}
+        group: {type: string, enum: [account, search, read, problems, judge, files, content, teams, admin]}
+        action: {type: string}
+        version: {type: integer, enum: [2, 3]}
+        methods: {type: array, items: {type: string}}
+        pattern: {type: string, description: Anchored method/path matcher shared by Go and JavaScript; ordered first-match semantics}
+        defaultEnabled: {type: boolean}
+    PublicRecaptchaSettings:
+      type: object
+      required: [revision, catalog, groups, deploymentEnabled]
+      properties:
+        revision: {$ref: '#/components/schemas/RecaptchaSelection'}
+        catalog: {type: array, items: {$ref: '#/components/schemas/RecaptchaOperation'}}
+        groups: {type: array, items: {type: string}}
+        deploymentEnabled: {type: boolean}
+    PublicRecaptchaEnvelope:
+      type: object
+      properties:
+        data: {$ref: '#/components/schemas/PublicRecaptchaSettings'}
+    RecaptchaSettingsEnvelope:
+      type: object
+      properties:
+        data:
+          allOf:
+            - {$ref: '#/components/schemas/PublicRecaptchaSettings'}
+            - type: object
+              properties:
+                revision: {$ref: '#/components/schemas/RecaptchaRevision'}
+    RecaptchaRevisionEnvelope:
+      type: object
+      properties:
+        data: {$ref: '#/components/schemas/RecaptchaRevision'}
     ProblemFileMetadata:
       type: object
       required: [id, path, size, contentType, checksum, createdAt]
@@ -3806,14 +3993,15 @@ components:
 
     BusinessOperation:
       type: object
-      required: [id, actorId, action, reason, occurredAt, rows]
+      required: [id, actorId, action, reason, occurredAt, rows, sources]
       properties:
         id: {type: string, format: uuid}
         actorId: {type: string, format: uuid}
         action: {type: string}
         reason: {type: string}
         occurredAt: {type: string, format: date-time}
-        rows: {type: integer, minimum: 1}
+        rows: {type: integer, minimum: 1, description: Whole transaction row count regardless of category filter}
+        sources: {type: array, items: {type: string}}
     LoginSettingsRevision:
       type: object
       required: [id, revisionNo, persistenceDays, changedBy, reason, createdAt]
@@ -4599,12 +4787,14 @@ components:
       type: object
       required: [provider, baseUrl, model, apiKey]
       description: |
-        OpenAI-compatible provider settings used by the translation queue.
+        Codex CLI or OpenAI-compatible provider settings used by the translation queue.
         GET returns the API key masked; PUT stores it (platform admins only).
+        All providers require a non-blank provider and model. Codex defaults to
+        gpt-6-luna in the admin form; only HTTP providers require baseUrl/apiKey.
       properties:
-        provider: {type: string, description: Informational label.}
+        provider: {type: string, minLength: 1, description: Informational label.}
         baseUrl: {type: string, description: OpenAI-compatible API root, e.g. https://api.openai.com/v1.}
-        model: {type: string}
+        model: {type: string, minLength: 1}
         apiKey: {type: string, writeOnly: true}
     ProblemStats:
       type: object
