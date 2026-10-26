@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,7 +75,7 @@ func (a objectStoreAdapter) Put(ctx context.Context, owner uuid.UUID, problemSlu
 	}
 	return judge.StoredObject{
 		ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size,
-		Category: string(record.Category), ProblemSlug: record.ProblemSlug,
+		OwnerID: record.OwnerID, Category: string(record.Category), ProblemSlug: record.ProblemSlug,
 	}, nil
 }
 
@@ -85,7 +86,7 @@ func (a objectStoreAdapter) Record(fileID string) (judge.StoredObject, bool) {
 	}
 	return judge.StoredObject{
 		ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size,
-		Category: string(record.Category), ProblemSlug: record.ProblemSlug,
+		OwnerID: record.OwnerID, Category: string(record.Category), ProblemSlug: record.ProblemSlug,
 	}, true
 }
 
@@ -412,6 +413,7 @@ func (s *Server) Router() http.Handler {
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
 			// it deliberately sits outside the withIdempotency group.
 			r.Post("/files/upload", s.uploadFileMultipart)
+			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary", s.createTemporarySubmission)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Post("/files", s.uploadFile)
@@ -893,7 +895,7 @@ func (s *Server) adminProblemTrash(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []problem.DeletedProblemSummary{}
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	httpx.Write(w, r, http.StatusOK, resourcePage(r, items, 50))
 }
 
 // users serves GET /users: the public directory.  Anonymous access allowed;
@@ -911,8 +913,19 @@ func (s *Server) users(w http.ResponseWriter, r *http.Request) {
 	}
 	viewer, _ := s.auth.ContextUser(r.Context())
 	_ = viewer
-	page := s.auth.PublicUsers(r.URL.Query().Get("q"), r.URL.Query().Get("cursor"), limit)
-	response := map[string]any{"items": page.Items}
+	requestPage, pageSize := 0, 0
+	cursor := r.URL.Query().Get("cursor")
+	if r.URL.Query().Get("page") != "" || r.URL.Query().Get("pageSize") != "" {
+		requestPage, pageSize = parsePageParams(r, 50, 100)
+		limit = pageSize
+		offset := int(^uint(0) >> 1)
+		if requestPage-1 <= offset/limit {
+			offset = (requestPage - 1) * limit
+		}
+		cursor = base64.URLEncoding.EncodeToString([]byte(strconv.Itoa(offset)))
+	}
+	page := s.auth.PublicUsers(r.URL.Query().Get("q"), cursor, limit)
+	response := map[string]any{"items": page.Items, "total": page.Total, "page": requestPage, "pageSize": pageSize}
 	if page.NextCursor != "" {
 		response["nextCursor"] = page.NextCursor
 	}
@@ -1670,6 +1683,13 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 		ProblemSlug: r.URL.Query().Get("problemSlug"),
 		Cursor:      r.URL.Query().Get("cursor"),
 	}
+	var sortErr error
+	query.Sort, sortErr = judge.ParseSubmissionSort(r.URL.Query().Get("sort"))
+	query.Subject = r.URL.Query().Get("subject")
+	if sortErr != nil || len(query.Sort) > 0 && strings.TrimSpace(query.ProblemSlug) == "" || query.Subject != "" && query.Subject != "all" && query.Subject != "personal" && query.Subject != "team" || query.Subject != "" && query.Scope != "team" {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid submission sorting or subject filter", map[string]any{"field": "sort"})
+		return
+	}
 	if query.Scope == "" {
 		query.Scope = "mine"
 	}
@@ -2218,7 +2238,24 @@ func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
 // adminTranslateTasks serves GET /admin/translate/tasks: the live
 // translation queue (pending with positions) plus recent history.
 func (s *Server) adminTranslateTasks(w http.ResponseWriter, r *http.Request) {
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.translator.Snapshot()})
+	items := s.translator.Snapshot()
+	pending, running := 0, 0
+	selected := make([]translate.TaskView, 0, len(items))
+	for _, item := range items {
+		active := item.Status == translate.StatusPending || item.Status == translate.StatusRunning
+		if item.Status == translate.StatusPending {
+			pending++
+		}
+		if item.Status == translate.StatusRunning {
+			running++
+		}
+		if r.URL.Query().Get("activeOnly") != "true" || active {
+			selected = append(selected, item)
+		}
+	}
+	page := resourcePage(r, selected, 50)
+	page["pending"], page["running"] = pending, running
+	httpx.Write(w, r, http.StatusOK, page)
 }
 
 // adminTranslateConcurrency serves GET/PUT /admin/translate/concurrency:

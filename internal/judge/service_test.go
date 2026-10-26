@@ -31,11 +31,11 @@ func newFakeObjectStore() *fakeObjectStore {
 	return &fakeObjectStore{objects: map[string]StoredObject{}, contents: map[string]string{}}
 }
 
-func (f *fakeObjectStore) Put(_ context.Context, _ uuid.UUID, slug string, content, _ string) (StoredObject, error) {
+func (f *fakeObjectStore) Put(_ context.Context, owner uuid.UUID, slug string, content, _ string) (StoredObject, error) {
 	id := uuid.NewString()
 	sum := sha256.Sum256([]byte(content))
 	object := StoredObject{
-		ID: id, ObjectKey: id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
+		OwnerID: owner, ID: id, ObjectKey: id, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(content)),
 		Category: "userdata", ProblemSlug: slug,
 	}
 	f.mu.Lock()

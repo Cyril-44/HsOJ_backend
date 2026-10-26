@@ -510,7 +510,8 @@ func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page,
 	// Pinned threads float to the top regardless of the sort key.
 	sort.SliceStable(items, func(i, j int) bool { return items[i].IsPinned && !items[j].IsPinned })
 	out := make([]DiscussionListItem, 0, query.Limit)
-	end := offset + query.Limit
+	offset = min(offset, len(items))
+	end := offset + min(query.Limit, len(items)-offset)
 	for index := offset; index < len(items) && index < end; index++ {
 		item := DiscussionListItem{Discussion: items[index].Discussion}
 		item.Body = ""
@@ -521,7 +522,7 @@ func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page,
 	if end < len(items) {
 		next = encodeCursor(end)
 	}
-	return Page{Items: out, NextCursor: next}, nil
+	return Page{Items: out, NextCursor: next, Total: len(items), Page: query.Page, PageSize: query.PageSize}, nil
 }
 
 func compareDiscussions(a, b storedDiscussion, key string) int {

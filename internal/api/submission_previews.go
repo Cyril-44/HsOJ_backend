@@ -52,7 +52,10 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	previews := map[string]caseFilePreview{}
-	canReadTests := s.problemService.Can(actor.ID, view.ProblemSlug, problem.PermissionEdit)
+	canReadTests := view.Temporary && (actor.ID == view.UserID || s.auth.IsAdmin(actor.ID))
+	if !view.Temporary {
+		canReadTests = s.problemService.Can(actor.ID, view.ProblemSlug, problem.PermissionEdit)
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	for _, file := range files {
@@ -65,7 +68,11 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 		text := file.Artifact.Preview
 		if (file.Kind == "input" || file.Kind == "answer") && file.Artifact.FileID != uuid.Nil {
 			record, err := s.storageService.PinnedRecord(ctx, file.Artifact.FileID.String())
-			if err != nil || record.ProblemSlug != view.ProblemSlug || (record.Category != storage.TestData && record.Category != storage.ProblemFile) {
+			valid := record.ProblemSlug == view.ProblemSlug && (record.Category == storage.TestData || record.Category == storage.ProblemFile)
+			if view.Temporary {
+				valid = record.Category == storage.UserData && record.OwnerID == view.UserID
+			}
+			if err != nil || !valid {
 				previews[file.Kind] = value
 				continue
 			}

@@ -473,6 +473,8 @@ paths:
         branch's title (every branch title is searched).
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 128}}
       responses:
         "200":
@@ -651,6 +653,10 @@ paths:
     get:
       summary: List drive files (soft-deleted ones carry deletedAt for history)
       security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
+        - {name: showDeleted, in: query, schema: {type: boolean, default: false}, description: Include soft-deleted nodes; immutable file histories remain retained.}
       responses:
         "200":
           description: Drive nodes
@@ -1160,6 +1166,8 @@ paths:
         - {}
         - bearerAuth: []
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring filter on display name / signature.}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
@@ -1233,9 +1241,11 @@ paths:
       description: |
         Scope filters: `all` (default) returns every visible team;
         `joined` only teams the caller belongs to; `owned` only teams the
-        caller owns. `q` is a case-insensitive substring over names.
+        caller owns. `q` is a case-insensitive substring over names and descriptions.
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: scope, in: query, schema: {type: string, enum: [all, joined, owned], default: all}}
         - {name: q, in: query, schema: {type: string, maxLength: 128}}
       responses:
@@ -1617,6 +1627,9 @@ paths:
       description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. Supports q/sort/order/limit/cursor and an optional domainId filter (`0` or zero UUID = root domain).
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
+        - {name: problemSlug, in: query, schema: {type: string}, description: Only contests linking this problem.}
         - {name: q, in: query, schema: {type: string, maxLength: 256}}
         - {name: sort, in: query, schema: {type: string, enum: [createdAt, startsAt], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
@@ -2383,10 +2396,14 @@ paths:
     get:
       summary: Translation queue snapshot (platform admins)
       description: |
-        Every translation task newest-first with live queue positions for
+        A bounded server page of translation tasks newest-first with live queue positions for
         the pending ones (1 = next to run); running tasks carry position 0.
-        Tasks run with at most 3 workers.
+        Pending/running counts cover the entire queue; concurrency is administrator-configured.
       security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
+        - {name: activeOnly, in: query, schema: {type: boolean, default: false}}
       responses:
         "200":
           description: Queue snapshot
@@ -2398,6 +2415,11 @@ paths:
                   data:
                     type: object
                     properties:
+                      total: {type: integer}
+                      page: {type: integer}
+                      pageSize: {type: integer}
+                      pending: {type: integer}
+                      running: {type: integer}
                       items:
                         type: array
                         items: {$ref: '#/components/schemas/TranslationTask'}
@@ -2997,10 +3019,22 @@ paths:
         Contest result projections apply to every list scope. CSP participant
         records omit judging metrics until the end. Team membership never
         grants access to another contestant's hidden results.
+        Temporary submissions are private to their author and platform admins,
+        excluded from public/team/problem/contest feeds. Lists contain current
+        revision summaries, without source, case arrays, compilation output or old revisions.
+        `sort` is valid only with `problemSlug`: comma-separated ordered keys
+        maxTimeMs/totalTimeMs/peakMemoryKb with :asc or :desc, at most three
+        distinct keys. Example maxTimeMs:asc,peakMemoryKb:asc. Sorting uses
+        projected current results before pagination; hidden, unfinished and
+        compiler/system-failed metrics sort last in both directions. Ties use
+        createdAt descending then UUID descending. A rejudge immediately replaces
+        the metrics used in ordering.
         Filters compose; limit/cursor paginate (cursor opaque). Invalid
         values return 400 rather than being ignored.
       security: [{bearerAuth: []}]
       parameters:
+        - {name: sort, in: query, schema: {type: string}, example: 'maxTimeMs:asc,peakMemoryKb:asc', description: Ordered distinct metric keys; requires problemSlug. Invalid keys/directions return 400.}
+        - {name: subject, in: query, schema: {type: string, enum: [all, personal, team], default: all}, description: Valid only with scope=team; filters the submission subject on the server.}
         - {name: scope, in: query, schema: {type: string, enum: [mine, public, team], default: mine}}
         - {name: problemSlug, in: query, schema: {type: string}}
         - {name: contestId, in: query, schema: {type: string, format: uuid}}
@@ -3021,13 +3055,7 @@ paths:
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '#/components/schemas/SubmissionListEnvelope'
-                  - type: object
-                    properties:
-                      total: {type: integer}
-                      page: {type: integer}
-                      pageSize: {type: integer}
+                $ref: '#/components/schemas/SubmissionListEnvelope'
         "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     post:
       summary: Submit code or answer files and create immutable submission revision 1
@@ -3049,6 +3077,49 @@ paths:
         "400": {description: "Invalid submission — error.code distinguishes unsupported_language (language gate), problem_not_ready (revision unpublished), judge_config_invalid (e.g. missing interactor), partner_source_mismatch (dual-source needs both sources), testdata_unpublished (publish test data first) and generic invalid_input", content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Problem or team permission denied; active registered contestants must use the contest submission endpoint (contest_submission_required), content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /submissions/temporary:
+    post:
+      summary: Upload independent private testcases and queue a temporary submission
+      description: |
+        Requires submission.create in the global domain. Creates no problem,
+        statement or testdata-catalog rows. Metadata must be the first part;
+        repeated files parts must match every declared safe filename exactly
+        once, with no extra files. Each file <=64 MiB, total <=128 MiB,
+        1..500 paired input/answer cases; empty files are valid. Source <=1 MiB.
+        A single submission_create reCAPTCHA check covers the complete multipart
+        request. Idempotency compares code, settings and ordered testcase content
+        hashes, independent of newly uploaded UUIDs. Files and configuration are
+        immutable, and rejudges reuse the original references after restart.
+        Only the author and platform administrators can view source, results,
+        previews, event streams or rejudge. Previews remain bounded to 1 KiB.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: submission_create, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [metadata, files]
+              additionalProperties: false
+              properties:
+                metadata:
+                  type: string
+                  description: JSON-encoded TemporarySubmissionMetadata, before every file part.
+                  example: '{"language":"cpp/17","source":"int main(){}","timeLimitMs":1000,"memoryLimitKb":262144,"checker":"token","cases":[{"name":"1","input":"1.in","answer":"1.out"}]}'
+                files:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: {type: string, format: binary}
+      responses:
+        "202": {description: Queued private temporary submission, content: {application/json: {schema: {$ref: '#/components/schemas/SubmissionEnvelope'}}}}
+        "400": {description: Invalid metadata, missing/duplicate/extra file, unsupported language or exceeded data limits}
+        "401": {description: Authentication required}
+        "403": {description: Submission permission denied or verification failed}
+        "409": {description: Idempotency key reused for different content}
+        "503": {description: Storage or queue unavailable}
   /submissions/{submissionId}:
     parameters:
       - name: submissionId
@@ -3225,6 +3296,8 @@ paths:
       summary: List visible blogs with markdown search, sort and cursor paging
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Case-insensitive substring match over markdown titles and bodies}
         - {name: sort, in: query, schema: {type: string, enum: [createdAt, updatedAt, title], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
@@ -3416,6 +3489,8 @@ paths:
         author; cursor pagination is opaque.
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 256}}
         - {name: sort, in: query, schema: {type: string, enum: [floor, createdAt], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
@@ -3535,6 +3610,8 @@ paths:
       summary: List discussion threads with search, sort, pin-floating and cursor paging
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Substring match over titles and OP markdown bodies}
         - {name: sort, in: query, schema: {type: string, enum: [createdAt, updatedAt, floorCount], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
@@ -3731,6 +3808,8 @@ paths:
         opaque cursor paging. Floors number sequentially from 1.
       security: [{bearerAuth: []}]
       parameters:
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
         - {name: q, in: query, schema: {type: string, maxLength: 256}}
         - {name: sort, in: query, schema: {type: string, enum: [floor, createdAt], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
@@ -3847,6 +3926,15 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
 components:
   parameters:
+    DirectoryPage:
+      name: page
+      in: query
+      description: One-based server page. With page/pageSize, page pagination is selected; filters and ordering apply before pagination.
+      schema: {type: integer, minimum: 1, default: 1}
+    DirectoryPageSize:
+      name: pageSize
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100}
     LogSources:
       name: sources
       in: query
@@ -4173,6 +4261,8 @@ components:
       type: object
       required: [items, total]
       properties:
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
         items:
           type: array
           items: {$ref: '#/components/schemas/PublicUserSummary'}
@@ -5426,10 +5516,32 @@ components:
           items: {$ref: '#/components/schemas/SubmissionCaseResult'}
         createdAt: {type: string, format: date-time}
         finishedAt: {type: string, format: date-time, nullable: true}
+    TemporarySubmissionMetadata:
+      type: object
+      required: [language, source, cases]
+      additionalProperties: false
+      properties:
+        language: {type: string, example: cpp/17}
+        source: {type: string, minLength: 1, maxLength: 1048576}
+        timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427, default: 1000}
+        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608, default: 262144}
+        checker: {type: string, enum: [token, default], default: token}
+        cases:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            required: [name, input, answer]
+            properties:
+              name: {type: string, minLength: 1, maxLength: 128, description: Unique within this submission}
+              input: {type: string, description: Exact safe input filename}
+              answer: {type: string, description: Exact safe answer filename}
     Submission:
       type: object
       required: [id, userId, problemId, problemSlug, language, currentRevisionId, createdAt, updatedAt]
       properties:
+        temporary: {type: boolean, default: false, description: Independent private test run; problemSlug is empty and problemId is the zero UUID.}
         id: {type: string, format: uuid}
         userId: {type: string, format: uuid}
         teamId: {type: string, format: uuid, nullable: true}
@@ -5473,6 +5585,9 @@ components:
       type: object
       required: [items]
       properties:
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
         items:
           type: array
           items: {$ref: '#/components/schemas/SubmissionView'}
@@ -5938,6 +6053,9 @@ components:
       type: object
       required: [items]
       properties:
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
         items:
           type: array
           items: {$ref: '#/components/schemas/PostListItem'}
@@ -6013,6 +6131,9 @@ components:
       type: object
       required: [items]
       properties:
+        total: {type: integer, minimum: 0}
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
         items:
           type: array
           items: {$ref: '#/components/schemas/Reply'}
@@ -6136,6 +6257,9 @@ components:
       type: object
       required: [items]
       properties:
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
+        total: {type: integer, minimum: 0}
         items:
           type: array
           items: {$ref: '#/components/schemas/DiscussionListItem'}
@@ -6226,6 +6350,9 @@ components:
           type: object
           required: [items]
           properties:
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+            total: {type: integer, minimum: 0}
             items:
               type: array
               items: {$ref: '#/components/schemas/DomainProfile'}
@@ -6427,6 +6554,9 @@ components:
           type: object
           required: [items]
           properties:
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+            total: {type: integer, minimum: 0}
             items:
               type: array
               items: {$ref: '#/components/schemas/ContestRules'}
@@ -6537,6 +6667,9 @@ components:
           type: object
           required: [items]
           properties:
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+            total: {type: integer, minimum: 0}
             items:
               type: array
               items: {$ref: '#/components/schemas/DeletedProblemSummary'}
@@ -6592,6 +6725,9 @@ components:
           type: object
           required: [items]
           properties:
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+            total: {type: integer, minimum: 0}
             items:
               type: array
               items: {$ref: '#/components/schemas/DriveNode'}

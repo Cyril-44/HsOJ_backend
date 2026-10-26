@@ -40,6 +40,9 @@ func contentListQuery(r *http.Request) content.ListQuery {
 		Q: params.Get("q"), Sort: params.Get("sort"), Order: params.Get("order"),
 		Cursor: params.Get("cursor"),
 	}
+	if params.Get("page") != "" || params.Get("pageSize") != "" {
+		query.Page, query.PageSize = parsePageParams(r, 20, 100)
+	}
 	if raw := params.Get("limit"); raw != "" {
 		if limit, err := strconv.Atoi(raw); err == nil {
 			query.Limit = limit

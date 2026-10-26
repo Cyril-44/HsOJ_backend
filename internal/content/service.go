@@ -85,6 +85,8 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,127}$`)
 // discussion floors.  Q performs a case-insensitive substring match over
 // markdown bodies (and titles for blogs).
 type ListQuery struct {
+	Page     int
+	PageSize int
 	Q        string
 	AuthorID uuid.UUID
 	ParentID *uuid.UUID
@@ -95,6 +97,9 @@ type ListQuery struct {
 }
 
 type Page struct {
+	Total      int    `json:"total"`
+	Page       int    `json:"page,omitempty"`
+	PageSize   int    `json:"pageSize,omitempty"`
 	Items      any    `json:"items"`
 	NextCursor string `json:"nextCursor"`
 }
@@ -144,6 +149,15 @@ func normalizeListQuery(query ListQuery) (ListQuery, int, error) {
 	}
 	if query.Limit > maxPageSize {
 		query.Limit = maxPageSize
+	}
+	if query.PageSize > 0 {
+		query.Page = max(1, query.Page)
+		query.PageSize = min(query.PageSize, maxPageSize)
+		query.Limit = query.PageSize
+		offset = int(^uint(0) >> 1)
+		if query.Page-1 <= offset/query.Limit {
+			offset = (query.Page - 1) * query.Limit
+		}
 	}
 	return query, offset, nil
 }
@@ -682,7 +696,8 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 		return cmp < 0
 	})
 	out := make([]PostListItem, 0, query.Limit)
-	end := offset + query.Limit
+	offset = min(offset, len(items))
+	end := offset + min(query.Limit, len(items)-offset)
 	for index := offset; index < len(items) && index < end; index++ {
 		item := PostListItem{Post: items[index].Post}
 		item.Body = ""
@@ -693,7 +708,7 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 	if end < len(items) {
 		next = encodeCursor(end)
 	}
-	return Page{Items: out, NextCursor: next}, nil
+	return Page{Items: out, NextCursor: next, Total: len(items), Page: query.Page, PageSize: query.PageSize}, nil
 }
 
 // comparePosts returns -1 when a sorts before b in ascending order; ties

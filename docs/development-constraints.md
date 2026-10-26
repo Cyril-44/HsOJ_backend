@@ -122,3 +122,16 @@ change.
     histories load on demand, and delayed catalogs must not reset editing state.
     Read indexes are defined in the schema; `go run ./cmd/update-read-indexes`
     adds them concurrently to existing databases without rewriting business rows.
+
+15. Single-problem submission metric ordering is server-side and precedes paging.
+    Sort projected current judgments only; hidden/unfinished/compiler/system-error
+    metrics remain last and never disclose sealed contest results. Resource list
+    pages request one server page rather than draining cursors into a browser catalog.
+    Local editor/selection working sets may still be filtered in the browser.
+
+16. Temporary test submissions create no problem or statement. Keep their pinned
+    execution configuration and actor-owned userdata references with immutable
+    submission history. Author/platform-admin visibility applies to details,
+    source, lists, previews and streams. Rejudges reuse the original data, including
+    after restart; each file preview remains bounded to 1 KiB. One complete
+    multipart upload uses one submission verification, never one per file.

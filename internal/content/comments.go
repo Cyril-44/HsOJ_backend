@@ -284,7 +284,8 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 		}
 		return cmp < 0
 	})
-	end := offset + query.Limit
+	offset = min(offset, len(views))
+	end := offset + min(query.Limit, len(views)-offset)
 	if end > len(views) {
 		end = len(views)
 	}
@@ -292,7 +293,7 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 	if end < len(views) {
 		next = encodeCursor(end)
 	}
-	return Page{Items: views[offset:end], NextCursor: next}, nil
+	return Page{Items: views[offset:end], NextCursor: next, Total: len(views), Page: query.Page, PageSize: query.PageSize}, nil
 }
 
 func compareReplies(a, b ReplyView, key string) int {

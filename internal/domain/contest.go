@@ -604,11 +604,14 @@ func (s *Service) isContestManagerLocked(c *Contest, actor uuid.UUID) bool {
 // ContestListQuery is the contest listing contract (q, sort, order, limit,
 // cursor, owner/participant filters).
 type ContestListQuery struct {
-	Q      string
-	Sort   string // createdAt | startsAt | updatedAt
-	Order  string // asc | desc
-	Limit  int
-	Cursor string
+	ProblemSlug string
+	Page        int
+	PageSize    int
+	Q           string
+	Sort        string // createdAt | startsAt | updatedAt
+	Order       string // asc | desc
+	Limit       int
+	Cursor      string
 	// OwnerID filters by createdBy ("my contests"); ParticipantID lists
 	// contests this user registered for, still subject to caller visibility.
 	OwnerID       uuid.UUID
@@ -617,6 +620,9 @@ type ContestListQuery struct {
 
 // ContestPage is one cursor page of contests.
 type ContestPage struct {
+	Total      int       `json:"total"`
+	Page       int       `json:"page,omitempty"`
+	PageSize   int       `json:"pageSize,omitempty"`
 	Items      []Contest `json:"items"`
 	NextCursor string    `json:"nextCursor"`
 }
@@ -663,6 +669,15 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 	if query.Limit > 100 {
 		query.Limit = 100
 	}
+	if query.PageSize > 0 {
+		query.Page = max(1, query.Page)
+		query.Limit = min(query.PageSize, 100)
+		query.PageSize = query.Limit
+		offset = int(^uint(0) >> 1)
+		if query.Page-1 <= offset/query.Limit {
+			offset = (query.Page - 1) * query.Limit
+		}
+	}
 	needle := strings.ToLower(query.Q)
 	s.mu.RLock()
 	items := make([]Contest, 0, 8)
@@ -675,6 +690,18 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 		}
 		if query.OwnerID != uuid.Nil && c.CreatedBy != query.OwnerID {
 			continue
+		}
+		if query.ProblemSlug != "" {
+			matched := false
+			for _, linked := range c.Problems {
+				if linked.ProblemSlug == query.ProblemSlug {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
 		}
 		if query.ParticipantID != uuid.Nil {
 			if _, registered := s.participants[c.ID][query.ParticipantID]; !registered {
@@ -709,7 +736,8 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 		}
 		return items[i].ID.String() < items[j].ID.String()
 	})
-	end := offset + query.Limit
+	offset = min(offset, len(items))
+	end := offset + min(query.Limit, len(items)-offset)
 	if end > len(items) {
 		end = len(items)
 	}
@@ -717,7 +745,7 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 	if end < len(items) {
 		next = encodeListCursor(end)
 	}
-	return ContestPage{Items: items[offset:end], NextCursor: next}, nil
+	return ContestPage{Items: items[offset:end], NextCursor: next, Total: len(items), Page: query.Page, PageSize: query.PageSize}, nil
 }
 
 // ContestProblemByLabel resolves a contest problem label (A, B, C, ...) to

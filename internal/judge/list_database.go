@@ -1,0 +1,128 @@
+package judge
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"hsoj/internal/problem"
+)
+
+type listProblemKey struct {
+	actor uuid.UUID
+	slug  string
+}
+type listProblemResult struct {
+	detail problem.ProblemDetail
+	err    error
+}
+type listProblemStore struct {
+	ProblemStore
+	details     map[listProblemKey]listProblemResult
+	permissions map[string]bool
+}
+
+func (p *listProblemStore) Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error) {
+	key := listProblemKey{actor, slug}
+	if value, ok := p.details[key]; ok {
+		return value.detail, value.err
+	}
+	detail, err := p.ProblemStore.Problem(actor, slug)
+	p.details[key] = listProblemResult{detail, err}
+	return detail, err
+}
+func (p *listProblemStore) Can(actor uuid.UUID, slug string, permission problem.Permission) bool {
+	key := actor.String() + ":" + slug + ":" + string(permission)
+	if value, ok := p.permissions[key]; ok {
+		return value
+	}
+	value := p.ProblemStore.Can(actor, slug, permission)
+	p.permissions[key] = value
+	return value
+}
+
+// Read only filtered submission headers and their current metrics. Histories,
+// sources, case files and score snapshots are not needed to select a list page.
+func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
+	if query.Scope == "team" && (query.TeamID == uuid.Nil || s.teamAccess == nil || !s.teamAccess.MayViewTeamSubmissions(query.TeamID, actor)) {
+		return nil, 0, ErrSubmissionForbidden
+	}
+	args := []any{}
+	where := []string{"s.deleted_at IS NULL"}
+	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	if query.ProblemSlug != "" {
+		where = append(where, "s.data->'submission'->>'problemSlug'="+param(strings.ToLower(strings.TrimSpace(query.ProblemSlug))))
+	}
+	if text := strings.ToLower(strings.TrimSpace(query.Q)); text != "" {
+		value := param(text)
+		where = append(where, "(strpos(lower(s.data->'submission'->>'problemSlug'),"+value+")>0 OR starts_with(s.id,"+value+"))")
+	}
+	if len(query.UserIDs) > 0 {
+		ids := []string{}
+		for _, id := range query.UserIDs {
+			ids = append(ids, id.String())
+		}
+		where = append(where, "s.data->'submission'->>'userId'=ANY("+param(ids)+"::text[])")
+	}
+	if query.ContestID != uuid.Nil {
+		where = append(where, "s.data->'submission'->>'contestId'="+param(query.ContestID.String()))
+	}
+	if query.TeamID != uuid.Nil && query.Scope != "team" {
+		where = append(where, "s.data->'submission'->>'teamId'="+param(query.TeamID.String()))
+	}
+	if query.Scope == "public" || query.Scope == "team" {
+		where = append(where, "NOT COALESCE((s.data->'submission'->>'temporary')::bool,false)")
+	}
+	if query.Scope == "team" {
+		team := param(query.TeamID.String())
+		where = append(where, `(s.data->'submission'->>'teamId'=`+team+` OR (COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000' AND EXISTS(SELECT 1 FROM domain.members m WHERE m.parent_id=`+team+` AND m.id=s.data->'submission'->>'userId' AND m.deleted_at IS NULL)))`)
+		if query.Subject == "personal" {
+			where = append(where, "COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000'")
+		}
+		if query.Subject == "team" {
+			where = append(where, "s.data->'submission'->>'teamId'="+team)
+		}
+	}
+	rows, err := s.db.Query(`SELECT s.data->'submission',
+ (r.data->'revision')-'cases'-'compileOutput'-'progress' || jsonb_build_object('cases','[]'::jsonb,'maxTimeMs',COALESCE((SELECT max((c->>'timeMs')::bigint) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.data->'revision'->'cases')='array' THEN r.data->'revision'->'cases' ELSE '[]'::jsonb END) c),0))
+ FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE `+strings.Join(where, " AND "), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}}
+	next := NewService(store, s.identities)
+	next.contestVisibility = s.contestVisibility
+	next.teamAccess = s.teamAccess
+	for rows.Next() {
+		var rawSubmission, rawRevision []byte
+		var submission Submission
+		var revision SubmissionRevision
+		if err := rows.Scan(&rawSubmission, &rawRevision); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		if err := json.Unmarshal(rawSubmission, &submission); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		if err := json.Unmarshal(rawRevision, &revision); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		next.items[submission.ID] = &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{revision}}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	// Team membership selection is already expressed in SQL and authorized above.
+	// Per-submission visibility and contest result projection still run normally.
+	if query.Scope == "team" {
+		query.Scope = ""
+		query.TeamID = uuid.Nil
+		query.Subject = ""
+	}
+	return next.ListPaged(actor, query)
+}

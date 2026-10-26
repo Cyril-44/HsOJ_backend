@@ -155,7 +155,7 @@ func TestCloudDriveLifecycle(t *testing.T) {
 	if record.Code != http.StatusOK {
 		t.Fatalf("delete: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/drives/me/nodes", token, "")
+	record = doJSON(t, s, http.MethodGet, "/drives/me/nodes?showDeleted=true", token, "")
 	var listing struct {
 		Data struct {
 			Items []struct {

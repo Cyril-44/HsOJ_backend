@@ -62,3 +62,8 @@ PDF 引用、翻译失败不覆盖已有题面，以及任务和题目历史；�
 统计覆盖原评测、重测排队后的过期结果排除，以及持久化后的当前判定。
 `go run ./cmd/update-read-indexes` 使用表所有者权限的独立维护账户为已有数据库并发补索引，
 不清理或改写业务数据；API 账户保持原有权限。测量条件与结果见 `docs/read-performance.md`。
+
+`internal/judge/temporary_test.go` 与 `internal/api/temporary_submission_test.go` 验证单题多关键字
+排序先于分页、未知/隐藏指标、完整配对上传、幂等、私有权限、1 KiB 预览和重测。
+`ci/integration/temporary_test.go` 在隔离 PostgreSQL 验证当前修订 SQL 指标、分页排序、
+临时数据无题目记录、服务重新初始化后的文件引用、幂等与不可变重测历史。

@@ -153,7 +153,13 @@ func (s *Server) driveNodes(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusInternalServerError, "storage_error", "drive unavailable", nil)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": nodes})
+	filtered := make([]storage.DriveNode, 0, len(nodes))
+	for _, node := range nodes {
+		if r.URL.Query().Get("showDeleted") == "true" || node.DeletedAt == nil {
+			filtered = append(filtered, node)
+		}
+	}
+	httpx.Write(w, r, http.StatusOK, resourcePage(r, filtered, 30))
 }
 
 func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {

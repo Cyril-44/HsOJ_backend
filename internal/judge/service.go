@@ -55,6 +55,7 @@ const (
 )
 
 type SubmissionInput struct {
+	Temporary   *TemporaryInput
 	Actor       uuid.UUID
 	TeamID      uuid.UUID
 	ProblemSlug string
@@ -127,6 +128,7 @@ type CaseRecord struct {
 }
 
 type Submission struct {
+	Temporary         bool      `json:"temporary,omitempty"`
 	ID                uuid.UUID `json:"id"`
 	UserID            uuid.UUID `json:"userId"`
 	TeamID            uuid.UUID `json:"teamId,omitempty"`
@@ -154,6 +156,7 @@ type SubmissionView struct {
 }
 
 type StoredSubmission struct {
+	temporary *TemporarySnapshot
 	Submission
 	source        string
 	partnerSource string
@@ -227,7 +230,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 
 	input.ProblemSlug = strings.ToLower(strings.TrimSpace(input.ProblemSlug))
 	input.Language = strings.ToLower(strings.TrimSpace(input.Language))
-	if input.Actor == uuid.Nil || input.ProblemSlug == "" || len(input.SourceText) > 1024*1024 || !validRevisionReason(input.Reason) {
+	if input.Actor == uuid.Nil || input.ProblemSlug == "" && input.Temporary == nil || len(input.SourceText) > 1024*1024 || !validRevisionReason(input.Reason) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	if s.problems == nil || s.identities == nil {
@@ -236,7 +239,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if input.TeamID != uuid.Nil && !s.identities.IsTeamMember(input.TeamID, input.Actor) {
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
-	if input.ContestID == uuid.Nil {
+	if input.ContestID == uuid.Nil && input.Temporary == nil {
 		if gate, ok := s.contestVisibility.(interface {
 			HasActiveContestProblem(uuid.UUID, string, time.Time) bool
 		}); ok && gate.HasActiveContestProblem(input.Actor, input.ProblemSlug, time.Now().UTC()) {
@@ -245,8 +248,19 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	var detail problem.ProblemDetail
 	var contestTests problem.TestDataRevision
+	var temporary *TemporarySnapshot
 	var err error
-	if input.ContestID != uuid.Nil {
+	if input.Temporary != nil {
+		if input.TeamID != uuid.Nil || input.ContestID != uuid.Nil || input.ProblemSlug != "" || strings.TrimSpace(input.SourceText) == "" || input.PartnerSourceText != "" || len(input.Answers) > 0 || input.OpenSource != nil && *input.OpenSource {
+			return SubmissionView{}, ErrInvalidSubmission
+		}
+		copyInput := *input.Temporary
+		input.Temporary = &copyInput
+		detail, contestTests, temporary, err = s.temporaryInputs(input.Actor, input.Temporary, input.Language)
+		if err != nil {
+			return SubmissionView{}, err
+		}
+	} else if input.ContestID != uuid.Nil {
 		store, ok := s.problems.(ContestInputStore)
 		if !ok {
 			return SubmissionView{}, ErrSubmissionForbidden
@@ -291,7 +305,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	testdata := contestTests
-	if input.ContestID == uuid.Nil {
+	if input.ContestID == uuid.Nil && temporary == nil {
 		testdata, err = s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
 	}
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
@@ -303,6 +317,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		}
 	}
 	isOpen := input.DefaultOpen
+	if temporary != nil {
+		isOpen = false
+	}
 	if input.OpenSource != nil {
 		isOpen = *input.OpenSource
 	}
@@ -346,12 +363,12 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	stored := &StoredSubmission{
 		Submission: Submission{
-			ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
+			Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
 			ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language,
 			CurrentRevisionID: revision.ID,
 			CreatedAt:         now, UpdatedAt: now,
 		},
-		source: input.SourceText, partnerSource: input.PartnerSourceText,
+		temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText,
 		revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
 	}
 	objects, storage, err := s.objectPipeline()
@@ -410,6 +427,8 @@ func (s *Service) List(actor uuid.UUID) []SubmissionView {
 // submissions whose contest is globally visible with a live scoreboard and
 // public own scores.
 type SubmissionQuery struct {
+	Sort        []SubmissionSort
+	Subject     string // all | personal | team (only with scope=team)
 	Scope       string // "" | mine | public
 	ProblemSlug string
 	ContestID   uuid.UUID
@@ -457,31 +476,33 @@ func (s *Service) SetTeamAccessSource(source TeamAccessSource) {
 // scope=team additionally requires teamId and team-view authorization.
 func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, string, error) {
 	if s.db != nil {
-		var v0 []SubmissionView
-		var v1 string
-		var v2 error
-		err := s.runDatabase("", actor, false, "ListPage", "", func(rows *Service) error { v0, v1, v2 = rows.ListPage(actor, query); return v2 })
+		offset := 0
+		if query.Cursor != "" {
+			raw, err := base64.URLEncoding.DecodeString(query.Cursor)
+			if err != nil {
+				return nil, "", ErrInvalidSubmission
+			}
+			offset, err = strconv.Atoi(strings.TrimPrefix(string(raw), "o:"))
+			if err != nil || offset < 0 {
+				return nil, "", ErrInvalidSubmission
+			}
+		}
+		query.Page, query.PageSize = 1, int(^uint(0)>>1)
+		items, _, err := s.listDatabase(actor, query)
 		if err != nil {
-			return v0, v1, err
+			return nil, "", err
 		}
-		return v0, v1, v2
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if query.Scope == "team" {
-		if query.TeamID == uuid.Nil {
-			return nil, "", ErrInvalidSubmission
+		offset = min(offset, len(items))
+		end := len(items)
+		if query.Limit > 0 {
+			end = offset + min(query.Limit, len(items)-offset)
 		}
-		if s.teamAccess == nil || !s.teamAccess.MayViewTeamSubmissions(query.TeamID, actor) {
-			return nil, "", ErrSubmissionForbidden
+		next := ""
+		if end < len(items) {
+			next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", end)))
 		}
+		return items[offset:end], next, nil
 	}
-	items := make([]StoredSubmission, 0, len(s.items))
-	for _, item := range s.items {
-		items = append(items, *item)
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 
 	offset := 0
 	if query.Cursor != "" {
@@ -489,51 +510,38 @@ func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]Submission
 		if err != nil {
 			return nil, "", ErrInvalidSubmission
 		}
-		parsed, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "o:"))
-		if err != nil || parsed < 0 {
+		offset, err = strconv.Atoi(strings.TrimPrefix(string(decoded), "o:"))
+		if err != nil || offset < 0 {
 			return nil, "", ErrInvalidSubmission
 		}
-		offset = parsed
 	}
-	out := make([]SubmissionView, 0)
+	query.Page, query.PageSize = 1, int(^uint(0)>>1)
+	items, _, err := s.ListPaged(actor, query)
+	if err != nil {
+		return nil, "", err
+	}
+	offset = min(offset, len(items))
+	end := len(items)
+	if query.Limit > 0 {
+		end = offset + min(query.Limit, len(items)-offset)
+	}
 	next := ""
-	for i := range items {
-		if offset > 0 {
-			offset--
-			continue
-		}
-		if !s.matchesQueryLocked(actor, &items[i], query) {
-			continue
-		}
-		if view, err := s.viewLocked(actor, &items[i]); err == nil {
-			// Lists report whether source is readable but do not dump up to 1 MiB
-			// of source for every open submission.
-			view.Source = nil
-			view.Answers = nil
-			out = append(out, view)
-			if query.Limit > 0 && len(out) >= query.Limit && i+1 < len(items) {
-				next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", i+1)))
-				break
-			}
-		}
+	if end < len(items) {
+		next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", end)))
 	}
-	return out, next, nil
+	return items[offset:end], next, nil
 }
 
 // ListPaged returns one random-access page (1-based) of visible
 // submissions plus the total match count, newest first.
 func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
 	if s.db != nil {
-		var v0 []SubmissionView
-		var v1 int
-		var v2 error
-		err := s.runDatabase("", actor, false, "ListPaged", "", func(rows *Service) error { v0, v1, v2 = rows.ListPaged(actor, query); return v2 })
-		if err != nil {
-			return v0, v1, err
-		}
-		return v0, v1, v2
+		return s.listDatabase(actor, query)
 	}
 
+	if len(query.Sort) > 0 && strings.TrimSpace(query.ProblemSlug) == "" {
+		return nil, 0, ErrInvalidSubmission
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if query.Scope == "team" {
@@ -548,7 +556,7 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 	for _, item := range s.items {
 		items = append(items, *item)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
+
 	out := make([]SubmissionView, 0)
 	for i := range items {
 		if !s.matchesQueryLocked(actor, &items[i], query) {
@@ -558,9 +566,14 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 			// Lists report whether source is readable but never dump it.
 			view.Source = nil
 			view.Answers = nil
+			view.CurrentRevision.CaseResults = []CaseRecord{}
+			view.CurrentRevision.CompileOutput = nil
+			view.CurrentRevision.Progress = nil
+			view.Revisions = []SubmissionRevision{view.CurrentRevision}
 			out = append(out, view)
 		}
 	}
+	sortSubmissionViews(out, query.Sort)
 	total := len(out)
 	page, size := query.Page, query.PageSize
 	if page < 1 {
@@ -569,20 +582,20 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 	if size < 1 {
 		size = 50
 	}
-	start := (page - 1) * size
-	if start > total {
-		start = total
+	start := total
+	if page-1 <= total/size {
+		start = (page - 1) * size
 	}
-	end := start + size
-	if end > total {
-		end = total
-	}
+	end := start + min(size, total-start)
 	return out[start:end], total, nil
 }
 
 // matchesQueryLocked applies the listing filters before the regular
 // per-viewer visibility check (which always runs in viewLocked).
 func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
+	if stored.Temporary && (query.Scope == "public" || query.Scope == "team" || query.ProblemSlug != "" || query.ContestID != uuid.Nil) {
+		return false
+	}
 	if query.ProblemSlug != "" && stored.ProblemSlug != strings.ToLower(strings.TrimSpace(query.ProblemSlug)) {
 		return false
 	}
@@ -611,6 +624,9 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	// Outside scope=team, teamId means "team-subject submissions"; the
 	// team scope below defines its own richer semantics.
 	if query.TeamID != uuid.Nil && query.Scope != "team" && stored.TeamID != query.TeamID {
+		return false
+	}
+	if query.Scope == "team" && (query.Subject == "personal" && stored.TeamID != uuid.Nil || query.Subject == "team" && stored.TeamID != query.TeamID) {
 		return false
 	}
 	if query.Scope == "team" {
@@ -822,7 +838,14 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
-	detail, testdata, err := s.rejudgeInputs(actor, stored.ProblemSlug)
+	var detail problem.ProblemDetail
+	var testdata problem.TestDataRevision
+	if stored.temporary != nil {
+		detail = problem.ProblemDetail{ProblemSummary: problem.ProblemSummary{CurrentRevision: stored.temporary.Revision}}
+		testdata = stored.temporary.Testdata
+	} else {
+		detail, testdata, err = s.rejudgeInputs(actor, stored.ProblemSlug)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return SubmissionView{}, err
@@ -856,6 +879,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 // being judged (assets-category files are downloadable by any authenticated
 // user and must never back secret code).
 type StoredObject struct {
+	OwnerID     uuid.UUID
 	ID          string
 	ObjectKey   string
 	SHA256      string
@@ -1106,6 +1130,9 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 }
 
 func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
+	if stored.Temporary {
+		return actor == stored.UserID || s.identities.IsAdmin(actor)
+	}
 	if stored.ContestID != uuid.Nil {
 		manage, _, shared := s.contestAccess(actor, stored.ContestID)
 		if manage || s.isSubmissionSubject(actor, stored) {
@@ -1168,11 +1195,12 @@ func problemTitle(detail problem.ProblemDetail) string {
 // materializer accumulates the job's file table, deduplicating by storage
 // file id (reused uploaded assets) and uploading inline text as new objects.
 type materializer struct {
-	objects ObjectStore
-	owner   uuid.UUID
-	slug    string
-	entries []File
-	byID    map[string]File
+	temporary bool
+	objects   ObjectStore
+	owner     uuid.UUID
+	slug      string
+	entries   []File
+	byID      map[string]File
 }
 
 func newMaterializer(objects ObjectStore, owner uuid.UUID, slug string) *materializer {
@@ -1224,8 +1252,18 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 		object, ok := m.objects.Record(asset.FileID.String())
 		// 合法来源：本题的 testdata 文件或本题文件空间（problem_file，
 		// 左侧文件树——测试点可引用树内文件）里的文件；其余类别拒绝。
-		if !ok || object.ProblemSlug != m.slug ||
-			(object.Category != "testdata" && object.Category != "problem_file") {
+		if m.temporary {
+			if pinned, available := m.objects.(interface {
+				PinnedRecord(string) (StoredObject, bool)
+			}); available {
+				object, ok = pinned.PinnedRecord(asset.FileID.String())
+			}
+		}
+		allowed := object.ProblemSlug == m.slug && (object.Category == "testdata" || object.Category == "problem_file")
+		if m.temporary {
+			allowed = object.Category == "userdata" && object.OwnerID == m.owner
+		}
+		if !ok || !allowed {
 			return "", ErrInvalidSubmission
 		}
 		if _, err := m.add(object, kind); err != nil {
@@ -1252,6 +1290,7 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	}
 	dualCommunication := judgeConfig.Communication != nil && judgeConfig.Communication.Mode == "dual_source"
 	m := newMaterializer(objects, stored.UserID, stored.ProblemSlug)
+	m.temporary = stored.Temporary
 	job := Job{
 		JobID: revision.JobID.String(), SubmissionID: stored.ID.String(),
 		RunID: uuid.NewString(), Attempt: revision.RevisionNo, ProblemID: stored.ProblemID.String(),
@@ -1266,6 +1305,9 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 			MemoryBytes: int64(problemRevision.MemoryLimitKB) * 1024, OutputBytes: 64 * 1024 * 1024,
 			Processes: 64,
 		},
+	}
+	if stored.Temporary {
+		job.ProblemID = stored.ID.String()
 	}
 	job.Sources = []Source{}
 	if job.ProblemType != "output_only" {
@@ -1776,6 +1818,9 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte(input.ContestID.String()))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.ProblemSlug))
+	if input.Temporary != nil {
+		_, _ = sum.Write([]byte(input.Temporary.fingerprint))
+	}
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.Language))
 	_, _ = sum.Write([]byte{0})

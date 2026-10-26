@@ -57,7 +57,7 @@ var Catalog = []Operation{
 	op("contest_read", "read", "read", "GET", "/contests/.*", true),
 	op("submission_read", "read", "read", "GET", "/submissions(/.*)?", false),
 	op("translation_read", "read", "read", "GET", "/translate/.*", false),
-	op("submission_create", "judge", "submission", "POST", "/submissions", true),
+	op("submission_create", "judge", "submission", "POST", "/submissions(/temporary)?", true),
 	op("submission_rejudge", "judge", "submission", "POST", "/(submissions|problems)/[^/]+/rejudge", true),
 	op("contest_submit", "judge", "contest_submission", "POST", "/contests/[^/]+/submit", true),
 	op("ide_run", "judge", "submission", "POST", "/problems/[^/]+/ide/run", false),

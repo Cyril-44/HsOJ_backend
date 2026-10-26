@@ -77,7 +77,7 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 		if _, duplicate := seen[team.ID]; duplicate {
 			return
 		}
-		if needle != "" && !strings.Contains(strings.ToLower(team.Name), needle) {
+		if needle != "" && !strings.Contains(strings.ToLower(team.Name), needle) && !strings.Contains(strings.ToLower(team.Description), needle) {
 			return
 		}
 		switch scope {
@@ -103,7 +103,7 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 			add(team, memberOf[team.ID], false)
 		}
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	httpx.Write(w, r, http.StatusOK, resourcePage(r, items, 30))
 }
 
 // patchTeam updates the team profile (owner/super_admin) or join policy
@@ -511,13 +511,17 @@ func (s *Server) domainMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listContests(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	query := domain.ContestListQuery{
-		Q: r.URL.Query().Get("q"), Sort: r.URL.Query().Get("sort"),
+		ProblemSlug: strings.ToLower(strings.TrimSpace(r.URL.Query().Get("problemSlug"))),
+		Q:           r.URL.Query().Get("q"), Sort: r.URL.Query().Get("sort"),
 		Order: r.URL.Query().Get("order"), Cursor: r.URL.Query().Get("cursor"),
 	}
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if limit, err := strconv.Atoi(raw); err == nil {
 			query.Limit = limit
 		}
+	}
+	if r.URL.Query().Get("page") != "" || r.URL.Query().Get("pageSize") != "" {
+		query.Page, query.PageSize = parsePageParams(r, 50, 100)
 	}
 	var domainFilter *uuid.UUID
 	if id, ok := optionalDomainID(r, "domainId"); ok {
