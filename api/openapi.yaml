@@ -1932,7 +1932,7 @@ paths:
         - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}, description: Page size (capped at 100).}
       responses:
         "200":
-          description: One page of visible problem summaries plus the match total
+          description: One page of visible problem summaries plus the match total; filtering, permissions and pagination execute in PostgreSQL. Only the page's current judgments supply statistics. List revisions omit statement bodies and judge configuration.
           content:
             application/json:
               schema:
@@ -1960,6 +1960,23 @@ paths:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
         "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /problems/{slug}/editor:
+    get:
+      summary: Read the current editable problem snapshot
+      description: Requires problem edit permission. Reads only the current revision, editable metadata and permission flags; omits histories, grants, testdata and submission statistics. History is read separately through the revisions endpoint.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: read, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Current editor snapshot, including full statement and language templates
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemEditorEnvelope'}
+        "401": {description: Login required}
+        "403": {description: Verification required or failed}
+        "404": {description: Problem missing or edit permission denied}
   /problems/{slug}:
     parameters:
       - name: slug
@@ -4708,6 +4725,26 @@ components:
               type: string
               enum: [solved, attempted]
               description: The caller's solve state — solved = at least one accepted submission, attempted = submitted without any acceptance; absent when anonymous or never submitted.
+    ProblemEditorSnapshot:
+      allOf:
+        - $ref: '#/components/schemas/ProblemSummary'
+        - type: object
+          required: [permissions]
+          properties:
+            permissions:
+              type: object
+              required: [edit, assignPermissions]
+              properties:
+                edit: {type: boolean, enum: [true]}
+                assignPermissions: {type: boolean}
+      description: Current draft and editable metadata only. No revisions, grants, submission statistics or solve state are included.
+    ProblemEditorEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemEditorSnapshot'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     ProblemDetail:
       allOf:
         - $ref: '#/components/schemas/ProblemSummary'

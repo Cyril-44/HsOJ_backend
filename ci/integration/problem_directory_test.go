@@ -111,6 +111,14 @@ func TestSQLProblemDirectoryVisibilityAndPublishedMetadata(t *testing.T) {
 		{owner.ID, problem.ListFilter{Q: prefix, Tags: []string{tagPrefix + "-new"}}, []string{public.Slug}},
 	} {
 		items := s.ListProblems(tc.actor, tc.filter)
+		page, total, err := s.ListProblemPage(tc.actor, tc.filter, 1, 1)
+		if err != nil || total != len(tc.want) || len(page) != min(1, len(tc.want)) {
+			t.Fatalf("paged SQL visibility: total=%d want=%v err=%v", total, tc.want, err)
+		}
+		if len(page) > 0 && page[0].Slug != tc.want[0] {
+			t.Fatal("paged result order changed")
+		}
+
 		if len(items) != len(tc.want) {
 			t.Fatalf("directory visibility: filter=%+v got=%d want=%v", tc.filter, len(items), tc.want)
 		}
@@ -122,6 +130,9 @@ func TestSQLProblemDirectoryVisibilityAndPublishedMetadata(t *testing.T) {
 				t.Fatal("reader saw an unpublished title")
 			}
 		}
+	}
+	if history, err := s.ReaderRevisions(outsider.ID, unlisted.Slug); err != nil || len(history) == 0 {
+		t.Fatal("link-only published history became inaccessible", err)
 	}
 	if tags := s.ListTags(tagPrefix+"-new", 10); len(tags) != 1 || tags[0].UsageCount != 1 {
 		t.Fatalf("direct tag counts: %+v", tags)

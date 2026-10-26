@@ -186,6 +186,10 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 			t.Fatal("output preview did not survive SQL reload")
 		}
 	}
+	stats, statuses, err := open().ProblemReadStats(owner.ID, []uuid.UUID{detail.ID})
+	if err != nil || stats[detail.ID].SubmissionCount != 1 || stats[detail.ID].AcceptedCount != 1 || statuses[detail.ID] != "solved" {
+		t.Fatal("scoped statistics lost current result", stats, statuses, err)
+	}
 	finished := *current.CurrentRevision.FinishedAt
 	if err := first.ApplyResult(results); err != nil {
 		t.Fatal(err)
@@ -216,6 +220,10 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	}
 	if _, err := second.Rejudge(ctx, owner.ID, view.ID, "rejudge", nil); err != nil {
 		t.Fatal(err)
+	}
+	stats, statuses, err = open().ProblemReadStats(owner.ID, []uuid.UUID{detail.ID})
+	if err != nil || len(stats) != 0 || len(statuses) != 0 {
+		t.Fatal("rejudge counted an obsolete accepted revision", stats, statuses, err)
 	}
 	current, err = open().View(owner.ID, view.ID)
 	if err != nil || len(current.Revisions) != 2 || current.CurrentRevision.RevisionNo != 2 {

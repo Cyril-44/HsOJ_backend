@@ -352,6 +352,7 @@ func (s *Server) Router() http.Handler {
 			// login.
 			r.Get("/problems", s.problems)
 			r.Get("/problems/{slug}", s.problem)
+			r.Get("/problems/{slug}/editor", s.problemEditor)
 			r.Get("/problem-banks", s.problemBanks)
 			r.Get("/problem-types", s.problemTypes)
 			r.Get("/tags", s.tags)
@@ -1114,17 +1115,11 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	// Offset pagination: one page per request (the catalog is growing into
 	// the thousands; the client no longer pulls the whole list).
 	page, pageSize := parsePageParams(r, 50, 100)
-	items := s.problemService.ListProblems(u.ID, filter)
-	total := len(items)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
+	pageItems, total, err := s.problemService.ListProblemPage(u.ID, filter, page, pageSize)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
 	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-	pageItems := items[start:end]
 	s.fillProblemStats(u.ID, pageItems)
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"items": pageItems, "total": total, "page": page, "pageSize": pageSize,
@@ -1213,8 +1208,14 @@ func (s *Server) fillProblemStats(actor uuid.UUID, summaries []problem.ProblemSu
 	if len(summaries) == 0 {
 		return
 	}
-	stats := s.judgeService.ProblemStats()
-	statuses := s.judgeService.ProblemActorStatus(actor)
+	ids := make([]uuid.UUID, len(summaries))
+	for i, item := range summaries {
+		ids[i] = item.ID
+	}
+	stats, statuses, err := s.judgeService.ProblemReadStats(actor, ids)
+	if err != nil {
+		panic(err)
+	}
 	for i := range summaries {
 		if stat, ok := stats[summaries[i].ID]; ok {
 			summaries[i].Stats = &stat

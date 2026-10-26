@@ -482,15 +482,11 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 
 func (s *Service) Types() []TypeDefinition {
 	if s.db != nil {
-		var dbResult0 []TypeDefinition
-		databaseError := s.runDatabase("", uuid.Nil, false, "Types", "", func(rows *Service) error {
-			dbResult0 = rows.Types()
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
+		items, err := s.databaseTypes()
+		if err != nil {
+			panic(err)
 		}
-		return dbResult0
+		return items
 	}
 
 	s.mu.RLock()
@@ -865,16 +861,7 @@ func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemD
 // ReaderRevisions is the projection counterpart of Revisions.
 func (s *Service) ReaderRevisions(actor uuid.UUID, slug string) ([]Revision, error) {
 	if s.db != nil {
-		var dbResult0 []Revision
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, false, "ReaderRevisions", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ReaderRevisions(actor, slug)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
+		return s.databaseRevisionHistory(actor, slug)
 	}
 
 	s.mu.RLock()

@@ -114,3 +114,11 @@ change.
     edits retain immutable history. Zero freeze/penalty values are meaningful.
     Real penalties lock only the failed problem from judging completion;
     compiler/system failures are exempt, and score penalties never lock submits.
+
+14. Problem directories apply visibility, published/draft selection, filters,
+    counting and pagination in PostgreSQL before decoding page rows. Statistics
+    aggregate only current judgments for requested problem IDs. Catalog reads
+    never hydrate business aggregates. Editor bootstrap reads a current snapshot;
+    histories load on demand, and delayed catalogs must not reset editing state.
+    Read indexes are defined in the schema; `go run ./cmd/update-read-indexes`
+    adds them concurrently to existing databases without rewriting business rows.

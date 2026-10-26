@@ -191,3 +191,11 @@ CREATE OR REPLACE TRIGGER immutable_nodes BEFORE DELETE ON storage.drive_nodes F
 CREATE OR REPLACE TRIGGER immutable_drives BEFORE DELETE ON storage.drives FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_captcha_history BEFORE UPDATE OR DELETE ON auth.captcha_verifications FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+-- Read paths: narrow candidates before loading revision contents.
+CREATE INDEX IF NOT EXISTS problem_bank_directory ON problem.problems ((data->'problem'->>'bankId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
+CREATE INDEX IF NOT EXISTS problem_domain_directory ON problem.problems ((data->'problem'->>'domainId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
+CREATE INDEX IF NOT EXISTS problem_published_revision ON problem.revisions (parent_id,((data->>'revisionNo')::int) DESC) WHERE deleted_at IS NULL AND data->>'state'='active' AND data->>'publishedAt' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS problem_grant_subject ON problem.grants ((data->>'subjectKind'),(data->>'subjectId'),parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS judge_submission_problem ON judge.submissions ((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS domain_member_user ON domain.members (id,parent_id) WHERE deleted_at IS NULL;
