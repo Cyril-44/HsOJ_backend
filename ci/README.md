@@ -1,5 +1,13 @@
 # 持续验证
 
+登录持久化回归覆盖 production HTTP、直接 HTTPS 和代理终止 TLS、可信代理范围、
+重复协议头、Cookie 属性、并发刷新、管理员持久化天数、退出与 PostgreSQL 跨实例会话。
+安装相邻 `web/` 的依赖及 Playwright Chromium 后，在 API 目录运行：
+`HSOJ_BROWSER_SESSIONS=1 go test -race ./internal/api -run '^TestProductionRefreshCookieInBrowser$' -count=1 -v`。
+该检查启动独立真实 API fixture 和 Chromium，通过非 localhost 测试域名验证浏览器
+实际接收 Cookie、短令牌过期后刷新、轮换、浏览器恢复与退出，不预置 Cookie，
+不拦截鉴权响应，也不连接线上数据库。临时监听和浏览器会在退出时清理。
+
 评测文件预览回归验证每文件独立 1 KiB、中文边界、空文件、题目权限、
 提交/修订/测试点绑定及只读历史。S3 fixture 验证大文件只发范围请求；
 PostgreSQL 回归验证重启和重测后仍能读取原修订的文件描述。

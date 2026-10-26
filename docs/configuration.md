@@ -30,6 +30,32 @@ real configuration file to its operating-system owner (`0600`).
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
 | reCAPTCHA | enabled flag, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY` |
 
+## Login persistence and proxy protocol
+
+Access tokens expire after 15 minutes by default; the HttpOnly refresh cookie
+renews the session for the administrator's configured persistence period
+(30 days by default). Keep `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` fixed
+across restarts. Changing the refresh secret requires users to log in again.
+
+Cookie `Secure` follows the browser's HTTP/HTTPS transport, independently of
+`app_env`. Direct TLS always enables it. For TLS termination at a reverse proxy,
+the API accepts a single `X-Forwarded-Proto: https` only when the immediate
+connection peer matches `auth.trusted_proxy_cidrs` (default `127.0.0.0/8` and
+`::1/128`). The proxy must overwrite this header with its actual external
+protocol, for example Nginx `proxy_set_header X-Forwarded-Proto $scheme;`.
+Container proxies need their specific peer CIDRs configured; do not trust all
+addresses. Set YAML `trusted_proxy_cidrs: []` to ignore proxy protocol headers,
+or override with comma-separated `AUTH_TRUSTED_PROXY_CIDRS`; an explicitly
+empty environment value also disables trust. Invalid CIDRs stop startup.
+
+HTTP deployments retain persistent login but send credentials without transport
+encryption. Use HTTPS for externally accessible deployments. After updating a
+site whose HTTP browser discarded the old Secure cookie, log in once to obtain
+a new persistent cookie. Cookie scope remains `/`, SameSite remains `Lax`, and
+logout expires it through the same protocol handling.
+
+## Service integrations
+
 reCAPTCHA v2 and v3 use separate `v2_site_key`/`v2_secret_key` and
 `v3_site_key`/`v3_secret_key` settings. Their environment overrides are
 `RECAPTCHA_V2_SITE_KEY`, `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SITE_KEY` and

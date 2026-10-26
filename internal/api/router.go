@@ -654,7 +654,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 409, "email_exists", e.Error(), nil)
 		return
 	}
-	s.setRefreshCookie(w, u)
+	s.setRefreshCookie(w, r, u)
 	httpx.Write(w, r, 201, map[string]any{"user": u, "accessToken": t})
 }
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -668,7 +668,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 401, "invalid_credentials", "email or password is incorrect", map[string]any{"field": "password"})
 		return
 	}
-	s.setRefreshCookie(w, u)
+	s.setRefreshCookie(w, r, u)
 	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": t})
 }
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
@@ -682,18 +682,18 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 401, "unauthorized", "refresh token invalid or replayed", nil)
 		return
 	}
-	s.writeRefreshCookie(w, token)
+	s.writeRefreshCookie(w, r, token)
 	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": s.auth.Refresh(u), "refreshTokenRotated": token != ""})
 }
-func (s *Server) setRefreshCookie(w http.ResponseWriter, u auth.User) {
-	s.writeRefreshCookie(w, s.auth.NewRefreshToken(u))
+func (s *Server) setRefreshCookie(w http.ResponseWriter, r *http.Request, u auth.User) {
+	s.writeRefreshCookie(w, r, s.auth.NewRefreshToken(u))
 }
-func (s *Server) writeRefreshCookie(w http.ResponseWriter, token string) {
+func (s *Server) writeRefreshCookie(w http.ResponseWriter, r *http.Request, token string) {
 	// The browser sees /api/auth/... behind the proxy. Root scope works with
 	// both direct API requests and deployments using any proxy prefix.
 	ttl := s.auth.RefreshTTL()
-	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()), Expires: time.Now().Add(ttl)})
-	s.expireRefreshCookie(w, "/auth")
+	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: token, Path: "/", HttpOnly: true, Secure: s.secureRefreshCookie(r), SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()), Expires: time.Now().Add(ttl)})
+	s.expireRefreshCookie(w, r, "/auth")
 }
 func (s *Server) locales(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, []map[string]any{{"code": "zh-CN", "name": "简体中文", "isDefault": true}, {"code": "en-US", "name": "English", "isDefault": false}})
@@ -1042,7 +1042,7 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditLog.Record(audit.SourceUser, "email_change", u.ID, "user", u.ID.String(),
 		"修改了账号邮箱", "", map[string]any{"newEmail": x.NewEmail})
-	s.setRefreshCookie(w, updated)
+	s.setRefreshCookie(w, r, updated)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"user": updated, "accessToken": s.auth.Refresh(updated)})
 }
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
@@ -1066,7 +1066,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditLog.Record(audit.SourceUser, "password_change", u.ID, "user", u.ID.String(),
 		"修改了账号密码", "", nil)
-	s.setRefreshCookie(w, u)
+	s.setRefreshCookie(w, r, u)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": s.auth.Refresh(u), "passwordChanged": true})
 }
 

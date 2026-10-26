@@ -2,15 +2,18 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
+	AuthTrustedProxyCIDRs                                      []string
 	AppEnv, HTTPAddr, DatabaseURL, RedisURL                    string
 	HTTPPort                                                   int
 	JudgeJobsStream, JudgeResultsStream                        string
@@ -38,6 +41,11 @@ func Load() (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
+	for _, raw := range cfg.AuthTrustedProxyCIDRs {
+		if _, err := netip.ParsePrefix(raw); err != nil {
+			return Config{}, fmt.Errorf("auth.trusted_proxy_cidrs must contain valid IP CIDRs")
+		}
+	}
 	if cfg.RecaptchaEnabled && (cfg.RecaptchaSecret(false) == "" || cfg.RecaptchaSecret(true) == "") {
 		return Config{}, fmt.Errorf("RECAPTCHA_V2_SECRET_KEY and RECAPTCHA_V3_SECRET_KEY are required when reCAPTCHA is enabled")
 	}
@@ -49,7 +57,8 @@ func Load() (Config, error) {
 
 func defaults() Config {
 	return Config{
-		HTTPPort: 8080, RedisURL: "redis://localhost:6379/0",
+		AuthTrustedProxyCIDRs: []string{"127.0.0.0/8", "::1/128"},
+		HTTPPort:              8080, RedisURL: "redis://localhost:6379/0",
 		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
 		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
@@ -78,10 +87,11 @@ type fileConfig struct {
 		UseSSL    bool   `yaml:"use_ssl"`
 	} `yaml:"minio"`
 	Auth struct {
-		JWTAccessSecret  string `yaml:"jwt_access_secret"`
-		JWTRefreshSecret string `yaml:"jwt_refresh_secret"`
-		AccessTokenTTL   string `yaml:"access_token_ttl"`
-		RefreshTokenTTL  string `yaml:"refresh_token_ttl"`
+		TrustedProxyCIDRs []string `yaml:"trusted_proxy_cidrs"`
+		JWTAccessSecret   string   `yaml:"jwt_access_secret"`
+		JWTRefreshSecret  string   `yaml:"jwt_refresh_secret"`
+		AccessTokenTTL    string   `yaml:"access_token_ttl"`
+		RefreshTokenTTL   string   `yaml:"refresh_token_ttl"`
 	} `yaml:"auth"`
 	Recaptcha struct {
 		Enabled     bool    `yaml:"enabled"`
@@ -141,6 +151,9 @@ func applyFile(cfg *Config, path string) error {
 		cfg.MinIOSecretKey = f.MinIO.SecretKey
 	}
 	cfg.MinIOUseSSL = f.MinIO.UseSSL
+	if f.Auth.TrustedProxyCIDRs != nil {
+		cfg.AuthTrustedProxyCIDRs = f.Auth.TrustedProxyCIDRs
+	}
 	if f.Auth.JWTAccessSecret != "" {
 		cfg.JWTAccessSecret = f.Auth.JWTAccessSecret
 	}
@@ -189,6 +202,14 @@ func applyEnv(cfg *Config) {
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
 	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)
 	cfg.MinIOUseSSL = envBool("MINIO_USE_SSL", cfg.MinIOUseSSL)
+	if raw, ok := os.LookupEnv("AUTH_TRUSTED_PROXY_CIDRS"); ok {
+		cfg.AuthTrustedProxyCIDRs = []string{}
+		if strings.TrimSpace(raw) != "" {
+			for _, cidr := range strings.Split(raw, ",") {
+				cfg.AuthTrustedProxyCIDRs = append(cfg.AuthTrustedProxyCIDRs, strings.TrimSpace(cidr))
+			}
+		}
+	}
 	cfg.JWTAccessSecret = env("JWT_ACCESS_SECRET", cfg.JWTAccessSecret)
 	cfg.JWTRefreshSecret = env("JWT_REFRESH_SECRET", cfg.JWTRefreshSecret)
 	cfg.AccessTokenTTL = envDuration("ACCESS_TOKEN_TTL", cfg.AccessTokenTTL)

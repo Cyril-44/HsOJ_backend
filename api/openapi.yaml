@@ -854,6 +854,12 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Register a user
+      description: |
+        Issues a root-scoped HttpOnly, SameSite=Lax refresh cookie with
+        administrator-configured persistence (30 days by default). Secure is
+        enabled for direct TLS or a single X-Forwarded-Proto=https value from
+        an immediate peer in auth.trusted_proxy_cidrs; plain HTTP is supported
+        in every application environment.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -885,6 +891,11 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       summary: Login
+      description: |
+        Issues the same persistent refresh cookie as registration. Its Secure
+        attribute follows the actual browser protocol, independently of app_env.
+        Changing JWT_REFRESH_SECRET invalidates previously issued sessions;
+        normal API restarts with unchanged secrets preserve them.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -918,7 +929,8 @@ paths:
       summary: End the current session
       description: |
         Revokes the current refresh token and its rotation successor and expires
-        the root-scoped HttpOnly cookie.
+        the root-scoped HttpOnly cookie using the same transport attributes as
+        login; also clears the former /auth cookie path.
         Session management endpoints (logout/refresh) are cookie-bearer and
         exempt from CAPTCHA: refresh runs automatically in the background
         after the 15-minute access-token TTL and cannot solve an interactive
@@ -936,7 +948,11 @@ paths:
         work. Max-Age and Expires follow administrator-configured persistence
         (30 days by default), renewed on successful rotation. Concurrent or
         lost-response retries within 30 seconds return the same replacement.
-        Refresh sessions and the rotation grace window survive API restarts.
+        Secure follows direct TLS or a single X-Forwarded-Proto=https value
+        from a configured trusted immediate proxy, not app_env. Proxy protocol
+        headers from other peers or ambiguous values are ignored. Refresh
+        sessions and the rotation grace window survive API restarts with
+        unchanged JWT secrets.
       responses:
         "200": {description: Token refreshed}
   /i18n/locales:

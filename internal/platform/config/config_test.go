@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -18,6 +19,55 @@ func TestLoadPortDefaults(t *testing.T) {
 		t.Fatalf("unexpected API defaults: port=%d addr=%q", cfg.HTTPPort, cfg.HTTPAddr)
 	}
 }
+
+func TestTrustedProxyConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		env  *string
+		want []string
+		bad  bool
+	}{
+		{name: "default loopback", want: []string{"127.0.0.0/8", "::1/128"}},
+		{name: "YAML override", yaml: "  trusted_proxy_cidrs: [10.0.0.2/32]\n", want: []string{"10.0.0.2/32"}},
+		{name: "YAML disable", yaml: "  trusted_proxy_cidrs: []\n", want: []string{}},
+		{name: "environment override", yaml: "  trusted_proxy_cidrs: [10.0.0.2/32]\n", env: stringPtr(" 127.0.0.1/32, ::1/128 "), want: []string{"127.0.0.1/32", "::1/128"}},
+		{name: "environment disable", yaml: "  trusted_proxy_cidrs: [10.0.0.2/32]\n", env: stringPtr(""), want: []string{}},
+		{name: "invalid YAML CIDR", yaml: "  trusted_proxy_cidrs: [localhost]\n", bad: true},
+		{name: "invalid environment CIDR", env: stringPtr("127.0.0.1/32,invalid"), bad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("auth:\n"+tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CONFIG_FILE", path)
+			if tc.env != nil {
+				t.Setenv("AUTH_TRUSTED_PROXY_CIDRS", *tc.env)
+			} else {
+				if original, ok := os.LookupEnv("AUTH_TRUSTED_PROXY_CIDRS"); ok {
+					t.Cleanup(func() { os.Setenv("AUTH_TRUSTED_PROXY_CIDRS", original) })
+				}
+				os.Unsetenv("AUTH_TRUSTED_PROXY_CIDRS")
+			}
+			cfg, err := Load()
+			if tc.bad {
+				if err == nil {
+					t.Fatal("invalid trusted proxy CIDR must prevent startup")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.AuthTrustedProxyCIDRs, tc.want) {
+				t.Fatalf("trusted proxy prefixes = %v, want %v", cfg.AuthTrustedProxyCIDRs, tc.want)
+			}
+		})
+	}
+}
+
+func stringPtr(value string) *string { return &value }
 
 func TestLoadYAMLThenEnvironmentOverride(t *testing.T) {
 	dir := t.TempDir()

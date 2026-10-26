@@ -28,6 +28,8 @@ func refreshCookieRequest(s *Server, cookie *http.Cookie) *httptest.ResponseReco
 
 func TestPersistentRefreshCookieThroughAPIProxy(t *testing.T) {
 	s := loginPersistenceServer()
+	closeFixture(t, s)
+	s.cfg.AppEnv = "production"
 	router := s.Router()
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/api")
@@ -46,8 +48,8 @@ func TestPersistentRefreshCookieThroughAPIProxy(t *testing.T) {
 		t.Fatalf("register: %d", r.StatusCode)
 	}
 	cookie := r.Cookies()[0]
-	if cookie.Path != "/" || cookie.MaxAge != 30*24*60*60 || !cookie.HttpOnly || cookie.Expires.Before(time.Now().Add(29*24*time.Hour)) {
-		t.Fatalf("cookie must persist for 30 days across proxy paths: %+v", cookie)
+	if cookie.Path != "/" || cookie.MaxAge != 30*24*60*60 || !cookie.HttpOnly || cookie.Secure || cookie.Expires.Before(time.Now().Add(29*24*time.Hour)) {
+		t.Fatal("production HTTP cookie must persist for 30 days across proxy paths")
 	}
 	// cookiejar enforces browser Path rules, unlike Request.AddCookie.
 	r, err = client.Post(proxy.URL+"/api/auth/refresh", "application/json", nil)
@@ -58,6 +60,31 @@ func TestPersistentRefreshCookieThroughAPIProxy(t *testing.T) {
 	if r.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(r.Body)
 		t.Fatalf("proxy refresh: %d %s", r.StatusCode, body)
+	}
+	io.Copy(io.Discard, r.Body)
+	r.Body.Close()
+	for _, path := range []string{"login", "refresh", "refresh", "logout"} {
+		body := ""
+		if path == "login" {
+			body = `{"email":"cookie@example.com","password":"password1234"}`
+		}
+		r, err = client.Post(proxy.URL+"/api/auth/"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("production HTTP %s failed: %d", path, r.StatusCode)
+		}
+	}
+	r, err = client.Post(proxy.URL+"/api/auth/refresh", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatal("logout must remove the browser cookie")
 	}
 }
 

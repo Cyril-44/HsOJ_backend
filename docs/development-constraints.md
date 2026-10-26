@@ -135,3 +135,10 @@ change.
     source, lists, previews and streams. Rejudges reuse the original data, including
     after restart; each file preview remains bounded to 1 KiB. One complete
     multipart upload uses one submission verification, never one per file.
+
+17. Refresh-cookie transport follows direct TLS or a single protocol header from
+    a configured trusted immediate proxy, independently of application mode.
+    Preserve HttpOnly, root scope, SameSite=Lax and administrator-controlled
+    persistence on issue, rotation and cleanup. Fixed JWT secrets and committed
+    sessions must survive API restarts; browser regressions must exercise real
+    production-mode cookie issuance on a non-localhost HTTP hostname.

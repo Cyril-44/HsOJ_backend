@@ -7,7 +7,7 @@
 # ---------------------------------------------------------------------------
 # 应用与网络
 # ---------------------------------------------------------------------------
-app_env: development            # development | production（production 时 refresh cookie 加 Secure）
+app_env: development            # development | production（Cookie 安全属性由实际 HTTP/HTTPS 协议决定）
 # http_addr: 0.0.0.0:8080       # 完整监听地址；设置后优先于 http_port
 http_port: 8080                 # API 对外端口
 
@@ -42,6 +42,10 @@ redis_url: redis://localhost:6379/0
 # 鉴权（JWT）
 # ---------------------------------------------------------------------------
 auth:
+  # 仅信任这些直接代理报告的 X-Forwarded-Proto；不填写时默认回环地址。
+  # 代理必须覆盖客户端传入的协议头；容器代理请填写其准确网段。
+  # [] 表示不信任任何代理头；环境变量 AUTH_TRUSTED_PROXY_CIDRS 用逗号分隔。
+  trusted_proxy_cidrs: [127.0.0.0/8, "::1/128"]
   # 生产必须改为长随机串；建议环境变量 JWT_ACCESS_SECRET / JWT_REFRESH_SECRET
   jwt_access_secret: ""
   jwt_refresh_secret: ""

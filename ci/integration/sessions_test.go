@@ -21,8 +21,10 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.DB.Close()
+	const accessSecret = "isolated-sql-access-secret-32-bytes"
+	const refreshSecret = "isolated-sql-refresh-secret-32-bytes"
 	open := func() *auth.Service {
-		s := auth.New("sql-access", "sql-refresh", time.Minute, 30*24*time.Hour)
+		s := auth.New(accessSecret, refreshSecret, time.Minute, 30*24*time.Hour)
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
@@ -55,6 +57,15 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 		t.Fatal("settings hidden in a service cache")
 	}
 	token := first.NewRefreshToken(u)
+	changedKey := auth.New(accessSecret, "different-sql-refresh-secret-32-bytes", time.Minute, 30*24*time.Hour)
+	if err := changedKey.UseDatabase(db.DB); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := changedKey.RotateRefreshToken(token); err == nil {
+		t.Fatal("a changed refresh secret must reject old credentials")
+	}
+	// Reopening with the original fixed secrets must still rotate the committed
+	// session, including after another instance rejected it with a different key.
 	var wg sync.WaitGroup
 	tokens := make([]string, 8)
 	errs := make([]error, 8)

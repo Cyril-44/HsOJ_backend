@@ -63,11 +63,11 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("refresh_token"); err == nil {
 		s.auth.RevokeRefreshToken(cookie.Value)
 	}
-	s.expireRefreshCookie(w, "/")
-	s.expireRefreshCookie(w, "/auth")
+	s.expireRefreshCookie(w, r, "/")
+	s.expireRefreshCookie(w, r, "/auth")
 	httpx.Write(w, r, http.StatusOK, map[string]any{"loggedOut": true})
 }
 
-func (s *Server) expireRefreshCookie(w http.ResponseWriter, path string) {
-	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Path: path, HttpOnly: true, Secure: s.cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(1, 0)})
+func (s *Server) expireRefreshCookie(w http.ResponseWriter, r *http.Request, path string) {
+	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Path: path, HttpOnly: true, Secure: s.secureRefreshCookie(r), SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(1, 0)})
 }
