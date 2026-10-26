@@ -51,6 +51,7 @@ const (
 	FormatCSP       ContestFormat = "csp"
 	FormatNOI       ContestFormat = "noi"
 	FormatACM       ContestFormat = "acm"
+	FormatCF        ContestFormat = "cf"
 )
 
 type ContestVisibility string
@@ -114,6 +115,9 @@ type Contest struct {
 	FreezeMinutes            int                  `json:"freezeMinutes,omitempty"`
 	ScoreboardUnfrozenAt     *time.Time           `json:"scoreboardUnfrozenAt,omitempty"`
 	PenaltyMinutes           int                  `json:"penaltyMinutes"`
+	PenaltyMode              string               `json:"penaltyMode"`
+	Description              string               `json:"description"`
+	HideScoreboard           bool                 `json:"hideScoreboard"`
 	MaxSubmissionsPerProblem int                  `json:"maxSubmissionsPerProblem,omitempty"`
 	Problems                 []ContestProblem     `json:"problems"`
 	CreatedBy                uuid.UUID            `json:"createdBy"`
@@ -132,13 +136,15 @@ type SubmissionSource interface {
 }
 
 type ContestSubmission struct {
-	ID          uuid.UUID `json:"id"`
-	UserID      uuid.UUID `json:"userId"`
-	ProblemSlug string    `json:"problemSlug"`
-	CreatedAt   time.Time `json:"createdAt"`
-	Status      string    `json:"status"`
-	Verdict     string    `json:"verdict"`
-	Score       float64   `json:"score"`
+	ID          uuid.UUID  `json:"id"`
+	UserID      uuid.UUID  `json:"userId"`
+	ProblemSlug string     `json:"problemSlug"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	Status      string     `json:"status"`
+	Verdict     string     `json:"verdict"`
+	Score       float64    `json:"score"`
+	VerdictCode string     `json:"verdictCode"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 }
 
 type ContestInput struct {
@@ -152,6 +158,9 @@ type ContestInput struct {
 	Participation            ContestParticipation
 	FreezeMinutes            int
 	PenaltyMinutes           int
+	PenaltyMode              string
+	Description              string
+	HideScoreboard           bool
 	MaxSubmissionsPerProblem int
 	Problems                 []ContestProblem
 	// Now overrides time.Now for the creation timestamp in tests.
@@ -168,6 +177,7 @@ var formatDefaults = map[ContestFormat]struct {
 	FormatCSP:       {ScoreBasisLast, ScoreboardHidden, false},
 	FormatNOI:       {ScoreBasisBest, ScoreboardHidden, true},
 	FormatACM:       {ScoreBasisBest, ScoreboardFrozen, true},
+	FormatCF:        {ScoreBasisBest, ScoreboardFrozen, true},
 }
 
 // CreateContest validates the rules snapshot and registers the contest; the
@@ -243,7 +253,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	if input.StartsAt.IsZero() || input.EndsAt.IsZero() || !input.EndsAt.After(input.StartsAt) {
 		return Contest{}, ErrInvalidInput
 	}
-	if input.FreezeMinutes < 0 || input.PenaltyMinutes < 0 || input.MaxSubmissionsPerProblem < 0 {
+	if input.FreezeMinutes < 0 || input.FreezeMinutes > 525600 || input.PenaltyMinutes < 0 || input.PenaltyMinutes > 525600 || input.MaxSubmissionsPerProblem < 0 {
 		return Contest{}, ErrInvalidInput
 	}
 	if input.Format == FormatNOI && input.MaxSubmissionsPerProblem <= 0 {
@@ -252,6 +262,9 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	visibility := input.Visibility
 	if visibility == "" {
 		visibility = VisibilityDomain
+		if input.DomainID == GlobalDomainID {
+			visibility = VisibilityGlobal
+		}
 	}
 	if visibility != VisibilityDomain && visibility != VisibilityGlobal {
 		return Contest{}, ErrInvalidInput
@@ -264,23 +277,27 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 		return Contest{}, ErrInvalidInput
 	}
 	penalty := input.PenaltyMinutes
-	if penalty == 0 {
-		penalty = 20
-	}
 	freeze := input.FreezeMinutes
-	if input.Format == FormatACM && freeze == 0 {
-		freeze = 60
+	mode := input.PenaltyMode
+	if mode == "" {
+		mode = "score"
+	}
+	if (mode != "score" && mode != "submission_lock") || len(input.Description) > 1<<20 {
+		return Contest{}, ErrInvalidInput
 	}
 	labels := make(map[string]struct{}, len(input.Problems))
+	slugs := make(map[string]bool, len(input.Problems))
 	for _, problem := range input.Problems {
 		label := strings.ToUpper(strings.TrimSpace(problem.Label))
-		if label == "" || strings.TrimSpace(problem.ProblemSlug) == "" || problem.Points < 0 {
+		slug := strings.ToLower(strings.TrimSpace(problem.ProblemSlug))
+		if label == "" || len(label) > 16 || slug == "" || problem.Points < 0 || problem.MaxSubmissions < 0 || slugs[slug] {
 			return Contest{}, ErrInvalidInput
 		}
 		if _, duplicate := labels[label]; duplicate {
 			return Contest{}, ErrInvalidInput
 		}
 		labels[label] = struct{}{}
+		slugs[slug] = true
 	}
 	if len(input.Problems) == 0 {
 		return Contest{}, ErrInvalidInput
@@ -289,7 +306,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	copy(problems, input.Problems)
 	for i := range problems {
 		problems[i].Label = strings.ToUpper(strings.TrimSpace(problems[i].Label))
-		problems[i].ProblemSlug = strings.TrimSpace(problems[i].ProblemSlug)
+		problems[i].ProblemSlug = strings.ToLower(strings.TrimSpace(problems[i].ProblemSlug))
 	}
 	slug := strings.ToLower(strings.TrimSpace(input.Slug))
 	if slug != "" && !validDomainSlug(slug) {
@@ -302,6 +319,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 		ScoreBasis: defaults.basis, ScoreboardVisibility: defaults.board,
 		OwnScoreVisible: defaults.ownScore, FreezeMinutes: freeze,
 		PenaltyMinutes: penalty, MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
+		PenaltyMode: mode, Description: input.Description, HideScoreboard: input.HideScoreboard,
 		Problems: problems, CreatedBy: actor, CreatedAt: now,
 	}, nil
 }
@@ -329,7 +347,7 @@ func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
 	if !ok {
 		return false
 	}
-	return c.Visibility == VisibilityGlobal &&
+	return c.DeletedAt == nil && !c.HideScoreboard && c.Visibility == VisibilityGlobal &&
 		c.ScoreboardVisibility == ScoreboardLive && c.OwnScoreVisible
 }
 
@@ -349,8 +367,11 @@ func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
 		return dbResult0
 	}
 
-	if c.Visibility == VisibilityGlobal || c.DeletedAt != nil && false {
-		return c.Visibility == VisibilityGlobal
+	if c.DeletedAt != nil {
+		return false
+	}
+	if c.Visibility == VisibilityGlobal {
+		return true
 	}
 	if s.identities.IsAdmin(actor) || c.CreatedBy == actor {
 		return true
@@ -394,6 +415,12 @@ type ContestUpdate struct {
 	FreezeMinutes            *int
 	PenaltyMinutes           *int
 	MaxSubmissionsPerProblem *int
+	Description              *string
+	Format                   *ContestFormat
+	Participation            *ContestParticipation
+	PenaltyMode              *string
+	HideScoreboard           *bool
+	Problems                 *[]ContestProblem
 	Reason                   string
 }
 
@@ -416,13 +443,16 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.contests[contestID]
-	if !ok || c.DeletedAt != nil {
+	current, ok := s.contests[contestID]
+	if !ok || current.DeletedAt != nil {
 		return Contest{}, ErrContestNotFound
 	}
-	if !s.isContestManagerLocked(c, actor) {
+	if !s.isContestManagerLocked(current, actor) {
 		return Contest{}, ErrForbidden
 	}
+	// Validate a copy first: a rejected edit must never partially mutate rules.
+	next := *current
+	c := &next
 	if update.Name != nil {
 		name := strings.TrimSpace(*update.Name)
 		if name == "" || len(name) > 128 {
@@ -457,7 +487,38 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 		}
 		c.MaxSubmissionsPerProblem = *update.MaxSubmissionsPerProblem
 	}
-	return *c, nil
+	if update.Description != nil {
+		c.Description = *update.Description
+	}
+	if update.Format != nil {
+		c.Format = *update.Format
+	}
+	if update.Participation != nil {
+		c.Participation = *update.Participation
+	}
+	if update.PenaltyMode != nil {
+		c.PenaltyMode = *update.PenaltyMode
+	}
+	if update.HideScoreboard != nil {
+		c.HideScoreboard = *update.HideScoreboard
+	}
+	if update.Problems != nil {
+		c.Problems = append([]ContestProblem(nil), (*update.Problems)...)
+	}
+	validated, err := buildContest(c.CreatedBy, ContestInput{
+		DomainID: c.DomainID, Name: c.Name, Slug: c.Slug, StartsAt: c.StartsAt, EndsAt: c.EndsAt,
+		Format: c.Format, Visibility: c.Visibility, Participation: c.Participation,
+		FreezeMinutes: c.FreezeMinutes, PenaltyMinutes: c.PenaltyMinutes, PenaltyMode: c.PenaltyMode,
+		Description: c.Description, HideScoreboard: c.HideScoreboard,
+		MaxSubmissionsPerProblem: c.MaxSubmissionsPerProblem, Problems: c.Problems,
+	}, time.Now().UTC())
+	if err != nil {
+		return Contest{}, err
+	}
+	validated.ID, validated.CreatedBy, validated.CreatedAt = c.ID, c.CreatedBy, c.CreatedAt
+	validated.ScoreboardUnfrozenAt = c.ScoreboardUnfrozenAt
+	s.contests[contestID] = &validated
+	return validated, nil
 }
 
 // DeleteContest retracts a contest logically; managers/domain admins only.
@@ -530,7 +591,7 @@ func (s *Service) ExposeContest(actor, contestID uuid.UUID, exposed bool, reason
 }
 
 func (s *Service) isContestManagerLocked(c *Contest, actor uuid.UUID) bool {
-	if s.identities.IsAdmin(actor) {
+	if c.CreatedBy == actor || s.identities.IsAdmin(actor) {
 		return true
 	}
 	if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantManager {
@@ -738,11 +799,22 @@ func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error
 	if !s.identities.IsActiveUser(actor) {
 		return ErrForbidden
 	}
+	contest, found := s.Contest(contestID)
+	if !found || contest.DeletedAt != nil {
+		return ErrContestNotFound
+	}
+	participate := s.Authorized(actor, contest.DomainID, PermContestParticipate)
+	if contest.DomainID == GlobalDomainID {
+		participate = s.AllowedByDefault(actor, contest.DomainID, PermContestParticipate)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.contests[contestID]
-	if !ok {
+	if !ok || c.DeletedAt != nil {
 		return ErrContestNotFound
+	}
+	if _, banned := s.blacklists[c.DomainID][actor]; banned {
+		return ErrForbidden
 	}
 	if _, exists := s.participants[contestID][actor]; exists {
 		return ErrAlreadyRegistered
@@ -750,8 +822,7 @@ func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error
 	switch c.Participation {
 	case ParticipationOpen:
 	case ParticipationDomainMembers:
-		role, isMember := s.members[c.DomainID][actor]
-		if (!isMember || roleBaselines[role]&PermContestParticipate == 0) && !s.identities.IsAdmin(actor) {
+		if !participate {
 			return ErrForbidden
 		}
 	case ParticipationInvite:
@@ -901,27 +972,20 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
 		return ContestProblem{}, Contest{}, ErrForbidden
 	}
+	access, accessErr := s.ContestAccess(actor, contestID, now)
 	// Write lock: open formats auto-register the submitter below, and map
 	// mutation under a read lock would race.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.contests[contestID]
-	if !ok {
+	if !ok || c.DeletedAt != nil {
 		return ContestProblem{}, Contest{}, ErrContestNotFound
-	}
-	role, registered := s.participants[contestID][actor]
-	if !registered || role == ParticipantObserver {
-		// Open formats admit anyone: register on first submit.  Other
-		// formats stay a registration conflict (409 not_registered).
-		if c.Participation != ParticipationOpen || role == ParticipantObserver {
-			return ContestProblem{}, Contest{}, ErrNotRegistered
-		}
-		if err := s.autoRegisterLocked(contestID, actor); err != nil {
-			return ContestProblem{}, Contest{}, err
-		}
 	}
 	if !c.Running(now) {
 		return ContestProblem{}, Contest{}, ErrContestNotRunning
+	}
+	if accessErr != nil || !access.Submit {
+		return ContestProblem{}, Contest{}, ErrNotRegistered
 	}
 	label = strings.ToUpper(strings.TrimSpace(label))
 	for _, problem := range c.Problems {
@@ -935,20 +999,23 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 		if cap > 0 && existing >= cap {
 			return ContestProblem{}, Contest{}, ErrSubmissionLimit
 		}
+		if _, registered := s.participants[contestID][actor]; !registered {
+			if err := s.autoRegisterLocked(contestID, actor); err != nil {
+				return ContestProblem{}, Contest{}, err
+			}
+		}
 		return problem, *c, nil
 	}
 	return ContestProblem{}, Contest{}, ErrContestNotFound
 }
 
-// ContestProblemBypass reports whether the temporary in-contest privilege
-// applies to problemSlug: it belongs to a running contest the actor is
-// registered for.  It grants exactly problem reading and submissions and
-// expires automatically when the window closes because nothing is persisted.
-func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now time.Time) bool {
+// HasActiveContestProblem keeps registered contestants on the contest submit
+// path. It never grants ordinary problem access or ordinary submission rights.
+func (s *Service) HasActiveContestProblem(actor uuid.UUID, problemSlug string, now time.Time) bool {
 	if s.db != nil {
 		var dbResult0 bool
-		databaseError := s.runDatabase("", actor, false, "ContestProblemBypass", "", func(rows *Service) error {
-			dbResult0 = rows.ContestProblemBypass(actor, problemSlug, now)
+		databaseError := s.runDatabase("", actor, false, "HasActiveContestProblem", "", func(rows *Service) error {
+			dbResult0 = rows.HasActiveContestProblem(actor, problemSlug, now)
 			return nil
 		})
 		if databaseError != nil {
@@ -963,7 +1030,7 @@ func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, c := range s.contests {
-		if !c.Running(now) {
+		if c.DeletedAt != nil || !c.Running(now) || s.isContestManagerLocked(c, actor) {
 			continue
 		}
 		linked := false
@@ -976,7 +1043,7 @@ func (s *Service) ContestProblemBypass(actor uuid.UUID, problemSlug string, now 
 		if !linked {
 			continue
 		}
-		if role, registered := s.participants[c.ID][actor]; registered && role != ParticipantObserver {
+		if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantContestant {
 			return true
 		}
 	}
@@ -1099,7 +1166,7 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 	if !s.identities.IsAdmin(viewer) && c.Visibility == VisibilityDomain && !inDomain && !viewerRegistered {
 		return Scoreboard{}, ErrForbidden
 	}
-	privileged := s.identities.IsAdmin(viewer) ||
+	privileged := c.CreatedBy == viewer || s.identities.IsAdmin(viewer) ||
 		(viewerRegistered && viewerRole == ParticipantManager) ||
 		(inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin))
 
@@ -1110,7 +1177,7 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 
 	// csp/noi keep the board sealed until the contest ends; managers and
 	// domain/platform admins always see the live board.
-	if !privileged && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
+	if c.DeletedAt != nil || c.HideScoreboard || !privileged && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
 		return Scoreboard{}, ErrScoreboardHidden
 	}
 
@@ -1165,6 +1232,9 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 			if a.TotalScore != b.TotalScore {
 				return a.TotalScore > b.TotalScore
 			}
+			if a.PenaltyMinutes != b.PenaltyMinutes {
+				return a.PenaltyMinutes < b.PenaltyMinutes
+			}
 			if !a.lastImprovedAt.Equal(b.lastImprovedAt) {
 				return a.lastImprovedAt.Before(b.lastImprovedAt)
 			}
@@ -1186,7 +1256,7 @@ func scoreboardTied(c Contest, a, b ScoreboardEntry) bool {
 	if c.Format == FormatACM {
 		return a.SolvedCount == b.SolvedCount && a.PenaltyMinutes == b.PenaltyMinutes
 	}
-	return a.TotalScore == b.TotalScore && a.lastImprovedAt.Equal(b.lastImprovedAt)
+	return a.TotalScore == b.TotalScore && a.PenaltyMinutes == b.PenaltyMinutes && a.lastImprovedAt.Equal(b.lastImprovedAt)
 }
 
 func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission, frozen bool, cutoff time.Time) ScoreboardEntry {
@@ -1219,9 +1289,13 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 		}
 	}
 	running := map[int]float64{}
+	wrong := map[int]int{}
 	for _, submission := range finished {
 		index := problemIndex[submission.ProblemSlug]
 		target := &entry.Problems[index]
+		if penalizedContestSubmission(submission) && !target.IsSolved {
+			wrong[index]++
+		}
 		target.Attempts++
 		switch c.Format {
 		case FormatACM:
@@ -1229,8 +1303,10 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 				target.IsSolved = true
 				solvedAt := submission.CreatedAt
 				target.FirstSolvedAt = &solvedAt
-				target.PenaltyMinutes = int(submission.CreatedAt.Sub(c.StartsAt).Minutes()) +
-					(target.Attempts-1)*c.PenaltyMinutes
+				target.PenaltyMinutes = int(submission.CreatedAt.Sub(c.StartsAt).Minutes())
+				if c.PenaltyMode != "submission_lock" {
+					target.PenaltyMinutes += wrong[index] * c.PenaltyMinutes
+				}
 			}
 		case FormatCSP:
 			target.Score = submission.Score // last submission counts
@@ -1264,6 +1340,14 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 		}
 	}
 	entry.lastImprovedAt = improvementTime(c, finished, problemIndex, running, entry.TotalScore)
+	if c.Format != FormatACM && entry.TotalScore > 0 {
+		entry.PenaltyMinutes = int(entry.lastImprovedAt.Sub(c.StartsAt).Minutes())
+		if c.PenaltyMode != "submission_lock" {
+			for _, count := range wrong {
+				entry.PenaltyMinutes += count * c.PenaltyMinutes
+			}
+		}
+	}
 	return entry
 }
 

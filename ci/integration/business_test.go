@@ -281,6 +281,35 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err := first.Withdraw(member.ID, contest.ID, "withdraw"); err != nil {
 		t.Fatal(err)
 	}
+	name, description, mode := "Edited SQL contest", "Updated introduction", "submission_lock"
+	penalty, hidden := 7, true
+	if _, err := second.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{Name: &name, Description: &description, PenaltyMode: &mode, PenaltyMinutes: &penalty, HideScoreboard: &hidden, Reason: "edit SQL contest"}); err != nil {
+		t.Fatal(err)
+	}
+	third := openDomain()
+	edited, ok := third.Contest(contest.ID)
+	if !ok || edited.Name != name || edited.Description != description || edited.PenaltyMode != mode || edited.PenaltyMinutes != penalty || !edited.HideScoreboard {
+		t.Fatalf("contest edit did not survive reopen: %+v", edited)
+	}
+	invalidPenalty := -1
+	if _, err := first.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{PenaltyMinutes: &invalidPenalty, Reason: "invalid SQL contest edit"}); err != domain.ErrInvalidInput {
+		t.Fatalf("invalid contest edit accepted: %v", err)
+	}
+	var contestChange uuid.UUID
+	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE entity_id=$1 AND action='UpdateContest' ORDER BY id DESC LIMIT 1`, contest.ID.String()).Scan(&contestChange); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RollbackChange(context.Background(), contestChange, owner.ID, "restore SQL contest rules"); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := second.Contest(contest.ID)
+	if restored.Name != contest.Name || restored.Description != "" || restored.PenaltyMinutes != 0 || restored.HideScoreboard {
+		t.Fatalf("contest rule restore failed: %+v", restored)
+	}
+	var contestHistory int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE entity_id=$1 AND action='UpdateContest'`, contest.ID.String()).Scan(&contestHistory); err != nil || contestHistory != 1 {
+		t.Fatalf("original contest edit history changed: %d %v", contestHistory, err)
+	}
 	var history int
 	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE entity_id=$1`, member.ID.String()).Scan(&history); err != nil || history < 3 {
 		t.Fatalf("relation history=%d err=%v", history, err)

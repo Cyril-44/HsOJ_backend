@@ -554,8 +554,11 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		Format                   string                  `json:"format"`
 		Visibility               string                  `json:"visibility"`
 		Participation            string                  `json:"participation"`
-		FreezeMinutes            int                     `json:"freezeMinutes"`
-		PenaltyMinutes           int                     `json:"penaltyMinutes"`
+		FreezeMinutes            *int                    `json:"freezeMinutes"`
+		PenaltyMinutes           *int                    `json:"penaltyMinutes"`
+		PenaltyMode              string                  `json:"penaltyMode"`
+		Description              string                  `json:"description"`
+		HideScoreboard           bool                    `json:"hideScoreboard"`
 		MaxSubmissionsPerProblem int                     `json:"maxSubmissionsPerProblem"`
 		Problems                 []domain.ContestProblem `json:"problems"`
 	}
@@ -568,14 +571,19 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
 		return
 	}
+	if err := s.validateContestProblems(u.ID, input.Problems, nil); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
 	created, err := s.domainService.CreateContest(u.ID, domain.ContestInput{
 		DomainID: domainID, Name: input.Name, Slug: input.Slug,
 		StartsAt: input.StartsAt, EndsAt: input.EndsAt,
-		Format:                   domain.ContestFormat(input.Format),
-		Visibility:               domain.ContestVisibility(input.Visibility),
-		Participation:            domain.ContestParticipation(input.Participation),
-		FreezeMinutes:            input.FreezeMinutes,
-		PenaltyMinutes:           input.PenaltyMinutes,
+		Format:         domain.ContestFormat(input.Format),
+		Visibility:     domain.ContestVisibility(input.Visibility),
+		Participation:  domain.ContestParticipation(input.Participation),
+		FreezeMinutes:  contestRuleDefault(input.Format, input.FreezeMinutes, 60),
+		PenaltyMinutes: contestRuleDefault(input.Format, input.PenaltyMinutes, 20),
+		PenaltyMode:    input.PenaltyMode, Description: input.Description, HideScoreboard: input.HideScoreboard,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
 		Problems:                 input.Problems,
 	})
@@ -603,7 +611,18 @@ func (s *Server) getContest(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, contest)
+	access, err := s.domainService.ContestAccess(u.ID, contestID, time.Now().UTC())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	if !access.ReadProblems {
+		contest.Problems = []domain.ContestProblem{}
+	}
+	httpx.Write(w, r, http.StatusOK, struct {
+		domain.Contest
+		Permissions domain.ContestAccess `json:"permissions"`
+	}{contest, access})
 }
 
 func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
@@ -614,22 +633,42 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Name                     *string    `json:"name"`
-		StartsAt                 *time.Time `json:"startsAt"`
-		EndsAt                   *time.Time `json:"endsAt"`
-		FreezeMinutes            *int       `json:"freezeMinutes"`
-		PenaltyMinutes           *int       `json:"penaltyMinutes"`
-		MaxSubmissionsPerProblem *int       `json:"maxSubmissionsPerProblem"`
-		Reason                   string     `json:"reason"`
+		Name                     *string                      `json:"name"`
+		StartsAt                 *time.Time                   `json:"startsAt"`
+		EndsAt                   *time.Time                   `json:"endsAt"`
+		FreezeMinutes            *int                         `json:"freezeMinutes"`
+		PenaltyMinutes           *int                         `json:"penaltyMinutes"`
+		MaxSubmissionsPerProblem *int                         `json:"maxSubmissionsPerProblem"`
+		Description              *string                      `json:"description"`
+		Format                   *domain.ContestFormat        `json:"format"`
+		Participation            *domain.ContestParticipation `json:"participation"`
+		PenaltyMode              *string                      `json:"penaltyMode"`
+		HideScoreboard           *bool                        `json:"hideScoreboard"`
+		Problems                 *[]domain.ContestProblem     `json:"problems"`
+		Reason                   string                       `json:"reason"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest update", nil)
 		return
 	}
+	if input.Problems != nil {
+		current, ok := s.domainService.Contest(contestID)
+		access, err := s.domainService.ContestAccess(u.ID, contestID, time.Now().UTC())
+		if !ok || err != nil || !access.Manage {
+			s.writeDomainError(w, r, domain.ErrForbidden)
+			return
+		}
+		if err := s.validateContestProblems(u.ID, *input.Problems, current.Problems); err != nil {
+			s.writeDomainError(w, r, err)
+			return
+		}
+	}
 	updated, err := s.domainService.UpdateContest(u.ID, contestID, domain.ContestUpdate{
 		Name: input.Name, StartsAt: input.StartsAt, EndsAt: input.EndsAt,
 		FreezeMinutes: input.FreezeMinutes, PenaltyMinutes: input.PenaltyMinutes,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem, Reason: input.Reason,
+		Description: input.Description, Format: input.Format, Participation: input.Participation,
+		PenaltyMode: input.PenaltyMode, HideScoreboard: input.HideScoreboard, Problems: input.Problems,
 	})
 	if err != nil {
 		s.writeDomainError(w, r, err)

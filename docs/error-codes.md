@@ -96,3 +96,5 @@ pixeldrain 的 /u/{id}、/l/{id} 分享页链接会被自动解析为直链，�
 | `owner_immovable` | 403 | 团队所有者不可被移除，需先转让 |
 | `conflicting_masks` | 400 | allow/deny/clear 权限位重叠 |
 | `discussion_locked` | 403 | 讨论已锁定 |
+| `contest_submission_required` | 403 | 已报名的赛题必须从比赛入口提交；普通提交和在线运行不可绕过赛制 |
+| `contest_submission_locked` | 429 | 真罚时暂时禁止再次提交本题，`details.until` 为结束时间；其他题目不受影响 |

@@ -1639,7 +1639,8 @@ paths:
         owner; team domains require contest.create in the role bitmap.
         Format defaults (score basis, scoreboard visibility, freeze) follow
         docs/domain-authorization.md. The creator becomes the contest
-        manager.
+        manager. New problem links require edit rights or a published, globally
+        readable problem; unrelated private problems cannot be linked.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
@@ -1661,6 +1662,7 @@ paths:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Contest detail behind the visibility gate
+      description: Includes current per-viewer permissions. The problems array is empty until scoped statement access is available.
       security: [{bearerAuth: []}]
       responses:
         "200":
@@ -1670,7 +1672,8 @@ paths:
               schema: {$ref: '#/components/schemas/ContestEnvelope'}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     patch:
-      summary: Update contest rules (managers, domain admins)
+      summary: Update contest rules (creator, managers, domain or site admins)
+      description: Rules, Markdown introduction and linked problems are validated atomically and audited. Omitted fields are unchanged, including when switching format; explicit zero values remain zero.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
@@ -1722,14 +1725,7 @@ paths:
   /contests/{contestId}/problems/{problemLabel}:
     get:
       summary: Read one contest problem (statement + safe submission config)
-      description: |
-        The only read path for team-private contest problems. Authorization
-        follows the contest rules: contest visibility, then a contestant or
-        manager registration. Contestants must be inside the contest window;
-        contest managers and platform admins bypass it. The problem payload
-        is the reader projection — statements plus the submission config
-        (checker kind, communication mode, header names, wrap presence);
-        secret code assets never appear.
+      description: Eligible contestants may read this contest's linked published problem during the contest window regardless of ordinary problem visibility. Invite-only contests require registration. No global statistics, solve state, editing permissions, revision history or private judge assets are returned. Managers may prepare statements outside the window. This grants no ordinary problem/submit permission.
       security: [{bearerAuth: []}]
       parameters:
         - name: contestId
@@ -1758,12 +1754,12 @@ paths:
     post:
       summary: Submit code or answer files to a contest problem and create submission revision 1
       description: |
-        Requires contest registration (contest.participants) and the contest
-        window to be open. Registered participants receive the temporary
-        in-contest view+submit privilege for the contest's problems, including
-        private ones; the privilege expires automatically at ends_at.
-        Format-specific limits apply before queueing: NOI per-problem
-        submission caps and ACM/CSP rule checks.
+        Requires an open contest window and participation eligibility. Open
+        contests auto-register at submission; domain-members/invite contests
+        require registration. Scoped access includes private linked problems
+        without granting ordinary problem permissions. Submission caps and
+        real-penalty locks are rechecked when creating the judge record.
+        Results follow the same contest policy as detail/history/live reads.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
@@ -1780,6 +1776,8 @@ paths:
           multipart/form-data:
             schema: {$ref: '#/components/schemas/AnswerSubmissionRequest'}
       responses:
+        "429":
+          description: Real penalty temporarily locks this problem; error code contest_submission_locked and details.until contain the expiry. Other problems remain available.
         "202":
           description: Submission queued with contest linkage
           content:
@@ -2231,6 +2229,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/IdeRunResultEnvelope'}
         "400": {description: Invalid language/source or not in the allow-list}
+        "403": {description: Active registered contestants must use the contest submit endpoint (contest_submission_required)}
         "503": {description: Judge unavailable or request cancelled}
   /problems/{slug}/translate:
     post:
@@ -2978,6 +2977,9 @@ paths:
         (open-source policy, ownership, admin) still apply on top.
         `problemSlug` scopes to one problem (problem submission history
         page); `contestId` to one contest; `teamId` alone to a team subject.
+        Contest result projections apply to every list scope. CSP participant
+        records omit judging metrics until the end. Team membership never
+        grants access to another contestant's hidden results.
         Filters compose; limit/cursor paginate (cursor opaque). Invalid
         values return 400 rather than being ignored.
       security: [{bearerAuth: []}]
@@ -3028,7 +3030,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
         "400": {description: "Invalid submission — error.code distinguishes unsupported_language (language gate), problem_not_ready (revision unpublished), judge_config_invalid (e.g. missing interactor), partner_source_mismatch (dual-source needs both sources), testdata_unpublished (publish test data first) and generic invalid_input", content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "403": {description: Problem or team permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Problem or team permission denied; active registered contestants must use the contest submission endpoint (contest_submission_required), content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /submissions/{submissionId}:
     parameters:
@@ -3080,6 +3082,7 @@ paths:
       description: |
         Requires submission visibility and file_read verification (one reusable read proof).
         Input and answer additionally require problem edit permission, matching testdata access.
+        Contest submissions always return 403, including managers and Fully Open.
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.
         Old evaluations read their original file UUIDs; the stored revision is never modified.
         Empty files return preview=""; denied or missing files return an explicit status.
@@ -5324,8 +5327,17 @@ components:
         version: {type: string, pattern: '^[0-9]+-[0-9]+$', description: Stream position for ordering progress snapshots; terminal status takes precedence.}
     SubmissionRevision:
       type: object
-      required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, verdict, score, totalTimeMs, peakMemoryKb, cases, createdAt]
+      required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, createdAt]
+      description: CSP participant views omit all judging metrics, verdicts, cases and progress until the contest ends. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
+      oneOf:
+        - required: [resultVisibility]
+          properties:
+            resultVisibility: {enum: [compile_only]}
+        - required: [verdict, score, totalTimeMs, peakMemoryKb, cases]
+          properties:
+            resultVisibility: {enum: [full]}
       properties:
+        resultVisibility: {type: string, enum: [full, compile_only]}
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}
         trigger: {type: string, enum: [submit, rejudge, appeal, admin]}
@@ -5397,6 +5409,9 @@ components:
         - type: object
           required: [sourceAvailable, codePermission, currentRevision, revisions]
           properties:
+            resultVisibility: {type: string, enum: [full, compile_only]}
+            caseFilesAvailable: {type: boolean, description: Always false for contest submissions.}
+            canRejudge: {type: boolean, description: Contest submissions require contest management permission.}
             source:
               type: string
               description: Present only when open-source policy or an owner/team/admin exception permits reading it.
@@ -5724,7 +5739,7 @@ components:
         error: {nullable: true}
     ContestFormat:
       type: string
-      enum: [fully_open, csp, noi, acm]
+      enum: [fully_open, csp, noi, acm, cf]
     ContestSubmitRequest:
       type: object
       required: [problemLabel, language, source]
@@ -6306,6 +6321,23 @@ components:
       properties:
         withdrawn: {type: boolean, default: false, description: true = withdraw an existing registration.}
         reason: {type: string, minLength: 1, maxLength: 2048}
+    ContestAccess:
+      type: object
+      required: [manage, readProblems, submit, scoreboard, registered]
+      properties:
+        manage: {type: boolean}
+        readProblems: {type: boolean, description: Grants only scoped contest statements during the running window; managers may prepare them beforehand.}
+        submit: {type: boolean}
+        scoreboard: {type: boolean}
+        registered: {type: boolean}
+    ContestProblem:
+      type: object
+      required: [label, problemSlug]
+      properties:
+        label: {type: string, minLength: 1, maxLength: 16}
+        problemSlug: {type: string}
+        points: {type: number, minimum: 0}
+        maxSubmissions: {type: integer, minimum: 0}
     ContestRules:
       type: object
       required: [id, domainId, name, startsAt, endsAt, format, visibility, participation, scoreBasis, scoreboardVisibility, ownScoreVisible, penaltyMinutes, problems, createdBy, createdAt]
@@ -6324,6 +6356,10 @@ components:
         ownScoreVisible: {type: boolean}
         freezeMinutes: {type: integer}
         scoreboardUnfrozenAt: {type: string, format: date-time, nullable: true}
+        penaltyMode: {type: string, enum: [score, submission_lock], default: score, description: Score penalties add ranking time; submission_lock blocks the same problem after an unsuccessful judgment. Compilation/system errors are exempt.}
+        description: {type: string, description: Markdown contest introduction.}
+        hideScoreboard: {type: boolean, default: false}
+        permissions: {$ref: '#/components/schemas/ContestAccess'}
         penaltyMinutes: {type: integer}
         maxSubmissionsPerProblem: {type: integer}
         problems:
@@ -6365,6 +6401,9 @@ components:
       required: [name, startsAt, endsAt, format, problems]
       additionalProperties: false
       properties:
+        description: {type: string, maxLength: 1048576}
+        penaltyMode: {type: string, enum: [score, submission_lock], default: score}
+        hideScoreboard: {type: boolean, default: false}
         domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain; a user UUID = that user's personal domain; a team UUID = team domain"}
         name: {type: string, minLength: 1, maxLength: 128}
         slug: {type: string}
@@ -6373,9 +6412,9 @@ components:
         format: {$ref: '#/components/schemas/ContestFormat'}
         visibility: {type: string, enum: [domain, global]}
         participation: {type: string, enum: [open, domain_members, invite]}
-        freezeMinutes: {type: integer, minimum: 0}
-        penaltyMinutes: {type: integer, minimum: 0}
-        maxSubmissionsPerProblem: {type: integer, minimum: 1, description: Required for noi format}
+        freezeMinutes: {type: integer, minimum: 0, maximum: 525600, description: Defaults to 60 for ACM/CF and 0 otherwise; an explicit zero disables freezing.}
+        penaltyMinutes: {type: integer, minimum: 0, maximum: 525600, description: Defaults to 20 for ACM/CF and 0 otherwise; an explicit zero disables penalties.}
+        maxSubmissionsPerProblem: {type: integer, minimum: 0, description: Required for noi format}
         problems:
           type: array
           minItems: 1
@@ -6384,20 +6423,26 @@ components:
             required: [label, problemSlug]
             additionalProperties: false
             properties:
-              label: {type: string, minLength: 1, maxLength: 8}
+              label: {type: string, minLength: 1, maxLength: 16}
               problemSlug: {type: string}
               points: {type: number}
-              maxSubmissions: {type: integer, minimum: 1}
+              maxSubmissions: {type: integer, minimum: 0}
     ContestUpdateRequest:
       type: object
       required: [reason]
       additionalProperties: false
       properties:
+        description: {type: string, maxLength: 1048576}
+        penaltyMode: {type: string, enum: [score, submission_lock], default: score}
+        hideScoreboard: {type: boolean, default: false}
+        format: {$ref: '#/components/schemas/ContestFormat'}
+        participation: {type: string, enum: [open, domain_members, invite]}
+        problems: {type: array, minItems: 1, items: {$ref: '#/components/schemas/ContestProblem'}}
         name: {type: string, minLength: 1, maxLength: 128}
         startsAt: {type: string, format: date-time}
         endsAt: {type: string, format: date-time}
-        freezeMinutes: {type: integer, minimum: 0}
-        penaltyMinutes: {type: integer, minimum: 0}
+        freezeMinutes: {type: integer, minimum: 0, maximum: 525600, description: Omitted leaves the current value unchanged; zero disables freezing.}
+        penaltyMinutes: {type: integer, minimum: 0, maximum: 525600, description: Omitted leaves the current value unchanged; zero disables penalties.}
         maxSubmissionsPerProblem: {type: integer, minimum: 0}
         reason: {type: string, minLength: 1, maxLength: 2048}
 

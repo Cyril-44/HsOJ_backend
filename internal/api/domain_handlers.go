@@ -16,48 +16,33 @@ import (
 	"hsoj/internal/problem"
 )
 
-// contestProblemStore layers the contest temporary-privilege bypass on top of
-// the normal problem visibility rules used by the judge pipeline.
+// contestProblemStore keeps ordinary reads unchanged and provides explicitly
+// scoped inputs for authorized contest submissions.
 type contestProblemStore struct {
 	judge.ProblemStore
 	system  systemProblemStore
 	domains *domain.Service
 }
 
-// systemProblemStore is the visibility-free read surface reserved for the
-// bypass; *problem.Service implements it.
+// systemProblemStore is the internal read surface used only after checking
+// the particular contest and linked problem; *problem.Service implements it.
 type systemProblemStore interface {
 	SystemProblem(slug string) (problem.ProblemDetail, error)
 	SystemLatestPublishedTestData(slug string) (problem.TestDataRevision, error)
 }
 
-func (s contestProblemStore) bypass(actor uuid.UUID, slug string) bool {
-	return s.domains.ContestProblemBypass(actor, slug, time.Now().UTC())
-}
-
-func (s contestProblemStore) Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error) {
-	if s.bypass(actor, slug) {
-		if detail, err := s.system.SystemProblem(slug); err == nil {
-			return detail, nil
-		}
+// ContestInputs grants only the problem linked to this explicitly authorized
+// contest. Ordinary Problem/Can/TestData calls use the embedded normal store.
+func (s contestProblemStore) ContestInputs(actor, contestID uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
+	if err := s.domains.CheckContestSubmission(actor, contestID, slug, time.Now().UTC()); err != nil {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
 	}
-	return s.ProblemStore.Problem(actor, slug)
-}
-
-func (s contestProblemStore) LatestPublishedTestData(actor uuid.UUID, slug string) (problem.TestDataRevision, error) {
-	if s.bypass(actor, slug) {
-		if revision, err := s.system.SystemLatestPublishedTestData(slug); err == nil {
-			return revision, nil
-		}
+	detail, err := s.system.SystemProblem(slug)
+	if err != nil {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
 	}
-	return s.ProblemStore.LatestPublishedTestData(actor, slug)
-}
-
-func (s contestProblemStore) Can(actor uuid.UUID, slug string, permission problem.Permission) bool {
-	if permission == problem.PermissionView && s.bypass(actor, slug) {
-		return true
-	}
-	return s.ProblemStore.Can(actor, slug, permission)
+	data, err := s.system.SystemLatestPublishedTestData(slug)
+	return detail, data, err
 }
 
 // contestSubmissionSource adapts the judge feed to the scoreboard source.
@@ -72,7 +57,7 @@ func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domai
 		out = append(out, domain.ContestSubmission{
 			ID: item.ID, UserID: item.UserID, ProblemSlug: item.ProblemSlug,
 			CreatedAt: item.CreatedAt, Status: string(item.Status),
-			Verdict: item.Verdict, Score: item.Score,
+			Verdict: item.Verdict, VerdictCode: item.VerdictCode, Score: item.Score, FinishedAt: item.FinishedAt,
 		})
 	}
 	return out
@@ -90,7 +75,10 @@ func parseDomainID(raw string) (uuid.UUID, error) {
 
 func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	var rankErr *domain.RankError
+	var penaltyErr *domain.ContestPenaltyError
 	switch {
+	case errors.As(err, &penaltyErr):
+		httpx.Fail(w, r, http.StatusTooManyRequests, "contest_submission_locked", "this problem is temporarily locked after an unsuccessful submission", map[string]any{"until": penaltyErr.Until})
 	case errors.As(err, &rankErr):
 		offenders := make([]string, 0, len(rankErr.Offenders))
 		for _, id := range rankErr.Offenders {
@@ -280,23 +268,29 @@ func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
 		return
 	}
-	role, registered := s.domainService.ContestParticipantRole(contestID, u.ID)
-	managesContest := registered && role == domain.ParticipantManager
-	if !managesContest && !s.domainService.IsPlatformAdmin(u.ID) {
-		if !registered || role == domain.ParticipantObserver {
-			s.writeDomainError(w, r, domain.ErrNotRegistered)
-			return
-		}
+	access, err := s.domainService.ContestAccess(u.ID, contestID, time.Now().UTC())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	if !access.ReadProblems {
 		if !contest.Running(time.Now().UTC()) {
 			s.writeDomainError(w, r, domain.ErrContestNotRunning)
 			return
 		}
+		s.writeDomainError(w, r, domain.ErrNotRegistered)
+		return
 	}
-	detail, err := s.problemService.SystemReaderProblem(u.ID, target.ProblemSlug)
+	detail, err := s.problemService.SystemReaderProblem(uuid.Nil, target.ProblemSlug)
 	if err != nil {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
 		return
 	}
+	// Contest statements carry no global statistics, solve history or editing rights.
+	detail.Stats, detail.MyStatus, detail.Tags = nil, "", []string{}
+	detail.Difficulty = 0
+	detail.Permissions = &problem.ProblemPermissions{}
+	detail.Revisions, detail.Grants = []problem.Revision{}, []problem.Grant{}
 	if detail.CurrentRevision.TypeCode == "output_only" {
 		if data, err := s.problemService.SystemLatestPublishedTestData(target.ProblemSlug); err == nil {
 			detail.SubmissionFiles, _ = problem.OutputFiles(data)

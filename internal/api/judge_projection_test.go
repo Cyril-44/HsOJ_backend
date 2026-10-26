@@ -189,9 +189,9 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 }
 
 // The contest problem endpoint is the only read path for a team-private
-// contest problem: registered contestants may read it inside the window,
-// observers and unregistered users may not, managers and platform admins
-// bypass the window, and the payload carries the safe submission config.
+// contest problem: eligible contestants may read it inside the window,
+// observers and ineligible users may not, managers and platform admins
+// can prepare outside the window, and only safe submission config is returned.
 func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "cfg-owner@hsoj.local")
@@ -251,8 +251,8 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 		t.Fatalf("private problem must stay hidden on the plain route: %d", record.Code)
 	}
 
-	// Unregistered member: registration required.
-	if record := doJSON(t, s, http.MethodGet, path, memberToken, ""); record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "not_registered") {
+	// Eligible domain members may read linked statements before registering.
+	if record := doJSON(t, s, http.MethodGet, path, memberToken, ""); record.Code != http.StatusOK {
 		t.Fatalf("unregistered read: %d %s", record.Code, record.Body.String())
 	}
 	if err := s.domainService.Register(memberID, runningContest.ID, ""); err != nil {

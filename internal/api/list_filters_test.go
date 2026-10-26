@@ -174,7 +174,8 @@ func TestContestListOwnerAndParticipantFilters(t *testing.T) {
 		input := domain.ContestInput{
 			DomainID: domain.GlobalDomainID, Name: name, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
 			Format: domain.FormatFullyOpen, Participation: domain.ParticipationOpen,
-			Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
+			Visibility: domain.VisibilityDomain,
+			Problems:   []domain.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
 		}
 		if name == "CF Mine" {
 			input.Visibility = domain.VisibilityGlobal

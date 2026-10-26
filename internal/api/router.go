@@ -1953,6 +1953,10 @@ func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
 // as a flat list (unparseable inputs are returned verbatim).
 func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
+	if s.domainService.HasActiveContestProblem(u.ID, chi.URLParam(r, "slug"), time.Now().UTC()) {
+		s.writeJudgeError(w, r, judge.ErrContestSubmissionRequired)
+		return
+	}
 	var input struct {
 		Language string `json:"language"`
 		Source   string `json:"source"`
@@ -1992,7 +1996,12 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err error) {
+	var penalty *domain.ContestPenaltyError
 	switch {
+	case errors.Is(err, judge.ErrContestSubmissionRequired):
+		httpx.Fail(w, r, http.StatusForbidden, "contest_submission_required", "submit this problem through its active contest", nil)
+	case errors.As(err, &penalty), errors.Is(err, domain.ErrContestNotRunning), errors.Is(err, domain.ErrNotRegistered), errors.Is(err, domain.ErrSubmissionLimit), errors.Is(err, domain.ErrContestNotFound), errors.Is(err, domain.ErrForbidden):
+		s.writeDomainError(w, r, err)
 	case errors.Is(err, judge.ErrUnsupportedLanguage):
 		httpx.Fail(w, r, http.StatusBadRequest, "unsupported_language", "language not supported by this problem", nil)
 	case errors.Is(err, judge.ErrProblemNotReady):

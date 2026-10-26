@@ -360,6 +360,7 @@ func TestFixPostAndContestExpose(t *testing.T) {
 	}
 
 	// Contest CRUD over HTTP: create in a team domain, list, patch, expose.
+	contestProblemFixture(t, s, adminID.String(), "whatever", problem.VisibilityPrivate)
 	owner, _ := s.domainService.CreateTeam(adminID, domain.TeamInput{Name: "ExposeTeam", JoinType: domain.JoinOpen})
 	now := time.Now().UTC()
 	request = httptest.NewRequest(http.MethodPost, "/contests", strings.NewReader(

@@ -25,11 +25,12 @@ var (
 	ErrInvalidSubmission   = errors.New("invalid submission")
 	ErrJudgeUnavailable    = errors.New("judge is unavailable")
 	// 细分提交校验失败原因：API 各自映射错误码，前端按码给出准确提示。
-	ErrUnsupportedLanguage   = errors.New("language not supported by this problem")
-	ErrProblemNotReady       = errors.New("problem revision is not published")
-	ErrJudgeConfigInvalid    = errors.New("problem judge configuration is invalid")
-	ErrPartnerSourceMismatch = errors.New("partner source mismatch for communication mode")
-	ErrTestdataUnpublished   = errors.New("problem has no published test data")
+	ErrUnsupportedLanguage       = errors.New("language not supported by this problem")
+	ErrProblemNotReady           = errors.New("problem revision is not published")
+	ErrJudgeConfigInvalid        = errors.New("problem judge configuration is invalid")
+	ErrPartnerSourceMismatch     = errors.New("partner source mismatch for communication mode")
+	ErrTestdataUnpublished       = errors.New("problem has no published test data")
+	ErrContestSubmissionRequired = errors.New("use the contest submission endpoint for this problem")
 )
 
 type ProblemStore interface {
@@ -71,6 +72,7 @@ type SubmissionInput struct {
 }
 
 type SubmissionRevision struct {
+	ResultVisibility   string           `json:"resultVisibility,omitempty"`
 	ID                 uuid.UUID        `json:"id"`
 	RevisionNo         int              `json:"revisionNo"`
 	Trigger            string           `json:"trigger"`
@@ -141,11 +143,14 @@ type Submission struct {
 type SubmissionView struct {
 	Answers []SubmittedAnswer `json:"answers,omitempty"`
 	Submission
-	Source          *string              `json:"source,omitempty"`
-	SourceAvailable bool                 `json:"sourceAvailable"`
-	CodePermission  string               `json:"codePermission"`
-	CurrentRevision SubmissionRevision   `json:"currentRevision"`
-	Revisions       []SubmissionRevision `json:"revisions"`
+	Source             *string              `json:"source,omitempty"`
+	SourceAvailable    bool                 `json:"sourceAvailable"`
+	CodePermission     string               `json:"codePermission"`
+	CurrentRevision    SubmissionRevision   `json:"currentRevision"`
+	Revisions          []SubmissionRevision `json:"revisions"`
+	ResultVisibility   string               `json:"resultVisibility"`
+	CaseFilesAvailable bool                 `json:"caseFilesAvailable"`
+	CanRejudge         bool                 `json:"canRejudge"`
 }
 
 type StoredSubmission struct {
@@ -231,7 +236,28 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if input.TeamID != uuid.Nil && !s.identities.IsTeamMember(input.TeamID, input.Actor) {
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
-	detail, err := s.problems.Problem(input.Actor, input.ProblemSlug)
+	if input.ContestID == uuid.Nil {
+		if gate, ok := s.contestVisibility.(interface {
+			HasActiveContestProblem(uuid.UUID, string, time.Time) bool
+		}); ok && gate.HasActiveContestProblem(input.Actor, input.ProblemSlug, time.Now().UTC()) {
+			return SubmissionView{}, ErrContestSubmissionRequired
+		}
+	}
+	var detail problem.ProblemDetail
+	var contestTests problem.TestDataRevision
+	var err error
+	if input.ContestID != uuid.Nil {
+		store, ok := s.problems.(ContestInputStore)
+		if !ok {
+			return SubmissionView{}, ErrSubmissionForbidden
+		}
+		detail, contestTests, err = store.ContestInputs(input.Actor, input.ContestID, input.ProblemSlug)
+		if err != nil {
+			return SubmissionView{}, err
+		}
+	} else {
+		detail, err = s.problems.Problem(input.Actor, input.ProblemSlug)
+	}
 	if err != nil {
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
@@ -264,7 +290,10 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if len(input.PartnerSourceText) > 1024*1024 {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
-	testdata, err := s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
+	testdata := contestTests
+	if input.ContestID == uuid.Nil {
+		testdata, err = s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
+	}
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
 		return SubmissionView{}, ErrTestdataUnpublished
 	}
@@ -692,6 +721,8 @@ type ContestSubmission struct {
 	Status      SubmissionStatus
 	Verdict     string
 	Score       float64
+	VerdictCode string
+	FinishedAt  *time.Time
 }
 
 // ContestSubmissions returns every submission linked to a contest in
@@ -718,7 +749,8 @@ func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
 		items = append(items, ContestSubmission{
 			ID: stored.ID, UserID: stored.UserID, ProblemSlug: stored.ProblemSlug,
 			CreatedAt: stored.CreatedAt, Status: current.Status, Verdict: current.Verdict,
-			Score: current.Score,
+			Score:       current.Score,
+			VerdictCode: VerdictCode(current.Verdict), FinishedAt: current.FinishedAt,
 		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.Before(items[j].CreatedAt) })
@@ -779,7 +811,14 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionNotFound
 	}
-	if !s.canManageProblem(actor, stored.ProblemSlug) && !s.isSubmissionSubject(actor, stored) && !s.identities.IsAdmin(actor) {
+	if stored.ContestID != uuid.Nil {
+		manage, _, _ := s.contestAccess(actor, stored.ContestID)
+		if !manage {
+			s.mu.Unlock()
+			return SubmissionView{}, ErrSubmissionForbidden
+		}
+	}
+	if stored.ContestID == uuid.Nil && !s.canManageProblem(actor, stored.ProblemSlug) && !s.isSubmissionSubject(actor, stored) && !s.identities.IsAdmin(actor) {
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
@@ -1042,9 +1081,10 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 	canSeeCode := s.canSeeCode(actor, stored)
 	view := SubmissionView{
 		Submission: stored.Submission, SourceAvailable: canSeeCode,
-		CodePermission:  s.codePermission(actor, stored, canSeeCode),
-		CurrentRevision: stored.currentRevision(),
-		Revisions:       append([]SubmissionRevision(nil), stored.revisions...),
+		CodePermission:   s.codePermission(actor, stored, canSeeCode),
+		CurrentRevision:  stored.currentRevision(),
+		Revisions:        append([]SubmissionRevision(nil), stored.revisions...),
+		ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: true,
 	}
 	// Views and queued SSE notifications must not share mutable progress rows.
 	for i := range view.Revisions {
@@ -1061,10 +1101,20 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 		source := stored.source
 		view.Source = &source
 	}
+	s.projectContestView(actor, &view)
 	return view, nil
 }
 
 func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
+	if stored.ContestID != uuid.Nil {
+		manage, _, shared := s.contestAccess(actor, stored.ContestID)
+		if manage || s.isSubmissionSubject(actor, stored) {
+			return true
+		}
+		if !shared {
+			return false
+		}
+	}
 	if s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor) {
 		return true
 	}
@@ -1075,6 +1125,10 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 }
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
+	if stored.ContestID != uuid.Nil {
+		manage, _, shared := s.contestAccess(actor, stored.ContestID)
+		return manage || s.isSubmissionSubject(actor, stored) || shared && stored.currentRevision().IsOpenSource
+	}
 	return stored.currentRevision().IsOpenSource || s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor)
 }
 

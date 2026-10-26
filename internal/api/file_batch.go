@@ -14,8 +14,12 @@ import (
 )
 
 func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecord, error) {
-	if _, err := uuid.Parse(id); err != nil {
+	fileID, err := uuid.Parse(id)
+	if err != nil {
 		return storage.FileRecord{}, storage.ErrInvalid
+	}
+	if allowed, err := s.judgeService.ArtifactDownloadAllowed(actor, fileID); err != nil || !allowed {
+		return storage.FileRecord{}, storage.ErrForbidden
 	}
 	record, err := s.storageService.Record(id)
 	if err != nil {

@@ -270,10 +270,11 @@ filtered and toggled in one click):
 
 | Format | Submissions | Score basis | Own score | Scoreboard | Ranking |
 | --- | --- | --- | --- | --- | --- |
-| `fully_open` | free | best | live | live | max score, earliest full score breaks ties |
+| `fully_open` | free | best | live | live | total score desc, ranking time asc |
 | `csp` | free | last submission | hidden during contest | hidden during contest | total score desc |
 | `noi` | capped per problem (`max_submissions_per_problem`, overridable per contest problem) | best | live | hidden | total score desc |
 | `acm` | free | solved / not solved | live | **frozen** for the trailing `freeze_minutes` | solved count desc, penalty asc |
+| `cf` | free | best points | live | **frozen** for the trailing `freeze_minutes` | total score desc, ranking time asc |
 
 * Visibility/participation: a contest is `visibility='domain'` (listed and
   playable for domain members) or `'global'` (listed site-wide).  A contest
@@ -283,20 +284,39 @@ filtered and toggled in one click):
 * `participation` gates registration: `open` (anyone), `domain_members`
   (membership check via `domain.members`), `invite` (valid
   `contest.invitations` token required).
-* ACM freeze: `freeze_started_at = ends_at - freeze_minutes`.  While
+* ACM/CF freeze: `freeze_started_at = ends_at - freeze_minutes`.  While
   `freeze_started_at ≤ now < scoreboard_unfrozen_at` (unfrozen defaults to
   `ends_at`, managers may set it earlier), non-privileged scoreboard readers
   see the snapshot computed **from submissions with `created_at <
   freeze_started_at`**; rows that changed inside the window render as
   `frozen: true` with masked scores.  Contest managers (`role='manager'`),
   domain admins and site admins always see the live board.
-* Every rules mutation (schedule, format, freeze, caps) appends a
-  `contest.revisions` snapshot with actor and reason — the same immutable
-  revision/restore contract as problems and posts.
+* Freeze/penalty defaults are 60/20 minutes for ACM and CF; all other formats
+  default to 0/0. Explicit zero values are preserved. `hideScoreboard` disables
+  the scoreboard independently of the format. CF currently uses best points
+  with a ranking-time tie-break; it does not implement time-decaying scores.
+* `penaltyMode=score` adds ranking minutes; `submission_lock` blocks only the
+  failed problem until judging completion plus `penaltyMinutes`. Compilation
+  and system errors do not trigger either penalty. Real penalties never add
+  the same minutes to ranking again.
+* Managers, domain administrators and site administrators can edit the
+  introduction, schedule, format, participation, problems, freeze, penalties and
+  caps. Every mutation writes `domain.contests` and immutable
+  `audit.row_history` in one transaction; restore appends history.
 * `POST /contests/{contestId}/submit` re-uses the judge pipeline: it inserts
   `judge.submissions` with `contest_id` set, then the normal
   submission-revision/job flow.  The scoreboard is derived, never stored, so a
   rejudge automatically re-ranks.
+* Statements and submissions name the contest and problem label. Eligible
+  contestants receive only scoped access to the published statement and safe
+  submission configuration, without global problem statistics, tags, editing
+  privileges or judge assets. Ordinary statement permissions are unchanged.
+  Registered contestants cannot use ordinary submission or IDE endpoints for
+  the same active contest problem.
+* CSP participants see compilation information only until the contest ends;
+  detail, list, result, history and live streams use the same projection.
+  Every contest format permanently excludes testcase files and checker
+  diagnostics from result views and rejects their preview/raw/batch downloads.
 
 ## 6. Content visibility defaults
 

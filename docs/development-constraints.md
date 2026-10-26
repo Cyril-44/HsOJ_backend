@@ -102,3 +102,15 @@ change.
     Section/sample content and order are revisioned and deeply copied. PDF
     references must resolve to application/pdf assets. Statement samples are
     presentation content, not judge testdata.
+
+13. Contest statement and submit access must name the particular contest and
+    its linked problem. Never turn participation into an ordinary problem grant.
+    Registered contestants use contest submission endpoints for linked problems;
+    ordinary submission and IDE paths must not bypass competition rules.
+    CSP participant results expose only compilation information until the end,
+    including history, lists and live events. Every contest format hides all
+    testcase file details and downloads, including stored artifact UUIDs.
+    Managers can edit contest rules; invalid edits must be atomic and successful
+    edits retain immutable history. Zero freeze/penalty values are meaningful.
+    Real penalties lock only the failed problem from judging completion;
+    compiler/system failures are exempt, and score penalties never lock submits.

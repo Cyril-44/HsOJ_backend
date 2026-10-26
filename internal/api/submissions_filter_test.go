@@ -285,12 +285,12 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	}
 
 	// Team member view: the author (team owner) is a member, so the stream
-	// holds their six personal-subject records plus the team-subject record
-	// (7 in total); the other team's submission never appears.
+	// holds visible personal/team records. A hidden contest's submission is
+	// not exposed through team membership; the other team stays isolated too.
 	memberToken := loginForSubFilter(t, s, "sf-teamuser@hsoj.local")
 	record := requestSubmissions(t, s, memberToken, "?scope=team&teamId="+f.team.ID.String())
 	slugs := record.slugs
-	if len(slugs) != 7 {
+	if len(slugs) != 6 {
 		t.Fatalf("team stream size: %d %v", len(slugs), slugs)
 	}
 	for _, id := range record.ids {

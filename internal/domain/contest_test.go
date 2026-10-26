@@ -42,6 +42,9 @@ func newContestFixture(t *testing.T, format ContestFormat, startsAt, endsAt time
 			{Label: "B", ProblemSlug: "beta", Points: 100},
 		},
 	}
+	if format == FormatACM || format == FormatCF {
+		input.FreezeMinutes, input.PenaltyMinutes = 60, 20
+	}
 	if extra != nil {
 		extra(&input)
 	}
@@ -133,24 +136,24 @@ func TestContestSubmitGate(t *testing.T) {
 	}
 }
 
-func TestContestProblemBypass(t *testing.T) {
+func TestHasActiveContestProblem(t *testing.T) {
 	now := time.Now().UTC()
 	f := newContestFixture(t, FormatFullyOpen, now.Add(-time.Minute), now.Add(time.Hour), nil)
 	outsider := f.service.identities.(*fakeIdentities).add("outsider")
 
-	if !f.service.ContestProblemBypass(f.userA, "alpha", now) {
+	if !f.service.HasActiveContestProblem(f.userA, "alpha", now) {
 		t.Fatal("registered participant must bypass while running")
 	}
-	if f.service.ContestProblemBypass(outsider, "alpha", now) {
+	if f.service.HasActiveContestProblem(outsider, "alpha", now) {
 		t.Fatal("unregistered user must not bypass")
 	}
-	if f.service.ContestProblemBypass(f.userA, "unknown-slug", now) {
+	if f.service.HasActiveContestProblem(f.userA, "unknown-slug", now) {
 		t.Fatal("unlinked problem must not bypass")
 	}
-	if f.service.ContestProblemBypass(f.userA, "alpha", now.Add(2*time.Hour)) {
+	if f.service.HasActiveContestProblem(f.userA, "alpha", now.Add(2*time.Hour)) {
 		t.Fatal("bypass must expire after the contest ends")
 	}
-	if f.service.ContestProblemBypass(f.userA, "alpha", now.Add(-time.Hour)) {
+	if f.service.HasActiveContestProblem(f.userA, "alpha", now.Add(-time.Hour)) {
 		t.Fatal("bypass must not apply before the contest starts")
 	}
 }

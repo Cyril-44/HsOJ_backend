@@ -352,7 +352,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 	// After the contest ends the temporary privilege evaporates: the private
 	// problem is no longer readable or submittable outside the contest.
-	if s.domainService.ContestProblemBypass(mustUUID(contenderID), "contest-secret", now.Add(2*time.Hour)) {
+	if s.domainService.HasActiveContestProblem(mustUUID(contenderID), "contest-secret", now.Add(2*time.Hour)) {
 		t.Fatal("temporary privilege must expire after the contest ends")
 	}
 	if _, err := s.problemService.Problem(mustUUID(contenderID), "contest-secret"); err == nil {

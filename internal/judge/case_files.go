@@ -26,6 +26,9 @@ func (s *Service) CaseFiles(actor, submissionID, revisionID uuid.UUID, caseID st
 	if stored == nil {
 		return nil, ErrSubmissionNotFound
 	}
+	if stored.ContestID != uuid.Nil {
+		return nil, ErrSubmissionForbidden
+	}
 	if !s.canViewSubmission(actor, stored) {
 		return nil, ErrSubmissionForbidden
 	}
