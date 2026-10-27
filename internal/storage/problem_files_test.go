@@ -2,91 +2,93 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"github.com/google/uuid"
+	"hsoj/internal/problem"
+	"hsoj/internal/store"
 	"os"
 	"sync"
 	"testing"
-
-	"github.com/google/uuid"
-	"hsoj/internal/store"
 )
+
+func wireProblemWorkspace(t *testing.T, s *Service, db *sql.DB, owner uuid.UUID, slug string) *problem.Service {
+	t.Helper()
+	p := problem.NewService()
+	if db != nil {
+		if err := p.UseDatabase(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := p.Editor(owner, slug); errors.Is(err, problem.ErrNotFound) {
+		if _, err := p.CreateProblem(owner, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Files"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144}); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	s.SetProblemFileRevisionHook(p.RecordFileRevision)
+	if db == nil {
+		s.SetProblemFileHeadReader(p.CurrentFileManifest)
+	}
+	return p
+}
 
 func TestWholeProblemFileHistory(t *testing.T) {
 	ctx := context.Background()
 	owner := uuid.New()
 	s, _ := New("", "", "", "", false, nil)
 	slug := "whole-files"
-	operation := uuid.New()
-	prepare := func(name, content string) FileRecord {
-		t.Helper()
-		f, err := s.PrepareProblemFile(ctx, owner, slug, name, content, "text/plain")
+	p := wireProblemWorkspace(t, s, nil, owner, slug)
+	prepare := func(name string) FileRecord {
+		f, err := s.PrepareProblemFile(ctx, owner, slug, name, "immutable", "text/plain")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return *f
 	}
-	first := prepare("cases/1.in", "old")
-	second := prepare("cases/2.in", "second")
-	if err := s.CommitProblemFiles(ctx, owner, slug, operation, "upload", "batch", []FileRecord{first, second}, nil); err != nil {
-		t.Fatal(err)
-	}
-	third := prepare("cases/3.in", "third")
-	if err := s.CommitProblemFiles(ctx, owner, slug, operation, "upload", "batch", []FileRecord{third}, nil); err != nil {
-		t.Fatal(err)
-	}
-	history, err := s.ProblemFileHistory(ctx, slug, 0, 30)
-	if err != nil || len(history.Items) != 1 || history.Items[0].ChangeCount != 3 || history.Items[0].FirstRevision != 1 || history.Items[0].Revision != 2 {
-		t.Fatalf("chunks not grouped: %+v %v", history, err)
-	}
-	detail, err := s.ProblemFileHistoryDetail(ctx, slug, operation)
-	if err != nil || len(detail.Files) != 3 || len(detail.Changes) != 3 {
-		t.Fatalf("whole snapshot: %+v %v", detail, err)
-	}
-	if _, err := s.ProblemFileHistoryDetail(ctx, "another-problem", operation); !errors.Is(err, ErrNotFound) {
-		t.Fatal("cross-problem history exposed")
-	}
-	if err := s.CommitProblemFiles(ctx, uuid.New(), slug, operation, "upload", "reused", []FileRecord{prepare("foreign", "bytes")}, nil); !errors.Is(err, ErrInvalid) {
-		t.Fatal("foreign actor reused operation")
-	}
-	replacement := prepare(first.Path, "new")
-	if err := s.CommitProblemFiles(ctx, owner, slug, uuid.New(), "upload", "replace", []FileRecord{replacement}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MoveProblemFiles(ctx, owner, slug, []FileMove{{FileID: replacement.ID, Path: "renamed/1.in"}, {FileID: second.ID, Path: "renamed/2.in"}}, "directory move", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.MoveProblemFiles(ctx, owner, slug, []FileMove{{FileID: replacement.ID, Path: "cases/3.in"}}, "collision", nil); !errors.Is(err, ErrHistoryConflict) {
-		t.Fatal("occupied target replaced without confirmation")
-	}
-	if err := s.DeleteProblemFiles(ctx, owner, slug, []string{replacement.ID, second.ID}, "batch delete", nil); err != nil {
-		t.Fatal(err)
-	}
-	history, err = s.ProblemFileHistory(ctx, slug, 0, 2)
-	if err != nil || len(history.Items) != 2 || history.NextCursor == 0 || history.Items[0].ChangeCount != 2 || history.CurrentRevision != 5 {
-		t.Fatalf("history pagination: %+v %v", history, err)
-	}
-	page, err := s.ProblemFileHistory(ctx, slug, history.NextCursor, 2)
-	if err != nil || len(page.Items) != 2 || page.Items[1].ID != operation {
-		t.Fatalf("earlier operations: %+v %v", page, err)
-	}
-	if err := s.RestoreProblemFiles(ctx, owner, slug, operation, history.CurrentRevision-1, "stale", nil); !errors.Is(err, ErrHistoryConflict) {
-		t.Fatal("stale restore overwrote newer files")
-	}
-	if err := s.RestoreProblemFiles(ctx, owner, slug, operation, history.CurrentRevision, "restore batch", nil); err != nil {
-		t.Fatal(err)
-	}
-	files := s.ProblemFiles(slug)
-	if len(files) != 3 || files[0].ID != first.ID || files[0].Path != "cases/1.in" {
-		t.Fatalf("whole restore: %+v", files)
-	}
-	for _, f := range []FileRecord{first, replacement, second, third} {
-		if _, err := s.Get(ctx, f.ID); err != nil {
-			t.Fatalf("history object no longer readable: %v", err)
+	first, second, third := prepare("1.in"), prepare("2.in"), prepare("3.in")
+	operation := uuid.New()
+	for _, files := range [][]FileRecord{{first, second}, {third}} {
+		if err := s.CommitProblemFiles(ctx, owner, slug, operation, "upload", "batch", files, nil); err != nil {
+			t.Fatal(err)
 		}
 	}
-	after, _ := s.ProblemFileHistory(ctx, slug, 0, 30)
-	if len(after.Items) != 5 || after.Items[0].Action != "restore" || after.Items[0].RestoredFrom == nil || *after.Items[0].RestoredFrom != operation {
-		t.Fatalf("restore rewrote history: %+v", after)
+	history, err := p.History(owner, slug, "files", 1, 20)
+	if err != nil || history.Total != 1 {
+		t.Fatal("chunks split", err)
+	}
+	original := history.Items[0]
+	files, err := s.ProblemFilesAt(ctx, slug, original.FileManifestID)
+	if err != nil || len(files) != 3 {
+		t.Fatal("manifest lost", err)
+	}
+	if err := s.CommitProblemFiles(ctx, uuid.New(), slug, operation, "upload", "foreign", []FileRecord{prepare("foreign")}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatal("foreign operation reused", err)
+	}
+	if err := s.MoveProblemFiles(ctx, owner, slug, []FileMove{{FileID: first.ID, Path: "2.in"}}, "collision", nil); !errors.Is(err, ErrHistoryConflict) {
+		t.Fatal("occupied destination accepted", err)
+	}
+	if err := s.DeleteProblemFiles(ctx, owner, slug, []string{first.ID, second.ID}, "batch delete", nil); err != nil {
+		t.Fatal(err)
+	}
+	editor, _ := p.Editor(owner, slug)
+	if _, err := p.RestoreEditor(owner, slug, original.ID, editor.Version-1, []string{"files"}, "stale"); !errors.Is(err, problem.ErrRevisionConflict) {
+		t.Fatal("stale restore accepted")
+	}
+	if _, err := p.RestoreEditor(owner, slug, original.ID, editor.Version, []string{"files"}, "restore files"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.ProblemFiles(slug)) != 3 {
+		t.Fatal("restore did not select historical manifest")
+	}
+	for _, file := range files {
+		if bytes, err := s.Get(ctx, file.ID); err != nil || bytes != "immutable" {
+			t.Fatal("historical bytes lost")
+		}
+	}
+	if history, err := p.History(owner, slug, "files", 1, 20); err != nil || history.Total != 3 {
+		t.Fatal("restore rewrote history")
 	}
 }
 
@@ -95,35 +97,32 @@ func TestLiveWholeProblemFileConcurrentSnapshots(t *testing.T) {
 	if dsn == "" {
 		t.Skip("isolated PostgreSQL required")
 	}
-	st, err := store.Open(dsn)
+	db, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.DB.Close()
-	ctx := context.Background()
-	owner := uuid.New()
-	slug := "whole-" + uuid.NewString()
-	if _, err = st.DB.Exec(`INSERT INTO auth.users(id,email,password_hash) VALUES($1,$2,'fixture')`, owner, owner.String()+"@file-history.local"); err != nil {
+	defer db.DB.Close()
+	owner, slug := uuid.New(), "whole-"+uuid.NewString()
+	if _, err := db.DB.Exec(`INSERT INTO auth.users(id,email,password_hash)VALUES($1,$2,'fixture')`, owner, owner.String()+"@files.example"); err != nil {
 		t.Fatal(err)
 	}
 	endpoint := s3Fixture(t)
 	open := func() *Service {
-		s, err := New(endpoint, "fixture", "fixture", "file-history", false, st.DB)
+		s, err := New(endpoint, "fixture", "fixture", "file-history", false, db.DB)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 	s := open()
+	p := wireProblemWorkspace(t, s, db.DB, owner, slug)
 	var wg sync.WaitGroup
 	failures := make(chan error, 8)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := s.PutNamed(ctx, ProblemFile, owner, slug, uuid.NewString()+".in", "bytes", "text/plain")
+	for range 8 {
+		wg.Go(func() {
+			_, err := s.PutNamed(context.Background(), ProblemFile, owner, slug, uuid.NewString()+".in", "bytes", "text/plain")
 			failures <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(failures)
@@ -132,28 +131,11 @@ func TestLiveWholeProblemFileConcurrentSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	history, err := open().ProblemFileHistory(ctx, slug, 0, 30)
-	if err != nil || history.CurrentRevision != 8 || len(history.Items) != 8 || len(open().ProblemFiles(slug)) != 8 {
-		t.Fatalf("concurrent snapshots lost files: %+v %v", history, err)
+	history, err := p.History(owner, slug, "files", 1, 30)
+	if err != nil || history.Total != 8 || len(open().ProblemFiles(slug)) != 8 {
+		t.Fatal("concurrent manifests lost files", err)
 	}
-	for i, e := range history.Items {
-		if e.Revision != int64(8-i) || e.FileCount != 8-i {
-			t.Fatalf("invalid sequence: %+v", history)
-		}
-	}
-	detail, err := open().ProblemFileHistoryDetail(ctx, slug, history.Items[7].ID)
-	if err != nil || len(detail.Files) != 1 {
-		t.Fatalf("first immutable snapshot: %+v %v", detail, err)
-	}
-	if err := open().RestoreProblemFiles(ctx, owner, slug, detail.Entry.ID, 8, "restore first", nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(open().ProblemFiles(slug)) != 1 {
-		t.Fatal("restore did not replace whole file space")
-	}
-	for _, query := range []string{`UPDATE storage.problem_file_revisions SET reason='changed' WHERE problem_slug=$1`, `DELETE FROM storage.problem_file_revisions WHERE problem_slug=$1`, `UPDATE storage.problem_file_entries SET path='changed' WHERE revision_id IN(SELECT id FROM storage.problem_file_revisions WHERE problem_slug=$1)`} {
-		if _, err := st.DB.Exec(query, slug); err == nil {
-			t.Fatal("immutable snapshot was mutable")
-		}
+	if editor, err := p.Editor(owner, slug); err != nil || editor.Version != 9 {
+		t.Fatal("global head lost operations", err)
 	}
 }

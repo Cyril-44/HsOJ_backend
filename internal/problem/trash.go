@@ -1,6 +1,9 @@
 package problem
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,33 +18,58 @@ import (
 type DeletedProblemSummary struct {
 	Slug      string    `json:"slug"`
 	Title     string    `json:"title"`
-	DomainID  uuid.UUID `json:"domainId"`
 	DeletedAt time.Time `json:"deletedAt"`
 	DeletedBy uuid.UUID `json:"deletedBy"`
 	Reason    string    `json:"reason,omitempty"`
 }
 
-// AdminProblemTrash lists soft-deleted problems for the recycle bin,
+// AdminProblemTrashPage lists one page of soft-deleted problems,
 // newest deletion first.  Platform administrators only; q filters by
 // case-insensitive slug/title substring; acceptLanguage steers the title
 // locale selection (RFC 7231 Accept-Language, "*" and q-values honored).
-func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) []DeletedProblemSummary {
-	if s.db != nil {
-		var dbResult0 []DeletedProblemSummary
-		databaseError := s.runDatabase("", actor, false, "AdminProblemTrash", "", func(rows *Service) error {
-			dbResult0 = rows.AdminProblemTrash(actor, acceptLanguage, q)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0
-	}
-
+func (s *Service) AdminProblemTrashPage(actor uuid.UUID, acceptLanguage, q string, page, size int) ([]DeletedProblemSummary, int, error) {
 	if s.identities == nil || !s.identities.IsAdmin(actor) {
-		return nil
+		return nil, 0, ErrNotFound
 	}
 	needle := strings.ToLower(strings.TrimSpace(q))
+	if s.db != nil {
+		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return nil, 0, err
+		}
+		defer tx.Rollback()
+		prefix := `WITH matches AS (SELECT p.slug,p.deleted_at,r.created_by,r.reason,c.summary->'branches' branches FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN problem.content_versions c ON c.id=r.content_id WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(p.slug),$1)>0 OR EXISTS(SELECT 1 FROM jsonb_array_elements(c.summary->'branches') b WHERE strpos(lower(b->>'title'),$1)>0)))`
+		var total int
+		if err := tx.QueryRow(prefix+` SELECT count(*) FROM matches`, needle).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		rows, err := tx.Query(prefix+` SELECT slug,deleted_at,COALESCE(created_by,'`+zeroID+`'),reason,branches FROM matches ORDER BY deleted_at DESC,slug COLLATE "C" LIMIT $2 OFFSET $3`, needle, size, (page-1)*size)
+		if err != nil {
+			return nil, 0, err
+		}
+		out := []DeletedProblemSummary{}
+		for rows.Next() {
+			var entry DeletedProblemSummary
+			var raw []byte
+			var branches []LocalizedContent
+			if err := rows.Scan(&entry.Slug, &entry.DeletedAt, &entry.DeletedBy, &entry.Reason, &raw); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			if err := json.Unmarshal(raw, &branches); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			entry.Title = bestBranchTitle(branches, acceptLanguage)
+			out = append(out, entry)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		return out, total, tx.Commit()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entries := make([]DeletedProblemSummary, 0)
@@ -60,7 +88,6 @@ func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) [
 		entries = append(entries, DeletedProblemSummary{
 			Slug:      p.Slug,
 			Title:     title,
-			DomainID:  p.DomainID,
 			DeletedAt: *p.DeletedAt,
 			DeletedBy: current.CreatedBy,
 			Reason:    current.Reason,
@@ -69,7 +96,8 @@ func (s *Service) AdminProblemTrash(actor uuid.UUID, acceptLanguage, q string) [
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].DeletedAt.After(entries[j].DeletedAt)
 	})
-	return entries
+	start := min((page-1)*size, len(entries))
+	return entries[start:min(start+size, len(entries))], len(entries), nil
 }
 
 // trashMatches reports whether the q needle hits the slug or ANY locale

@@ -30,6 +30,8 @@ func requestDeleteBatch(t *testing.T, s *Server, path, token, action string, ids
 	}
 	r.Header.Set("Idempotency-Key", uuid.NewString())
 	w := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(w, r)
 	return w
 }
@@ -48,7 +50,7 @@ func deleteFixtureFiles(t *testing.T, s *Server, owner uuid.UUID, slug string, n
 func TestProblemFileDeleteBatchOneVerification(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
 	owner, _ := s.auth.ParseAccess(token)
-	mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, problem.VisibilityPrivate, false)
+	mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, false, false)
 	ids := deleteFixtureFiles(t, s, owner, "delete-batch", 60)
 	w := requestDeleteBatch(t, s, "/problems/delete-batch/files/delete-batch", token, "problem_write", append(ids, ids[0]))
 	if w.Code != 200 || calls.Load() != 1 {
@@ -69,11 +71,18 @@ func TestProblemFileDeleteBatchOneVerification(t *testing.T) {
 	if len(s.storageService.ProblemFiles("delete-batch")) != 0 {
 		t.Fatal("partial deletion")
 	}
-	history, err := s.storageService.ProblemFileHistory(context.Background(), "delete-batch", 0, 100)
-	if err != nil || len(history.Items) != 61 || history.Items[0].Action != "delete" || history.Items[0].ChangeCount != 60 {
+	history, err := s.problemService.History(owner, "delete-batch", "files", 1, 100)
+	if err != nil || len(history.Items) != 61 || history.Items[0].Action != "files_delete" {
 		t.Fatalf("whole-operation history: %+v %v", history, err)
 	}
-	if err := s.storageService.RestoreProblemFiles(context.Background(), owner, "delete-batch", history.Items[1].ID, history.CurrentRevision, "restore file space", nil); err != nil {
+	if err := func() error {
+		editor, err := s.problemService.Editor(owner, "delete-batch")
+		if err != nil {
+			return err
+		}
+		_, err = s.problemService.RestoreEditor(owner, "delete-batch", history.Items[1].ID, editor.Version, []string{"files"}, "restore file space")
+		return err
+	}(); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.storageService.ProblemFiles("delete-batch")) != 60 {
@@ -91,11 +100,12 @@ func TestProblemFileDeleteBatchRejectsWholeSelection(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := fixServer(t)
 			owner, token := fixUser(t, s, "owner@delete.local")
-			mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, problem.VisibilityPrivate, false)
+			mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, false, false)
 			ids := deleteFixtureFiles(t, s, owner, "delete-batch", 2)
 			want := 400
 			switch mode {
 			case "foreign":
+				mustCreateProblem(t, s, owner, "other-problem", uuid.Nil, false, false)
 				other := deleteFixtureFiles(t, s, owner, "other-problem", 1)
 				ids = append(ids, other[0])
 				want = 404
@@ -111,8 +121,8 @@ func TestProblemFileDeleteBatchRejectsWholeSelection(t *testing.T) {
 			case "empty":
 				ids = nil
 			case "referenced":
-				payload := fmt.Sprintf(`{"expectedVersion":0,"typeCode":"traditional","groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":%q},"expectedOutput":{"fileId":%q}}]}],"reason":"reference fixture"}`, ids[1], ids[1])
-				if w := doJSON(t, s, http.MethodPut, "/problems/delete-batch/testdata/draft", token, payload); w.Code != 200 {
+				payload := fmt.Sprintf(`{"groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":%q},"expectedOutput":{"fileId":%q}}]}]}`, ids[1], ids[1])
+				if w := patchEditorJSON(t, s, "delete-batch", token, `{"testdata":`+payload+`}`); w.Code != 200 {
 					t.Fatal(w.Code, w.Body.String())
 				}
 				want = 409
@@ -147,7 +157,7 @@ func TestProblemFileDeleteBatchRejectsWholeSelection(t *testing.T) {
 func TestDeleteBatchCaptchaCannotBeSkipped(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
 	owner, _ := s.auth.ParseAccess(token)
-	mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, problem.VisibilityPrivate, false)
+	mustCreateProblem(t, s, owner, "delete-batch", uuid.Nil, false, false)
 	ids := deleteFixtureFiles(t, s, owner, "delete-batch", 2)
 	for _, action := range []string{"", "file_write"} {
 		w := requestDeleteBatch(t, s, "/problems/delete-batch/files/delete-batch", token, action, ids)

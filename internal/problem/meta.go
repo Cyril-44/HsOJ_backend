@@ -139,7 +139,6 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	if _, ok := p.currentRevision(); !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
-	p.preservePublishedMetadata()
 	if update.Tags != nil {
 		for i, name := range names {
 			names[i] = s.ensureTagLocked(name)
@@ -163,6 +162,16 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 // forks into case variants.
 func (s *Service) ensureTagLocked(name string) string {
 	key := strings.ToLower(name)
+	if s.tagLookup != nil {
+		t, found, err := s.tagLookup(name)
+		if err != nil {
+			panic(err)
+		}
+		if found {
+			s.tagsByKey[key] = t
+			return t.Name
+		}
+	}
 	if existing, ok := s.tagsByKey[key]; ok {
 		return existing.Name
 	}
@@ -223,17 +232,5 @@ func (s *Service) ListTags(q string, limit int) []Tag {
 // viewMetaLocked projects the metadata onto the wire shape: canonical tag
 // spellings and the unrated default.
 func (s *Service) viewMetaLocked(p *storedProblem) ([]string, Difficulty) {
-	names := make([]string, 0)
-	for _, name := range p.meta.TagNames {
-		if canonical, ok := s.canonicalTagName(name); ok {
-			names = append(names, canonical)
-		} else {
-			names = append(names, name)
-		}
-	}
-	difficulty := p.meta.Difficulty
-	if difficulty < 0 {
-		difficulty = DifficultyUnrated
-	}
-	return names, difficulty
+	return append([]string{}, p.meta.TagNames...), p.meta.Difficulty
 }

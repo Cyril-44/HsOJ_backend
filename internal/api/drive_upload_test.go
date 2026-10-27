@@ -38,6 +38,7 @@ func TestDriveMultipartBinaryAndVersionHistory(t *testing.T) {
 		writeBatchPart(t, form, "fixture.bin", content)
 	})
 	w := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	if w.Code != 201 || calls.Load() != 1 {
 		t.Fatalf("upload: %d, checks=%d: %s", w.Code, calls.Load(), w.Body.String())
@@ -57,6 +58,7 @@ func TestDriveMultipartBinaryAndVersionHistory(t *testing.T) {
 		writeBatchPart(t, form, "new.txt", "second version\n")
 	})
 	w = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	if w.Code != 201 || calls.Load() != 2 {
 		t.Fatalf("new version: %d, checks=%d: %s", w.Code, calls.Load(), w.Body.String())
@@ -97,6 +99,7 @@ func TestDriveMultipartChecksBeforeReadingBody(t *testing.T) {
 				want = 413
 			}
 			w := httptest.NewRecorder()
+
 			s.Router().ServeHTTP(w, r)
 			if w.Code != want || body.reads != 0 {
 				t.Fatalf("status=%d, reads=%d: %s", w.Code, body.reads, w.Body.String())
@@ -148,6 +151,7 @@ func TestDriveMultipartInvalidRequestsDoNotAppendVersions(t *testing.T) {
 				want = 403
 			}
 			w := httptest.NewRecorder()
+
 			s.Router().ServeHTTP(w, r)
 			if w.Code != want {
 				t.Fatalf("got %d: %s", w.Code, w.Body.String())
@@ -171,6 +175,7 @@ func TestDriveJSONStillReplaysIdempotentWrites(t *testing.T) {
 		r.Header.Set("X-Recaptcha-Token", "file_write")
 		r.Header.Set("Idempotency-Key", key)
 		w := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(w, r)
 		if w.Code != 201 {
 			t.Fatalf("JSON upload %d: %d %s", i, w.Code, w.Body.String())

@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
 
@@ -49,7 +48,7 @@ func writeBatchPart(t *testing.T, form *multipart.Writer, name, content string) 
 func TestProblemFileBatchOneVerificationAndRootPath(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
 	owner, _ := s.auth.ParseAccess(token)
-	mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, problem.VisibilityPrivate, false)
+	mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, false, false)
 	large := strings.Repeat("x", 2<<20+1024)
 	r, _ := batchUploadRequest(t, token, func(form *multipart.Writer) {
 		form.WriteField("path", "nested")
@@ -60,6 +59,8 @@ func TestProblemFileBatchOneVerificationAndRootPath(t *testing.T) {
 		}
 	})
 	w := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(w, r)
 	if w.Code != 201 || calls.Load() != 1 {
 		t.Fatalf("batch: %d, checks=%d: %s", w.Code, calls.Load(), w.Body.String())
@@ -92,7 +93,7 @@ func TestProblemFileBatchValidatesBeforeStoring(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := fixServer(t)
 			owner, token := fixUser(t, s, mode+"@upload.local")
-			mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, problem.VisibilityPrivate, false)
+			mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, false, false)
 			r, raw := batchUploadRequest(t, token, func(form *multipart.Writer) {
 				writeBatchPart(t, form, "first.in", "valid")
 				switch mode {
@@ -112,6 +113,8 @@ func TestProblemFileBatchValidatesBeforeStoring(t *testing.T) {
 				r.Body = io.NopCloser(bytes.NewReader(raw[:len(raw)-12]))
 			}
 			w := httptest.NewRecorder()
+
+			withTestEditorVersion(s, r)
 			s.Router().ServeHTTP(w, r)
 			if w.Code != 400 {
 				t.Fatalf("got %d: %s", w.Code, w.Body.String())
@@ -145,7 +148,7 @@ func TestProblemFileBatchPublishesNothingOnStorageFailure(t *testing.T) {
 	defer provider.Close()
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "partial@upload.local")
-	mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, problem.VisibilityPrivate, false)
+	mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, false, false)
 	store, err := storage.New(strings.TrimPrefix(provider.URL, "http://"), "fixture", "fixture", "fixture-bucket", false, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +160,8 @@ func TestProblemFileBatchPublishesNothingOnStorageFailure(t *testing.T) {
 		}
 	})
 	w := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(w, r)
 	var result struct {
 		Error struct {

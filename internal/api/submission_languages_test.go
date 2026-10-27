@@ -46,14 +46,14 @@ func TestSubmissionRequiresEnabledLanguagesAndPublishedTestdata(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "language-gate@hsoj.local")
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "language-gate", TypeCode: "traditional", Visibility: problem.VisibilityPublic,
+		Slug: "language-gate", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:    []problem.LocalizedContent{{Branch: "Default", Title: "Submission gates"}},
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(owner, created.Slug, created.CurrentRevision.ID, "publish fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, owner, created.Slug, created.CurrentRevision.ID, "publish fixture"); err != nil {
 		t.Fatal(err)
 	}
 	assertError := func(path, body, want string) {
@@ -72,17 +72,17 @@ func TestSubmissionRequiresEnabledLanguagesAndPublishedTestdata(t *testing.T) {
 	}
 	assertError("/submissions", submitBody("python/3"), "unsupported_language")
 	assertError("/submissions", submitBody("cpp/17"), "testdata_unpublished")
-	draft := problem.DraftInput{
+	draft := datasetInput{
 		TypeCode: "traditional", Reason: "save draft fixture",
 		Groups: []problem.DraftGroup{{Name: "all", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}},
 	}
-	saved, err := s.problemService.SaveTestdataDraft(owner, created.Slug, draft)
+	saved, err := saveDatasetDraft(s.problemService, owner, created.Slug, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertError("/submissions", submitBody("cpp/17"), "testdata_unpublished")
 	draft.ExpectedVersion = saved.Version
-	if _, err := s.problemService.PublishTestdataDraft(owner, created.Slug, draft); err != nil {
+	if _, err := publishDataset(s.problemService, owner, created.Slug, draft); err != nil {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"cpp/14", "cpp/17", "cpp/20"} {
@@ -91,7 +91,7 @@ func TestSubmissionRequiresEnabledLanguagesAndPublishedTestdata(t *testing.T) {
 			t.Fatalf("enabled %s: %d %s", ref, record.Code, record.Body.String())
 		}
 	}
-	cleared := doJSON(t, s, http.MethodPatch, "/problems/language-gate/meta", token, `{"languages":[]}`)
+	cleared := patchEditorJSON(t, s, "language-gate", token, `{"metadata":{"languages":[]}}`)
 	if cleared.Code != http.StatusOK {
 		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body.String())
 	}
@@ -103,7 +103,7 @@ func TestSubmissionRequiresEnabledLanguagesAndPublishedTestdata(t *testing.T) {
 	if published, ok := problem.PublishedDetail(view); err != nil || !ok || len(published.Languages) == 0 {
 		t.Fatalf("draft disabled published languages: %v", err)
 	}
-	if _, err := s.problemService.PublishRevision(owner, created.Slug, response.Data.CurrentRevisionID, "publish disabled languages"); err != nil {
+	if _, err := publishStatement(s.problemService, owner, created.Slug, response.Data.CurrentRevisionID, "publish disabled languages"); err != nil {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"cpp/14", "cpp/17", "cpp/20", "python/3", "go"} {

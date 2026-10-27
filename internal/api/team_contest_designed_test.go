@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/domain"
-	"hsoj/internal/problem"
 )
 
 // Acceptance suite for the team/contest designed API batch.
@@ -39,6 +38,7 @@ func TestTeamListScopeAndViewerFields(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/teams?scope="+scope+"&q="+q, nil)
 		request.Header.Set("Authorization", "Bearer "+token)
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusOK {
 			t.Fatalf("list teams scope=%s q=%s: %d %s", scope, q, record.Code, record.Body.String())
@@ -224,7 +224,7 @@ func TestContestRegisterFlow(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "reg-owner@hsoj.local")
 	contenderID, contenderToken := fixUser(t, s, "reg-contender@hsoj.local")
-	contestProblemFixture(t, s, ownerID.String(), "register-task", problem.VisibilityPublic)
+	contestProblemFixture(t, s, ownerID.String(), "register-task", true)
 
 	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "RegTeam", JoinType: domain.JoinOpen})
 	if err != nil {

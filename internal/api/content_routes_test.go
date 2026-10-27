@@ -44,6 +44,8 @@ func doJSON(t *testing.T, s *Server, method, path, token, body string) *httptest
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	return record
 }

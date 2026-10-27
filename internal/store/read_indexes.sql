@@ -1,6 +1,10 @@
-CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_bank_directory ON problem.problems ((data->'problem'->>'bankId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_domain_directory ON problem.problems ((data->'problem'->>'domainId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_published_revision ON problem.revisions (parent_id,((data->>'revisionNo')::int) DESC) WHERE deleted_at IS NULL AND data->>'state'='active' AND data->>'publishedAt' IS NOT NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_grant_subject ON problem.grants ((data->>'subjectKind'),(data->>'subjectId'),parent_id) WHERE deleted_at IS NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_problem ON judge.submissions ((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_member_user ON domain.members (id,parent_id) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS problem_bank_slug ON problem.banks(lower(data->>'slug')) WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_bank_directory ON problem.problems(bank_id,slug COLLATE "C") WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_owner_directory ON problem.problems(owner_id,slug COLLATE "C") WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_revision_history ON problem.revisions(problem_id,revision_no DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_revision_operation ON problem.revisions(problem_id,operation_id,revision_no DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_user ON problem.acl_entries(user_id,revision_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_domain ON problem.acl_entries(domain_id,revision_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -63,9 +64,9 @@ func (s *Server) deleteProblemFileSelection(w http.ResponseWriter, r *http.Reque
 		fileIDs[i] = uuid.MustParse(id)
 	}
 	var blocked map[uuid.UUID][]problem.FileReference
-	err = s.storageService.DeleteProblemFiles(r.Context(), actor.ID, slug, ids, reason, func() error {
+	err = s.storageService.DeleteProblemFiles(r.Context(), actor.ID, slug, ids, reason, func(tx *sql.Tx) error {
 		var err error
-		blocked, err = s.problemService.EditableFileReferences(actor.ID, slug, fileIDs)
+		blocked, err = s.problemService.EditableFileReferencesInTx(actor.ID, slug, fileIDs, tx)
 		if err != nil {
 			return err
 		}

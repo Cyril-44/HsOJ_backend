@@ -25,6 +25,7 @@ func TestAuditLogRecordsAndPages(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+userToken)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("change password: %d %s", record.Code, record.Body.String())
@@ -39,6 +40,7 @@ func TestAuditLogRecordsAndPages(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/admin/users?q=audit-user", nil)
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	var dir struct {
 		Data struct {
@@ -57,6 +59,7 @@ func TestAuditLogRecordsAndPages(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("role change: %d %s", record.Code, record.Body.String())
@@ -67,6 +70,7 @@ func TestAuditLogRecordsAndPages(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/admin/logs"+query, nil)
 		request.Header.Set("Authorization", "Bearer "+adminToken)
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusOK {
 			t.Fatalf("logs %s: %d %s", query, record.Code, record.Body.String())
@@ -115,6 +119,7 @@ func TestAuditLogRecordsAndPages(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/admin/logs", nil)
 	request.Header.Set("Authorization", "Bearer "+userToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("non-admin logs access: %d", record.Code)

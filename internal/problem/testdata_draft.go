@@ -22,7 +22,7 @@ import (
 // immutable published revision — plus, on a type switch, the new problem
 // revision — in one in-memory transaction under the service write lock.
 
-var ErrDraftConflict = errors.New("testdata draft version conflict")
+var ErrRevisionConflict = errors.New("problem revision conflict")
 
 // DraftValidationError is a publish-gate rejection carrying a readable,
 // field-locatable message for the editor UI.
@@ -73,51 +73,14 @@ type TestdataDraft struct {
 	UpdatedBy   uuid.UUID    `json:"updatedBy"`
 }
 
-// DraftGroupSummary exposes scoring history without test file contents.
-type DraftGroupSummary struct {
-	Name                 string   `json:"name"`
-	ScoringType          string   `json:"scoringType"`
-	Score                float64  `json:"score"`
-	CaseCount            int      `json:"caseCount"`
-	DependencyGroupNames []string `json:"dependencyGroupNames,omitempty"`
-}
-
-// DraftHistoryEntry is one immutable save with a bounded per-group summary.
-type DraftHistoryEntry struct {
-	Version     int                 `json:"version"`
-	TypeCode    string              `json:"typeCode"`
-	SubtaskMode bool                `json:"subtaskMode"`
-	Reason      string              `json:"reason,omitempty"`
-	UpdatedAt   time.Time           `json:"updatedAt"`
-	UpdatedBy   uuid.UUID           `json:"updatedBy"`
-	Groups      []DraftGroupSummary `json:"groups"`
-}
-
-// DraftInput is the write shape for save/restore-and-publish.  Field types,
-// asset ownership and permissions are always checked; completeness is not
-// (that is the publish gate).
-type DraftInput struct {
-	ExpectedVersion int          `json:"expectedVersion"`
-	TypeCode        string       `json:"typeCode"`
-	SubtaskMode     bool         `json:"subtaskMode"`
-	Groups          []DraftGroup `json:"groups"`
-	Reason          string       `json:"reason"`
-}
-
 // storedDraft is one history entry (version = index+1).
 type storedDraft struct {
-	TypeCode    string
-	SubtaskMode bool
-	Groups      []DraftGroup
-	Reason      string
-	UpdatedAt   time.Time
-	UpdatedBy   uuid.UUID
-}
-
-// PublishResult is the atomic save-and-publish outcome.
-type PublishResult struct {
-	Draft               TestdataDraft `json:"draft"`
-	PublishedRevisionID uuid.UUID     `json:"publishedRevisionId"`
+	TypeCode    string       `json:"typeCode"`
+	SubtaskMode bool         `json:"subtaskMode"`
+	Groups      []DraftGroup `json:"groups"`
+	Reason      string       `json:"reason"`
+	UpdatedAt   time.Time    `json:"updatedAt"`
+	UpdatedBy   uuid.UUID    `json:"updatedBy"`
 }
 
 const draftCaseTypeMismatch = "all cases must use the page type %q (case %d of group %q is %q)"
@@ -150,24 +113,16 @@ func (s *Service) TestdataDraft(actor uuid.UUID, slug string) (TestdataDraft, er
 // draftViewLocked builds the served snapshot: the latest history entry, or
 // the synthetic version-0 view seeded from the published testdata/defaults.
 func (s *Service) draftViewLocked(p *storedProblem) TestdataDraft {
-	history := p.draftHistory
-	if len(history) > 0 {
-		latest := history[len(history)-1]
-		return storedDraftView(len(history), latest)
+	current := p.Current()
+	if current.TestdataID != uuid.Nil {
+		if draft, ok := s.draftComponents[current.TestdataID]; ok {
+			return storedDraftView(current.RevisionNo, draft)
+		}
+		if len(p.draftHistory) > 0 {
+			return storedDraftView(current.RevisionNo, p.draftHistory[len(p.draftHistory)-1])
+		}
 	}
-	typeCode := p.Current().TypeCode
-	groups := []DraftGroup{{
-		Name: "default", Ordinal: 1, ScoringType: "sum", Score: 100, Cases: []DraftCase{},
-	}}
-	subtaskMode := false
-	if published, ok := s.latestPublishedTestdataLocked(p.ID); ok {
-		groups = draftGroupsFromRevision(published)
-		subtaskMode = len(published.Groups) > 1
-	}
-	return TestdataDraft{
-		Version: 0, TypeCode: typeCode, SubtaskMode: subtaskMode,
-		Groups: groups, UpdatedAt: p.UpdatedAt, UpdatedBy: p.OwnerID,
-	}
+	return TestdataDraft{Version: current.RevisionNo, TypeCode: current.TypeCode, Groups: []DraftGroup{{Name: "default", Ordinal: 1, ScoringType: "sum", Score: 100, Cases: []DraftCase{}}}, UpdatedAt: p.UpdatedAt, UpdatedBy: p.OwnerID}
 }
 
 func storedDraftView(version int, draft storedDraft) TestdataDraft {
@@ -188,70 +143,6 @@ func cloneDraftGroups(in []DraftGroup) []DraftGroup {
 		}
 	}
 	return out
-}
-
-// SaveTestdataDraft validates field types/asset ownership, materializes
-// inline text into new testdata files and appends one immutable history
-// entry.  expectedVersion must equal the current version (len(history)).
-func (s *Service) SaveTestdataDraft(actor uuid.UUID, slug string, input DraftInput) (TestdataDraft, error) {
-	if s.db != nil {
-		var dbResult0 TestdataDraft
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "SaveTestdataDraft", input.Reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.SaveTestdataDraft(actor, slug, input)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	draft, _, err := s.saveDraftAppendLocked(actor, slug, input, nil)
-	return draft, err
-}
-
-// saveDraftAppendLocked is the shared save path for save/restore/publish:
-// normalize assets (IO via the test asset store) before taking the lock,
-// then compare-and-append transactionally.  replace supplies the content for
-// restores (history copy); nil means the request body is the content.
-func (s *Service) saveDraftAppendLocked(actor uuid.UUID, slug string, input DraftInput, replace *storedDraft) (TestdataDraft, int, error) {
-	if !validDraftReason(input.Reason) {
-		return TestdataDraft{}, 0, ErrInvalidInput
-	}
-	var groups []DraftGroup
-	switch {
-	case replace != nil:
-		groups = cloneDraftGroups(replace.Groups)
-	default:
-		normalized, err := s.normalizeDraftAssetsLocked(actor, strings.ToLower(strings.TrimSpace(slug)), input.TypeCode, input.Groups)
-		if err != nil {
-			return TestdataDraft{}, 0, err
-		}
-		groups = normalized
-	}
-	typeCode := input.TypeCode
-	subtaskMode := input.SubtaskMode
-	if replace != nil {
-		typeCode = replace.TypeCode
-		subtaskMode = replace.SubtaskMode
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		return TestdataDraft{}, 0, ErrNotFound
-	}
-	if input.ExpectedVersion != len(p.draftHistory) {
-		return TestdataDraft{}, len(p.draftHistory), ErrDraftConflict
-	}
-	entry := storedDraft{
-		TypeCode: typeCode, SubtaskMode: subtaskMode, Groups: groups,
-		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
-	}
-	p.draftHistory = append(p.draftHistory, entry)
-
-	return storedDraftView(len(p.draftHistory), entry), len(p.draftHistory), nil
 }
 
 // normalizeDraftAssets validates draft shape and materializes {text} assets
@@ -302,161 +193,6 @@ func (s *Service) normalizeDraftAssetsLocked(actor uuid.UUID, slug, typeCode str
 func (s *Service) typeExists(code string) bool {
 	definition, ok := s.types[code]
 	return ok && definition.IsEnabled
-}
-
-// TestdataDraftHistory lists entries from newest to oldest.
-func (s *Service) TestdataDraftHistory(actor uuid.UUID, slug string) ([]DraftHistoryEntry, error) {
-	if s.db != nil {
-		var dbResult0 []DraftHistoryEntry
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, false, "TestdataDraftHistory", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.TestdataDraftHistory(actor, slug)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		return nil, ErrNotFound
-	}
-	history := p.draftHistory
-	out := make([]DraftHistoryEntry, 0, len(history))
-	for i := len(history) - 1; i >= 0; i-- {
-		entry := history[i]
-		groups := make([]DraftGroupSummary, 0, len(entry.Groups))
-		for _, group := range entry.Groups {
-			groups = append(groups, DraftGroupSummary{
-				Name: group.Name, ScoringType: group.ScoringType, Score: group.Score,
-				CaseCount: len(group.Cases), DependencyGroupNames: append([]string(nil), group.DependencyGroupNames...),
-			})
-		}
-		out = append(out, DraftHistoryEntry{
-			Version: i + 1, TypeCode: entry.TypeCode, SubtaskMode: entry.SubtaskMode,
-			Reason: entry.Reason, UpdatedAt: entry.UpdatedAt, UpdatedBy: entry.UpdatedBy,
-			Groups: groups,
-		})
-	}
-	return out, nil
-}
-
-// RestoreTestdataDraft copies one history entry into a new current draft.
-// Old records are never modified or deleted; nothing is published.
-func (s *Service) RestoreTestdataDraft(actor uuid.UUID, slug string, version, expectedVersion int, reason string) (TestdataDraft, error) {
-	if s.db != nil {
-		var dbResult0 TestdataDraft
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "RestoreTestdataDraft", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.RestoreTestdataDraft(actor, slug, version, expectedVersion, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if !validDraftReason(reason) || version < 1 {
-		return TestdataDraft{}, ErrInvalidInput
-	}
-	s.mu.RLock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		s.mu.RUnlock()
-		return TestdataDraft{}, ErrNotFound
-	}
-	if version > len(p.draftHistory) {
-		s.mu.RUnlock()
-		return TestdataDraft{}, ErrNotFound
-	}
-	source := p.draftHistory[version-1]
-	s.mu.RUnlock()
-	draft, _, err := s.saveDraftAppendLocked(actor, slug, DraftInput{
-		ExpectedVersion: expectedVersion, Reason: reason,
-	}, &source)
-	return draft, err
-}
-
-// PublishTestdataDraft atomically validates the draft for completeness,
-// appends the draft history, creates the immutable published testdata
-// revision (and, on a type switch, the new problem revision) and makes it
-// the current published data.  Any failure leaves everything untouched.
-func (s *Service) PublishTestdataDraft(actor uuid.UUID, slug string, input DraftInput) (PublishResult, error) {
-	if s.db != nil {
-		var dbResult0 PublishResult
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "PublishTestdataDraft", input.Reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.PublishTestdataDraft(actor, slug, input)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if !validDraftReason(input.Reason) {
-		return PublishResult{}, ErrInvalidInput
-	}
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	normalized, err := s.normalizeDraftAssetsLocked(actor, slug, input.TypeCode, input.Groups)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		return PublishResult{}, ErrNotFound
-	}
-	if input.ExpectedVersion != len(p.draftHistory) {
-		return PublishResult{}, ErrDraftConflict
-	}
-	if err := s.validateDraftForPublishLocked(p, input.TypeCode, input.SubtaskMode, normalized); err != nil {
-		return PublishResult{}, err
-	}
-	// Type switch: the judge config must already be valid for the target
-	// type; a new problem revision carries it with the statement intact.
-	problemRevision := p.Current()
-	if input.TypeCode != problemRevision.TypeCode {
-		if !s.validTypeLocked(input.TypeCode, problemRevision.TypeConfig) {
-			return PublishResult{}, &DraftValidationError{Message: fmt.Sprintf("typeCode %q 与当前评测配置不匹配：需要先在题目设置中配置该题型的 checker/interactor 等执行配置", input.TypeCode)}
-		}
-		next := problemRevision
-		next.ID = uuid.New()
-		next.RevisionNo = len(p.revisions) + 1
-		next.TypeCode = input.TypeCode
-		next.TypeConfig = cloneMap(problemRevision.TypeConfig)
-		next.CreatedBy = actor
-		next.Reason = strings.TrimSpace(input.Reason)
-		next.CreatedAt = time.Now().UTC()
-		published := next.CreatedAt
-		next.PublishedAt = &published
-		next.State = StateActive
-		next.Branches = cloneBranches(problemRevision.Branches)
-		if _, err := s.commitRevisionLocked(actor, p, next); err != nil {
-			return PublishResult{}, err
-		}
-		problemRevision = next
-	}
-	// Draft history entry.
-	entry := storedDraft{
-		TypeCode: input.TypeCode, SubtaskMode: input.SubtaskMode, Groups: normalized,
-		Reason: strings.TrimSpace(input.Reason), UpdatedAt: time.Now().UTC(), UpdatedBy: actor,
-	}
-	p.draftHistory = append(p.draftHistory, entry)
-
-	// Immutable published revision becomes the current testdata.
-	revision := s.publishedRevisionFromDraftLocked(p, problemRevision.ID, input.SubtaskMode, normalized)
-	s.testdata[revision.ID] = revision
-	s.problemTestData[p.ID] = append(s.problemTestData[p.ID], revision.ID)
-
-	return PublishResult{Draft: storedDraftView(len(p.draftHistory), entry), PublishedRevisionID: revision.ID}, nil
 }
 
 // scoreEpsilon tolerates float accumulation when comparing score sums.
@@ -622,17 +358,23 @@ func draftGroupsFromRevision(revision TestDataRevision) []DraftGroup {
 }
 
 func (s *Service) latestPublishedTestdataLocked(problemID uuid.UUID) (TestDataRevision, bool) {
-	// SQL loads rows by UUID, which has no relationship to revision order.
-	var latest TestDataRevision
-	found := false
-	for _, id := range s.problemTestData[problemID] {
-		if revision, ok := s.testdata[id]; ok && revision.PublishedAt != nil {
-			if !found || revision.RevisionNo > latest.RevisionNo {
-				latest, found = revision, true
+	p := s.problems[problemID]
+	if p == nil || p.PublishedRevisionID == uuid.Nil {
+		return TestDataRevision{}, false
+	}
+	for _, r := range p.revisions {
+		if r.ID == p.PublishedRevisionID {
+			data, ok := s.testdata[r.TestdataID]
+			// Components may be shared by several whole-problem publications.
+			// The publication identity comes from the selected head, not from
+			// the original materialization of an immutable dataset component.
+			if ok {
+				data.ProblemRevisionID = r.ID
 			}
+			return data, ok
 		}
 	}
-	return latest, found
+	return TestDataRevision{}, false
 }
 
 // draftAssetPresent reports a complete case asset ({fileId} after
@@ -681,11 +423,6 @@ func validCaseLimits(timeLimitMS, memoryLimitKB int) bool {
 		return false
 	}
 	return true
-}
-
-func validDraftReason(reason string) bool {
-	trimmed := strings.TrimSpace(reason)
-	return trimmed != "" && len(trimmed) <= 2048
 }
 
 // FileReference describes one usage of a file by the testdata: where the

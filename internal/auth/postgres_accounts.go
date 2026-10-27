@@ -110,7 +110,7 @@ func (s *Service) sqlPublicUsers(query, cursor string, limit int) PublicUserPage
 	return p
 }
 
-func (s *Service) sqlProfile(id, viewer uuid.UUID) (PublicProfile, bool) {
+func (s *Service) sqlProfile(id uuid.UUID) (PublicProfile, bool) {
 	var raw []byte
 	err := s.db.QueryRow(`SELECT profile FROM auth.users WHERE id=$1`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -123,10 +123,7 @@ func (s *Service) sqlProfile(id, viewer uuid.UUID) (PublicProfile, bool) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		panic(err)
 	}
-	if p.ProfileVisibility == ProfileVisibilityPublic || viewer == id || (p.ProfileVisibility == ProfileVisibilityRegistered && viewer != uuid.Nil) {
-		return p, true
-	}
-	return PublicProfile{}, false
+	return p, true
 }
 
 func (s *Service) sqlProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
@@ -170,10 +167,7 @@ func applyProfile(x *account, id uuid.UUID, input ProfileInput) error {
 	if input.AvatarURL != nil {
 		next.AvatarURL = strings.TrimSpace(*input.AvatarURL)
 	}
-	if input.ProfileVisibility != nil {
-		next.ProfileVisibility = *input.ProfileVisibility
-	}
-	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 || len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) || !validProfileVisibility(next.ProfileVisibility) || !validRevisionReason(input.Reason) {
+	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 || len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) || !validRevisionReason(input.Reason) {
 		return ErrInvalidProfile
 	}
 	if next == x.profile {

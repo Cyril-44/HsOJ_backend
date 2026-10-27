@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,6 +36,7 @@ func TestDomainProfileRootIntro(t *testing.T) {
 	if adminToken != "" {
 		domainReq.Header.Set("Authorization", "Bearer "+adminToken)
 	}
+
 	s.Router().ServeHTTP(record2, domainReq)
 	if record2.Code != http.StatusOK || !strings.Contains(record2.Body.String(), "HsOJ 全域主页") {
 		t.Fatalf("anonymous root profile read: %d %s", record2.Code, record2.Body.String())
@@ -96,6 +98,7 @@ func TestDomainProfileTeamAndPersonal(t *testing.T) {
 	member := httptest.NewRecorder()
 	memberReq := httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String(), nil)
 	memberReq.Header.Set("Authorization", "Bearer "+memberToken)
+
 	s.Router().ServeHTTP(member, memberReq)
 	if member.Code != http.StatusOK || !strings.Contains(member.Body.String(), "每周两次模拟赛") {
 		t.Fatalf("member public team read: %d %s", member.Code, member.Body.String())
@@ -109,48 +112,12 @@ func TestDomainProfileTeamAndPersonal(t *testing.T) {
 	anon = httptest.NewRecorder()
 	anonReq := httptest.NewRequest(http.MethodGet, "/domains/"+private.ID.String(), nil)
 	anonReq.Header.Set("Authorization", "Bearer "+memberToken)
+
 	s.Router().ServeHTTP(anon, anonReq)
 	if anon.Code != http.StatusForbidden && anon.Code != http.StatusNotFound {
 		t.Fatalf("non-member private team read: %d %s", anon.Code, anon.Body.String())
 	}
 
-	// Personal domains: the owner writes their homepage intro; icon allowed.
-	record = doJSON(t, s, http.MethodPatch, "/domains/"+ownerID.String()+"/profile", ownerToken,
-		`{"description":"# 我的个人主页\n刷题记录与题解。","iconUrl":"https://cdn.example.org/me.png","reason":"self intro"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "刷题记录与题解") {
-		t.Fatalf("personal intro: %d %s", record.Code, record.Body.String())
-	}
-	record = doJSON(t, s, http.MethodGet, "/domains/"+ownerID.String(), ownerToken, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "https://cdn.example.org/me.png") ||
-		!strings.Contains(record.Body.String(), `"isOwner":true`) {
-		t.Fatalf("personal profile read: %d %s", record.Code, record.Body.String())
-	}
-	// Other users may neither read nor write someone's personal homepage.
-	record = doJSON(t, s, http.MethodGet, "/domains/"+ownerID.String(), memberToken, "")
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("stranger personal read: %d", record.Code)
-	}
-	record = doJSON(t, s, http.MethodPatch, "/domains/"+ownerID.String()+"/profile", memberToken, `{"description":"x"}`)
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("stranger personal write: %d", record.Code)
-	}
 }
 
-func quoteJSON(value string) string {
-	var builder strings.Builder
-	builder.WriteByte('"')
-	for _, r := range value {
-		switch r {
-		case '"':
-			builder.WriteString(`\"`)
-		case '\\':
-			builder.WriteString(`\\`)
-		case '\n':
-			builder.WriteString(`\n`)
-		default:
-			builder.WriteRune(r)
-		}
-	}
-	builder.WriteByte('"')
-	return builder.String()
-}
+func quoteJSON(value string) string { raw, _ := json.Marshal(value); return string(raw) }

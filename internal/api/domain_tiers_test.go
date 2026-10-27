@@ -16,96 +16,6 @@ import (
 	"hsoj/internal/problem"
 )
 
-func TestProblemDomainTiersAndExposeHTTP(t *testing.T) {
-	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
-	ownerID, ownerToken := registerContentUser(t, s, "prob-owner@example.com")
-	memberID, memberToken := registerContentUser(t, s, "prob-member@example.com")
-	_, outsiderToken := registerContentUser(t, s, "prob-outsider@example.com")
-	adminID, adminToken := registerContentUser(t, s, "prob-admin@example.com")
-	if err := s.auth.SetRole(adminID, "admin"); err != nil {
-		t.Fatal(err)
-	}
-
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "ProbTeam", JoinType: domain.JoinOpen})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.domainService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
-		t.Fatal(err)
-	}
-
-	// Team member creates a problem inside the team domain via HTTP; the
-	// service defaults it to team-visible.
-	body := `{"domainId":"` + team.ID.String() + `","slug":"team-only","branches":[{"branch":"en-US","title":"Team only"}],` +
-		`"typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`
-	request := httptest.NewRequest(http.MethodPost, "/problems", strings.NewReader(body))
-	request.Header.Set("Authorization", "Bearer "+memberToken)
-	record := httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"domainId":"`+team.ID.String()+`"`) {
-		t.Fatalf("create team problem: %d %s", record.Code, record.Body.String())
-	}
-	draft, err := s.problemService.Problem(memberID, "team-only")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.problemService.PublishRevision(memberID, draft.Slug, draft.CurrentRevisionID, "publish domain fixture"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Domain members read it; outsiders get 404.
-	request = httptest.NewRequest(http.MethodGet, "/problems/team-only", nil)
-	request.Header.Set("Authorization", "Bearer "+ownerToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK {
-		t.Fatalf("domain member reads team problem: %d %s", record.Code, record.Body.String())
-	}
-	request = httptest.NewRequest(http.MethodGet, "/problems/team-only", nil)
-	request.Header.Set("Authorization", "Bearer "+outsiderToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusNotFound {
-		t.Fatalf("outsider locked out of team problem: %d", record.Code)
-	}
-
-	// Outsiders cannot create problems inside the team domain.
-	intruderBody := strings.Replace(body, "team-only", "intruder-task", 1)
-	request = httptest.NewRequest(http.MethodPost, "/problems", strings.NewReader(intruderBody))
-	request.Header.Set("Authorization", "Bearer "+outsiderToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("outsider create in team domain: %d %s", record.Code, record.Body.String())
-	}
-
-	// Platform admin promotes the problem to site-wide visibility.
-	request = httptest.NewRequest(http.MethodPost, "/problems/team-only/expose",
-		strings.NewReader(`{"exposed":true,"reason":"featured"}`))
-	request.Header.Set("Authorization", "Bearer "+adminToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"isGloballyExposed":true`) {
-		t.Fatalf("expose problem: %d %s", record.Code, record.Body.String())
-	}
-	request = httptest.NewRequest(http.MethodGet, "/problems/team-only", nil)
-	request.Header.Set("Authorization", "Bearer "+outsiderToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK {
-		t.Fatalf("exposed problem readable site-wide: %d", record.Code)
-	}
-	// Ordinary members cannot expose.
-	request = httptest.NewRequest(http.MethodPost, "/problems/team-only/expose",
-		strings.NewReader(`{"exposed":false,"reason":"nope"}`))
-	request.Header.Set("Authorization", "Bearer "+memberToken)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("member expose: %d", record.Code)
-	}
-}
-
 func TestSubmissionDomainGateHTTP(t *testing.T) {
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
 	ownerID, _ := registerContentUser(t, s, "gate-owner@example.com")
@@ -114,13 +24,14 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	testdata := contestProblemFixture(t, s, ownerID.String(), "gate-task", problem.VisibilityPublic)
+	testdata := contestProblemFixture(t, s, ownerID.String(), "gate-task", true)
 
 	submit := func() *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/submissions",
 			strings.NewReader(`{"problemSlug":"gate-task","language":"python/3","source":"print(2)"}`))
 		request.Header.Set("Authorization", "Bearer "+userToken)
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		return record
 	}
@@ -160,6 +71,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 			userID.String()+`","deny":["submission.create"]}]}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("apply global deny: %d %s", record.Code, record.Body.String())
@@ -175,11 +87,12 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	teamProblemFixture(t, s, teamOwner, "team-gate-task", problem.VisibilityPublic, team.ID)
+	teamProblemFixture(t, s, teamOwner, "team-gate-task", true, team.ID)
 	request = httptest.NewRequest(http.MethodPost, "/submissions",
 		strings.NewReader(`{"problemSlug":"team-gate-task","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+userToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("non-member submitting team problem: %d %s", record.Code, record.Body.String())
@@ -188,16 +101,16 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 
 // teamProblemFixture creates a published team-domain problem (no testdata;
 // used for read/permission checks only).
-func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string, visibility problem.Visibility, domainID uuid.UUID) {
+func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string, visibility bool, domainID uuid.UUID) {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		DomainID: domainID, Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}},
-		TypeCode: "traditional", Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}},
+		TypeCode: "traditional", Grants: testProblemGrants(visibility, domainID), TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, slug, created.CurrentRevision.ID, "publish team fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, slug, created.CurrentRevision.ID, "publish team fixture"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -208,7 +121,7 @@ func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string,
 func TestHandleJudgeResultSkipsInvalidResults(t *testing.T) {
 	s := contentTestServer(t)
 	ownerID, _ := registerContentUser(t, s, "bad-result-owner@hsoj.local")
-	testdata := contestProblemFixture(t, s, ownerID.String(), "bad-result-task", problem.VisibilityPublic)
+	testdata := contestProblemFixture(t, s, ownerID.String(), "bad-result-task", true)
 	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{
 		Actor: ownerID, ProblemSlug: "bad-result-task", Language: "python/3",
 		SourceText: "print(2)",
@@ -251,7 +164,7 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "artifact-owner@hsoj.local")
 	_, strangerToken := fixUser(t, s, "artifact-stranger@hsoj.local")
-	testdata := contestProblemFixture(t, s, ownerID.String(), "artifact-task", problem.VisibilityPublic)
+	testdata := contestProblemFixture(t, s, ownerID.String(), "artifact-task", true)
 
 	record := doJSON(t, s, http.MethodPost, "/submissions", ownerToken,
 		`{"problemSlug":"artifact-task","language":"python/3","source":"print(2)"}`)

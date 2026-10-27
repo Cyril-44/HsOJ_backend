@@ -34,6 +34,7 @@ func TestDomainUsersSearchPagination(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		return record
 	}

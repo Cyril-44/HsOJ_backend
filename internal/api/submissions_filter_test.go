@@ -42,10 +42,10 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 
 	// Problems: root public x2 (plaza eligible), team-domain (excluded),
 	// personal-domain (excluded).
-	rootA := mustCreateProblem(t, s, authorID, "sf-root-a", uuid.Nil, problem.VisibilityPublic, false)
-	rootB := mustCreateProblem(t, s, authorID, "sf-root-b", uuid.Nil, problem.VisibilityPublic, false)
-	mustCreateProblem(t, s, authorID, "sf-team-problem", team.ID, problem.VisibilityPublic, false)
-	mustCreateProblem(t, s, authorID, "sf-personal-problem", authorID, problem.VisibilityPublic, false)
+	rootA := mustCreateProblem(t, s, authorID, "sf-root-a", uuid.Nil, true, false)
+	rootB := mustCreateProblem(t, s, authorID, "sf-root-b", uuid.Nil, true, false)
+	mustCreateProblem(t, s, authorID, "sf-team-problem", team.ID, true, false)
+	mustCreateProblem(t, s, authorID, "sf-personal-problem", authorID, true, false)
 	for _, slug := range []string{rootA, rootB, "sf-team-problem", "sf-personal-problem"} {
 		publishProblemForSubmissions(t, s, authorID, slug)
 	}
@@ -102,7 +102,7 @@ func publishProblemForSubmissions(t *testing.T, s *Server, owner uuid.UUID, slug
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(owner, slug, detail.CurrentRevision.ID, "publish sf fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, owner, slug, detail.CurrentRevision.ID, "publish sf fixture"); err != nil {
 		t.Fatal(err)
 	}
 	publishTestdataFixture(t, s, owner, slug, "traditional", []problem.DraftGroup{{
@@ -126,6 +126,7 @@ func (f *subFilterFixture) listDetailed(t *testing.T, token, query string) subLi
 	request := httptest.NewRequest(http.MethodGet, "/submissions"+query, nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
 	f.s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("list %s: %d %s", query, record.Code, record.Body.String())
@@ -230,6 +231,7 @@ func TestSubmissionsPublicScope(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/submissions"+bad, nil)
 		request.Header.Set("Authorization", "Bearer "+f.authorToken)
 		record := httptest.NewRecorder()
+
 		f.s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusBadRequest {
 			t.Fatalf("%s must 400: %d", bad, record.Code)
@@ -244,6 +246,7 @@ func TestSubmissionListCarriesProblemTitle(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/submissions?limit=1", nil)
 	request.Header.Set("Authorization", "Bearer "+f.authorToken)
 	record := httptest.NewRecorder()
+
 	f.s.Router().ServeHTTP(record, request)
 	if !stringsContains(record.Body.String(), `"problemTitle":"`) {
 		t.Fatalf("problemTitle missing from list payload: %s", record.Body.String()[:200])
@@ -290,7 +293,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	memberToken := loginForSubFilter(t, s, "sf-teamuser@hsoj.local")
 	record := requestSubmissions(t, s, memberToken, "?scope=team&teamId="+f.team.ID.String())
 	slugs := record.slugs
-	if len(slugs) != 6 {
+	if len(slugs) != 5 {
 		t.Fatalf("team stream size: %d %v", len(slugs), slugs)
 	}
 	for _, id := range record.ids {
@@ -329,6 +332,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/submissions?scope=team&teamId="+f.team.ID.String(), nil)
 	req.Header.Set("Authorization", "Bearer "+outsiderToken)
 	rec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("non-member team scope: %d", rec.Code)
@@ -338,6 +342,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/submissions?scope=team", nil)
 	req.Header.Set("Authorization", "Bearer "+memberToken)
 	rec = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("team scope without teamId: %d", rec.Code)
@@ -365,6 +370,7 @@ func requestSubmissions(t *testing.T, s *Server, token, query string) subListRes
 	request := httptest.NewRequest(http.MethodGet, "/submissions"+query, nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("list %s: %d %s", query, record.Code, record.Body.String())

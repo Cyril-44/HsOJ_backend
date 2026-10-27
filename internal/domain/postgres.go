@@ -32,7 +32,6 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 	s.joinRequests = nil
 	s.globalOverrides = nil
 	s.domainOverrides = nil
-	s.personalProfiles = nil
 	s.contests = nil
 	s.bySlug = nil
 	s.participants = nil
@@ -100,7 +99,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		}
 	}
 	for _, domainScope := range domainScopes {
-		for _, table := range []string{"domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.domain_overrides", "domain.personal_profiles"} {
+		for _, table := range []string{"domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.domain_overrides"} {
 			if err := load(table, domainScope, func(row store.Row) error {
 				id, err := uuid.Parse(row.ID)
 				if table != "domain.invites" && err != nil {
@@ -155,12 +154,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 						return err
 					}
 					next.domainOverrides[parent][id] = value
-				case "domain.personal_profiles":
-					value, err := store.DecodeRow[personalProfile](row)
-					if err != nil {
-						return err
-					}
-					next.personalProfiles[id] = value
+
 				}
 				return nil
 			}); err != nil {
@@ -257,9 +251,7 @@ func (s *Service) databaseRows() []store.Row {
 			add("domain.domain_overrides", parent.String(), id.String(), value)
 		}
 	}
-	for id, value := range s.personalProfiles {
-		add("domain.personal_profiles", "", id.String(), value)
-	}
+
 	for id, c := range s.contests {
 		add("domain.contests", c.DomainID.String(), id.String(), c)
 	}

@@ -64,14 +64,14 @@ func TestSQLOutputAnswersPersistAndRejudgeOriginalObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "answers-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "output_only", Visibility: problem.VisibilityPublic, Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Answers"}}, Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Answers"}}, Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishRevision(owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(problems, owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishTestdataDraft(owner.ID, slug, problem.DraftInput{TypeCode: "output_only", Reason: "publish", Groups: []problem.DraftGroup{{Name: "answers", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "output_only", ExpectedOutput: problem.Asset{Text: "42"}}, {Type: "output_only", ExpectedOutput: problem.Asset{Text: "84"}, Config: map[string]any{"submissionFile": "custom.out"}}}}}}); err != nil {
+	if _, err := publishDataset(problems, owner.ID, slug, datasetInput{TypeCode: "output_only", Reason: "publish", Groups: []problem.DraftGroup{{Name: "answers", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "output_only", ExpectedOutput: problem.Asset{Text: "42"}}, {Type: "output_only", ExpectedOutput: problem.Asset{Text: "84"}, Config: map[string]any{"submissionFile": "custom.out"}}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	objects := &outputObjects{records: map[string]judge.StoredObject{}}
@@ -105,7 +105,14 @@ func TestSQLOutputAnswersPersistAndRejudgeOriginalObjects(t *testing.T) {
 		t.Fatal("lost persistent idempotency")
 	}
 	var original judge.Job
-	if err := open().DispatchJobs(t.Context(), func(_ context.Context, jobs []judge.Job) error { original = jobs[0]; return nil }); err != nil {
+	if err := open().DispatchJobs(t.Context(), func(_ context.Context, jobs []judge.Job) error {
+		for _, job := range jobs {
+			if job.SubmissionID == created.ID.String() {
+				original = job
+			}
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	rejudged, err := open().Rejudge(t.Context(), owner.ID, created.ID, "verify original files", nil)

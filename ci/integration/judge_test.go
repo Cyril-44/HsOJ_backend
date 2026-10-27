@@ -61,22 +61,21 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	problems := problem.NewService(sqlProblemIdentities{accounts, domains})
-	problems.SetDomainPermissions(domains)
 	if err := problems.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
 	slug := "judge-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Visibility: problem.VisibilityPublic, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(detail.Languages) != 3 || detail.Languages[0].Ref() != "cpp/14" || detail.Languages[1].Ref() != "cpp/17" || detail.Languages[2].Ref() != "cpp/20" {
 		t.Fatalf("default languages not persisted: %+v", detail.Languages)
 	}
-	if _, err := problems.PublishRevision(owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(problems, owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishTestdataDraft(owner.ID, slug, problem.DraftInput{TypeCode: "traditional", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 200, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}, Reason: "publish data"}); err != nil {
+	if _, err := publishDataset(problems, owner.ID, slug, datasetInput{TypeCode: "traditional", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 200, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}, Reason: "publish data"}); err != nil {
 		t.Fatal(err)
 	}
 	open := func() *judge.Service {
@@ -199,7 +198,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal("replayed result rewrote history")
 	}
 	// A later publication must drive new submissions and rejudges after SQL reload.
-	latest, err := problems.PublishTestdataDraft(owner.ID, slug, problem.DraftInput{ExpectedVersion: 1, TypeCode: "traditional", Reason: "correct subtask score", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 10, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}})
+	latest, err := publishDataset(problems, owner.ID, slug, datasetInput{ExpectedVersion: 1, TypeCode: "traditional", Reason: "correct subtask score", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 10, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +279,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if published, ok := problem.PublishedDetail(disabled); !ok || len(published.Languages) == 0 {
 		t.Fatal("saving a language draft changed the published configuration")
 	}
-	if _, err := reloaded.PublishRevision(owner.ID, slug, disabled.CurrentRevisionID, "publish disabled languages"); err != nil {
+	if _, err := publishStatement(reloaded, owner.ID, slug, disabled.CurrentRevisionID, "publish disabled languages"); err != nil {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"cpp/14", "cpp/17", "cpp/20", "python/3", "go"} {
@@ -303,11 +302,15 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err := db.RollbackChange(ctx, change, owner.ID, "outdated language draft"); !errors.Is(err, store.ErrHistoryConflict) {
 		t.Fatalf("rollback must not overwrite the later publication: %v", err)
 	}
-	restoredDraft, err := reloaded.RestoreRevision(owner.ID, slug, detail.CurrentRevisionID, "restore published language list")
+	editorBeforeRestore, err := reloaded.Editor(owner.ID, slug)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reloaded.PublishRevision(owner.ID, slug, restoredDraft.CurrentRevisionID, "publish restored language list"); err != nil {
+	restoredDraft, err := reloaded.RestoreEditor(owner.ID, slug, detail.CurrentRevisionID, editorBeforeRestore.Version, []string{"metadata"}, "restore published language list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishStatement(reloaded, owner.ID, slug, restoredDraft.RevisionID, "publish restored language list"); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := reloaded.Problem(owner.ID, slug)

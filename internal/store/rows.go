@@ -31,8 +31,8 @@ type Row struct {
 
 var businessTables = map[string]string{
 	"translate.tasks": "problem", "translate.config": "admin",
-	"domain.domains": "team", "domain.members": "permissions", "domain.blacklists": "team", "domain.invites": "team", "domain.join_requests": "team", "domain.global_overrides": "permissions", "domain.domain_overrides": "permissions", "domain.personal_profiles": "team", "domain.contests": "contest", "domain.participants": "contest",
-	"problem.banks": "problem", "problem.types": "problem", "problem.tags": "problem", "problem.problems": "problem", "problem.revisions": "problem", "problem.grants": "permissions", "problem.drafts": "problem", "problem.testdata": "problem",
+	"domain.domains": "team", "domain.members": "permissions", "domain.blacklists": "team", "domain.invites": "team", "domain.join_requests": "team", "domain.global_overrides": "permissions", "domain.domain_overrides": "permissions", "domain.contests": "contest", "domain.participants": "contest",
+	"problem.banks": "problem", "problem.types": "problem", "problem.tags": "problem", "problem.problems": "problem",
 	"content.posts": "blog", "content.post_revisions": "blog", "content.comments": "blog", "content.comment_revisions": "blog", "content.discussions": "blog", "content.discussion_revisions": "blog", "content.floors": "blog", "content.floor_revisions": "blog", "content.operations": "blog",
 	"judge.submissions": "submission", "judge.revisions": "submission", "judge.jobs": "submission", "judge.artifacts": "submission", "judge.idempotency": "submission", "judge.outbox": "submission", "judge.sample_results": "submission",
 }

@@ -24,14 +24,6 @@ var ErrUnauthorized = errors.New("unauthorized")
 var ErrEmailExists = errors.New("email already exists")
 var ErrInvalidProfile = errors.New("invalid profile")
 
-type ProfileVisibility string
-
-const (
-	ProfileVisibilityPublic     ProfileVisibility = "public"
-	ProfileVisibilityRegistered ProfileVisibility = "registered"
-	ProfileVisibilityPrivate    ProfileVisibility = "private"
-)
-
 type User struct {
 	ID              uuid.UUID `json:"id"`
 	Email           string    `json:"email"`
@@ -40,18 +32,14 @@ type User struct {
 	Role            string    `json:"role"`
 	IsActive        bool      `json:"isActive"`
 	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
-	// PersonalDomainID addresses the user's implicit personal domain; by
-	// convention it equals the user's own UUID (frontend: useDomain).
-	PersonalDomainID uuid.UUID `json:"personalDomainId"`
 }
 type PublicProfile struct {
-	UserID            uuid.UUID         `json:"userId"`
-	DisplayName       string            `json:"displayName"`
-	Bio               string            `json:"bio"`
-	Signature         string            `json:"signature"`
-	AvatarURL         string            `json:"avatarUrl"`
-	ProfileVisibility ProfileVisibility `json:"profileVisibility"`
-	UpdatedAt         time.Time         `json:"updatedAt"`
+	UserID      uuid.UUID `json:"userId"`
+	DisplayName string    `json:"displayName"`
+	Bio         string    `json:"bio"`
+	Signature   string    `json:"signature"`
+	AvatarURL   string    `json:"avatarUrl"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 type ProfileRevision struct {
 	ID         uuid.UUID     `json:"id"`
@@ -62,12 +50,11 @@ type ProfileRevision struct {
 	CreatedAt  time.Time     `json:"createdAt"`
 }
 type ProfileInput struct {
-	DisplayName       *string            `json:"displayName"`
-	Bio               *string            `json:"bio"`
-	Signature         *string            `json:"signature"`
-	AvatarURL         *string            `json:"avatarUrl"`
-	ProfileVisibility *ProfileVisibility `json:"profileVisibility"`
-	Reason            string             `json:"reason,omitempty"`
+	DisplayName *string `json:"displayName"`
+	Bio         *string `json:"bio"`
+	Signature   *string `json:"signature"`
+	AvatarURL   *string `json:"avatarUrl"`
+	Reason      string  `json:"reason,omitempty"`
 }
 type PreferencesInput struct {
 	PreferredLocale *string `json:"preferredLocale"`
@@ -122,6 +109,10 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.initLoginSettingsLocked()
+	if !s.loginSettings[len(s.loginSettings)-1].RegistrationEnabled {
+		return User{}, "", ErrRegistrationClosed
+	}
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return User{}, "", err
@@ -147,8 +138,7 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 		role = "admin"
 	}
 	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, IsActive: true}
-	u.PersonalDomainID = u.ID
-	p := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
+	p := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
 		ID: uuid.New(), RevisionNo: 1, Profile: p, ChangedBy: u.ID, Reason: "register",
 		CreatedAt: p.UpdatedAt,
@@ -651,20 +641,16 @@ func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
 	return page
 }
 
-func (s *Service) PublicProfileByID(id, viewerID uuid.UUID) (PublicProfile, bool) {
+func (s *Service) PublicProfileByID(id uuid.UUID) (PublicProfile, bool) {
 	if s.db != nil {
-		return s.sqlProfile(id, viewerID)
+		return s.sqlProfile(id)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, x := range s.users {
 		if x.user.ID == id {
 			profile := x.profile
-			if profile.ProfileVisibility == ProfileVisibilityPublic || viewerID == id ||
-				(profile.ProfileVisibility == ProfileVisibilityRegistered && viewerID != uuid.Nil) {
-				return profile, true
-			}
-			return PublicProfile{}, false
+			return profile, true
 		}
 	}
 	return PublicProfile{}, false
@@ -705,12 +691,9 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 	if input.AvatarURL != nil {
 		next.AvatarURL = strings.TrimSpace(*input.AvatarURL)
 	}
-	if input.ProfileVisibility != nil {
-		next.ProfileVisibility = *input.ProfileVisibility
-	}
 	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 ||
 		len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) ||
-		!validProfileVisibility(next.ProfileVisibility) || !validRevisionReason(input.Reason) {
+		!validRevisionReason(input.Reason) {
 		return ProfileRevision{}, ErrInvalidProfile
 	}
 	if next == x.profile {
@@ -824,9 +807,7 @@ func (s *Service) ChangePassword(id uuid.UUID, currentPassword, newPassword stri
 	s.revokeRefreshLocked(id)
 	return nil
 }
-func validProfileVisibility(v ProfileVisibility) bool {
-	return v == ProfileVisibilityPublic || v == ProfileVisibilityRegistered || v == ProfileVisibilityPrivate
-}
+
 func validAvatarURL(raw string) bool {
 	if raw == "" {
 		return true

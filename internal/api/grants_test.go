@@ -18,15 +18,15 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	s := fixServer(t)
 	owner, ownerToken := fixUser(t, s, "grant-owner@hsoj.local")
 	editor, editorToken := fixUser(t, s, "grant-editor@hsoj.local")
-	slug := mustCreateProblem(t, s, owner, "grant-files", uuid.Nil, problem.VisibilityPrivate, false)
-	payload := fmt.Sprintf(`{"subjects":[{"kind":"user","id":%q}],"permissions":["edit"],"effect":"allow","reason":"delegate editing"}`, editor)
-	if w := doJSON(t, s, http.MethodPost, "/problems/"+slug+"/grants/batch", ownerToken, payload); w.Code != http.StatusOK {
+	slug := mustCreateProblem(t, s, owner, "grant-files", uuid.Nil, false, false)
+	payload := fmt.Sprintf(`{"subjects":[{"kind":"user","id":%q}],"permissions":["edit"],"effect":"allow","expectedRevision":0,"reason":"delegate editing"}`, editor)
+	if w := doJSON(t, s, http.MethodPost, "/problems/"+slug+"/acl", ownerToken, payload); w.Code != http.StatusOK {
 		t.Fatalf("batch grant: %d %s", w.Code, w.Body.String())
 	}
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		path := "/problems/" + slug + "/grants"
+		path := "/problems/" + slug + "/acl"
 		if method == http.MethodPost {
-			path += "/batch"
+			path += ""
 		}
 		if w := doJSON(t, s, method, path, editorToken, payload); w.Code != http.StatusNotFound {
 			t.Fatalf("editor permission administration: %d %s", w.Code, w.Body.String())
@@ -57,6 +57,7 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+editorToken)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	w := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("editor testdata upload: %d %s", w.Code, w.Body.String())
@@ -69,18 +70,18 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 		t.Fatalf("editor file download: %d %s", w.Code, w.Body.String())
 	}
 	// View permission alone must not expose private test files.
-	if _, err := s.problemService.BatchGrants(owner, slug, problem.BatchGrantInput{
-		Subjects:    []problem.GrantSubject{{Kind: problem.SubjectUser, ID: editor}},
-		Permissions: []problem.Permission{problem.PermissionEdit, problem.PermissionView}, Effect: "inherit", Reason: "revoke editing",
-	}); err != nil {
+	acl, _ := s.problemService.ACL(owner, slug)
+	ids := []uuid.UUID{}
+	for _, g := range acl.Items {
+		ids = append(ids, g.ID)
+	}
+	if _, err := s.problemService.BatchGrants(owner, slug, problem.BatchGrantInput{ExpectedRevision: acl.RevisionNo, RevokeIDs: ids, Reason: "revoke editing"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.BatchGrants(owner, slug, problem.BatchGrantInput{
-		Subjects:    []problem.GrantSubject{{Kind: problem.SubjectUser, ID: editor}},
-		Permissions: []problem.Permission{problem.PermissionView}, Effect: "allow", Reason: "reader only",
-	}); err != nil {
+	if _, err := s.problemService.BatchGrants(owner, slug, problem.BatchGrantInput{ExpectedRevision: acl.RevisionNo + 1, Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: editor}}, Permissions: []problem.Permission{problem.PermissionView}, Effect: "allow", Reason: "reader only"}); err != nil {
 		t.Fatal(err)
 	}
+
 	if w := doJSON(t, s, http.MethodGet, "/files/"+file.ID+"/raw", editorToken, ""); w.Code != http.StatusForbidden {
 		t.Fatalf("viewer file download: %d %s", w.Code, w.Body.String())
 	}

@@ -35,8 +35,7 @@ var (
 
 type ProblemStore interface {
 	Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error)
-	LatestPublishedTestData(actor uuid.UUID, slug string) (problem.TestDataRevision, error)
-	TestDataRevision(actor uuid.UUID, slug, id string) (problem.TestDataRevision, error)
+	PublishedInputs(actor uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
 	Can(actor uuid.UUID, slug string, permission problem.Permission) bool
 }
 
@@ -270,7 +269,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 			return SubmissionView{}, err
 		}
 	} else {
-		detail, err = s.problems.Problem(input.Actor, input.ProblemSlug)
+		detail, contestTests, err = s.problems.PublishedInputs(input.Actor, input.ProblemSlug)
 	}
 	if err != nil {
 		return SubmissionView{}, ErrSubmissionForbidden
@@ -305,9 +304,6 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	testdata := contestTests
-	if input.ContestID == uuid.Nil && temporary == nil {
-		testdata, err = s.problems.LatestPublishedTestData(input.Actor, input.ProblemSlug)
-	}
 	if err != nil || testdata.PublishedAt == nil || countCases(testdata) == 0 {
 		return SubmissionView{}, ErrTestdataUnpublished
 	}
@@ -423,7 +419,7 @@ func (s *Service) List(actor uuid.UUID) []SubmissionView {
 
 // SubmissionQuery filters the submission listing.  Scope "mine"/"" keeps the
 // historical behaviour (everything visible to the caller); "public" is the
-// plaza: submissions on publicly visible root-domain problems plus contest
+// plaza: submissions on problems with a sitewide ACL viewing grant plus contest
 // submissions whose contest is globally visible with a live scoreboard and
 // public own scores.
 type SubmissionQuery struct {
@@ -647,18 +643,13 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	if stored.ContestID != uuid.Nil {
 		return s.contestVisibility != nil && s.contestVisibility.ContestPubliclyVisible(stored.ContestID)
 	}
-	// Practice submissions: only publicly visible root-domain problems.
-	// Problem() runs the caller's own visibility, so private problems drop
-	// out here for everyone except their audience — which the plaza must
-	// not leak either, hence the explicit public-visibility requirement.
+	// Practice submissions require both the caller's own access and a
+	// sitewide ACL viewing audience.
 	detail, err := s.problems.Problem(actor, stored.ProblemSlug)
 	if err != nil {
 		return false
 	}
-	if detail.DomainID != uuid.Nil {
-		return false // team/personal-domain problem (zero UUID = root)
-	}
-	return detail.CurrentRevision.Visibility == problem.VisibilityPublic
+	return detail.AccessSummary != nil && detail.AccessSummary.Sitewide
 }
 
 // ProblemStats counts judged submissions per problem: submissionCount is

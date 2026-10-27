@@ -15,6 +15,7 @@ import (
 )
 
 var ErrHistoryConflict = errors.New("the affected rows changed after this operation")
+var ErrEvidenceOnly = errors.New("imported audit evidence; restore through the converted resource history")
 var ErrChangeNotFound = errors.New("operation not found")
 
 type Change struct {
@@ -24,6 +25,7 @@ type Change struct {
 	Reason     string    `json:"reason"`
 	OccurredAt time.Time `json:"occurredAt"`
 	Rows       int       `json:"rows"`
+	Restorable bool      `json:"restorable"`
 	Sources    []string  `json:"sources"`
 }
 
@@ -40,7 +42,7 @@ func changesCTE() string {
 		source += " WHEN '" + table + "' THEN '" + businessTables[table] + "'"
 	}
 	source += " ELSE 'admin' END"
-	return `WITH relevant AS (SELECT DISTINCT change_id FROM audit.row_history WHERE table_name LIKE 'domain.%' OR table_name LIKE 'problem.%' OR table_name LIKE 'content.%'), changes AS (SELECT change_id,actor_id,action,reason,min(occurred_at) AS occurred_at,count(*) AS rows,jsonb_agg(DISTINCT ` + source + `) AS sources FROM audit.row_history WHERE change_id IN (SELECT change_id FROM relevant) GROUP BY change_id,actor_id,action,reason) `
+	return `WITH relevant AS (SELECT DISTINCT change_id FROM audit.row_history WHERE table_name LIKE 'domain.%' OR table_name LIKE 'problem.%' OR table_name LIKE 'content.%'), changes AS (SELECT change_id,actor_id,action,reason,min(occurred_at) AS occurred_at,count(*) AS rows,bool_and(restorable) AS restorable,jsonb_agg(DISTINCT ` + source + `) AS sources FROM audit.row_history WHERE change_id IN (SELECT change_id FROM relevant) GROUP BY change_id,actor_id,action,reason) `
 }
 func (s *Store) Changes(ctx context.Context, page, size int) ([]Change, int, error) {
 	return s.FilteredChanges(ctx, audit.Filter{}, page, size)
@@ -61,7 +63,7 @@ func (s *Store) FilteredChanges(ctx context.Context, filter audit.Filter, page, 
 	if err := s.DB.QueryRowContext(ctx, changesCTE()+`SELECT count(*) FROM changes`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.QueryContext(ctx, changesCTE()+`SELECT change_id,actor_id,action,reason,occurred_at,rows,sources FROM changes`+where+` ORDER BY occurred_at DESC,change_id DESC LIMIT $6 OFFSET $7`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.QueryContext(ctx, changesCTE()+`SELECT change_id,actor_id,action,reason,occurred_at,rows,restorable,sources FROM changes`+where+` ORDER BY occurred_at DESC,change_id DESC LIMIT $6 OFFSET $7`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -70,7 +72,7 @@ func (s *Store) FilteredChanges(ctx context.Context, filter audit.Filter, page, 
 	for rows.Next() {
 		var c Change
 		var raw []byte
-		if err := rows.Scan(&c.ID, &c.Actor, &c.Action, &c.Reason, &c.OccurredAt, &c.Rows, &raw); err != nil {
+		if err := rows.Scan(&c.ID, &c.Actor, &c.Action, &c.Reason, &c.OccurredAt, &c.Rows, &c.Restorable, &raw); err != nil {
 			return nil, 0, err
 		}
 		if err := json.Unmarshal(raw, &c.Sources); err != nil {
@@ -108,26 +110,43 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 		return err
 	}
 	defer u.Tx.Rollback()
-	rows, err := u.Tx.QueryContext(ctx, `SELECT table_name,parent_id,entity_id,before_data,after_data FROM audit.row_history WHERE change_id=$1 ORDER BY id`, id)
+	rows, err := u.Tx.QueryContext(ctx, `SELECT table_name,parent_id,entity_id,before_data,after_data,restorable FROM audit.row_history WHERE change_id=$1 ORDER BY id`, id)
 	if err != nil {
 		return err
 	}
 	type reversal struct {
 		row           Row
 		before, after []byte
+		restorable    bool
 	}
 	changes := []reversal{}
 	for rows.Next() {
 		var c reversal
-		if err := rows.Scan(&c.row.Table, &c.row.Parent, &c.row.ID, &c.before, &c.after); err != nil {
+		if err := rows.Scan(&c.row.Table, &c.row.Parent, &c.row.ID, &c.before, &c.after, &c.restorable); err != nil {
 			rows.Close()
 			return err
+		}
+		if !c.restorable {
+			rows.Close()
+			return ErrEvidenceOnly
 		}
 		if source := businessTables[c.row.Table]; source != "team" && source != "permissions" && source != "problem" && source != "blog" && source != "contest" {
 			rows.Close()
 			return ErrHistoryConflict
 		}
-		changes = append(changes, c)
+		merged := false
+		if c.row.Table == "problem.problems" {
+			for i := range changes {
+				if changes[i].row.Table == c.row.Table && changes[i].row.ID == c.row.ID {
+					changes[i].after = c.after
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			changes = append(changes, c)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -139,6 +158,15 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 	}
 	restored := []Row{}
 	for _, c := range changes {
+		if c.row.Table == "problem.problems" {
+			if s.RestoreProblem == nil {
+				return ErrHistoryConflict
+			}
+			if err := s.RestoreProblem(ctx, u.Tx, actor, c.row.ID, c.before, c.after, reason); err != nil {
+				return err
+			}
+			continue
+		}
 		var current []byte
 		var hidden sql.NullTime
 		err := u.Tx.QueryRowContext(ctx, `SELECT data,deleted_at FROM `+tableName(c.row.Table)+` WHERE parent_id=$1 AND id=$2 FOR UPDATE`, c.row.Parent, c.row.ID).Scan(&current, &hidden)

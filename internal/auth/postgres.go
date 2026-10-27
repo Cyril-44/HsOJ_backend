@@ -23,7 +23,12 @@ import (
 // is restored into service maps: every lookup sees committed PostgreSQL rows.
 func (s *Service) UseDatabase(db *sql.DB) error {
 	s.db = db
-	_, err := db.Exec(`INSERT INTO auth.login_settings(revision_no,id,persistence_days,changed_by,reason) VALUES(1,$1,$2,$3,'initial configuration') ON CONFLICT(revision_no) DO NOTHING`, uuid.New(), int(s.refreshTTL/(24*time.Hour)), uuid.Nil)
+	check, err := db.Query(`SELECT registration_enabled FROM auth.login_settings LIMIT 0`)
+	if err != nil {
+		return err
+	}
+	check.Close()
+	_, err = db.Exec(`INSERT INTO auth.login_settings(revision_no,id,persistence_days,changed_by,reason) VALUES(1,$1,$2,$3,'initial configuration') ON CONFLICT(revision_no) DO NOTHING`, uuid.New(), int(s.refreshTTL/(24*time.Hour)), uuid.Nil)
 	return err
 }
 
@@ -42,7 +47,6 @@ func scanAccount(row interface{ Scan(...any) error }) (*account, error) {
 	if err != nil {
 		return nil, err
 	}
-	x.user.PersonalDomainID = x.user.ID
 	x.hash = []byte(hash)
 	if err := json.Unmarshal(profile, &x.profile); err != nil {
 		return nil, err
@@ -79,6 +83,9 @@ func loadAccount(ctx context.Context, q accountQuery, id uuid.UUID, lock bool) (
 }
 
 func (s *Service) sqlRegister(email, password, name string) (User, string, error) {
+	if !s.RegistrationEnabled() {
+		return User{}, "", ErrRegistrationClosed
+	}
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return User{}, "", err
@@ -103,16 +110,25 @@ func (s *Service) sqlRegister(email, password, name string) (User, string, error
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742101)`); err != nil {
 		return User{}, "", err
 	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742102)`); err != nil {
+		return User{}, "", err
+	}
+	var enabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT registration_enabled FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&enabled); err != nil {
+		return User{}, "", err
+	}
+	if !enabled {
+		return User{}, "", ErrRegistrationClosed
+	}
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth.users)`).Scan(&exists); err != nil {
 		return User{}, "", err
 	}
 	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", IsActive: true}
-	u.PersonalDomainID = u.ID
 	if !exists {
 		u.Role = "admin"
 	}
-	profile := PublicProfile{UserID: u.ID, DisplayName: name, ProfileVisibility: ProfileVisibilityPublic, UpdatedAt: time.Now().UTC()}
+	profile := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
 	raw, _ := json.Marshal(profile)
 	_, err = tx.ExecContext(ctx, `INSERT INTO auth.users(id,email,display_name,password_hash,role,preferred_locale,profile) VALUES($1,$2,$3,$4,$5,$6,$7)`, u.ID, email, name, string(hash), u.Role, u.PreferredLocale, raw)
 	if err != nil {
@@ -379,14 +395,14 @@ func revokeUserSessions(tx *sql.Tx, id uuid.UUID) error {
 
 func (s *Service) sqlCurrentSettings() LoginSettingsRevision {
 	var current LoginSettingsRevision
-	if err := s.db.QueryRow(`SELECT id,revision_no,persistence_days,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&current.ID, &current.RevisionNo, &current.PersistenceDays, &current.ChangedBy, &current.Reason, &current.CreatedAt); err != nil {
+	if err := s.db.QueryRow(`SELECT id,revision_no,persistence_days,registration_enabled,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&current.ID, &current.RevisionNo, &current.PersistenceDays, &current.RegistrationEnabled, &current.ChangedBy, &current.Reason, &current.CreatedAt); err != nil {
 		panic(err)
 	}
 	return current
 }
 
 func (s *Service) sqlSettingsHistory() []LoginSettingsRevision {
-	rows, err := s.db.Query(`SELECT id,revision_no,persistence_days,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC`)
+	rows, err := s.db.Query(`SELECT id,revision_no,persistence_days,registration_enabled,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC`)
 	if err != nil {
 		panic(err)
 	}
@@ -394,7 +410,7 @@ func (s *Service) sqlSettingsHistory() []LoginSettingsRevision {
 	out := []LoginSettingsRevision{}
 	for rows.Next() {
 		var revision LoginSettingsRevision
-		if err := rows.Scan(&revision.ID, &revision.RevisionNo, &revision.PersistenceDays, &revision.ChangedBy, &revision.Reason, &revision.CreatedAt); err != nil {
+		if err := rows.Scan(&revision.ID, &revision.RevisionNo, &revision.PersistenceDays, &revision.RegistrationEnabled, &revision.ChangedBy, &revision.Reason, &revision.CreatedAt); err != nil {
 			panic(err)
 		}
 		out = append(out, revision)
@@ -405,12 +421,12 @@ func (s *Service) sqlSettingsHistory() []LoginSettingsRevision {
 	return out
 }
 
-func (s *Service) sqlUpdateSettings(actor uuid.UUID, days int, reason string) (LoginSettingsRevision, error) {
+func (s *Service) sqlUpdateSettings(actor uuid.UUID, input LoginSettingsInput) (LoginSettingsRevision, error) {
 	u, ok := s.sqlUser(actor)
 	if !ok || !u.IsActive || u.Role != "admin" {
 		return LoginSettingsRevision{}, ErrUnauthorized
 	}
-	if days < 1 || days > 3650 || strings.TrimSpace(reason) == "" || !validRevisionReason(reason) {
+	if input.PersistenceDays < 1 || input.PersistenceDays > 3650 || strings.TrimSpace(input.Reason) == "" || !validRevisionReason(input.Reason) {
 		return LoginSettingsRevision{}, ErrInvalidProfile
 	}
 	ctx := context.Background()
@@ -422,9 +438,20 @@ func (s *Service) sqlUpdateSettings(actor uuid.UUID, days int, reason string) (L
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742102)`); err != nil {
 		return LoginSettingsRevision{}, err
 	}
-	r := LoginSettingsRevision{ID: uuid.New(), PersistenceDays: days, ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: time.Now().UTC()}
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth.login_settings(revision_no,id,persistence_days,changed_by,reason,created_at) SELECT COALESCE(max(revision_no),0)+1,$1,$2,$3,$4,$5 FROM auth.login_settings RETURNING revision_no`, r.ID, days, actor, r.Reason, r.CreatedAt).Scan(&r.RevisionNo)
+	var current int
+	if err := tx.QueryRowContext(ctx, `SELECT revision_no FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&current); err != nil {
+		return LoginSettingsRevision{}, err
+	}
+	if current != input.ExpectedRevision {
+		return LoginSettingsRevision{}, ErrSettingsConflict
+	}
+	r := LoginSettingsRevision{ID: uuid.New(), PersistenceDays: input.PersistenceDays, RegistrationEnabled: input.RegistrationEnabled, ChangedBy: actor, Reason: strings.TrimSpace(input.Reason), CreatedAt: time.Now().UTC()}
+	err = tx.QueryRowContext(ctx, `INSERT INTO auth.login_settings(revision_no,id,persistence_days,registration_enabled,changed_by,reason,created_at) SELECT COALESCE(max(revision_no),0)+1,$1,$2,$3,$4,$5,$6 FROM auth.login_settings RETURNING revision_no`, r.ID, input.PersistenceDays, input.RegistrationEnabled, actor, r.Reason, r.CreatedAt).Scan(&r.RevisionNo)
 	if err != nil {
+		return r, err
+	}
+	detail, _ := json.Marshal(r)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'admin','login_settings_update',$2,'login_settings',$3,'authentication settings updated',$4,$5)`, uuid.New(), actor, r.ID.String(), r.Reason, detail); err != nil {
 		return r, err
 	}
 	return r, tx.Commit()

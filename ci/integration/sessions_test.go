@@ -50,7 +50,7 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if original.PersistenceDays != 30 {
 		t.Fatalf("default=%d", original.PersistenceDays)
 	}
-	if _, err := first.UpdateLoginSettings(u.ID, 7, "integration settings"); err != nil {
+	if _, err := first.UpdateLoginSettings(u.ID, auth.LoginSettingsInput{ExpectedRevision: original.RevisionNo, PersistenceDays: 7, RegistrationEnabled: true, Reason: "integration settings"}); err != nil {
 		t.Fatal(err)
 	}
 	if second.RefreshTTL() != 7*24*time.Hour {
@@ -106,7 +106,7 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if _, err := first.UpdateProfile(u.ID, auth.ProfileInput{DisplayName: &name, Reason: "profile test"}); err != nil {
 		t.Fatal(err)
 	}
-	profile, ok := second.PublicProfileByID(u.ID, u.ID)
+	profile, ok := second.PublicProfileByID(u.ID)
 	if !ok || profile.DisplayName != name {
 		t.Fatal("profile update lost")
 	}
@@ -120,7 +120,7 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if history, ok := first.ProfileHistory(u.ID); !ok || len(history) != 3 {
 		t.Fatal("restore rewrote history")
 	}
-	if _, err := second.RestoreLoginSettings(u.ID, original.ID, "restore default"); err != nil {
+	if _, err := second.RestoreLoginSettings(u.ID, original.ID, second.LoginSettings().RevisionNo, "restore default"); err != nil {
 		t.Fatal(err)
 	}
 	if first.RefreshTTL() != 30*24*time.Hour || len(first.LoginSettingsHistory()) != settingsHistoryCount+2 {

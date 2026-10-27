@@ -30,7 +30,7 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 			"headers":[{"name":"lib.h","source":{"text":"SECRET-HEADER"}}],
 			"wrap":{"prepend":{"text":"SECRET-PREPEND"}}
 		},
-		"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144
+		"grants":[{"subjectKind":"domain","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144
 	}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create problem: %d %s", created.Code, created.Body.String())
@@ -40,7 +40,7 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodPost, "/problems/projection-task/publish", ownerToken,
-		`{"revisionId":"`+response.Data.CurrentRevisionID.String()+`","reason":"publish fixture"}`); record.Code != http.StatusOK {
+		`{"expectedRevision":1,"reason":"publish fixture"}`); record.Code != http.StatusOK {
 		t.Fatalf("publish: %d %s", record.Code, record.Body.String())
 	}
 
@@ -67,7 +67,6 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 		wantOn bool // projection facts that must be present
 	}{
 		{"viewer detail", "/problems/projection-task", viewerToken, true},
-		{"viewer revisions", "/problems/projection-task/revisions", viewerToken, true},
 		{"viewer list", "/problems", viewerToken, true},
 	} {
 		record := doJSON(t, s, http.MethodGet, tc.path, tc.token, "")
@@ -98,13 +97,13 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "bypass-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "bypass-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Bypass"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "other-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Other"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +122,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch := `{"typeConfig":{"checker":{"kind":"testlib","source":{"fileId":"` + assetsFile.Data.ID + `"}}}}`
-	if record := doJSON(t, s, http.MethodPatch, "/problems/bypass-task", ownerToken, patch); record.Code != http.StatusBadRequest {
+	if record := patchEditorJSON(t, s, "bypass-task", ownerToken, patch); record.Code != http.StatusBadRequest {
 		t.Fatalf("assets-category checker source must 400: %d %s", record.Code, record.Body.String())
 	}
 
@@ -139,6 +138,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	otherReq.Header.Set("Authorization", "Bearer "+ownerToken)
 	otherReq.Header.Set("X-Recaptcha-Token", "file_write-t")
 	otherUpload := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(otherUpload, otherReq)
 	if otherUpload.Code != http.StatusCreated {
 		t.Fatalf("other testdata upload: %d %s", otherUpload.Code, otherUpload.Body.String())
@@ -152,7 +152,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch = `{"typeConfig":{"checker":{"kind":"testlib","source":{"fileId":"` + otherFile.Data.ID + `"}}}}`
-	if record := doJSON(t, s, http.MethodPatch, "/problems/bypass-task", ownerToken, patch); record.Code != http.StatusBadRequest {
+	if record := patchEditorJSON(t, s, "bypass-task", ownerToken, patch); record.Code != http.StatusBadRequest {
 		t.Fatalf("foreign testdata checker source must 400: %d %s", record.Code, record.Body.String())
 	}
 
@@ -170,6 +170,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	ownReq.Header.Set("Authorization", "Bearer "+ownerToken)
 	ownReq.Header.Set("X-Recaptcha-Token", "file_write-t")
 	ownUpload := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(ownUpload, ownReq)
 	if ownUpload.Code != http.StatusCreated {
 		t.Fatalf("own testdata upload: %d %s", ownUpload.Code, ownUpload.Body.String())
@@ -183,7 +184,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch = `{"typeConfig":{"checker":{"kind":"testlib","source":{"fileId":"` + ownFile.Data.ID + `"}}}}`
-	if record := doJSON(t, s, http.MethodPatch, "/problems/bypass-task", ownerToken, patch); record.Code != http.StatusOK {
+	if record := patchEditorJSON(t, s, "bypass-task", ownerToken, patch); record.Code != http.StatusOK {
 		t.Fatalf("own testdata checker source must be accepted: %d %s", record.Code, record.Body.String())
 	}
 }
@@ -208,20 +209,19 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	}
 
 	// A dual-source communication problem, private in the team domain.
-	domainID := team.ID
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "cfg-contest-task", DomainID: domainID, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "通信赛题"}},
+		Slug: "cfg-contest-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "通信赛题"}},
 		TypeCode: "communication",
 		TypeConfig: map[string]any{
 			"interactor":    map[string]any{"text": "SECRET-INTERACTOR"},
 			"communication": map[string]any{"mode": "dual_source"},
 		},
-		Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, "cfg-contest-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, "cfg-contest-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 

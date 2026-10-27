@@ -44,14 +44,14 @@ func TestAnswerSubmissionMultipartAndPublicFileNames(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "answer-upload@example.com")
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "answer-upload", TypeCode: "output_only", Visibility: problem.VisibilityPublic,
+		Slug: "answer-upload", TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:  []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Output files"}},
 		Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(owner, created.Slug, created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, owner, created.Slug, created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 	publishTestdataFixture(t, s, owner, created.Slug, "output_only", []problem.DraftGroup{{

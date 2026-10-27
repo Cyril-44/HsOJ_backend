@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var ErrEditorRevisionConflict = errors.New("problem revision changed; preserve local edits before reloading")
+
 var ErrHistoryConflict = errors.New("problem file space changed; refresh its history")
 
 type ProblemFileVersion struct {
@@ -25,7 +27,7 @@ type ProblemFileChange struct {
 	Before *ProblemFileVersion `json:"before,omitempty"`
 	After  *ProblemFileVersion `json:"after,omitempty"`
 }
-type ProblemFileHistoryEntry struct {
+type fileOperation struct {
 	ID            uuid.UUID  `json:"id"`
 	Revision      int64      `json:"revision"`
 	FirstRevision int64      `json:"firstRevision"`
@@ -38,20 +40,11 @@ type ProblemFileHistoryEntry struct {
 	ChangeCount   int        `json:"changeCount"`
 	RestoredFrom  *uuid.UUID `json:"restoredFrom,omitempty"`
 }
-type ProblemFileHistoryPage struct {
-	Items           []ProblemFileHistoryEntry `json:"items"`
-	CurrentRevision int64                     `json:"currentRevision"`
-	NextCursor      int64                     `json:"nextCursor,omitempty"`
-}
-type ProblemFileHistoryDetail struct {
-	Entry   ProblemFileHistoryEntry `json:"entry"`
-	Files   []FileRecord            `json:"files"`
-	Changes []ProblemFileChange     `json:"changes"`
-}
 type problemFileSnapshot struct {
-	Entry   ProblemFileHistoryEntry
-	Files   []FileRecord
-	Changes []ProblemFileChange
+	ManifestID uuid.UUID
+	Entry      fileOperation
+	Files      []FileRecord
+	Changes    []ProblemFileChange
 }
 type FileMove struct {
 	FileID string `json:"fileId"`
@@ -75,7 +68,7 @@ func validProblemPath(value string) bool {
 }
 
 func snapshotFiles(ctx context.Context, db fileQuery, slug string, revision int64) ([]FileRecord, error) {
-	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.problem_slug=$1 AND r.revision_no=CASE WHEN $2::bigint=-1 THEN (SELECT max(revision_no) FROM storage.problem_file_revisions WHERE problem_slug=$1) ELSE $2 END ORDER BY e.path`, slug, revision)
+	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.problem_slug=$1 AND r.revision_no=CASE WHEN $2::bigint=-1 THEN (SELECT f.revision_no FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1) ELSE $2 END ORDER BY e.path`, slug, revision)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +85,7 @@ func snapshotFiles(ctx context.Context, db fileQuery, slug string, revision int6
 }
 func currentRevision(ctx context.Context, db fileQuery, slug string) (int64, error) {
 	var n int64
-	err := db.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM storage.problem_file_revisions WHERE problem_slug=$1`, slug).Scan(&n)
+	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT f.revision_no FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1),0)`, slug).Scan(&n)
 	return n, err
 }
 func (s *Service) currentProblemFiles(ctx context.Context, slug string) ([]FileRecord, error) {
@@ -104,6 +97,15 @@ func (s *Service) currentProblemFiles(ctx context.Context, slug string) ([]FileR
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	h := s.problemHistory[slug]
+	if s.problemFileHead != nil {
+		head := s.problemFileHead(slug)
+		for i := len(h) - 1; i >= 0; i-- {
+			if h[i].ManifestID == head {
+				return append([]FileRecord{}, h[i].Files...), nil
+			}
+		}
+		return []FileRecord{}, nil
+	}
 	if len(h) == 0 {
 		return []FileRecord{}, nil
 	}
@@ -160,7 +162,7 @@ func fileChanges(before, after map[string]FileRecord) []ProblemFileChange {
 
 // All live file-space mutations, snapshots and audit events commit together.
 // Immutable object upload is staged first; failures never publish a prefix.
-func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, action, reason string, source *uuid.UUID, staged []FileRecord, guard func() error, edit func(map[string]FileRecord, int64, fileQuery) error) error {
+func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, action, reason string, source *uuid.UUID, staged []FileRecord, guard func(*sql.Tx) error, edit func(map[string]FileRecord, int64, fileQuery) error) error {
 	if actor == uuid.Nil || slug == "" || len(reason) > 2048 || operation == uuid.Nil {
 		return ErrInvalid
 	}
@@ -169,13 +171,27 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	var number int64
 	var err error
 	if s.db != nil {
-		tx, err = s.beginFileWrite(ctx)
+		tx, err = s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+		if s.problemRevisionHook != nil {
+			var version int
+			var head uuid.UUID
+			err = tx.QueryRowContext(ctx, `SELECT current_revision_id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&head)
+			if err == nil {
+				err = tx.QueryRowContext(ctx, `SELECT revision_no FROM problem.revisions WHERE id=$1`, head).Scan(&version)
+			}
+			if err != nil {
+				return err
+			}
+			if receipt := problemReceipt(ctx); receipt != nil && receipt.ExpectedRevision != version {
+				return ErrEditorRevisionConflict
+			}
+		}
 		if guard != nil {
-			if err = guard(); err != nil {
+			if err = guard(tx); err != nil {
 				return err
 			}
 		}
@@ -198,7 +214,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		}
 	} else {
 		if guard != nil {
-			if err = guard(); err != nil {
+			if err = guard(tx); err != nil {
 				return err
 			}
 		}
@@ -208,6 +224,16 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		if len(h) > 0 {
 			number = h[len(h)-1].Entry.Revision
 			before = h[len(h)-1].Files
+		}
+		if s.problemFileHead != nil {
+			head := s.problemFileHead(slug)
+			before = nil
+			for _, v := range h {
+				if v.ManifestID == head {
+					before = v.Files
+					break
+				}
+			}
 		}
 		for _, v := range h {
 			if v.Entry.ID == operation && (v.Entry.ActorID != actor || v.Entry.Action != action) {
@@ -242,13 +268,29 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		files = append(files, f)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	entry := ProblemFileHistoryEntry{ID: operation, Revision: number + 1, FirstRevision: number + 1, Action: action, ActorID: actor, Reason: reason, CreatedAt: time.Now().UTC(), FileCount: len(files), ChangeCount: len(changes), RestoredFrom: source}
+	sequence := number + 1
+	if tx != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0)+1 FROM storage.problem_file_revisions WHERE problem_slug=$1`, slug).Scan(&sequence); err != nil {
+			return err
+		}
+	}
+	entry := fileOperation{ID: operation, Revision: sequence, FirstRevision: sequence, Action: action, ActorID: actor, Reason: reason, CreatedAt: time.Now().UTC(), FileCount: len(files), ChangeCount: len(changes), RestoredFrom: source}
 	if tx == nil {
+		manifest := uuid.New()
+		if s.problemRevisionHook != nil {
+			version, err := s.problemRevisionHook(ctx, nil, actor, slug, manifest, operation, action, reason)
+			if err != nil {
+				return err
+			}
+			if receipt := problemReceipt(ctx); receipt != nil {
+				receipt.Version = version
+			}
+		}
 		for _, f := range staged {
 			f := f
 			s.files[f.ID] = &f
 		}
-		s.problemHistory[slug] = append(s.problemHistory[slug], problemFileSnapshot{Entry: entry, Files: files, Changes: changes})
+		s.problemHistory[slug] = append(s.problemHistory[slug], problemFileSnapshot{ManifestID: manifest, Entry: entry, Files: files, Changes: changes})
 		return nil
 	}
 	for _, f := range staged {
@@ -280,10 +322,23 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	version := 0
+	if s.problemRevisionHook != nil {
+		version, err = s.problemRevisionHook(ctx, tx, actor, slug, revisionID, operation, action, reason)
+		if err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if receipt := problemReceipt(ctx); receipt != nil {
+		receipt.Version = version
+	}
+	return nil
 }
 
-func (s *Service) CommitProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, action, reason string, records []FileRecord, guard func() error) error {
+func (s *Service) CommitProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, action, reason string, records []FileRecord, guard func(*sql.Tx) error) error {
 	if len(records) == 0 || len(records) > 10000 {
 		return ErrInvalid
 	}
@@ -305,7 +360,7 @@ func (s *Service) CommitProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	})
 }
 
-func (s *Service) DeleteProblemFiles(ctx context.Context, actor uuid.UUID, slug string, ids []string, reason string, guard func() error) error {
+func (s *Service) DeleteProblemFiles(ctx context.Context, actor uuid.UUID, slug string, ids []string, reason string, guard func(*sql.Tx) error) error {
 	ids, err := NormalizeDeleteIDs(ids)
 	if err != nil {
 		return err
@@ -341,7 +396,7 @@ func (s *Service) DeleteProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	})
 }
 
-func (s *Service) MoveProblemFiles(ctx context.Context, actor uuid.UUID, slug string, moves []FileMove, reason string, guard func() error) error {
+func (s *Service) MoveProblemFiles(ctx context.Context, actor uuid.UUID, slug string, moves []FileMove, reason string, guard func(*sql.Tx) error) error {
 	if len(moves) == 0 || len(moves) > 10000 {
 		return ErrInvalid
 	}
@@ -373,182 +428,4 @@ func (s *Service) MoveProblemFiles(ctx context.Context, actor uuid.UUID, slug st
 		}
 		return nil
 	})
-}
-
-func (s *Service) RestoreProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, expected int64, reason string, guard func() error) error {
-	if operation == uuid.Nil || expected < 0 {
-		return ErrInvalid
-	}
-	return s.changeProblemFiles(ctx, actor, slug, uuid.New(), "restore", reason, &operation, nil, guard, func(files map[string]FileRecord, head int64, db fileQuery) error {
-		if head != expected {
-			return ErrHistoryConflict
-		}
-		var restored []FileRecord
-		if db != nil {
-			var revision sql.NullInt64
-			if err := db.QueryRowContext(ctx, `SELECT max(revision_no) FROM storage.problem_file_revisions WHERE problem_slug=$1 AND operation_id=$2`, slug, operation).Scan(&revision); err != nil {
-				return err
-			}
-			if !revision.Valid {
-				return ErrNotFound
-			}
-			var err error
-			restored, err = snapshotFiles(ctx, db, slug, revision.Int64)
-			if err != nil {
-				return err
-			}
-		} else {
-			found := false
-			for _, v := range s.problemHistory[slug] {
-				if v.Entry.ID == operation {
-					restored = v.Files
-					found = true
-				}
-			}
-			if !found {
-				return ErrNotFound
-			}
-		}
-		clear(files)
-		for _, f := range restored {
-			files[f.Path] = f
-		}
-		return nil
-	})
-}
-
-func (s *Service) ProblemFileHistory(ctx context.Context, slug string, before int64, limit int) (ProblemFileHistoryPage, error) {
-	out := ProblemFileHistoryPage{Items: []ProblemFileHistoryEntry{}}
-	if limit < 1 || limit > 100 || before < 0 {
-		return out, ErrInvalid
-	}
-	if s.db == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		groups := map[uuid.UUID]ProblemFileHistoryEntry{}
-		for _, v := range s.problemHistory[slug] {
-			out.CurrentRevision = v.Entry.Revision
-			e := v.Entry
-			if old, ok := groups[e.ID]; ok {
-				e.FirstRevision = old.FirstRevision
-				e.ChangeCount += old.ChangeCount
-			}
-			groups[e.ID] = e
-		}
-		for _, e := range groups {
-			if before == 0 || e.Revision < before {
-				out.Items = append(out.Items, e)
-			}
-		}
-		sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].Revision > out.Items[j].Revision })
-	} else {
-		// One read transaction keeps the cursor, current head and page coherent.
-		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-		if err != nil {
-			return out, err
-		}
-		defer tx.Rollback()
-		out.CurrentRevision, err = currentRevision(ctx, tx, slug)
-		if err != nil {
-			return out, err
-		}
-		rows, err := tx.QueryContext(ctx, `WITH heads AS (SELECT operation_id,max(revision_no) AS last,min(revision_no) AS first,sum(jsonb_array_length(changes)) AS changes FROM storage.problem_file_revisions WHERE problem_slug=$1 GROUP BY operation_id) SELECT r.operation_id,r.revision_no,h.first,r.action,r.actor_id,COALESCE(u.display_name,''),r.reason,r.created_at,r.file_count,h.changes,r.restored_from FROM heads h JOIN storage.problem_file_revisions r ON r.problem_slug=$1 AND r.revision_no=h.last LEFT JOIN auth.users u ON u.id=r.actor_id WHERE ($2::bigint=0 OR h.last<$2) ORDER BY h.last DESC LIMIT $3`, slug, before, limit+1)
-		if err != nil {
-			return out, err
-		}
-		for rows.Next() {
-			var e ProblemFileHistoryEntry
-			if err = rows.Scan(&e.ID, &e.Revision, &e.FirstRevision, &e.Action, &e.ActorID, &e.ActorName, &e.Reason, &e.CreatedAt, &e.FileCount, &e.ChangeCount, &e.RestoredFrom); err != nil {
-				rows.Close()
-				return out, err
-			}
-			out.Items = append(out.Items, e)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return out, err
-		}
-		if err = tx.Commit(); err != nil {
-			return out, err
-		}
-	}
-	if len(out.Items) > limit {
-		out.Items = out.Items[:limit]
-		out.NextCursor = out.Items[len(out.Items)-1].Revision
-	}
-	return out, nil
-}
-
-func (s *Service) ProblemFileHistoryDetail(ctx context.Context, slug string, operation uuid.UUID) (ProblemFileHistoryDetail, error) {
-	out := ProblemFileHistoryDetail{Files: []FileRecord{}, Changes: []ProblemFileChange{}}
-	if s.db == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		found := false
-		for _, v := range s.problemHistory[slug] {
-			if v.Entry.ID != operation {
-				continue
-			}
-			if !found {
-				out.Entry.FirstRevision = v.Entry.Revision
-			}
-			first := out.Entry.FirstRevision
-			out.Entry = v.Entry
-			out.Entry.FirstRevision = first
-			out.Files = append([]FileRecord{}, v.Files...)
-			out.Changes = append(out.Changes, v.Changes...)
-			found = true
-		}
-		if !found {
-			return out, ErrNotFound
-		}
-		out.Entry.ChangeCount = len(out.Changes)
-		return out, nil
-	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		return out, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT r.operation_id,r.revision_no,r.action,r.actor_id,COALESCE(u.display_name,''),r.reason,r.created_at,r.file_count,r.restored_from,r.changes FROM storage.problem_file_revisions r LEFT JOIN auth.users u ON u.id=r.actor_id WHERE r.problem_slug=$1 AND r.operation_id=$2 ORDER BY r.revision_no`, slug, operation)
-	if err != nil {
-		return out, err
-	}
-	found := false
-	for rows.Next() {
-		var raw []byte
-		var e ProblemFileHistoryEntry
-		if err = rows.Scan(&e.ID, &e.Revision, &e.Action, &e.ActorID, &e.ActorName, &e.Reason, &e.CreatedAt, &e.FileCount, &e.RestoredFrom, &raw); err != nil {
-			rows.Close()
-			return out, err
-		}
-		if !found {
-			out.Entry.FirstRevision = e.Revision
-		}
-		first := out.Entry.FirstRevision
-		out.Entry = e
-		out.Entry.FirstRevision = first
-		var changes []ProblemFileChange
-		if err = json.Unmarshal(raw, &changes); err != nil {
-			rows.Close()
-			return out, err
-		}
-		out.Changes = append(out.Changes, changes...)
-		found = true
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return out, err
-	}
-	if !found {
-		return out, ErrNotFound
-	}
-	out.Files, err = snapshotFiles(ctx, tx, slug, out.Entry.Revision)
-	if err != nil {
-		return out, err
-	}
-	out.Entry.ChangeCount = len(out.Changes)
-	return out, tx.Commit()
 }

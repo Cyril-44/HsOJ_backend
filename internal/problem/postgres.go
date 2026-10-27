@@ -1,49 +1,76 @@
 package problem
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
-	"sort"
-	"strconv"
+	"encoding/json"
+	"errors"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"hsoj/internal/domain"
 	"hsoj/internal/store"
 )
 
-type problemRow struct {
-	Problem           Problem            `json:"problem"`
-	Meta              problemMeta        `json:"meta"`
-	PublishedBaseline *publishedBaseline `json:"publishedBaseline,omitempty"`
-}
-type revisionRow struct {
-	Revision
-	Metadata *revisionMetadata `json:"metadata,omitempty"`
-}
 type typeRow struct {
 	Definition TypeDefinition `json:"definition"`
 	Ordinal    int            `json:"ordinal"`
 }
+type contentDocument struct {
+	TypeCode      string             `json:"typeCode"`
+	TypeConfig    map[string]any     `json:"typeConfig"`
+	TimeLimitMS   int                `json:"timeLimitMs"`
+	MemoryLimitKB int                `json:"memoryLimitKb"`
+	Branches      []LocalizedContent `json:"branches"`
+	Metadata      *revisionMetadata  `json:"metadata"`
+}
+
+func documentOf(r Revision) contentDocument {
+	return contentDocument{r.TypeCode, r.TypeConfig, r.TimeLimitMS, r.MemoryLimitKB, r.Branches, r.metadata}
+}
+func (d contentDocument) apply(r *Revision) {
+	r.TypeCode = d.TypeCode
+	r.TypeConfig = d.TypeConfig
+	r.TimeLimitMS = d.TimeLimitMS
+	r.MemoryLimitKB = d.MemoryLimitKB
+	r.Branches = d.Branches
+	r.metadata = d.Metadata
+}
+func nullableID(id uuid.UUID) any {
+	if id == uuid.Nil {
+		return nil
+	}
+	return id
+}
+
+const zeroID = "00000000-0000-0000-0000-000000000000"
 
 func (s *Service) UseDatabase(db *sql.DB) error {
+	check, err := db.Query(`SELECT current_revision_id,published_revision_id,acl_revision_id FROM problem.problems LIMIT 0`)
+	if err != nil {
+		return err
+	}
+	check.Close()
 	u, err := store.BeginUnit(db, context.Background(), true, uuid.Nil, "initialize_problem_catalog", "initial catalog")
 	if err != nil {
 		return err
 	}
 	defer u.Tx.Rollback()
-	rows, err := u.Load("problem.banks", "")
+	banks, err := u.Load("problem.banks", "")
 	if err != nil {
 		return err
 	}
-	if len(rows) == 0 {
-		catalog := []store.Row{}
-		for id, value := range s.banks {
-			catalog = append(catalog, store.NewRow("problem.banks", "", id.String(), value))
+	if len(banks) == 0 {
+		rows := []store.Row{}
+		for id, b := range s.banks {
+			rows = append(rows, store.NewRow("problem.banks", "", id.String(), b))
 		}
 		for i, code := range s.typeOrder {
-			catalog = append(catalog, store.NewRow("problem.types", "", code, typeRow{s.types[code], i}))
+			rows = append(rows, store.NewRow("problem.types", "", code, typeRow{s.types[code], i}))
 		}
-		if err := u.Save(catalog); err != nil {
+		if err := u.Save(rows); err != nil {
 			return err
 		}
 	}
@@ -57,143 +84,253 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 	s.testdata = nil
 	s.problemTestData = nil
 	s.tagsByKey = nil
-
 	return nil
 }
 
+type requestFacts struct {
+	actor  uuid.UUID
+	admin  bool
+	active bool
+	roles  map[uuid.UUID]domain.Role
+}
+
+func (f requestFacts) IsActiveUser(id uuid.UUID) bool { return id == f.actor && f.active }
+func (f requestFacts) IsAdmin(id uuid.UUID) bool      { return id == f.actor && f.admin }
+func (f requestFacts) TeamIDsForUser(id uuid.UUID) []uuid.UUID {
+	out := []uuid.UUID{}
+	if id == f.actor {
+		for d := range f.roles {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+func (f requestFacts) DomainRolesForUser(id uuid.UUID) map[uuid.UUID]domain.Role {
+	if id == f.actor {
+		return f.roles
+	}
+	return nil
+}
+func factsIn(tx *sql.Tx, actor uuid.UUID) (requestFacts, error) {
+	f := requestFacts{actor: actor, roles: map[uuid.UUID]domain.Role{}}
+	if actor == uuid.Nil {
+		return f, nil
+	}
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active)`, actor).Scan(&f.active); err != nil {
+		return f, err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE((SELECT role='admin' AND is_active FROM auth.users WHERE id=$1),false)`, actor).Scan(&f.admin); err != nil {
+		return f, err
+	}
+	rows, err := tx.Query(`SELECT m.parent_id,m.data#>>'{}' FROM domain.members m JOIN domain.domains d ON d.id=m.parent_id AND d.deleted_at IS NULL WHERE m.id=$1 AND m.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`, actor.String())
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var role domain.Role
+		if err := rows.Scan(&id, &role); err != nil {
+			return f, err
+		}
+		f.roles[id] = role
+	}
+	return f, rows.Err()
+}
+
+type requestSnapshot struct {
+	revisions map[uuid.UUID]bool
+	testdata  map[uuid.UUID]bool
+	acls      map[uuid.UUID]bool
+	contents  map[string]uuid.UUID
+	before    map[uuid.UUID]Problem
+	aclHeads  map[uuid.UUID]uuid.UUID
+	banks     map[uuid.UUID]bool
+}
+
+func newRequestSnapshot() *requestSnapshot {
+	return &requestSnapshot{map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[string]uuid.UUID{}, map[uuid.UUID]Problem{}, map[uuid.UUID]uuid.UUID{}, map[uuid.UUID]bool{}}
+}
+
+// A request materializes only the selected head and published revision. No
+// business state is retained between requests, and historical rows are never
+// scanned for a normal read or write.
 func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
-	u, err := store.BeginUnit(s.db, context.Background(), write, actor, action, reason)
+	opts := &sql.TxOptions{ReadOnly: !write}
+	if !write {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx := s.transaction
+	owns := tx == nil
+	var err error
+	if owns {
+		tx, err = s.db.BeginTx(context.Background(), opts)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+	}
+	facts, err := factsIn(tx, actor)
 	if err != nil {
 		return err
 	}
-	defer u.Tx.Rollback()
-	next := NewService(s.identities)
-	next.domains = s.domains
-	next.testAssetStore = s.testAssetStore
-	next.statementPDFValidator = s.statementPDFValidator
+	next := NewService(facts)
+	next.transaction = tx
+	next.testAssetStore = nil
+	next.statementPDFValidator = nil
 	next.banks = map[uuid.UUID]Bank{}
 	next.banksBySlug = map[string]uuid.UUID{}
 	next.types = map[string]TypeDefinition{}
 	next.typeOrder = nil
-	load := func(table, scope string, decode func(store.Row) error) error {
-		rows, err := u.Load(table, scope)
+	for _, table := range []string{"problem.banks", "problem.types"} {
+		rows, err := tx.Query(`SELECT data FROM ` + table + ` WHERE deleted_at IS NULL ORDER BY id`)
 		if err != nil {
 			return err
 		}
-		for _, r := range rows {
-			if err := decode(r); err != nil {
-				return fmt.Errorf("decode %s: %w", table, err)
+		for rows.Next() {
+			var raw []byte
+			if err := rows.Scan(&raw); err != nil {
+				rows.Close()
+				return err
+			}
+			if table == "problem.banks" {
+				var b Bank
+				if err := json.Unmarshal(raw, &b); err != nil {
+					rows.Close()
+					return err
+				}
+				next.banks[b.ID] = b
+				next.banksBySlug[b.Slug] = b.ID
+			} else {
+				var v typeRow
+				if err := json.Unmarshal(raw, &v); err != nil {
+					rows.Close()
+					return err
+				}
+				next.types[v.Definition.Code] = v.Definition
+				next.typeOrder = append(next.typeOrder, v.Definition.Code)
 			}
 		}
-		return nil
-	}
-	if err := load("problem.banks", "", func(row store.Row) error {
-		value, err := store.DecodeRow[Bank](row)
+		err = rows.Err()
+		rows.Close()
 		if err != nil {
 			return err
 		}
-		next.banks[value.ID] = value
-		next.banksBySlug[value.Slug] = value.ID
-		return nil
-	}); err != nil {
-		return err
 	}
-	types := []typeRow{}
-	if err := load("problem.types", "", func(row store.Row) error {
-		value, err := store.DecodeRow[typeRow](row)
-		if err != nil {
-			return err
+	next.tagLookup = func(name string) (Tag, bool, error) {
+		var raw []byte
+		err := tx.QueryRow(`SELECT data FROM problem.tags WHERE parent_id='' AND id=$1 AND deleted_at IS NULL`, strings.ToLower(name)).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Tag{}, false, nil
 		}
-		types = append(types, value)
-		return nil
-	}); err != nil {
-		return err
-	}
-	sort.Slice(types, func(i, j int) bool { return types[i].Ordinal < types[j].Ordinal })
-	for _, value := range types {
-		next.types[value.Definition.Code] = value.Definition
-		next.typeOrder = append(next.typeOrder, value.Definition.Code)
-	}
-	if err := load("problem.tags", "", func(row store.Row) error {
-		value, err := store.DecodeRow[Tag](row)
 		if err != nil {
-			return err
+			return Tag{}, false, err
 		}
-		next.tagsByKey[row.ID] = value
-		return nil
-	}); err != nil {
-		return err
+		var t Tag
+		err = json.Unmarshal(raw, &t)
+		return t, true, err
 	}
-	idScope := scope
+	snapshot := newRequestSnapshot()
+	for id := range next.banks {
+		snapshot.banks[id] = true
+	}
+	condition, args := "false", []any{}
 	if scope != "" {
-		var id string
-		err := u.Tx.QueryRowContext(context.Background(), `SELECT id FROM problem.problems WHERE data->'problem'->>'slug'=$1 AND deleted_at IS NULL`, scope).Scan(&id)
-		if err == sql.ErrNoRows {
-			id = "__missing__"
-		} else if err != nil {
-			return err
-		}
-		idScope = id
+		condition = "slug=$1"
+		args = append(args, strings.ToLower(strings.TrimSpace(scope)))
+	} else if action == "IntegrityIssues" || action == "AdminProblemTrash" {
+		condition = "true"
 	}
-	if err := load("problem.problems", idScope, func(row store.Row) error {
-		value, err := store.DecodeRow[problemRow](row)
-		if err != nil {
+	query := `SELECT id,slug,owner_id,bank_id,COALESCE(current_revision_id,'` + zeroID + `'),COALESCE(published_revision_id,'` + zeroID + `'),COALESCE(acl_revision_id,'` + zeroID + `'),created_at,updated_at,deleted_at FROM problem.problems WHERE ` + condition
+	if write {
+		query += " FOR UPDATE"
+	}
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		p := &storedProblem{}
+		if err := rows.Scan(&p.ID, &p.Slug, &p.OwnerID, &p.BankID, &p.CurrentRevisionID, &p.PublishedRevisionID, &p.aclRevisionID, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt); err != nil {
+			rows.Close()
 			return err
 		}
-		p := &storedProblem{Problem: value.Problem, meta: value.Meta, publishedBaseline: value.PublishedBaseline}
 		next.problems[p.ID] = p
 		next.problemsBySlug[p.Slug] = p.ID
-		return nil
-	}); err != nil {
+		snapshot.before[p.ID] = p.Problem
+		snapshot.aclHeads[p.ID] = p.aclRevisionID
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
 		return err
 	}
-	for _, table := range []string{"problem.revisions", "problem.grants", "problem.drafts", "problem.testdata"} {
-		if err := load(table, idScope, func(row store.Row) error {
-			parent, err := uuid.Parse(row.Parent)
+	loadData := action == "PatchEditor" || action == "PublishEditor" || action == "RestoreEditor" || action == "PublishedInputs" || strings.Contains(action, "Testdata") || strings.Contains(action, "TestData") || action == "FileReferences"
+	for _, p := range next.problems {
+		revs, err := tx.Query(revisionSelect+` WHERE r.problem_id=$1 AND r.id IN ($2,$3) ORDER BY r.revision_no`, p.ID, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID))
+		if err != nil {
+			return err
+		}
+		for revs.Next() {
+			r, cid, err := scanRevision(revs)
+			if err != nil {
+				revs.Close()
+				return err
+			}
+			p.revisions = append(p.revisions, r)
+			snapshot.revisions[r.ID] = true
+			if r.TestdataID != uuid.Nil {
+				snapshot.testdata[r.TestdataID] = true
+			}
+			raw, _ := json.Marshal(documentOf(r))
+			snapshot.contents[string(raw)] = cid
+		}
+		err = revs.Err()
+		revs.Close()
+		if err != nil {
+			return err
+		}
+		if current, ok := p.currentRevision(); ok && current.metadata != nil {
+			p.meta = current.metadata.Meta
+			p.Languages = current.metadata.Languages
+		}
+		if p.aclRevisionID != uuid.Nil {
+			acl, err := readACL(tx, p.ID, p.aclRevisionID)
 			if err != nil {
 				return err
 			}
-			p := next.problems[parent]
-			if p == nil {
-				u.Ignore(row)
-				return nil
-			}
-			switch table {
-			case "problem.revisions":
-				value, err := store.DecodeRow[revisionRow](row)
-				if err != nil {
-					return err
-				}
-				value.Revision.metadata = value.Metadata
-				p.revisions = append(p.revisions, value.Revision)
-			case "problem.grants":
-				value, err := store.DecodeRow[Grant](row)
-				if err != nil {
-					return err
-				}
-				p.grants = append(p.grants, value)
-			case "problem.drafts":
-				value, err := store.DecodeRow[storedDraft](row)
-				if err != nil {
-					return err
-				}
-				p.draftHistory = append(p.draftHistory, value)
-			case "problem.testdata":
-				value, err := store.DecodeRow[TestDataRevision](row)
-				if err != nil {
-					return err
-				}
-				next.testdata[value.ID] = value
-				next.problemTestData[parent] = append(next.problemTestData[parent], value.ID)
-			}
-			return nil
-		}); err != nil {
-			return err
+			p.aclHistory = []ACLRevision{acl}
+			p.grants = cloneGrants(acl.Items)
+			snapshot.acls[acl.ID] = true
 		}
-	}
-	for _, p := range next.problems {
-		sort.Slice(p.revisions, func(i, j int) bool { return p.revisions[i].RevisionNo < p.revisions[j].RevisionNo })
-		sort.Slice(p.draftHistory, func(i, j int) bool { return p.draftHistory[i].UpdatedAt.Before(p.draftHistory[j].UpdatedAt) })
+		if loadData {
+			for _, r := range p.revisions {
+				if r.TestdataID == uuid.Nil {
+					continue
+				}
+				var draft []byte
+				var judged []byte
+				if err := tx.QueryRow(`SELECT draft,judge_data FROM problem.testdata WHERE id=$1 AND problem_id=$2`, r.TestdataID, p.ID).Scan(&draft, &judged); err != nil {
+					return err
+				}
+				if r.ID == p.CurrentRevisionID {
+					var d storedDraft
+					if err := json.Unmarshal(draft, &d); err != nil {
+						return err
+					}
+					p.draftHistory = []storedDraft{d}
+					next.draftComponents[r.TestdataID] = d
+				}
+				if len(judged) > 0 {
+					var data TestDataRevision
+					if err := json.Unmarshal(judged, &data); err != nil {
+						return err
+					}
+					next.testdata[data.ID] = data
+					next.problemTestData[p.ID] = append(next.problemTestData[p.ID], data.ID)
+				}
+			}
+		}
 	}
 	if err := run(next); err != nil {
 		return err
@@ -201,35 +338,205 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	if !write {
 		return nil
 	}
-	return u.Save(next.databaseRows())
+	if err := saveRequest(tx, next, snapshot, actor, action, reason); err != nil {
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) {
+			if pg.Code == "23505" && pg.ConstraintName == "problems_slug_key" {
+				return ErrSlugExists
+			}
+			if pg.Code == "23503" || pg.Code == "23514" {
+				return ErrInvalidInput
+			}
+		}
+		return err
+	}
+	if owns {
+		return tx.Commit()
+	}
+	return nil
 }
 
-func (s *Service) databaseRows() []store.Row {
-	rows := []store.Row{}
-	add := func(table, parent, id string, value any) { rows = append(rows, store.NewRow(table, parent, id, value)) }
-	for id, value := range s.banks {
-		add("problem.banks", "", id.String(), value)
+const revisionSelect = `SELECT r.id,r.problem_id,r.revision_no,r.state,COALESCE(r.created_by,'` + zeroID + `'),r.reason,r.created_at,r.published_at,COALESCE(r.testdata_id,'` + zeroID + `'),COALESCE(r.file_manifest_id,'` + zeroID + `'),r.action,r.operation_id,r.content_id,c.data FROM problem.revisions r JOIN problem.content_versions c ON c.id=r.content_id`
+
+func scanRevision(row interface{ Scan(...any) error }) (Revision, uuid.UUID, error) {
+	var r Revision
+	var cid uuid.UUID
+	var raw []byte
+	err := row.Scan(&r.ID, &r.ProblemID, &r.RevisionNo, &r.State, &r.CreatedBy, &r.Reason, &r.CreatedAt, &r.PublishedAt, &r.TestdataID, &r.FileManifestID, &r.Action, &r.OperationID, &cid, &raw)
+	if err != nil {
+		return r, cid, err
 	}
-	for i, code := range s.typeOrder {
-		add("problem.types", "", code, typeRow{s.types[code], i})
+	var doc contentDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return r, cid, err
 	}
-	for key, value := range s.tagsByKey {
-		add("problem.tags", "", key, value)
+	doc.apply(&r)
+	return r, cid, nil
+}
+func readACL(tx *sql.Tx, problemID, id uuid.UUID) (ACLRevision, error) {
+	var a ACLRevision
+	a.Items = []Grant{}
+	if err := tx.QueryRow(`SELECT id,revision_no,COALESCE(created_by,'`+zeroID+`'),reason,created_at FROM problem.acl_revisions WHERE problem_id=$1 AND id=$2`, problemID, id).Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt); err != nil {
+		return a, err
 	}
-	for id, p := range s.problems {
-		add("problem.problems", "", id.String(), problemRow{Problem: p.Problem, Meta: p.meta, PublishedBaseline: p.publishedBaseline})
-		for _, value := range p.revisions {
-			add("problem.revisions", id.String(), value.ID.String(), revisionRow{Revision: value, Metadata: value.metadata})
+	rows, err := tx.Query(`SELECT id,CASE WHEN user_id IS NULL THEN 'domain' ELSE 'user' END,COALESCE(user_id::text,domain_id),to_json(domain_roles),permission,effect,expires_at,COALESCE(created_by,'`+zeroID+`'),created_at FROM problem.acl_entries WHERE revision_id=$1 ORDER BY created_at,id`, id)
+	if err != nil {
+		return a, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		g := Grant{ProblemID: problemID}
+		var roles []byte
+		if err := rows.Scan(&g.ID, &g.Subject, &g.SubjectID, &roles, &g.Permission, &g.Effect, &g.ExpiresAt, &g.CreatedBy, &g.CreatedAt); err != nil {
+			return a, err
 		}
-		for _, value := range p.grants {
-			add("problem.grants", id.String(), value.ID.String(), value)
+		if err := json.Unmarshal(roles, &g.DomainRoles); err != nil {
+			return a, err
 		}
-		for i, value := range p.draftHistory {
-			add("problem.drafts", id.String(), strconv.Itoa(i+1), value)
+		a.Items = append(a.Items, g)
+	}
+	return a, rows.Err()
+}
+
+func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.UUID, action, reason string) error {
+	for id, b := range next.banks {
+		if before.banks[id] {
+			continue
+		}
+		raw, _ := json.Marshal(b)
+		if _, err := tx.Exec(`INSERT INTO problem.banks(parent_id,id,data) VALUES('',$1,$2)`, id.String(), raw); err != nil {
+			return err
+		}
+		if err := recordCatalogCreation(tx, actor, "problem.banks", id.String(), "CreateBank", reason, raw); err != nil {
+			return err
 		}
 	}
-	for id, value := range s.testdata {
-		add("problem.testdata", value.ProblemID.String(), id.String(), value)
+	for key, t := range next.tagsByKey {
+		raw, _ := json.Marshal(t)
+		result, err := tx.Exec(`INSERT INTO problem.tags(parent_id,id,data) VALUES('',$1,$2) ON CONFLICT(parent_id,id) DO NOTHING`, key, raw)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 {
+			if err := recordCatalogCreation(tx, actor, "problem.tags", key, "CreateTag", reason, raw); err != nil {
+				return err
+			}
+		}
 	}
-	return rows
+	for _, p := range next.problems {
+		_, exists := before.before[p.ID]
+		if !exists {
+			if _, err := tx.Exec(`INSERT INTO problem.problems(id,slug,owner_id,bank_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6)`, p.ID, p.Slug, p.OwnerID, p.BankID.String(), p.CreatedAt, p.UpdatedAt); err != nil {
+				return err
+			}
+		}
+		for _, r := range p.revisions {
+			if before.revisions[r.ID] {
+				continue
+			}
+			if r.TestdataID != uuid.Nil && !before.testdata[r.TestdataID] {
+				var exists bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.testdata WHERE id=$1 AND problem_id=$2)`, r.TestdataID, p.ID).Scan(&exists); err != nil {
+					return err
+				}
+				if !exists {
+					var draft storedDraft
+					if len(p.draftHistory) > 0 {
+						draft = p.draftHistory[len(p.draftHistory)-1]
+					}
+					raw, _ := json.Marshal(draft)
+					var judged any
+					if j, ok := next.testdata[r.TestdataID]; ok {
+						b, _ := json.Marshal(j)
+						judged = b
+					}
+					if _, err := tx.Exec(`INSERT INTO problem.testdata(id,problem_id,draft,judge_data) VALUES($1,$2,$3,$4)`, r.TestdataID, p.ID, raw, judged); err != nil {
+						return err
+					}
+				}
+				before.testdata[r.TestdataID] = true
+			}
+			raw, err := json.Marshal(documentOf(r))
+			if err != nil {
+				return err
+			}
+			cid, ok := before.contents[string(raw)]
+			if !ok {
+				cid = uuid.New()
+				if _, err := tx.Exec(`INSERT INTO problem.content_versions(id,problem_id,data,summary) VALUES($1,$2,$3,$4)`, cid, p.ID, raw, summaryJSON(r)); err != nil {
+					return err
+				}
+				before.contents[string(raw)] = cid
+			}
+			op := r.OperationID
+			if op == uuid.Nil {
+				op = uuid.New()
+			}
+			kind := r.Action
+			if kind == "" {
+				kind = action
+			}
+			if _, err := tx.Exec(`INSERT INTO problem.revisions(id,problem_id,revision_no,content_id,testdata_id,file_manifest_id,action,operation_id,state,created_by,reason,created_at,published_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`, r.ID, p.ID, r.RevisionNo, cid, nullableID(r.TestdataID), nullableID(r.FileManifestID), kind, op, r.State, nullableID(r.CreatedBy), r.Reason, r.CreatedAt, r.PublishedAt); err != nil {
+				return err
+			}
+		}
+		for _, a := range p.aclHistory {
+			if before.acls[a.ID] {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at) VALUES($1,$2,$3,$4,$5,$6)`, a.ID, p.ID, a.RevisionNo, nullableID(a.ChangedBy), a.Reason, a.CreatedAt); err != nil {
+				return err
+			}
+			for _, g := range a.Items {
+				var user, domainID any
+				if g.Subject == SubjectUser {
+					user = g.SubjectID
+				} else {
+					domainID = g.SubjectID.String()
+				}
+				roles := []string{}
+				for _, r := range g.DomainRoles {
+					roles = append(roles, string(r))
+				}
+				if _, err := tx.Exec(`INSERT INTO problem.acl_entries(revision_id,id,user_id,domain_id,domain_roles,permission,effect,expires_at,created_by,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, a.ID, g.ID, user, domainID, roles, g.Permission, g.Effect, g.ExpiresAt, nullableID(g.CreatedBy), g.CreatedAt); err != nil {
+					return err
+				}
+			}
+			p.aclRevisionID = a.ID
+		}
+		if _, err := tx.Exec(`UPDATE problem.problems SET current_revision_id=$2,published_revision_id=$3,acl_revision_id=$4,updated_at=$5,deleted_at=$6 WHERE id=$1`, p.ID, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt); err != nil {
+			return err
+		}
+		old, had := before.before[p.ID]
+		oldRaw, _ := json.Marshal(auditHead{old.CurrentRevisionID, old.PublishedRevisionID, before.aclHeads[p.ID], old.DeletedAt})
+		newRaw, _ := json.Marshal(auditHead{p.CurrentRevisionID, p.PublishedRevisionID, p.aclRevisionID, p.DeletedAt})
+		if !had || !bytes.Equal(oldRaw, newRaw) || action == "BatchGrants" {
+			change := uuid.New()
+			detail, _ := json.Marshal(map[string]any{"from": old.CurrentRevisionID, "to": p.CurrentRevisionID, "aclRevision": p.aclVersion()})
+			if _, err := tx.Exec(`INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'problem',$2,$3,'problem',$4,$2,$5,$6)`, change, action, actor, p.Slug, reason, detail); err != nil {
+				return err
+			}
+			var previous any
+			if had {
+				previous = oldRaw
+			}
+			if _, err := tx.Exec(`INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,'problem.problems','',$2,$3,$4,$5,$6,$7)`, change, p.ID.String(), previous, newRaw, actor, action, reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func summaryJSON(r Revision) []byte { b, _ := json.Marshal(summaryDocument(documentOf(r))); return b }
+
+func recordCatalogCreation(tx *sql.Tx, actor uuid.UUID, table, id, action, reason string, raw []byte) error {
+	change := uuid.New()
+	if _, err := tx.Exec(`INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,$2,'',$3,NULL,$4,$5,$6,$7)`, change, table, id, raw, actor, action, reason); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail)VALUES($1,'problem',$2,$3,$4,$5,$2,$6,$7)`, change, action, actor, table, id, reason, raw)
+	return err
 }

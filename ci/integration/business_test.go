@@ -90,15 +90,16 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 
 	openProblem := func() *problem.Service {
 		s := problem.NewService(sqlProblemIdentities{accounts, second})
-		s.SetDomainPermissions(second)
+
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
+		db.RestoreProblem = s.RestoreAudit
 		return s
 	}
 	p1, p2 := openProblem(), openProblem()
 	slug := "sql-" + uuid.NewString()
-	created, err := p1.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "original"}}, TypeCode: "traditional", Visibility: problem.VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	created, err := p1.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "original"}}, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := p2.UpdateProblem(owner.ID, slug, problem.ProblemUpdate{Branches: &invalidBranches, Reason: "invalid title"}); err != problem.ErrInvalidInput {
 		t.Fatalf("SQL full update accepted a blank title: %v", err)
 	}
-	if _, err := p2.PutBranch(owner.ID, slug, "zh-CN", problem.LocalizedContent{Branch: "zh-CN", Title: ""}, "invalid title"); err != problem.ErrInvalidInput {
+	if _, err := putStatementBranch(p2, owner.ID, slug, "zh-CN", problem.LocalizedContent{Branch: "zh-CN", Title: ""}, "invalid title"); err != problem.ErrInvalidInput {
 		t.Fatalf("SQL branch update accepted a blank title: %v", err)
 	}
 	unchanged, err := p1.Problem(owner.ID, slug)
@@ -129,7 +130,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if updated.CurrentRevision.RevisionNo != 2 {
 		t.Fatal("revision not appended")
 	}
-	published, err := p1.PublishRevision(owner.ID, slug, updated.CurrentRevisionID, "publish original configuration")
+	published, err := publishStatement(p1, owner.ID, slug, updated.CurrentRevisionID, "publish original configuration")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,14 +150,14 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil || readerView.CurrentRevisionID != published.CurrentRevisionID || len(readerView.Languages) != 3 {
 		t.Fatalf("reader received an unpublished SQL configuration: %+v %v", readerView, err)
 	}
-	if _, err := p1.PublishRevision(owner.ID, slug, metadataDraft.CurrentRevisionID, "publish updated configuration"); err != nil {
+	if _, err := publishStatement(p1, owner.ID, slug, metadataDraft.CurrentRevisionID, "publish updated configuration"); err != nil {
 		t.Fatal(err)
 	}
 	readerView, err = p2.SystemReaderProblem(member.ID, slug)
 	if err != nil || len(readerView.Languages) != 0 || len(readerView.Tags) != 1 {
 		t.Fatalf("published metadata snapshot was not persisted: %+v %v", readerView, err)
 	}
-	if _, err := p1.RestoreRevision(owner.ID, slug, created.CurrentRevision.ID, "restore"); err != nil {
+	if _, err := restoreStatement(p1, owner.ID, slug, created.CurrentRevision.ID, "restore"); err != nil {
 		t.Fatal(err)
 	}
 	if err := p2.DeleteProblem(owner.ID, slug, "hide"); err != nil {
@@ -166,11 +167,11 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail, err := p2.Problem(owner.ID, slug)
-	if err != nil || detail.DeletedAt != nil || len(detail.Revisions) < 3 {
+	if err != nil || detail.DeletedAt != nil || detail.CurrentRevision.RevisionNo < 3 {
 		t.Fatalf("problem history lost: %+v %v", detail, err)
 	}
 	// A mixed personal/team assignment is one transaction with restorable history.
-	batch := problem.BatchGrantInput{Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: member.ID}, {Kind: problem.SubjectTeam, ID: team.ID}}, Permissions: []problem.Permission{problem.PermissionView, problem.PermissionEdit}, Effect: "allow", Reason: "SQL batch grant"}
+	batch := problem.BatchGrantInput{Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: member.ID}, {Kind: problem.SubjectDomain, ID: team.ID}}, Permissions: []problem.Permission{problem.PermissionView, problem.PermissionEdit}, Effect: "allow", Reason: "SQL batch grant"}
 	grants, err := p1.BatchGrants(owner.ID, slug, batch)
 	if err != nil || len(grants) != 4 {
 		t.Fatalf("SQL batch grants: %+v %v", grants, err)
@@ -182,11 +183,11 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := p2.BatchGrants(member.ID, slug, batch); err == nil {
 		t.Fatal("SQL editor assigned grants")
 	}
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.grants' AND parent_id=$1 AND action='BatchGrants' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&changeID); err != nil {
+	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='BatchGrants' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&changeID); err != nil {
 		t.Fatal(err)
 	}
 	var historyCount int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE change_id=$1 AND table_name='problem.grants'`, changeID).Scan(&historyCount); err != nil || historyCount != 4 {
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE change_id=$1 AND table_name='problem.problems'`, changeID).Scan(&historyCount); err != nil || historyCount != 1 {
 		t.Fatalf("incomplete batch history: %d %v", historyCount, err)
 	}
 	invalid := batch

@@ -165,14 +165,14 @@ func TestSQLProblemSubmissionMetricPagesUseCurrentRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "metric-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Metric pages"}}, Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Metric pages"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishRevision(owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(problems, owner.ID, slug, detail.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishTestdataDraft(owner.ID, slug, problem.DraftInput{TypeCode: "traditional", Reason: "data", Groups: []problem.DraftGroup{{Name: "all", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}}); err != nil {
+	if _, err := publishDataset(problems, owner.ID, slug, datasetInput{TypeCode: "traditional", Reason: "data", Groups: []problem.DraftGroup{{Name: "all", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	open := func() *judge.Service {

@@ -33,14 +33,14 @@ func (s *Server) validateContestProblems(actor uuid.UUID, targets []domain.Conte
 		if err != nil {
 			return domain.ErrForbidden
 		}
-		if s.problemService.Can(actor, slug, problem.PermissionEdit) {
+		if s.problemService.Can(actor, slug, problem.PermissionManage) {
 			continue
 		}
-		published, ok := problem.PublishedDetail(detail)
+		_, ok := problem.PublishedDetail(detail)
 		if !ok {
 			return domain.ErrInvalidInput
 		}
-		public := published.CurrentRevision.Visibility == problem.VisibilityPublic && (detail.DomainID == uuid.Nil || detail.IsGloballyExposed)
+		public := detail.AccessSummary != nil && detail.AccessSummary.Sitewide
 		if !public {
 			return domain.ErrForbidden
 		}

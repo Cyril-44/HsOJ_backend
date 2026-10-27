@@ -124,49 +124,7 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	if _, err := open().RestoreVersion(ctx, owner, uuid.MustParse(node.ID), 2); err != nil {
 		t.Fatalf("restore after delete: %v", err)
 	}
-	problemFile, err := s.PutNamed(ctx, ProblemFile, owner, "history-problem", "cases/1.in", "original", "text/plain")
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := s.ProblemFileHistory(ctx, "history-problem", 0, 10)
-	if err != nil || len(original.Items) != 1 {
-		t.Fatalf("initial history: %+v %v", original, err)
-	}
-	if err := s.DeleteProblemFiles(ctx, owner, "history-problem", []string{problemFile.ID}, "hide file", nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(open().ProblemFiles("history-problem")) != 0 {
-		t.Fatal("deleted file still listed")
-	}
-	// Historical objects stay readable by pinned testdata and judges.
-	if raw, err := open().Get(ctx, problemFile.ID); err != nil || raw != "original" {
-		t.Fatalf("historical bytes lost: %q %v", raw, err)
-	}
-	if err := open().MoveProblemFiles(ctx, owner, "history-problem", []FileMove{{FileID: problemFile.ID, Path: "renamed/old.in"}}, "move", nil); err == nil {
-		t.Fatal("hidden entry was moved")
-	}
-	history, err := open().ProblemFileHistory(ctx, "history-problem", 0, 10)
-	if err != nil || len(history.Items) != 2 {
-		t.Fatalf("history lost: %+v %v", history, err)
-	}
-	if err := open().RestoreProblemFiles(ctx, owner, "history-problem", original.Items[0].ID, history.CurrentRevision, "restore", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := open().MoveProblemFiles(ctx, owner, "history-problem", []FileMove{{FileID: problemFile.ID, Path: "renamed/old.in"}}, "move", nil); err != nil {
-		t.Fatal(err)
-	}
-	history, err = open().ProblemFileHistory(ctx, "history-problem", 0, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := open().RestoreProblemFiles(ctx, owner, "history-problem", original.Items[0].ID, history.CurrentRevision, "restore path", nil); err != nil {
-		t.Fatal(err)
-	}
-	filesNow := open().ProblemFiles("history-problem")
-	if len(filesNow) != 1 || filesNow[0].Path != "cases/1.in" {
-		t.Fatalf("path restore failed: %+v", filesNow)
-	}
-	if _, err := st.DB.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, problemFile.ID); err == nil {
+	if _, err := st.DB.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, files[0].ID); err == nil {
 		t.Fatal("physical file deletion allowed")
 	}
 }

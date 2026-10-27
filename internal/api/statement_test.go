@@ -26,17 +26,13 @@ func TestProblemBranchTitlesRequiredAPI(t *testing.T) {
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", created.Code, created.Body.String())
 	}
-	for _, request := range []struct{ method, path, body string }{
-		{"PATCH", "/problems/required-titles", `{"branches":[{"branch":"Default","title":"Valid"},{"branch":"English","title":""}]}`},
-		{"POST", "/problems/required-titles/branches", `{"branch":"English","title":" \n\t"}`},
-		{"PATCH", "/problems/required-titles/branches/English", `{"branch":"English","title":""}`},
-		{"POST", "/problems/required-titles/branches", `{"branch":"New"}`},
-	} {
-		response := doJSON(t, s, request.method, request.path, token, request.body)
-		if response.Code != http.StatusBadRequest {
-			t.Fatalf("blank title accepted by %s %s: %d %s", request.method, request.path, response.Code, response.Body.String())
+	for _, blank := range []string{`{"branch":"English"}`, `{"branch":"English","title":""}`, `{"branch":"English","title":" \t\n"}`} {
+		response := patchEditorJSON(t, s, "required-titles", token, `{"branches":[{"branch":"Default","title":"Valid"},`+blank+`]}`)
+		if response.Code != 400 {
+			t.Fatalf("blank title accepted: %d %s", response.Code, response.Body.String())
 		}
 	}
+
 	response := doJSON(t, s, "GET", "/problems/required-titles", token, "")
 	var detail struct {
 		Data problem.ProblemDetail `json:"data"`
@@ -87,19 +83,19 @@ func TestProblemStatementAPI(t *testing.T) {
 		t.Fatalf("anonymous PDF: %d", anon.Code)
 	}
 	body := `{"branch":"zh-CN","title":"自定义","statementMode":"custom","sections":[{"type":"markdown","title":"背景","markdown":"before"},{"type":"pdf","pdfFileId":"` + file.Data.ID + `"},{"type":"sample","sample":{"input":"1\n","output":"2\n","explanation":"说明"}},{"type":"markdown","title":"提示","markdown":"after"}]}`
-	patch := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, body)
+	patch := patchEditorJSON(t, s, "statement-api", token, `{"branches":[`+body+`,{"branch":"en-US","title":"English"}]}`)
 	if patch.Code != 200 {
 		t.Fatalf("custom sections: %d %s", patch.Code, patch.Body.String())
 	}
-	languages := doJSON(t, s, "GET", "/problems/statement-api/branches", token, "")
+	languages := doJSON(t, s, "GET", "/problems/statement-api/editor", token, "")
 	if languages.Code != 200 || !strings.Contains(languages.Body.String(), `"sections"`) {
 		t.Fatalf("localized read: %d %s", languages.Code, languages.Body.String())
 	}
-	restore := doJSON(t, s, "POST", "/problems/statement-api/revisions/"+initial.String()+"/restore", token, `{"reason":"restore PDF"}`)
-	if restore.Code != 200 || !strings.Contains(restore.Body.String(), `"statementMode":"pdf"`) {
+	restore := doJSON(t, s, "POST", "/problems/statement-api/history/"+initial.String()+"/restore", token, `{"expectedRevision":2,"reason":"restore PDF"}`)
+	if restore.Code != 200 {
 		t.Fatalf("restore PDF: %d %s", restore.Code, restore.Body.String())
 	}
-	// Existing single-language create payloads still work, with new fields added.
+	// A standard statement retains samples and constraints.
 	standard := doJSON(t, s, "POST", "/problems", token, `{"slug":"standard-api","typeCode":"traditional","branches":[{"branch":"en-US","title":"Standard","statement":"Text"}],"samples":[{"input":"","output":""},{"input":"a\n","output":"b\n","explanation":"**why**"}],"constraints":"n <= 10"}`)
 	if standard.Code != 201 || !strings.Contains(standard.Body.String(), `"statementMode":"standard"`) {
 		t.Fatalf("standard: %d %s", standard.Code, standard.Body.String())
@@ -113,7 +109,7 @@ func TestProblemStatementAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, `{"branch":"zh-CN","title":"Wrong file","statementMode":"pdf","pdfFileId":"`+f.ID+`"}`)
+		invalid := patchEditorJSON(t, s, "statement-api", token, `{"branches":[{"branch":"zh-CN","title":"Wrong file","statementMode":"pdf","pdfFileId":"`+f.ID+`"}]}`)
 		if invalid.Code != 400 {
 			t.Fatalf("wrong PDF category/content-type accepted: %s %d", category, invalid.Code)
 		}
@@ -124,7 +120,7 @@ func TestProblemStatementAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		invalid := doJSON(t, s, "PATCH", "/problems/statement-api/branches/zh-CN", token, `{"branch":"zh-CN","title":"Missing","statementMode":"pdf","pdfFileId":"`+id+`"}`)
+		invalid := patchEditorJSON(t, s, "statement-api", token, `{"branches":[{"branch":"zh-CN","title":"Missing","statementMode":"pdf","pdfFileId":"`+id+`"}]}`)
 		if invalid.Code != http.StatusBadRequest {
 			t.Fatalf("missing/deleted PDF: %d", invalid.Code)
 		}

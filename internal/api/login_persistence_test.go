@@ -22,6 +22,7 @@ func refreshCookieRequest(s *Server, cookie *http.Cookie) *httptest.ResponseReco
 	r := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	return w
 }
@@ -114,6 +115,7 @@ func TestRefreshRetriesUseTheSameCookieAndLogoutRevokesIt(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
 	r.AddCookie(old) // Lost refresh response: browser still has the old token.
 	w := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	if w.Code != http.StatusOK || w.Result().Cookies()[0].MaxAge != -1 {
 		t.Fatal("logout must expire the browser cookie")
@@ -143,7 +145,7 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 			t.Fatalf("invalid settings accepted: %s", body)
 		}
 	}
-	w := doJSON(t, s, http.MethodPatch, "/admin/auth/settings", access, `{"persistenceDays":7,"reason":"shorter lifetime"}`)
+	w := doJSON(t, s, http.MethodPatch, "/admin/auth/settings", access, `{"persistenceDays":7,"registrationEnabled":true,"expectedRevision":1,"reason":"shorter lifetime"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("settings update: %d %s", w.Code, w.Body.String())
 	}
@@ -154,7 +156,7 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 	}
 	refresh = w.Result().Cookies()[0]
 	restarted := s // SQL restart coverage lives in ci/integration/sessions_test.go.
-	w = doJSON(t, restarted, http.MethodPost, "/admin/auth/settings/revisions/"+initial.ID.String()+"/restore", access, `{"reason":"restore defaults"}`)
+	w = doJSON(t, restarted, http.MethodPost, "/admin/auth/settings/revisions/"+initial.ID.String()+"/restore", access, `{"expectedRevision":2,"reason":"restore defaults"}`)
 	if w.Code != http.StatusOK || restarted.auth.LoginSettings().PersistenceDays != 30 {
 		t.Fatalf("restore: %d %s", w.Code, w.Body.String())
 	}

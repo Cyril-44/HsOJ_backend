@@ -38,6 +38,7 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("X-Recaptcha-Token", "search")
 	w := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, request)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
@@ -55,6 +56,7 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+bearer)
 		r.Header.Set("X-Recaptcha-Proof", proof)
 		w := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(w, r)
 		return w.Code
 	}
@@ -80,6 +82,7 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Proof", response.Data.Proof)
 	w = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(w, r)
 	if w.Code != 403 {
 		t.Fatal("read proof authorized mutation", w.Code)
@@ -106,6 +109,7 @@ func TestBatchDownloadOneVerificationAndAllOrNothingPermissions(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Recaptcha-Token", "file_download")
 		w := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(w, r)
 		return w
 	}

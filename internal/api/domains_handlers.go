@@ -445,9 +445,8 @@ func (s *Server) domainProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 // patchDomainProfile updates the domain homepage markdown intro (and, for
-// team/personal domains, the icon).  Tier rules live in the service:
-// root = platform admin + description/countdowns; team = owner/super_admin;
-// personal = the owner user.
+// team domains, the icon). Root changes require a platform administrator;
+// team changes require its owner or super administrator.
 func (s *Server) patchDomainProfile(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))

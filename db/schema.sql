@@ -1,4 +1,4 @@
--- HsOJ database foundation. PostgreSQL 15+, idempotent bootstrap.
+-- HsOJ database foundation. PostgreSQL 15+, fresh-database bootstrap.
 -- Business state is read and written directly in SQL transactions.
 -- Immutable file bytes live in MinIO under flat UUID keys.
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -25,7 +25,7 @@ CREATE OR REPLACE TRIGGER immutable_audit_events BEFORE UPDATE OR DELETE ON audi
 CREATE TABLE IF NOT EXISTS audit.row_history (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, change_id uuid NOT NULL,
  table_name text NOT NULL, parent_id text NOT NULL, entity_id text NOT NULL,
- before_data jsonb, after_data jsonb, actor_id uuid NOT NULL, action text NOT NULL,
+ before_data jsonb, after_data jsonb, restorable boolean NOT NULL DEFAULT true, actor_id uuid NOT NULL, action text NOT NULL,
  reason text NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS row_history_entity ON audit.row_history(table_name,parent_id,entity_id,id DESC);
@@ -41,8 +41,8 @@ DECLARE qualified text; parts text[];
 BEGIN
  FOREACH qualified IN ARRAY ARRAY[
   'domain.domains','domain.members','domain.blacklists','domain.invites','domain.join_requests',
-  'domain.global_overrides','domain.domain_overrides','domain.personal_profiles','domain.contests','domain.participants',
-  'problem.banks','problem.types','problem.tags','problem.problems','problem.revisions','problem.grants','problem.drafts','problem.testdata',
+  'domain.global_overrides','domain.domain_overrides','domain.contests','domain.participants',
+  'problem.banks','problem.types','problem.tags',
   'content.posts','content.post_revisions','content.comments','content.comment_revisions','content.discussions','content.discussion_revisions','content.floors','content.floor_revisions','content.operations',
   'translate.tasks','translate.config','judge.submissions','judge.revisions','judge.jobs','judge.artifacts','judge.idempotency','judge.outbox','judge.sample_results'
  ] LOOP
@@ -52,7 +52,6 @@ BEGIN
   EXECUTE format('CREATE OR REPLACE TRIGGER no_physical_delete BEFORE DELETE ON %I.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',parts[1],parts[2]);
  END LOOP;
 END $$;
-CREATE UNIQUE INDEX IF NOT EXISTS problem_slug ON problem.problems((data->'problem'->>'slug')) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS content_slug ON content.posts((data->>'slug')) WHERE deleted_at IS NULL;
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
@@ -64,7 +63,7 @@ CREATE TABLE IF NOT EXISTS auth.users (
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
  preferred_locale text NOT NULL DEFAULT 'en-US', default_code_open boolean NOT NULL DEFAULT false,
- profile jsonb NOT NULL DEFAULT '{"profileVisibility":"public"}', created_at timestamptz NOT NULL DEFAULT now()
+ profile jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS auth.profile_revisions (
  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
@@ -72,6 +71,7 @@ CREATE TABLE IF NOT EXISTS auth.profile_revisions (
 );
 CREATE TABLE IF NOT EXISTS auth.login_settings (
  revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
+ registration_enabled boolean NOT NULL DEFAULT true,
  changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS auth.recaptcha_settings (
@@ -192,10 +192,67 @@ CREATE OR REPLACE TRIGGER immutable_drives BEFORE DELETE ON storage.drives FOR E
 CREATE OR REPLACE TRIGGER immutable_captcha_history BEFORE UPDATE OR DELETE ON auth.captcha_verifications FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
--- Read paths: narrow candidates before loading revision contents.
-CREATE INDEX IF NOT EXISTS problem_bank_directory ON problem.problems ((data->'problem'->>'bankId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
-CREATE INDEX IF NOT EXISTS problem_domain_directory ON problem.problems ((data->'problem'->>'domainId'),(data->'problem'->>'slug') COLLATE "C") WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL;
-CREATE INDEX IF NOT EXISTS problem_published_revision ON problem.revisions (parent_id,((data->>'revisionNo')::int) DESC) WHERE deleted_at IS NULL AND data->>'state'='active' AND data->>'publishedAt' IS NOT NULL;
-CREATE INDEX IF NOT EXISTS problem_grant_subject ON problem.grants ((data->>'subjectKind'),(data->>'subjectId'),parent_id) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS judge_submission_problem ON judge.submissions ((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS domain_member_user ON domain.members (id,parent_id) WHERE deleted_at IS NULL;
+
+-- Problem ownership, ACL and complete revision manifests are relational.
+CREATE UNIQUE INDEX IF NOT EXISTS problem_bank_identity ON problem.banks(id);
+CREATE UNIQUE INDEX IF NOT EXISTS domain_identity ON domain.domains(id);
+CREATE TABLE problem.problems (
+ id uuid PRIMARY KEY, slug text NOT NULL UNIQUE,
+ owner_id uuid NOT NULL REFERENCES auth.users(id), bank_id text NOT NULL REFERENCES problem.banks(id),
+ current_revision_id uuid, published_revision_id uuid, acl_revision_id uuid,
+ created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, deleted_at timestamptz
+);
+CREATE TABLE problem.content_versions (
+ id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id),
+ data jsonb NOT NULL CHECK(jsonb_typeof(data)='object'), summary jsonb NOT NULL, UNIQUE(problem_id,id)
+);
+CREATE TABLE problem.testdata (
+ id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id),
+ draft jsonb NOT NULL, judge_data jsonb, UNIQUE(problem_id,id)
+);
+CREATE TABLE problem.revisions (
+ id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id), revision_no integer NOT NULL CHECK(revision_no>0),
+ content_id uuid NOT NULL, testdata_id uuid, file_manifest_id uuid REFERENCES storage.problem_file_revisions(id),
+ action text NOT NULL, operation_id uuid NOT NULL, state text NOT NULL CHECK(state IN ('draft','active','retracted')),
+ created_by uuid REFERENCES auth.users(id), reason text NOT NULL, created_at timestamptz NOT NULL, published_at timestamptz,
+ UNIQUE(problem_id,revision_no), UNIQUE(problem_id,id),
+ FOREIGN KEY(problem_id,content_id) REFERENCES problem.content_versions(problem_id,id),
+ FOREIGN KEY(problem_id,testdata_id) REFERENCES problem.testdata(problem_id,id)
+);
+CREATE TABLE problem.acl_revisions (
+ id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id), revision_no integer NOT NULL CHECK(revision_no>0),
+ created_by uuid REFERENCES auth.users(id), reason text NOT NULL, created_at timestamptz NOT NULL,
+ UNIQUE(problem_id,revision_no), UNIQUE(problem_id,id)
+);
+CREATE TABLE problem.acl_entries (
+ revision_id uuid NOT NULL REFERENCES problem.acl_revisions(id), id uuid NOT NULL,
+ user_id uuid REFERENCES auth.users(id), domain_id text REFERENCES domain.domains(id), domain_roles text[] NOT NULL DEFAULT '{}',
+ permission text NOT NULL CHECK(permission IN ('view','edit')), effect text NOT NULL CHECK(effect IN ('allow','deny')),
+ expires_at timestamptz, created_by uuid REFERENCES auth.users(id), created_at timestamptz NOT NULL,
+ PRIMARY KEY(revision_id,id), CHECK((user_id IS NULL)<>(domain_id IS NULL)),
+ CHECK(user_id IS NULL OR cardinality(domain_roles)=0),
+ CHECK(domain_id<>'00000000-0000-0000-0000-000000000000' OR cardinality(domain_roles)=0),
+ CHECK(domain_roles <@ ARRAY['member','admin','super_admin','owner']::text[])
+);
+ALTER TABLE problem.problems ADD FOREIGN KEY(id,current_revision_id) REFERENCES problem.revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE problem.problems ADD FOREIGN KEY(id,published_revision_id) REFERENCES problem.revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE problem.problems ADD FOREIGN KEY(id,acl_revision_id) REFERENCES problem.acl_revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
+CREATE FUNCTION problem.reject_owner_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN RAISE EXCEPTION 'problem owner is immutable'; END IF; RETURN NEW; END $$;
+CREATE TRIGGER immutable_problem_owner BEFORE UPDATE ON problem.problems FOR EACH ROW EXECUTE FUNCTION problem.reject_owner_change();
+DO $$ DECLARE name text; BEGIN
+ FOREACH name IN ARRAY ARRAY['content_versions','testdata','revisions','acl_revisions','acl_entries'] LOOP
+  EXECUTE format('CREATE TRIGGER immutable_problem_history BEFORE UPDATE OR DELETE ON problem.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',name);
+ END LOOP;
+END $$;
+CREATE TRIGGER no_physical_delete BEFORE DELETE ON problem.problems FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE UNIQUE INDEX problem_bank_slug ON problem.banks(lower(data->>'slug')) WHERE deleted_at IS NULL;
+CREATE INDEX problem_bank_directory ON problem.problems(bank_id,slug COLLATE "C") WHERE deleted_at IS NULL;
+CREATE INDEX problem_owner_directory ON problem.problems(owner_id,slug COLLATE "C") WHERE deleted_at IS NULL;
+CREATE INDEX problem_revision_history ON problem.revisions(problem_id,revision_no DESC);
+CREATE INDEX problem_revision_operation ON problem.revisions(problem_id,operation_id,revision_no DESC);
+CREATE INDEX problem_acl_user ON problem.acl_entries(user_id,revision_id);
+CREATE INDEX problem_acl_domain ON problem.acl_entries(domain_id,revision_id);
+CREATE INDEX problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
+CREATE INDEX domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;

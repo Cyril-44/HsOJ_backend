@@ -13,7 +13,7 @@ import (
 // Rejudges use the latest published configuration and data. Each new run pins
 // its own scoring snapshot; previous runs retain their original results.
 func (s *Service) rejudgeInputs(actor uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
-	detail, err := s.problems.Problem(actor, slug)
+	detail, data, err := s.problems.PublishedInputs(actor, slug)
 	if err != nil {
 		return detail, problem.TestDataRevision{}, err
 	}
@@ -21,8 +21,7 @@ func (s *Service) rejudgeInputs(actor uuid.UUID, slug string) (problem.ProblemDe
 	if !ready {
 		return detail, problem.TestDataRevision{}, ErrTestdataUnpublished
 	}
-	data, err := s.problems.LatestPublishedTestData(actor, slug)
-	if err != nil || data.PublishedAt == nil || countCases(data) == 0 {
+	if data.PublishedAt == nil || countCases(data) == 0 {
 		return detail, data, ErrTestdataUnpublished
 	}
 	return detail, data, nil

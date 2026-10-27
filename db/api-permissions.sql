@@ -4,19 +4,16 @@
 DO $$
 DECLARE namespace text;
 BEGIN
- IF current_database() <> 'hsoj' THEN
-  RAISE EXCEPTION 'API grants must be applied to database hsoj';
- END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hsoj_api') THEN
   RAISE EXCEPTION 'Create the hsoj_api LOGIN role before applying API grants';
  END IF;
- EXECUTE 'REVOKE ALL ON DATABASE hsoj FROM hsoj_api';
- EXECUTE 'GRANT CONNECT ON DATABASE hsoj TO hsoj_api';
- EXECUTE 'REVOKE CREATE, TEMPORARY ON DATABASE hsoj FROM PUBLIC';
+ EXECUTE format('REVOKE ALL ON DATABASE %I FROM hsoj_api',current_database());
+ EXECUTE format('GRANT CONNECT ON DATABASE %I TO hsoj_api',current_database());
+ EXECUTE format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC',current_database());
  EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';
  FOR namespace IN
   SELECT nspname FROM pg_namespace WHERE nspname IN
-   ('auth','domain','problem','content','judge','translate','storage','audit','state','store')
+   ('auth','domain','problem','content','judge','translate','storage','audit')
  LOOP
   EXECUTE format('REVOKE ALL ON SCHEMA %I FROM hsoj_api', namespace);
   EXECUTE format('GRANT USAGE ON SCHEMA %I TO hsoj_api', namespace);
@@ -29,3 +26,10 @@ BEGIN
   EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT USAGE, SELECT ON SEQUENCES TO hsoj_api', namespace);
  END LOOP;
 END $$;
+
+-- Immutable components are insert-only for the API role. The head pointers
+-- and current account/resource rows remain mutable through audited operations.
+REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
+ problem.acl_revisions,problem.acl_entries,audit.events,audit.row_history,
+ auth.profile_revisions,auth.login_settings,auth.recaptcha_settings,
+ storage.problem_file_revisions,storage.problem_file_entries FROM hsoj_api;

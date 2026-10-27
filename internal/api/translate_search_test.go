@@ -22,7 +22,7 @@ func TestProblemAdvancedSearch(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "search-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "search-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Dynamic Waterfall"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.Difficulty(2).Ptr(),
 	})
 	if err != nil {
@@ -77,12 +77,11 @@ func TestMetaActorRecorded(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "meta-actor@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "meta-actor", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Meta"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-actor/meta", ownerToken,
-		`{"difficulty":4}`); record.Code != http.StatusOK {
+	if record := patchEditorJSON(t, s, "meta-actor", ownerToken, `{"metadata":{"difficulty":4}}`); record.Code != http.StatusOK {
 		t.Fatalf("meta patch: %d %s", record.Code, record.Body.String())
 	}
 	detail := doJSON(t, s, http.MethodGet, "/problems/meta-actor", ownerToken, "")
@@ -131,12 +130,12 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	// A standard statement must retain every field, including empty samples.
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "tr-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, "tr-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, "tr-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 	statement := "这是一个测试题目。求解方程。"
@@ -152,11 +151,17 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, "tr-task", sourceDraft.CurrentRevisionID, "publish translation source"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, "tr-task", sourceDraft.CurrentRevisionID, "publish translation source"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Any logged-in user queues the zh-CN → en-US translation.
+	// View access does not authorize translation; the author delegates editing explicitly.
+	if w := doJSON(t, s, "POST", "/problems/tr-task/translate", userToken, `{"targetLocale":"en-US"}`); w.Code != 404 {
+		t.Fatal("reader queued a write", w.Code)
+	}
+	if _, err := grantProblem(s.problemService, ownerID, "tr-task", problem.GrantInput{Subject: problem.SubjectUser, SubjectID: userID, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "delegate translation"}); err != nil {
+		t.Fatal(err)
+	}
 	queued := doJSON(t, s, http.MethodPost, "/problems/tr-task/translate", userToken,
 		`{"targetLocale":"en-US"}`)
 	if queued.Code != http.StatusAccepted {
@@ -189,7 +194,8 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 
 	// Translation is a draft: its author can trigger the work, while only
 	// editors can inspect the unpublished branch before explicit publication.
-	reader := doJSON(t, s, http.MethodGet, "/problems/tr-task", userToken, "")
+	_, plainReader := fixUser(t, s, "tr-plain-reader@hsoj.local")
+	reader := doJSON(t, s, http.MethodGet, "/problems/tr-task", plainReader, "")
 	if strings.Contains(reader.Body.String(), "AI-中译英-") {
 		t.Fatal("translation draft was published automatically")
 	}
@@ -269,12 +275,12 @@ func TestTranslationReverseDirection(t *testing.T) {
 	created, err := s.problemService.CreateProblem(userID, problem.ProblemInput{
 		Slug: "rev-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "English Only"}}, TypeCode: "traditional",
 		StatementMode: "standard", Statement: "English statement body.",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(userID, "rev-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, userID, "rev-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -388,15 +394,19 @@ func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
 			{Branch: "zh-CN", Language: "zh-CN", Title: "双语题", StatementMode: "standard", Statement: "中文题面。"},
 			{Branch: "en-US", Language: "en-US", Title: "Bilingual", StatementMode: "standard", Statement: "English body."},
 		}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(adminID, "src-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, adminID, "src-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 
+	translatorID, _ := s.auth.ParseAccess(userToken)
+	if _, err := grantProblem(s.problemService, adminID, "src-task", problem.GrantInput{Subject: problem.SubjectUser, SubjectID: translatorID, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "delegate translation"}); err != nil {
+		t.Fatal(err)
+	}
 	queued := doJSON(t, s, http.MethodPost, "/problems/src-task/translate", userToken,
 		`{"targetLocale":"en-US","sourceBranch":"en-US"}`)
 	if queued.Code != http.StatusAccepted {

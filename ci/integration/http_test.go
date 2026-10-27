@@ -90,7 +90,7 @@ func TestSQLHTTPLoginCookieAndSettingsAcrossRestart(t *testing.T) {
 	if err := accounts.SetRole(registered.User.ID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	request("PATCH", "/admin/auth/settings", map[string]any{"persistenceDays": 7, "reason": "HTTP configuration"}, registered.AccessToken)
+	request("PATCH", "/admin/auth/settings", map[string]any{"expectedRevision": accounts.LoginSettings().RevisionNo, "registrationEnabled": true, "persistenceDays": 7, "reason": "HTTP configuration"}, registered.AccessToken)
 	// A newly constructed API reads the same account/session/settings rows.
 	second, err := api.NewWithError(cfg)
 	if err != nil {
@@ -107,7 +107,7 @@ func TestSQLHTTPLoginCookieAndSettingsAcrossRestart(t *testing.T) {
 	if accounts.RefreshTTL() != 7*24*time.Hour {
 		t.Fatal("HTTP setting did not persist")
 	}
-	if _, err := accounts.UpdateLoginSettings(registered.User.ID, 30, "restore HTTP test default"); err != nil {
+	if _, err := accounts.UpdateLoginSettings(registered.User.ID, auth.LoginSettingsInput{ExpectedRevision: accounts.LoginSettings().RevisionNo, PersistenceDays: 30, RegistrationEnabled: true, Reason: "restore HTTP test default"}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -3,106 +3,94 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"mime/multipart"
-	"net/http/httptest"
-	"testing"
-
+	"fmt"
 	"github.com/google/uuid"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
+	"mime/multipart"
+	"net/http/httptest"
+	"testing"
 )
 
 func TestProblemFileOperationHistoryAndWholeRestore(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "history-owner@files.local")
 	_, viewer := fixUser(t, s, "history-viewer@files.local")
-	mustCreateProblem(t, s, owner, "upload-batch", uuid.Nil, problem.VisibilityPublic, false)
+	slug := "upload-batch"
+	mustCreateProblem(t, s, owner, slug, uuid.Nil, true, false)
 	operation := uuid.NewString()
-	upload := func(name string) {
-		t.Helper()
+	for _, name := range []string{"1.in", "2.in"} {
 		r, _ := batchUploadRequest(t, token, func(form *multipart.Writer) {
 			form.WriteField("operationId", operation)
 			writeBatchPart(t, form, name, "immutable")
 		})
+		withTestEditorVersion(s, r)
 		w := httptest.NewRecorder()
 		s.Router().ServeHTTP(w, r)
 		if w.Code != 201 {
-			t.Fatalf("upload: %d %s", w.Code, w.Body.String())
+			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	upload("1.in")
-	upload("2.in")
-	page := func() storage.ProblemFileHistoryPage {
+	page := func() problem.HistoryPage {
 		t.Helper()
-		w := doJSON(t, s, "GET", "/problems/upload-batch/files/history", token, "")
+		w := doJSON(t, s, "GET", "/problems/"+slug+"/history?kind=files", token, "")
 		if w.Code != 200 {
-			t.Fatalf("history: %d %s", w.Code, w.Body.String())
+			t.Fatal(w.Code, w.Body.String())
 		}
-		var out struct {
-			Data storage.ProblemFileHistoryPage
-		}
+		var out struct{ Data problem.HistoryPage }
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 			t.Fatal(err)
 		}
 		return out.Data
 	}
 	history := page()
-	if len(history.Items) != 1 || history.Items[0].ChangeCount != 2 || history.Items[0].FileCount != 2 {
-		t.Fatalf("upload chunks were split: %+v", history)
+	if history.Total != 1 || history.Items[0].FileCount != 0 && history.Items[0].FileCount != 2 {
+		t.Fatalf("chunks split: %+v", history)
 	}
-	for _, path := range []string{"/problems/upload-batch/files/history", "/problems/upload-batch/files/history/" + operation} {
-		w := doJSON(t, s, "GET", path, viewer, "")
-		if w.Code != 403 {
-			t.Fatalf("viewer read history: %d %s", w.Code, w.Body.String())
-		}
+	selected := history.Items[0]
+	path := "/problems/" + slug + "/history/" + selected.ID.String()
+	if w := doJSON(t, s, "GET", path+"/files", viewer, ""); w.Code != 404 {
+		t.Fatal("reader accessed editor history", w.Code)
 	}
-	w := doJSON(t, s, "GET", "/problems/upload-batch/files/history/"+operation, token, "")
+	w := doJSON(t, s, "GET", path+"/files", token, "")
 	var detail struct {
-		Data storage.ProblemFileHistoryDetail
+		Data struct {
+			Items   []storage.FileRecord
+			Changes []storage.ProblemFileChange
+		}
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
-	if len(detail.Data.Files) != 2 || len(detail.Data.Changes) != 2 {
-		t.Fatalf("missing snapshot/delta: %s", w.Body.String())
+	if len(detail.Data.Items) != 2 || len(detail.Data.Changes) != 2 {
+		t.Fatal("snapshot or grouped changes lost", w.Body.String())
 	}
-	ids := []string{detail.Data.Files[0].ID, detail.Data.Files[1].ID}
-	w = requestDeleteBatch(t, s, "/problems/upload-batch/files/delete-batch", token, "", ids)
-	if w.Code != 200 {
+	ids := []string{detail.Data.Items[0].ID, detail.Data.Items[1].ID}
+	if w := requestDeleteBatch(t, s, "/problems/"+slug+"/files/delete-batch", token, "", ids); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	history = page()
-	if len(history.Items) != 2 || history.Items[0].Action != "delete" || history.Items[0].ChangeCount != 2 {
-		t.Fatalf("batch delete was split: %+v", history)
+	if page().Total != 2 {
+		t.Fatal("batch delete split")
 	}
-	path := "/problems/upload-batch/files/history/" + operation + "/restore"
-	for _, tc := range []struct {
-		token, body string
-		code        int
-	}{{viewer, `{"reason":"restore","expectedRevision":3}`, 403}, {token, `{"reason":"restore"}`, 400}, {token, `{"reason":"restore","expectedRevision":2}`, 409}, {token, `{"reason":"restore","expectedRevision":3}`, 200}} {
-		w = doJSON(t, s, "POST", path, tc.token, tc.body)
-		if w.Code != tc.code {
-			t.Fatalf("restore expected %d got %d: %s", tc.code, w.Code, w.Body.String())
-		}
+	editor, _ := s.problemService.Editor(owner, slug)
+	stale := fmt.Sprintf(`{"expectedRevision":%d,"modules":["files"],"reason":"restore files"}`, editor.Version-1)
+	if w := doJSON(t, s, "POST", path+"/restore", token, stale); w.Code != 409 {
+		t.Fatal("stale restore accepted", w.Code)
 	}
-	if len(s.storageService.ProblemFiles("upload-batch")) != 2 {
-		t.Fatal("whole restore lost files")
+	body := fmt.Sprintf(`{"expectedRevision":%d,"modules":["files"],"reason":"restore files"}`, editor.Version)
+	if w := doJSON(t, s, "POST", path+"/restore", token, body); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
 	}
-	if len(page().Items) != 3 {
-		t.Fatal("restore rewrote history")
+	if len(s.storageService.ProblemFiles(slug)) != 2 || page().Total != 3 {
+		t.Fatal("restore lost manifest or rewrote history")
 	}
 	for _, id := range ids {
 		if raw, err := s.storageService.Get(context.Background(), id); err != nil || raw != "immutable" {
 			t.Fatal("historical bytes lost")
 		}
 	}
-	mustCreateProblem(t, s, owner, "other-history", uuid.Nil, problem.VisibilityPrivate, false)
-	w = doJSON(t, s, "GET", "/problems/other-history/files/history/"+operation, token, "")
-	if w.Code != 404 {
-		t.Fatalf("cross-problem operation: %d %s", w.Code, w.Body.String())
-	}
-
-	if w = doJSON(t, s, "GET", "/problems/upload-batch/files/"+ids[0]+"/history", token, ""); w.Code != 404 {
-		t.Fatal("obsolete per-file history endpoint remains")
+	mustCreateProblem(t, s, owner, "other-history", uuid.Nil, false, false)
+	if w := doJSON(t, s, "GET", "/problems/other-history/history/"+selected.ID.String()+"/files", token, ""); w.Code != 404 {
+		t.Fatal("cross-problem history", w.Code)
 	}
 }

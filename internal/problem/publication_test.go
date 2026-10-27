@@ -13,7 +13,7 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateGrant(owner, created.Slug, GrantInput{Subject: SubjectUser, SubjectID: reader, Permission: PermissionView, Effect: EffectAllow, Reason: "reader"}); err != nil {
+	if _, err := grantProblem(s, owner, created.Slug, GrantInput{Subject: SubjectUser, SubjectID: reader, Permission: PermissionView, Effect: EffectAllow, Reason: "reader"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ReaderProblem(reader, created.Slug); err != ErrNotFound {
@@ -22,7 +22,7 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	if matches := s.ListProblems(reader); len(matches) != 0 {
 		t.Fatal("unpublished problem appeared in the reader's list")
 	}
-	active, err := s.PublishRevision(owner, created.Slug, created.CurrentRevisionID, "initial publication")
+	active, err := publishStatement(s, owner, created.Slug, created.CurrentRevisionID, "initial publication")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	if published, ok := PublishedDetail(metadata); !ok || published.CurrentRevisionID != active.CurrentRevisionID || len(published.Languages) != 3 {
 		t.Fatal("judge selection used a draft")
 	}
-	published, err := s.PublishRevision(owner, created.Slug, metadata.CurrentRevisionID, "explicit publication")
+	published, err := publishStatement(s, owner, created.Slug, metadata.CurrentRevisionID, "explicit publication")
 	if err != nil || published.CurrentRevision.State != StateActive || len(published.Languages) != 0 {
 		t.Fatalf("publication failed: %+v %v", published, err)
 	}
@@ -63,43 +63,12 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	if err != nil || view.CurrentRevisionID != published.CurrentRevisionID || view.CurrentRevision.Branches[0].Title != branches[0].Title || len(view.Languages) != 0 || len(view.Tags) != 1 || view.Difficulty != 9 {
 		t.Fatalf("publication did not expose complete configuration: %+v %v", view, err)
 	}
-	restored, err := s.RestoreRevision(owner, created.Slug, active.CurrentRevisionID, "restore original into draft")
+	restored, err := restoreStatement(s, owner, created.Slug, active.CurrentRevisionID, "restore original into draft")
 	if err != nil || restored.CurrentRevision.State != StateDraft || restored.CurrentRevision.PublishedAt != nil || len(restored.Languages) != 3 {
 		t.Fatalf("restore should append a draft with original metadata: %+v %v", restored, err)
 	}
 	view, err = s.ReaderProblem(reader, created.Slug)
 	if err != nil || view.CurrentRevisionID != published.CurrentRevisionID || len(view.Languages) != 0 {
 		t.Fatal("restoring history changed the published version")
-	}
-}
-
-func TestExistingPublishedMetadataSurvivesFirstDraft(t *testing.T) {
-	s := NewService()
-	owner := uuid.New()
-	created, err := s.CreateProblem(owner, problemInput("existing-publication", "traditional", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	active, err := s.PublishRevision(owner, created.Slug, created.CurrentRevisionID, "initial publication")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Existing installations have immutable revision rows without this snapshot.
-	p := s.problems[created.ID]
-	for i := range p.revisions {
-		p.revisions[i].metadata = nil
-	}
-	draft, err := s.ProblemMetaUpdateRequest(owner, created.Slug, ProblemMetaUpdate{Languages: &[]ProblemLanguage{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	published, ok := PublishedDetail(draft)
-	if !ok || published.CurrentRevisionID != active.CurrentRevisionID || len(published.Languages) != 3 {
-		t.Fatal("first draft changed an existing publication's language configuration")
-	}
-	for _, row := range p.revisions[:2] {
-		if row.metadata != nil {
-			t.Fatal("existing immutable revision was rewritten")
-		}
 	}
 }

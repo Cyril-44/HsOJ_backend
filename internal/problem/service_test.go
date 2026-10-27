@@ -46,7 +46,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	owner := uuid.New()
 	created, err := service.CreateProblem(owner, ProblemInput{
 		Slug: "traditional-problem", Branches: []LocalizedContent{{Branch: "zh-CN", Title: "传统题"}},
-		TypeCode: "traditional", Visibility: VisibilityPrivate,
+		TypeCode:    "traditional",
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil || created.CurrentRevision.RevisionNo != 1 {
@@ -64,7 +64,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	if err != nil || len(revisions) != 2 {
 		t.Fatalf("revision history: %#v %v", revisions, err)
 	}
-	restored, err := service.RestoreRevision(owner, created.Slug, revisions[len(revisions)-1].ID, "restore problem regression")
+	restored, err := restoreStatement(service, owner, created.Slug, revisions[len(revisions)-1].ID, "restore problem regression")
 	if err != nil || restored.CurrentRevision.RevisionNo != 3 || restored.CurrentRevision.Branches[0].Title != "传统题" {
 		t.Fatalf("restore revision: %#v %v", restored, err)
 	}
@@ -73,7 +73,7 @@ func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	if _, err := service.Problem(viewer, created.Slug); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("private problem leaked: %v", err)
 	}
-	if _, err := service.CreateGrant(owner, created.Slug, GrantInput{
+	if _, err := grantProblem(service, owner, created.Slug, GrantInput{
 		Subject: SubjectUser, SubjectID: viewer, Permission: PermissionEdit, Effect: EffectAllow,
 		Reason: "grant editor for test",
 	}); err != nil {
@@ -95,7 +95,7 @@ func TestProblemCurrentRevisionIntegrityDiagnostics(t *testing.T) {
 	owner := uuid.New()
 	created, err := service.CreateProblem(owner, ProblemInput{
 		Slug: "integrity", Branches: []LocalizedContent{{Branch: "en-US", Title: "Integrity"}}, TypeCode: "traditional",
-		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -158,13 +158,13 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		actor := uuid.New()
 		p, err := service.CreateProblem(actor, ProblemInput{
 			Slug: tt.typeCode, Branches: []LocalizedContent{{Branch: "en-US", Title: tt.typeCode}},
-			TypeCode: tt.typeCode, TypeConfig: tt.config, Visibility: VisibilityPrivate,
+			TypeCode: tt.typeCode, TypeConfig: tt.config,
 			TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		})
 		if err != nil {
 			t.Fatalf("%s create: %v", tt.typeCode, err)
 		}
-		result, err := service.PublishTestdataDraft(actor, p.Slug, DraftInput{
+		result, err := publishDataset(service, actor, p.Slug, datasetInput{
 			TypeCode: tt.typeCode, SubtaskMode: false,
 			Groups: []DraftGroup{{
 				Name: "all", ScoringType: "sum", Score: 100, Cases: []DraftCase{tt.caseIn},
@@ -178,59 +178,12 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s read published: %v", tt.typeCode, err)
 		}
-		if published.RevisionNo != 1 || len(published.Groups) != 1 || len(published.Groups[0].Cases) != 1 {
+		if published.RevisionNo != 3 || len(published.Groups) != 1 || len(published.Groups[0].Cases) != 1 {
 			t.Fatalf("%s unexpected revision: %#v", tt.typeCode, published)
 		}
 		if c := published.Groups[0].Cases[0]; c.Type != tt.typeCode {
 			t.Fatalf("%s case became %q", tt.typeCode, c.Type)
 		}
-	}
-}
-
-func TestDraftSaveEditAndRestoreFlow(t *testing.T) {
-	service := NewService()
-	owner := uuid.New()
-	p, err := service.CreateProblem(owner, ProblemInput{
-		Slug: "mutation", Branches: []LocalizedContent{{Branch: "en-US", Title: "Mutation"}}, TypeCode: "traditional",
-		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sample := func(input, answer string) DraftCase {
-		return DraftCase{Type: "traditional", Input: Asset{Text: input}, ExpectedOutput: Asset{Text: answer}}
-	}
-	first, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
-		TypeCode: "traditional", SubtaskMode: false,
-		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", Cases: []DraftCase{sample("1", "2")}}},
-		Reason: "first save",
-	})
-	if err != nil || first.Version != 1 {
-		t.Fatalf("first save: %#v %v", first, err)
-	}
-	second, err := service.SaveTestdataDraft(owner, p.Slug, DraftInput{
-		ExpectedVersion: 1, TypeCode: "traditional", SubtaskMode: false,
-		Groups: []DraftGroup{{Name: "samples", ScoringType: "sum", Cases: []DraftCase{sample("3", "4")}}},
-		Reason: "edit case",
-	})
-	if err != nil || second.Version != 2 || second.Groups[0].Cases[0].Input.Text != "3" {
-		t.Fatalf("second save: %#v %v", second, err)
-	}
-	history, err := service.TestdataDraftHistory(owner, p.Slug)
-	if err != nil || len(history) != 2 || history[0].Version != 2 {
-		t.Fatalf("history: %#v %v", history, err)
-	}
-	restored, err := service.RestoreTestdataDraft(owner, p.Slug, 1, 2, "restore first save")
-	if err != nil || restored.Version != 3 || restored.Groups[0].Cases[0].Input.Text != "1" {
-		t.Fatalf("restore: %#v %v", restored, err)
-	}
-	// History stays metadata-only (no groups) and immutable.
-	history, _ = service.TestdataDraftHistory(owner, p.Slug)
-	if history[0].Reason != "restore first save" || history[0].Version != 3 {
-		t.Fatalf("restore history entry: %#v", history[0])
-	}
-	if history[2].Reason != "first save" || history[2].Version != 1 {
-		t.Fatalf("original history entry mutated: %#v", history[2])
 	}
 }
 
@@ -283,7 +236,7 @@ func TestReaderProjectionHidesSecretAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := service.PublishRevision(owner, "comm-proj", created.CurrentRevisionID, "publish original"); err != nil {
+	if _, err := publishStatement(service, owner, "comm-proj", created.CurrentRevisionID, "publish original"); err != nil {
 		t.Fatal(err)
 	}
 	// A second revision with a different checker keeps history varied.
@@ -300,13 +253,13 @@ func TestReaderProjectionHidesSecretAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if _, err := service.PublishRevision(owner, "comm-proj", draft.CurrentRevisionID, "publish changed"); err != nil {
+	if _, err := publishStatement(service, owner, "comm-proj", draft.CurrentRevisionID, "publish changed"); err != nil {
 		t.Fatal(err)
 	}
 
 	reader := uuid.New()
 	// Direct read of a private problem needs a grant; give view only.
-	if _, err := service.CreateGrant(owner, "comm-proj", GrantInput{
+	if _, err := grantProblem(service, owner, "comm-proj", GrantInput{
 		Subject: SubjectUser, SubjectID: reader, Permission: PermissionView, Effect: EffectAllow, Reason: "reader grant",
 	}); err != nil {
 		t.Fatal(err)
@@ -377,7 +330,7 @@ func assertNoSecrets(t *testing.T, where string, config map[string]any) {
 func problemInput(slug, typeCode string, config map[string]any) ProblemInput {
 	return ProblemInput{
 		Slug: slug, Branches: []LocalizedContent{{Branch: "en-US", Title: slug}}, TypeCode: typeCode, TypeConfig: config,
-		Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}
 }
 
@@ -402,8 +355,8 @@ func TestDraftGroupDependencies(t *testing.T) {
 		return g
 	}
 	version := 0
-	draft := func(deps []DraftGroup) DraftInput {
-		return DraftInput{
+	draft := func(deps []DraftGroup) datasetInput {
+		return datasetInput{
 			ExpectedVersion: version, TypeCode: "traditional", SubtaskMode: true, Groups: deps,
 			Reason: "保存子任务依赖",
 		}
@@ -415,7 +368,7 @@ func TestDraftGroupDependencies(t *testing.T) {
 	}
 
 	// Roundtrip: C depends on [A, B].
-	saved, err := service.SaveTestdataDraft(owner, "deps-task", draft([]DraftGroup{
+	saved, err := saveDatasetDraft(service, owner, "deps-task", draft([]DraftGroup{
 		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
 	}))
 	commit(err)
@@ -430,10 +383,10 @@ func TestDraftGroupDependencies(t *testing.T) {
 	for name, groups := range map[string][]DraftGroup{
 		"unknown": {group("A", nil, 1), group("C", []string{"nope"}, 1)},
 	} {
-		if _, err := service.SaveTestdataDraft(owner, "deps-task", draft(groups)); err == nil {
+		if _, err := saveDatasetDraft(service, owner, "deps-task", draft(groups)); err == nil {
 			t.Fatalf("%s dependency must be rejected", name)
 		}
-		if _, err := service.PublishTestdataDraft(owner, "deps-task", draft(groups)); err == nil {
+		if _, err := publishDataset(service, owner, "deps-task", draft(groups)); err == nil {
 			t.Fatalf("%s dependency must be rejected at publish", name)
 		}
 	}
@@ -444,12 +397,12 @@ func TestDraftGroupDependencies(t *testing.T) {
 		"long":  {group("A", []string{"C"}, 1), group("B", []string{"A"}, 1), group("C", []string{"B"}, 1)},
 	} {
 		if err := func() error {
-			_, err := service.SaveTestdataDraft(owner, "deps-task", draft(groups))
+			_, err := saveDatasetDraft(service, owner, "deps-task", draft(groups))
 			commit(err)
 			if err != nil {
 				return err
 			}
-			_, err = service.PublishTestdataDraft(owner, "deps-task", draft(groups))
+			_, err = publishDataset(service, owner, "deps-task", draft(groups))
 			commit(err)
 			return err
 		}(); err != nil {
@@ -458,7 +411,7 @@ func TestDraftGroupDependencies(t *testing.T) {
 	}
 
 	// Publish the valid draft; the stored revision keeps the ids.
-	result, err := service.PublishTestdataDraft(owner, "deps-task", draft([]DraftGroup{
+	result, err := publishDataset(service, owner, "deps-task", draft([]DraftGroup{
 		group("A", nil, 1), group("B", nil, 1), group("C", []string{"A", "B"}, 1),
 	}))
 	commit(err)

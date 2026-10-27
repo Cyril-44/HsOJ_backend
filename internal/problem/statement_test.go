@@ -7,7 +7,7 @@ import (
 )
 
 func statementProblem(locales []LocalizedContent) ProblemInput {
-	return ProblemInput{Slug: "statement-test", Branches: locales, TypeCode: "traditional", Visibility: VisibilityPrivate, TimeLimitMS: 1000, MemoryLimitKB: 262144}
+	return ProblemInput{Slug: "statement-test", Branches: locales, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144}
 }
 
 func TestBranchTitlesAreRequired(t *testing.T) {
@@ -31,7 +31,7 @@ func TestBranchTitlesAreRequired(t *testing.T) {
 		t.Fatalf("languages not normalized: %+v", got)
 	}
 	for _, title := range []string{"", " \n\t", "\u00a0\u3000"} {
-		if _, err := s.PutBranch(owner, created.Slug, "en-US", LocalizedContent{Branch: "en-US", Title: title}, "empty title"); err != ErrInvalidInput {
+		if _, err := putStatementBranch(s, owner, created.Slug, "en-US", LocalizedContent{Branch: "en-US", Title: title}, "empty title"); err != ErrInvalidInput {
 			t.Fatalf("blank branch replacement accepted: %q %v", title, err)
 		}
 		branches := cloneBranches(created.CurrentRevision.Branches)
@@ -44,14 +44,14 @@ func TestBranchTitlesAreRequired(t *testing.T) {
 	if err != nil || len(current.Revisions) != 1 || len(current.CurrentRevision.Branches) != 2 || current.CurrentRevision.Branches[1].Statement != "# Full statement" {
 		t.Fatalf("rejected titles changed content or history: %+v %v", current, err)
 	}
-	removed, err := s.DeleteBranch(owner, created.Slug, "en-US", "remove branch")
+	removed, err := deleteStatementBranch(s, owner, created.Slug, "en-US", "remove branch")
 	if err != nil || len(removed.CurrentRevision.Branches) != 1 {
 		t.Fatalf("explicit branch removal: %v", err)
 	}
-	if _, err := s.DeleteBranch(owner, created.Slug, "zh-CN", "remove last branch"); err != ErrInvalidInput {
+	if _, err := deleteStatementBranch(s, owner, created.Slug, "zh-CN", "remove last branch"); err != ErrInvalidInput {
 		t.Fatalf("last branch removed: %v", err)
 	}
-	restored, err := s.RestoreRevision(owner, created.Slug, created.CurrentRevision.ID, "restore translation")
+	restored, err := restoreStatement(s, owner, created.Slug, created.CurrentRevision.ID, "restore translation")
 	if err != nil || len(restored.CurrentRevision.Branches) != 2 || restored.CurrentRevision.RevisionNo != 3 {
 		t.Fatalf("translation history: %+v %v", restored, err)
 	}
@@ -151,7 +151,7 @@ func TestStatementHistoryIsDeeplyCopied(t *testing.T) {
 	}
 	*reordered[0].Sections[2].Sample.Input = "late edit"
 	restarted := s
-	restored, err := restarted.RestoreRevision(owner, created.Slug, firstID, "restore original layout")
+	restored, err := restoreStatement(restarted, owner, created.Slug, firstID, "restore original layout")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,11 +25,11 @@ func TestSubmissionEventStreamShowsLiveCasesAndRestoresSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{Slug: "live-task", Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Live fixture"}}, TypeCode: "traditional", Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{Slug: "live-task", Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Live fixture"}}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(owner.ID, "live-task", created.CurrentRevision.ID, "publish live fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, owner.ID, "live-task", created.CurrentRevision.ID, "publish live fixture"); err != nil {
 		t.Fatal(err)
 	}
 	tests := publishTestdataFixture(t, s, owner.ID, "live-task", "traditional", []problem.DraftGroup{{Name: "sample", ScoringType: "sum", Score: 100, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "private test input"}, ExpectedOutput: problem.Asset{Text: "private answer"}}}}})

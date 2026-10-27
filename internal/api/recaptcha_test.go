@@ -130,6 +130,7 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refresh})
 	rec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("captcha-free refresh: %d %s", rec.Code, rec.Body.String())
@@ -139,6 +140,7 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refresh})
 	rec = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("grace-window replay must succeed: %d %s", rec.Code, rec.Body.String())
@@ -147,6 +149,7 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	// Logout without any captcha token.
 	req = httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
 	rec = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "loggedOut") {
 		t.Fatalf("captcha-free logout: %d %s", rec.Code, rec.Body.String())
@@ -156,6 +159,7 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/auth/login", strings.NewReader(`{"email":"session-exempt@hsoj.local","password":"password1234"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "recaptcha_required") {
 		t.Fatalf("login must keep the v2 captcha: %d %s", rec.Code, rec.Body.String())
@@ -192,6 +196,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	patch.Header.Set("Authorization", "Bearer "+teamOwnerToken)
 	patch.Header.Set("X-Recaptcha-Token", "domain_admin")
 	patchRec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(patchRec, patch)
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("domain profile with v3 token: %d %s", patchRec.Code, patchRec.Body.String())
@@ -207,6 +212,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	req.Header.Set("X-Recaptcha-Token", "search")
 	rec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin users with v3 token: %d %s", rec.Code, rec.Body.String())
@@ -215,6 +221,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	bare := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
 	bare.Header.Set("Authorization", "Bearer "+adminToken)
 	bareRec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(bareRec, bare)
 	if bareRec.Code != http.StatusForbidden || !strings.Contains(bareRec.Body.String(), "recaptcha_required") {
 		t.Fatalf("admin without token must fail closed: %d", bareRec.Code)
@@ -230,6 +237,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	raw := httptest.NewRequest(http.MethodGet, "/files/"+record.ID+"/raw", nil)
 	raw.Header.Set("Authorization", "Bearer "+fileOwnerToken)
 	rawRec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rawRec, raw)
 	if rawRec.Code == http.StatusForbidden && strings.Contains(rawRec.Body.String(), "recaptcha") {
 		t.Fatalf("file raw read must be bearer-only: %d %s", rawRec.Code, rawRec.Body.String())
@@ -320,6 +328,7 @@ func TestRecaptchaVerifyTransportRetry(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Recaptcha-Token", "tok")
 	rec := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("verify retry path: %d %s", rec.Code, rec.Body.String())

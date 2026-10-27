@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ulikunitz/xz"
-	"hsoj/internal/problem"
 )
 
 // uploadProblemFile uploads one raw file into the problem file space and
@@ -38,6 +37,8 @@ func uploadProblemFile(t *testing.T, s *Server, slug, name, token, content strin
 	request.Header.Set("Content-Type", form.FormDataContentType())
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("upload %s: %d %s", name, record.Code, record.Body.String())
@@ -62,6 +63,8 @@ func listProblemFileNames(t *testing.T, s *Server, slug, token string) []string 
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("X-Recaptcha-Token", "search")
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("list: %d %s", record.Code, record.Body.String())
@@ -162,6 +165,8 @@ func extractFile(t *testing.T, s *Server, slug, fileID, token string) *httptest.
 	request := httptest.NewRequest(http.MethodPost, "/problems/"+slug+"/files/"+fileID+"/extract", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	return record
 }
@@ -169,7 +174,7 @@ func extractFile(t *testing.T, s *Server, slug, fileID, token string) *httptest.
 func TestProblemFileExtract(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "extract-owner@hsoj.local")
-	mustCreateProblem(t, s, ownerID, "extract-probe", uuid.Nil, problem.VisibilityPublic, false)
+	mustCreateProblem(t, s, ownerID, "extract-probe", uuid.Nil, true, false)
 
 	// zip：嵌套目录 + 目录条目（跳过）。
 	zipID := uploadProblemFile(t, s, "extract-probe", "pack.zip", ownerToken,
@@ -238,20 +243,22 @@ func TestProblemFileExtract(t *testing.T) {
 func TestProblemFileReferenceIntegrity(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "ref-owner@hsoj.local")
-	mustCreateProblem(t, s, ownerID, "ref-probe", uuid.Nil, problem.VisibilityPublic, false)
+	mustCreateProblem(t, s, ownerID, "ref-probe", uuid.Nil, true, false)
 
 	inID := uploadProblemFile(t, s, "ref-probe", "1.in", ownerToken, "1 2\n")
 	ansID := uploadProblemFile(t, s, "ref-probe", "1.ans", ownerToken, "3\n")
 
 	// 草稿引用两个文件 → 删除被 409 + 引用详情。
-	draft := `{"expectedVersion":0,"typeCode":"traditional","subtaskMode":false,"groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":"` + inID + `"},"expectedOutput":{"fileId":"` + ansID + `"}}]}],"reason":"refs"}`
-	record := doJSON(t, s, http.MethodPut, "/problems/ref-probe/testdata/draft", ownerToken, draft)
+	draft := `{"subtaskMode":false,"groups":[{"name":"default","cases":[{"type":"traditional","input":{"fileId":"` + inID + `"},"expectedOutput":{"fileId":"` + ansID + `"}}]}]}`
+	record := patchEditorJSON(t, s, "ref-probe", ownerToken, `{"testdata":`+draft+`}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("draft save: %d %s", record.Code, record.Body.String())
 	}
 	request := httptest.NewRequest(http.MethodDelete, "/problems/ref-probe/files/"+inID, nil)
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "file_in_use") {
 		t.Fatalf("referenced delete must 409: %d %s", record.Code, record.Body.String())
@@ -276,14 +283,15 @@ func TestProblemFileReferenceIntegrity(t *testing.T) {
 	_ = oldID
 
 	// 解除引用（保存空草稿）后可删除。
-	record = doJSON(t, s, http.MethodPut, "/problems/ref-probe/testdata/draft", ownerToken,
-		`{"expectedVersion":1,"typeCode":"traditional","subtaskMode":false,"groups":[],"reason":"clear"}`)
+	record = patchEditorJSON(t, s, "ref-probe", ownerToken, `{"testdata":{"subtaskMode":false,"groups":[]}}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("clear draft: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodDelete, "/problems/ref-probe/files/"+inID, nil)
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("unreferenced delete must succeed: %d %s", record.Code, record.Body.String())
@@ -301,13 +309,15 @@ func TestProblemFileImportFromURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustCreateProblem(t, s, owner.ID, "pf-import", uuid.Nil, problem.VisibilityPublic, false)
+	mustCreateProblem(t, s, owner.ID, "pf-import", uuid.Nil, true, false)
 
 	importReq := func(body string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/problems/pf-import/files/import", strings.NewReader(body))
 		request.Header.Set("Authorization", "Bearer "+token)
 		request.Header.Set("X-Recaptcha-Token", "problem_write")
 		recorder := httptest.NewRecorder()
+
+		withTestEditorVersion(s, request)
 		s.Router().ServeHTTP(recorder, request)
 		return recorder
 	}

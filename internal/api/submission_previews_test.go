@@ -19,14 +19,14 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	owner, token := fixUser(t, s, "case-preview-owner@example.com")
 	_, viewerToken := fixUser(t, s, "case-preview-viewer@example.com")
 	p, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "case-preview", TypeCode: "traditional", Visibility: problem.VisibilityPublic,
+		Slug: "case-preview", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:  []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Preview"}},
 		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.problemService.PublishRevision(owner, p.Slug, p.CurrentRevision.ID, "publish"); err != nil {
+	if _, err = publishStatement(s.problemService, owner, p.Slug, p.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
 	input := strings.Repeat("i", 1023) + "题" + strings.Repeat("tail", 1000)

@@ -15,13 +15,13 @@ func TestRejudgeUsesLatestPublishedScoresAndRetainsHistory(t *testing.T) {
 	problems := s.problems.(*problem.Service)
 	groups := []problem.DraftGroup{evenGroup("Sub3", 1, "sum"), evenGroup("Sub4", 1, "group_min")}
 	groups[0].Score, groups[1].Score = 10, 10
-	published, err := problems.PublishTestdataDraft(owner, original.ProblemSlug, problem.DraftInput{ExpectedVersion: 1, TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "correct scores"})
+	published, err := publishDataset(problems, owner, original.ProblemSlug, datasetInput{ExpectedVersion: 1, TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "correct scores"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Unpublished scoring changes must not affect either kind of new run.
 	groups[0].Score = 99
-	if _, err := problems.SaveTestdataDraft(owner, original.ProblemSlug, problem.DraftInput{ExpectedVersion: 2, TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "unpublished scores"}); err != nil {
+	if _, err := saveDatasetDraft(problems, owner, original.ProblemSlug, datasetInput{ExpectedVersion: 2, TypeCode: "traditional", SubtaskMode: true, Groups: groups, Reason: "unpublished scores"}); err != nil {
 		t.Fatal(err)
 	}
 	fresh, err := s.Create(context.Background(), SubmissionInput{Actor: owner, ProblemSlug: original.ProblemSlug, Language: "python/3", SourceText: "print(2)"}, nil)

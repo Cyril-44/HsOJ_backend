@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,15 +30,6 @@ type BankKind string
 const (
 	BankKindLocal  BankKind = "local"
 	BankKindRemote BankKind = "remote"
-)
-
-type Visibility string
-
-const (
-	VisibilityPublic   Visibility = "public"
-	VisibilityUnlisted Visibility = "unlisted"
-	VisibilityPrivate  Visibility = "private"
-	VisibilityArchived Visibility = "archived"
 )
 
 type State string
@@ -100,28 +92,31 @@ type LocalizedContent struct {
 }
 
 type Revision struct {
-	ID            uuid.UUID          `json:"id"`
-	ProblemID     uuid.UUID          `json:"problemId"`
-	RevisionNo    int                `json:"revisionNo"`
-	Visibility    Visibility         `json:"visibility"`
-	TypeCode      string             `json:"typeCode"`
-	TypeConfig    map[string]any     `json:"typeConfig"`
-	TimeLimitMS   int                `json:"timeLimitMs"`
-	MemoryLimitKB int                `json:"memoryLimitKb"`
-	Branches      []LocalizedContent `json:"branches"`
-	CreatedBy     uuid.UUID          `json:"createdBy"`
-	Reason        string             `json:"reason,omitempty"`
-	CreatedAt     time.Time          `json:"createdAt"`
-	PublishedAt   *time.Time         `json:"publishedAt,omitempty"`
-	State         State              `json:"state"`
-	metadata      *revisionMetadata
+	TestdataID     uuid.UUID          `json:"testdataRevisionId,omitempty"`
+	FileManifestID uuid.UUID          `json:"fileManifestId,omitempty"`
+	Action         string             `json:"action"`
+	OperationID    uuid.UUID          `json:"operationId"`
+	ID             uuid.UUID          `json:"id"`
+	ProblemID      uuid.UUID          `json:"problemId"`
+	RevisionNo     int                `json:"revisionNo"`
+	TypeCode       string             `json:"typeCode"`
+	TypeConfig     map[string]any     `json:"typeConfig"`
+	TimeLimitMS    int                `json:"timeLimitMs"`
+	MemoryLimitKB  int                `json:"memoryLimitKb"`
+	Branches       []LocalizedContent `json:"branches"`
+	CreatedBy      uuid.UUID          `json:"createdBy"`
+	Reason         string             `json:"reason,omitempty"`
+	CreatedAt      time.Time          `json:"createdAt"`
+	PublishedAt    *time.Time         `json:"publishedAt,omitempty"`
+	State          State              `json:"state"`
+	metadata       *revisionMetadata
 }
 
 type Problem struct {
-	ID                uuid.UUID `json:"id"`
-	BankID            uuid.UUID `json:"bankId"`
-	DomainID          uuid.UUID `json:"domainId"`
-	IsGloballyExposed bool      `json:"isGloballyExposed"`
+	PublishedRevisionID uuid.UUID      `json:"publishedRevisionId,omitempty"`
+	AccessSummary       *AccessSummary `json:"accessSummary,omitempty"`
+	ID                  uuid.UUID      `json:"id"`
+	BankID              uuid.UUID      `json:"bankId"`
 
 	Slug              string    `json:"slug"`
 	OwnerID           uuid.UUID `json:"ownerId"`
@@ -180,6 +175,7 @@ type IntegrityIssue struct {
 }
 
 type ProblemInput struct {
+	Grants        []GrantInput       `json:"grants,omitempty"`
 	StatementMode string             `json:"statementMode,omitempty"`
 	PDFFileID     *uuid.UUID         `json:"pdfFileId,omitempty"`
 	Samples       []StatementSample  `json:"samples,omitempty"`
@@ -189,7 +185,6 @@ type ProblemInput struct {
 	Branches      []LocalizedContent `json:"branches,omitempty"`
 	Slug          string             `json:"slug"`
 	BankID        *uuid.UUID         `json:"bankId,omitempty"`
-	DomainID      uuid.UUID          `json:"domainId,omitempty"`
 	Branch        string             `json:"branch,omitempty"`
 	Title         string             `json:"title,omitempty"`
 	Statement     string             `json:"statement,omitempty"`
@@ -197,7 +192,6 @@ type ProblemInput struct {
 	OutputSpec    string             `json:"outputSpec,omitempty"`
 	TypeCode      string             `json:"typeCode"`
 	TypeConfig    map[string]any     `json:"typeConfig,omitempty"`
-	Visibility    Visibility         `json:"visibility"`
 	Tags          []string           `json:"tags,omitempty"`
 	Difficulty    *Difficulty        `json:"difficulty,omitempty"`
 	Languages     []ProblemLanguage  `json:"languages,omitempty"`
@@ -207,7 +201,6 @@ type ProblemInput struct {
 }
 
 type ProblemUpdate struct {
-	Visibility    *Visibility         `json:"visibility,omitempty"`
 	TypeCode      *string             `json:"typeCode,omitempty"`
 	TypeConfig    *map[string]any     `json:"typeConfig,omitempty"`
 	TimeLimitMS   *int                `json:"timeLimitMs,omitempty"`
@@ -274,10 +267,8 @@ type TestDataRevision struct {
 type SubjectKind string
 
 const (
-	SubjectUser          SubjectKind = "user"
-	SubjectTeam          SubjectKind = "team"
-	SubjectWorkspaceRole SubjectKind = "workspace_role"
-	SubjectSystemRole    SubjectKind = "system_role"
+	SubjectUser   SubjectKind = "user"
+	SubjectDomain SubjectKind = "domain"
 )
 
 type Permission string
@@ -296,46 +287,41 @@ const (
 )
 
 type Grant struct {
-	ID         uuid.UUID   `json:"id"`
-	ProblemID  uuid.UUID   `json:"problemId"`
-	Subject    SubjectKind `json:"subjectKind"`
-	SubjectID  uuid.UUID   `json:"subjectId"`
-	Permission Permission  `json:"permission"`
-	Effect     Effect      `json:"effect"`
-	ExpiresAt  *time.Time  `json:"expiresAt,omitempty"`
-	CreatedBy  uuid.UUID   `json:"createdBy"`
-	CreatedAt  time.Time   `json:"createdAt"`
+	DomainRoles []domain.Role `json:"domainRoles,omitempty"`
+	ID          uuid.UUID     `json:"id"`
+	ProblemID   uuid.UUID     `json:"problemId"`
+	Subject     SubjectKind   `json:"subjectKind"`
+	SubjectID   uuid.UUID     `json:"subjectId"`
+	Permission  Permission    `json:"permission"`
+	Effect      Effect        `json:"effect"`
+	ExpiresAt   *time.Time    `json:"expiresAt,omitempty"`
+	CreatedBy   uuid.UUID     `json:"createdBy"`
+	CreatedAt   time.Time     `json:"createdAt"`
 }
 
 type GrantInput struct {
-	Subject    SubjectKind `json:"subjectKind"`
-	SubjectID  uuid.UUID   `json:"subjectId"`
-	Permission Permission  `json:"permission"`
-	Effect     Effect      `json:"effect"`
-	ExpiresAt  *time.Time  `json:"expiresAt,omitempty"`
-	Reason     string      `json:"reason,omitempty"`
+	DomainRoles []domain.Role `json:"domainRoles,omitempty"`
+	Subject     SubjectKind   `json:"subjectKind"`
+	SubjectID   uuid.UUID     `json:"subjectId"`
+	Permission  Permission    `json:"permission"`
+	Effect      Effect        `json:"effect"`
+	ExpiresAt   *time.Time    `json:"expiresAt,omitempty"`
+	Reason      string        `json:"reason,omitempty"`
 }
 
 type storedProblem struct {
+	aclRevisionID uuid.UUID
 	Problem
-	revisions         []Revision
-	grants            []Grant
-	draftHistory      []storedDraft
-	meta              problemMeta
-	publishedBaseline *publishedBaseline
+	revisions    []Revision
+	grants       []Grant
+	aclHistory   []ACLRevision
+	draftHistory []storedDraft
+	meta         problemMeta
 }
 
 type IdentityDirectory interface {
 	IsAdmin(id uuid.UUID) bool
 	TeamIDsForUser(id uuid.UUID) []uuid.UUID
-}
-
-// DomainPermissions is the domain evaluation surface used for the
-// global/team/personal visibility tiers; *domain.Service satisfies it.  When
-// unset (unit fixtures) problems fall back to the legacy visibility rules.
-type DomainPermissions interface {
-	Authorized(actor, domainID uuid.UUID, permission domain.Permission) bool
-	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
 }
 
 // TestAssetStore persists and validates immutable testcase file references.
@@ -349,7 +335,10 @@ func (s *Service) SetTestAssetStore(store TestAssetStore) {
 
 type Service struct {
 	db                    *sql.DB
+	transaction           *sql.Tx
+	draftComponents       map[uuid.UUID]storedDraft
 	testAssetStore        TestAssetStore
+	tagLookup             func(string) (Tag, bool, error)
 	statementPDFValidator func(uuid.UUID) error
 	mu                    sync.RWMutex
 
@@ -365,7 +354,6 @@ type Service struct {
 	tagsByKey       map[string]Tag
 
 	identities IdentityDirectory
-	domains    DomainPermissions
 }
 
 func NewService(identities ...IdentityDirectory) *Service {
@@ -388,7 +376,7 @@ func NewService(identities ...IdentityDirectory) *Service {
 		banks: map[uuid.UUID]Bank{mainBank.ID: mainBank}, banksBySlug: map[string]uuid.UUID{mainBank.Slug: mainBank.ID},
 		types: types, typeOrder: []string{"traditional", "interactive", "communication", "output_only"},
 		problems: map[uuid.UUID]*storedProblem{}, problemsBySlug: map[string]uuid.UUID{},
-		testdata: map[uuid.UUID]TestDataRevision{}, problemTestData: map[uuid.UUID][]uuid.UUID{},
+		testdata: map[uuid.UUID]TestDataRevision{}, draftComponents: map[uuid.UUID]storedDraft{}, problemTestData: map[uuid.UUID][]uuid.UUID{},
 		tagsByKey:  map[string]Tag{},
 		identities: identity,
 	}
@@ -396,11 +384,6 @@ func NewService(identities ...IdentityDirectory) *Service {
 
 // SetDomainPermissions wires the domain evaluator; the api composition root
 // calls it once after constructing the domain service.
-func (s *Service) SetDomainPermissions(permissions DomainPermissions) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.domains = permissions
-}
 
 func (s *Service) Banks() []Bank {
 	if s.db != nil {
@@ -534,11 +517,10 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 	return issues
 }
 
-// ListFilter scopes problem listings.  DomainFilter follows the domain
-// mirroring semantics: the zero UUID (root) lists root-domain problems plus
-// other domains' globally exposed mirrors; a team or personal UUID lists
-// only that domain's home-owned problems (exposure never moves ownership).
+// ListFilter selects ACL-visible problems. DomainID filters ACL recipients;
+// OwnerID filters the immutable individual author.
 type ListFilter struct {
+	Scope    string
 	DomainID *uuid.UUID
 	OwnerID  uuid.UUID
 	BankID   uuid.UUID
@@ -548,12 +530,10 @@ type ListFilter struct {
 	// Advanced-search filters (all optional, AND-composed): q matches the
 	// slug, any locale title, and tag names case-insensitively; difficulty
 	// and tags narrow the curation metadata exactly (tags: every requested
-	// tag must be present); visibility narrows the current revision's
-	// visibility exactly (public/unlisted/private/archived).
+	// tag must be present).
 	Q          string
 	Difficulty Difficulty
 	Tags       []string
-	Visibility string
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
@@ -580,7 +560,7 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 		if p == nil {
 			continue
 		}
-		if f.DomainID != nil && !problemInDomainScope(p, *f.DomainID) {
+		if !s.matchesScope(actor, p, f) {
 			continue
 		}
 		if f.OwnerID != uuid.Nil && p.OwnerID != f.OwnerID {
@@ -601,19 +581,10 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 				continue
 			}
 		}
-		if f.Visibility != "" && string(p.Current().Visibility) != f.Visibility {
-			continue
-		}
 		if !problemMatchesSearch(p, f) {
 			continue
 		}
-		// Same visibility predicate as the detail endpoint (canReadLocked:
-		// public-in-domain obeys the domain wall, exposure bypasses it);
-		// unlisted stays link-only and never appears in listings.
 		visible := s.canReadLocked(actor, p)
-		if p.Current().Visibility == VisibilityUnlisted {
-			visible = s.canLocked(actor, p, PermissionView)
-		}
 		if visible {
 			summary := s.summaryLocked(p)
 			if !s.canLocked(actor, p, PermissionEdit) {
@@ -628,9 +599,27 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 
 func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDetail, error) {
 	if s.db != nil {
+		var exists bool
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.problems WHERE slug=$1)`, strings.ToLower(strings.TrimSpace(input.Slug))).Scan(&exists); err != nil {
+			return ProblemDetail{}, err
+		}
+		if exists {
+			return ProblemDetail{}, ErrSlugExists
+		}
+		branches, err := s.normalizeBranches(input.Branches)
+		if err != nil {
+			return ProblemDetail{}, err
+		}
+		input.Branches = branches
+		config, err := s.materializeTypeConfigLocked(actor, input.Slug, input.TypeConfig)
+		if err != nil {
+			return ProblemDetail{}, err
+		}
+		input.TypeConfig = config
+
 		var dbResult0 ProblemDetail
 		var dbResult1 error
-		databaseError := s.runDatabase("", actor, true, "CreateProblem", "", func(rows *Service) error {
+		databaseError := s.runDatabase(input.Slug, actor, true, "CreateProblem", input.Reason, func(rows *Service) error {
 			dbResult0, dbResult1 = rows.CreateProblem(actor, input)
 			return dbResult1
 		})
@@ -652,31 +641,6 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if _, exists := s.problemsBySlug[input.Slug]; exists {
 		return ProblemDetail{}, ErrSlugExists
 	}
-	if input.DomainID == uuid.Nil {
-		// Personal problems default to the global root domain; the domain
-		// evaluator then distinguishes the personal tier (default-allow,
-		// private visibility) from team domains (problem.create bit,
-		// domain-visible default).
-		input.DomainID = domain.GlobalDomainID
-	}
-	if s.domains != nil {
-		if input.DomainID == domain.GlobalDomainID {
-			if !s.domains.AllowedByDefault(actor, input.DomainID, domain.PermProblemCreate) {
-				return ProblemDetail{}, ErrUnauthorized
-			}
-		} else if !s.domains.Authorized(actor, input.DomainID, domain.PermProblemCreate) {
-			return ProblemDetail{}, ErrUnauthorized
-		}
-	}
-	if input.Visibility == "" {
-		// Spec defaults: team-created problems are team-visible; personal
-		// problems in the global domain stay owner-only until published.
-		if input.DomainID != domain.GlobalDomainID {
-			input.Visibility = VisibilityPublic
-		} else {
-			input.Visibility = VisibilityPrivate
-		}
-	}
 	bankID := s.primaryBankIDLocked()
 	if input.BankID != nil && *input.BankID != uuid.Nil {
 		bankID = *input.BankID
@@ -695,7 +659,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if !s.validTypeLocked(input.TypeCode, input.TypeConfig) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	if !validVisibility(input.Visibility) || !validLimits(input.TimeLimitMS, input.MemoryLimitKB) {
+	if !validLimits(input.TimeLimitMS, input.MemoryLimitKB) {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	if !validRevisionReason(input.Reason) {
@@ -727,7 +691,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	}
 	now := time.Now().UTC()
 	p := &storedProblem{Problem: Problem{
-		ID: uuid.New(), BankID: bank.ID, DomainID: input.DomainID, Slug: input.Slug, OwnerID: actor,
+		ID: uuid.New(), BankID: bank.ID, Slug: input.Slug, OwnerID: actor,
 		CreatedAt: now, UpdatedAt: now,
 	}}
 	if len(names) > 0 {
@@ -743,15 +707,29 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		p.Languages = append([]ProblemLanguage(nil), input.Languages...)
 	}
 	revision := Revision{
-		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1, Visibility: input.Visibility,
+		ID: uuid.New(), ProblemID: p.ID, RevisionNo: 1,
 		TypeCode: input.TypeCode, TypeConfig: cloneMap(input.TypeConfig),
 		TimeLimitMS: input.TimeLimitMS, MemoryLimitKB: input.MemoryLimitKB,
 		Branches:  locales,
 		CreatedBy: actor, Reason: normalizeRevisionReason(input.Reason), CreatedAt: now, State: StateDraft,
-		metadata: metadataOf(p),
+		metadata: metadataOf(p), Action: "create", OperationID: uuid.New(),
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
+	if len(input.Grants) > 200 {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	for _, g := range input.Grants {
+		if !validSubject(g.Subject) || g.Subject == SubjectUser && g.SubjectID == uuid.Nil || !validPermission(g.Permission) || !validEffect(g.Effect) || !validDomainRoles(g.DomainRoles) || (g.Subject == SubjectUser || g.SubjectID == uuid.Nil) && len(g.DomainRoles) > 0 || g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
+			return ProblemDetail{}, ErrInvalidInput
+		}
+		roles := append([]domain.Role{}, g.DomainRoles...)
+		slices.Sort(roles)
+		p.grants = append(p.grants, Grant{ID: uuid.New(), ProblemID: p.ID, Subject: g.Subject, SubjectID: g.SubjectID, DomainRoles: roles, Permission: g.Permission, Effect: g.Effect, ExpiresAt: g.ExpiresAt, CreatedBy: actor, CreatedAt: now})
+	}
+	if len(p.grants) > 0 {
+		p.appendACL(actor, input.Reason)
+	}
 	s.problems[p.ID] = p
 	s.problemsBySlug[p.Slug] = p.ID
 
@@ -844,6 +822,12 @@ func (s *Service) SystemReaderProblem(actor uuid.UUID, slug string) (ProblemDeta
 // readerDetailLocked projects every revision's typeConfig for non-editors.
 func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemDetail {
 	detail := s.actorDetailLocked(actor, p)
+	if !s.canLocked(actor, p, PermissionManage) {
+		detail.Grants = []Grant{}
+	}
+	if s.identities == nil || !s.identities.IsAdmin(actor) {
+		detail.AccessSummary = nil
+	}
 	if s.canLocked(actor, p, PermissionEdit) {
 		return detail
 	}
@@ -940,18 +924,14 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 	if !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
-	p.preservePublishedMetadata()
 	now := time.Now().UTC()
 	next := Revision{
-		ID: uuid.New(), ProblemID: p.ID, RevisionNo: len(p.revisions) + 1, Visibility: current.Visibility,
+		ID: uuid.New(), ProblemID: p.ID, RevisionNo: p.nextRevisionNo(),
 		TypeCode: current.TypeCode, TypeConfig: cloneMap(current.TypeConfig),
 		TimeLimitMS: current.TimeLimitMS, MemoryLimitKB: current.MemoryLimitKB,
-		Branches: cloneBranches(current.Branches), CreatedBy: actor,
+		Branches: cloneBranches(current.Branches), TestdataID: current.TestdataID, FileManifestID: current.FileManifestID, CreatedBy: actor,
 		Reason: normalizeRevisionReason(update.Reason), CreatedAt: now, State: StateDraft,
 		metadata: metadataOf(p),
-	}
-	if update.Visibility != nil {
-		next.Visibility = *update.Visibility
 	}
 	if update.TypeCode != nil {
 		next.TypeCode = *update.TypeCode
@@ -972,7 +952,7 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 	if update.Branches != nil {
 		next.Branches = cloneBranches(*update.Branches)
 	}
-	if !validVisibility(next.Visibility) || !s.validTypeLocked(next.TypeCode, next.TypeConfig) ||
+	if !s.validTypeLocked(next.TypeCode, next.TypeConfig) ||
 		!validLimits(next.TimeLimitMS, next.MemoryLimitKB) ||
 		!validRevisionReason(update.Reason) {
 		return ProblemDetail{}, ErrInvalidInput
@@ -1013,12 +993,14 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
 		return ErrInvalidCurrentRevision
 	}
 	current.ID = uuid.New()
-	current.RevisionNo = len(p.revisions) + 1
+	current.RevisionNo = p.nextRevisionNo()
 	current.CreatedBy = actor
 	current.Reason = normalizeRevisionReason(reason)
 	current.CreatedAt = now
 	current.PublishedAt = nil
 	current.State = StateRetracted
+	current.Action = "delete"
+	current.OperationID = uuid.New()
 	current.Branches = cloneBranches(current.Branches)
 	current.TypeConfig = cloneMap(current.TypeConfig)
 	if _, err := s.commitRevisionLocked(actor, p, current); err != nil {
@@ -1055,24 +1037,21 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	if p.DeletedAt == nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
-	var source Revision
-	for _, revision := range p.revisions {
-		if revision.State != StateRetracted {
-			source = revision
-		}
-	}
-	if source.ID == uuid.Nil {
+	source, ok := p.currentRevision()
+	if !ok {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	source.metadata = cloneMetadata(p.metadataFor(source))
 	now := time.Now().UTC()
 	source.ID = uuid.New()
-	source.RevisionNo = len(p.revisions) + 1
+	source.RevisionNo = p.nextRevisionNo()
 	source.CreatedBy = actor
 	source.Reason = normalizeRevisionReason(reason)
 	source.CreatedAt = now
-	source.State = StateActive
-	source.PublishedAt = &now
+	source.State = StateDraft
+	source.PublishedAt = nil
+	source.Action = "restore_problem"
+	source.OperationID = uuid.New()
 	source.Branches = cloneBranches(source.Branches)
 	source.TypeConfig = cloneMap(source.TypeConfig)
 	if _, err := s.commitRevisionLocked(actor, p, source); err != nil {
@@ -1106,95 +1085,6 @@ func (s *Service) Revisions(actor uuid.UUID, slug string) ([]Revision, error) {
 	return cloneRevisionsDescending(p.revisions), nil
 }
 
-func (s *Service) RestoreRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
-	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "RestoreRevision", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.RestoreRevision(actor, slug, revisionID, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if !validRevisionReason(reason) {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-		return ProblemDetail{}, ErrNotFound
-	}
-	for _, old := range p.revisions {
-		if old.ID == revisionID {
-			next := old
-			next.metadata = cloneMetadata(p.metadataFor(old))
-			next.ID = uuid.New()
-			next.RevisionNo = len(p.revisions) + 1
-			next.CreatedBy = actor
-			next.Reason = normalizeRevisionReason(reason)
-			next.CreatedAt = time.Now().UTC()
-			next.PublishedAt = nil
-			next.State = StateDraft
-			next.Branches = cloneBranches(old.Branches)
-			next.TypeConfig = cloneMap(old.TypeConfig)
-			return s.commitRevisionLocked(actor, p, next)
-		}
-	}
-	return ProblemDetail{}, ErrNotFound
-}
-
-func (s *Service) PublishRevision(actor uuid.UUID, slug string, revisionID uuid.UUID, reason string) (ProblemDetail, error) {
-	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "PublishRevision", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.PublishRevision(actor, slug, revisionID, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if revisionID == uuid.Nil {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	if !validRevisionReason(reason) {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-		return ProblemDetail{}, ErrNotFound
-	}
-	for _, old := range p.revisions {
-		if old.ID != revisionID {
-			continue
-		}
-		now := time.Now().UTC()
-		next := old
-		next.metadata = cloneMetadata(p.metadataFor(old))
-		next.ID = uuid.New()
-		next.RevisionNo = len(p.revisions) + 1
-		next.CreatedBy = actor
-		next.Reason = normalizeRevisionReason(reason)
-		next.CreatedAt = now
-		next.PublishedAt = &now
-		next.State = StateActive
-		next.Branches = cloneBranches(old.Branches)
-		next.TypeConfig = cloneMap(old.TypeConfig)
-		return s.commitRevisionLocked(actor, p, next)
-	}
-	return ProblemDetail{}, ErrNotFound
-}
-
 func (s *Service) Branches(actor uuid.UUID, slug string) ([]LocalizedContent, error) {
 	if s.db != nil {
 		var dbResult0 []LocalizedContent
@@ -1214,89 +1104,6 @@ func (s *Service) Branches(actor uuid.UUID, slug string) ([]LocalizedContent, er
 		return nil, err
 	}
 	return detail.CurrentRevision.Branches, nil
-}
-
-func (s *Service) PutBranch(actor uuid.UUID, slug string, branch string, content LocalizedContent, reason string) (ProblemDetail, error) {
-	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "PutBranch", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.PutBranch(actor, slug, branch, content, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	branch = strings.TrimSpace(branch)
-	if !validRevisionReason(reason) || !validBranch(branch) || !validBranch(content.Branch) || branch != content.Branch {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	content.Branch = branch
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		return ProblemDetail{}, ErrNotFound
-	}
-	current, ok := p.currentRevision()
-	if !ok {
-		return ProblemDetail{}, ErrInvalidCurrentRevision
-	}
-	locales := cloneBranches(current.Branches)
-	found := false
-	for i := range locales {
-		if locales[i].Branch == content.Branch {
-			locales[i] = content
-			found = true
-		}
-	}
-	if !found {
-		locales = append(locales, content)
-	}
-	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &locales, Reason: reason})
-}
-
-func (s *Service) DeleteBranch(actor uuid.UUID, slug string, branch, reason string) (ProblemDetail, error) {
-	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "DeleteBranch", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.DeleteBranch(actor, slug, branch, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if !validRevisionReason(reason) || !validBranch(branch) {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
-		return ProblemDetail{}, ErrNotFound
-	}
-	current, ok := p.currentRevision()
-	if !ok {
-		return ProblemDetail{}, ErrInvalidCurrentRevision
-	}
-	locales := cloneBranches(current.Branches)
-	filtered := locales[:0]
-	for _, item := range locales {
-		if item.Branch != branch {
-			filtered = append(filtered, item)
-		}
-	}
-	if len(filtered) == 0 || len(filtered) == len(locales) {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &filtered, Reason: reason})
 }
 
 func (s *Service) TestDataRevision(actor uuid.UUID, slug, id string) (TestDataRevision, error) {
@@ -1383,15 +1190,7 @@ func (s *Service) SystemLatestPublishedTestData(slug string) (TestDataRevision, 
 
 func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool {
 	if s.db != nil {
-		var dbResult0 bool
-		databaseError := s.runDatabase(slug, actor, false, "Can", "", func(rows *Service) error {
-			dbResult0 = rows.Can(actor, slug, permission)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0
+		return s.databasePermission(actor, slug, permission)
 	}
 
 	s.mu.RLock()
@@ -1439,118 +1238,6 @@ func (s *Service) Grants(actor uuid.UUID, slug string) ([]Grant, error) {
 	return append([]Grant(nil), p.grants...), nil
 }
 
-func (s *Service) CreateGrant(actor uuid.UUID, slug string, input GrantInput) ([]Grant, error) {
-	if s.db != nil {
-		var dbResult0 []Grant
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "CreateGrant", input.Reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.CreateGrant(actor, slug, input)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionManage) {
-		return nil, ErrNotFound
-	}
-	if !validSubject(input.Subject) || input.SubjectID == uuid.Nil ||
-		!validPermission(input.Permission) || !validEffect(input.Effect) || strings.TrimSpace(input.Reason) == "" {
-		return nil, ErrInvalidInput
-	}
-	if input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now().UTC()) {
-		return nil, ErrInvalidInput
-	}
-	for _, grant := range p.grants {
-		if grant.Subject == input.Subject && grant.SubjectID == input.SubjectID && grant.Permission == input.Permission {
-			return nil, ErrInvalidInput
-		}
-	}
-	grant := Grant{
-		ID: uuid.New(), ProblemID: p.ID, Subject: input.Subject, SubjectID: input.SubjectID,
-		Permission: input.Permission, Effect: input.Effect, ExpiresAt: input.ExpiresAt,
-		CreatedBy: actor, CreatedAt: time.Now().UTC(),
-	}
-	p.grants = append(p.grants, grant)
-	return append([]Grant(nil), p.grants...), nil
-}
-
-func (s *Service) UpdateGrant(actor uuid.UUID, slug, grantID string, input GrantInput) ([]Grant, error) {
-	if s.db != nil {
-		var dbResult0 []Grant
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "UpdateGrant", input.Reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.UpdateGrant(actor, slug, grantID, input)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionManage) {
-		return nil, ErrNotFound
-	}
-	id, err := uuid.Parse(strings.TrimSpace(grantID))
-	if err != nil || !validSubject(input.Subject) || input.SubjectID == uuid.Nil ||
-		!validPermission(input.Permission) || !validEffect(input.Effect) || strings.TrimSpace(input.Reason) == "" {
-		return nil, ErrInvalidInput
-	}
-	for i := range p.grants {
-		if p.grants[i].ID == id {
-			p.grants[i].Subject = input.Subject
-			p.grants[i].SubjectID = input.SubjectID
-			p.grants[i].Permission = input.Permission
-			p.grants[i].Effect = input.Effect
-			p.grants[i].ExpiresAt = input.ExpiresAt
-			return append([]Grant(nil), p.grants...), nil
-		}
-	}
-	return nil, ErrNotFound
-}
-
-func (s *Service) DeleteGrant(actor uuid.UUID, slug, grantID string) ([]Grant, error) {
-	if s.db != nil {
-		var dbResult0 []Grant
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "DeleteGrant", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.DeleteGrant(actor, slug, grantID)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionManage) {
-		return nil, ErrNotFound
-	}
-	id, err := uuid.Parse(strings.TrimSpace(grantID))
-	if err != nil {
-		return nil, ErrInvalidInput
-	}
-	for i := range p.grants {
-		if p.grants[i].ID == id {
-			p.grants = append(p.grants[:i], p.grants[i+1:]...)
-			return append([]Grant(nil), p.grants...), nil
-		}
-	}
-	return nil, ErrNotFound
-}
-
 func (s *Service) problemBySlugLocked(slug string) *storedProblem {
 	id, ok := s.problemsBySlug[strings.ToLower(strings.TrimSpace(slug))]
 	if !ok {
@@ -1595,6 +1282,7 @@ func (s *Service) summaryLocked(p *storedProblem) ProblemSummary {
 // the editor pre-fills from them — list summaries stay lean).
 func (s *Service) summaryOptionsLocked(p *storedProblem, includeTemplates bool) ProblemSummary {
 	summary := ProblemSummary{Problem: p.Problem, Bank: s.banks[p.BankID], CurrentRevision: cloneRevision(p.Current())}
+	summary.AccessSummary = s.accessSummaryLocked(p)
 	summary.Tags, summary.Difficulty = s.viewMetaLocked(p)
 	summary.MetaUpdatedBy, summary.MetaUpdatedAt = p.meta.UpdatedBy, p.meta.UpdatedAt
 	if len(summary.Languages) > 0 {
@@ -1634,7 +1322,7 @@ func (s *Service) commitRevisionLocked(actor uuid.UUID, p *storedProblem, revisi
 	// This operation is the in-memory transaction boundary: both fields are
 	// mutated together while the service write lock is held. A real ID is
 	// allocated before the current pointer can reference it.
-	if revision.ID == uuid.Nil || revision.ProblemID != p.ID || revision.RevisionNo != len(p.revisions)+1 {
+	if revision.ID == uuid.Nil || revision.ProblemID != p.ID || revision.RevisionNo != p.nextRevisionNo() {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
 	if revision.metadata == nil {
@@ -1642,6 +1330,9 @@ func (s *Service) commitRevisionLocked(actor uuid.UUID, p *storedProblem, revisi
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
+	if revision.State == StateActive && revision.PublishedAt != nil {
+		p.PublishedRevisionID = revision.ID
+	}
 	p.UpdatedAt = revision.CreatedAt
 	if metadata := revision.metadata; metadata != nil {
 		p.meta = cloneMetadata(metadata).Meta
@@ -1694,12 +1385,7 @@ func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
 	return false
 }
 
-// ApplyTranslatedBranch commits an AI-translated branch authored by actor.
-// Translation is deliberately open to any logged-in user (not only the
-// problem's editors): the new revision records them as the author and the
-// reason marks the write as a machine-assisted translation.  The caller
-// names the branch (e.g. AI-中译英-20260930); an existing branch with the
-// same name is replaced (same-day re-translate overwrites in place).
+// ApplyTranslatedBranch appends a translation draft using the same editor authority.
 func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content LocalizedContent, reason string) (ProblemDetail, error) {
 	if s.db != nil {
 		var dbResult0 ProblemDetail
@@ -1726,7 +1412,7 @@ func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content Lo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
-	if p == nil || p.DeletedAt != nil {
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, ErrNotFound
 	}
 	current, ok := p.currentRevision()
@@ -1750,107 +1436,30 @@ func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content Lo
 	return s.updateProblemLocked(actor, p, ProblemUpdate{Branches: &locales, Reason: reason})
 }
 
-// problemInDomainScope: root scope (zero UUID) covers home-owned root
-// problems (legacy zero DomainID included) and other domains' globally
-// exposed mirrors; any other scope is exact home-domain ownership.
-func problemInDomainScope(p *storedProblem, domainID uuid.UUID) bool {
-	if domainID == uuid.Nil {
-		return p.DomainID == uuid.Nil || p.IsGloballyExposed
-	}
-	return p.DomainID == domainID
-}
-
 func (s *Service) canReadLocked(actor uuid.UUID, p *storedProblem) bool {
-	p = s.readerRevisionLocked(actor, p)
-	if p == nil {
-		return false
-	}
-	if p.Current().Visibility == VisibilityPublic || p.Current().Visibility == VisibilityUnlisted {
-		// Global promotion overrides domain ownership; otherwise public means
-		// "public inside the owning domain": team problems stay readable by
-		// domain members holding problem.view, root-domain problems by
-		// everyone.  Without an evaluator (unit fixtures) the legacy rule
-		// keeps public readable by all.
-		if p.IsGloballyExposed || s.domains == nil || p.DomainID == domain.GlobalDomainID {
-			return true
-		}
-		return s.domains.Authorized(actor, p.DomainID, domain.PermProblemView)
-	}
-	return s.canLocked(actor, p, PermissionView)
-}
-
-// SetGlobalExposure promotes (or demotes) a domain problem to site-wide
-// visibility.  Platform administrators only — this is the "管理员可提升为
-// 全域公开" tier transition, recorded with a mandatory reason.
-func (s *Service) SetGlobalExposure(actor uuid.UUID, slug string, exposed bool, reason string) (ProblemDetail, error) {
-	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "SetGlobalExposure", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.SetGlobalExposure(actor, slug, exposed, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
-		return ProblemDetail{}, ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.identities == nil || !s.identities.IsAdmin(actor) {
-		return ProblemDetail{}, ErrUnauthorized
-	}
-	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil {
-		return ProblemDetail{}, ErrNotFound
-	}
-	p.IsGloballyExposed = exposed
-	p.UpdatedAt = time.Now().UTC()
-
-	return s.actorDetailLocked(actor, p), nil
+	return s.readerRevisionLocked(actor, p) != nil && s.canLocked(actor, p, PermissionView)
 }
 
 func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permission) bool {
 	if actor == uuid.Nil {
 		return false
 	}
+	if identities, ok := s.identities.(interface{ IsActiveUser(uuid.UUID) bool }); ok && !identities.IsActiveUser(actor) {
+		return false
+	}
 	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) {
 		return true
 	}
-	// Permission administration is reserved to the author and site admins.
-	// Even a historical manage grant must never delegate this authority.
-	if permission == PermissionManage {
+	if permission == PermissionManage || s.explicitDenialLocked(actor, p, permission) {
 		return false
 	}
-	teams := make(map[uuid.UUID]struct{})
-	if s.identities != nil {
-		for _, teamID := range s.identities.TeamIDsForUser(actor) {
-			teams[teamID] = struct{}{}
+	roles, now := s.membershipRoles(actor), time.Now()
+	for _, g := range p.grants {
+		if g.Effect == EffectAllow && covers(g.Permission, permission) && grantApplies(g, actor, roles, now) {
+			return true
 		}
 	}
-	var allowed, denied bool
-	for _, grant := range p.grants {
-		if grant.ExpiresAt != nil && !grant.ExpiresAt.After(time.Now().UTC()) {
-			continue
-		}
-		subjectMatches := grant.Subject == SubjectUser && grant.SubjectID == actor
-		if !subjectMatches && grant.Subject == SubjectTeam {
-			_, subjectMatches = teams[grant.SubjectID]
-		}
-		if !subjectMatches || !covers(grant.Permission, permission) {
-			continue
-		}
-		if grant.Effect == EffectDeny {
-			denied = true
-		} else if grant.Effect == EffectAllow {
-			allowed = true
-		}
-	}
-	return allowed && !denied
+	return false
 }
 
 // validTypeLocked parses the raw TypeConfig into the typed JudgeConfig and
@@ -1976,10 +1585,6 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,127}$`)
 
 func validSlug(slug string) bool { return slugPattern.MatchString(slug) }
 
-func validVisibility(v Visibility) bool {
-	return v == VisibilityPublic || v == VisibilityUnlisted || v == VisibilityPrivate || v == VisibilityArchived
-}
-
 // MaxTimeLimitMS only prevents overflow when forming the 2*CPU wall duration.
 const MaxTimeLimitMS = 4_611_686_018_427
 
@@ -2035,7 +1640,7 @@ func normalizeRevisionReason(reason string) string {
 }
 
 func validSubject(subject SubjectKind) bool {
-	return subject == SubjectUser || subject == SubjectTeam
+	return subject == SubjectUser || subject == SubjectDomain
 }
 
 func validPermission(permission Permission) bool {
@@ -2073,4 +1678,14 @@ func cloneMap(in map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+func (p *storedProblem) nextRevisionNo() int {
+	n := 0
+	for _, r := range p.revisions {
+		if r.RevisionNo > n {
+			n = r.RevisionNo
+		}
+	}
+	return n + 1
 }

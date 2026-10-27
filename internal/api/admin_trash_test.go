@@ -22,7 +22,7 @@ func TestAdminProblemTrash(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "trash-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "trash-live", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Live"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestAdminProblemTrash(t *testing.T) {
 		t.Helper()
 		created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 			Slug: slug, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: zhTitle}}, TypeCode: "traditional",
-			Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+			Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -76,6 +76,7 @@ func TestAdminProblemTrash(t *testing.T) {
 			request.Header.Set("Accept-Language", accept)
 		}
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusOK {
 			t.Fatalf("trash list: %d %s", record.Code, record.Body.String())

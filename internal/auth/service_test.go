@@ -3,8 +3,6 @@ package auth
 import (
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 func ptr[T any](value T) *T { return &value }
@@ -60,7 +58,7 @@ func TestProfileHistoryAndSensitiveChanges(t *testing.T) {
 	if err != nil || revision.RevisionNo != 2 {
 		t.Fatalf("profile update: %#v %v", revision, err)
 	}
-	public, ok := s.PublicProfileByID(u.ID, uuid.Nil)
+	public, ok := s.PublicProfileByID(u.ID)
 	if !ok || public.DisplayName != "Changed" || public.Bio != "About me" || public.Signature != "-- me" {
 		t.Fatalf("unexpected public profile: %#v", public)
 	}
@@ -79,29 +77,6 @@ func TestProfileHistoryAndSensitiveChanges(t *testing.T) {
 	restored, err := s.RestoreProfile(u.ID, history[0].ID, "restore profile regression")
 	if err != nil || restored.RevisionNo != 4 || restored.Profile.DisplayName != "Original" {
 		t.Fatalf("restore: %#v %v", restored, err)
-	}
-	_, err = s.UpdateProfile(u.ID, ProfileInput{ProfileVisibility: ptr(ProfileVisibilityPrivate)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.PublicProfileByID(u.ID, uuid.Nil); ok {
-		t.Fatal("anonymous viewer should not see a private profile")
-	}
-	if _, ok := s.PublicProfileByID(u.ID, u.ID); !ok {
-		t.Fatal("profile owner should see a private profile")
-	}
-	if _, err := s.UpdateProfile(u.ID, ProfileInput{ProfileVisibility: ptr(ProfileVisibilityRegistered)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.PublicProfileByID(u.ID, uuid.Nil); ok {
-		t.Fatal("anonymous viewer should not see a registered-only profile")
-	}
-	other, _, err := s.Register("other@example.com", "password1234", "Other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.PublicProfileByID(u.ID, other.ID); !ok {
-		t.Fatal("registered viewer should see a registered-only profile")
 	}
 	preferred, err := s.UpdatePreferences(u.ID, PreferencesInput{PreferredLocale: ptr("en-US"), DefaultCodeOpen: ptr(true)})
 	if err != nil || !preferred.DefaultCodeOpen {

@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/platform/config"
-	"hsoj/internal/problem"
 )
 
 // importStub is a canned provider: it answers only the URLs it was told
@@ -93,6 +92,8 @@ func importRequest(t *testing.T, s *Server, token, captcha, body string) *httpte
 		r.Header.Set("X-Recaptcha-Token", captcha)
 	}
 	w := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(w, r)
 	return w
 }
@@ -229,7 +230,7 @@ func TestImportFromTempHostErrors(t *testing.T) {
 	// testdata 类别的链接导入随统一上传组件恢复：管理者可把链接转存为
 	// 本题的测试数据文件。
 	owner, ownerToken := fixUser(t, s, "import-owner@example.com")
-	contestProblemFixture(t, s, owner.String(), "import-task", problem.VisibilityPublic)
+	contestProblemFixture(t, s, owner.String(), "import-task", true)
 	w := importRequest(t, s, ownerToken, "file_write", `{"category":"testdata","problemSlug":"import-task","url":"https://s.ee/direct.bin"}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("testdata import must succeed: %d %s", w.Code, w.Body.String())
@@ -331,7 +332,7 @@ func TestImportVerifiesBeforeConsumingProviderLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustCreateProblem(t, s, owner, "import-once", uuid.Nil, problem.VisibilityPrivate, false)
+	mustCreateProblem(t, s, owner, "import-once", uuid.Nil, false, false)
 	body := `{"category":"testdata","problemSlug":"import-once","url":"https://file.io/once"}`
 	w := importRequest(t, s, token, "", body)
 	if w.Code != 403 || len(stub.calls) != 0 {

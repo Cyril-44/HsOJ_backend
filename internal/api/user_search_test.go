@@ -29,6 +29,7 @@ func TestGlobalUserSearch(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer "+token)
 		}
 		w := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(w, r)
 		var body struct {
 			Data struct {

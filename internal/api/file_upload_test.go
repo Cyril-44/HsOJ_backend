@@ -40,6 +40,8 @@ func multipartUpload(t *testing.T, s *Server, token, captcha, category, problemS
 		r.Header.Set("X-Recaptcha-Token", captcha)
 	}
 	w := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(w, r)
 	return w
 }
@@ -89,6 +91,8 @@ func TestDriveUploadFromExternalLink(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Token", "file_write")
 	rec := httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(rec, r)
 	if rec.Code != 201 {
 		t.Fatalf("drive import: %d — %s", rec.Code, rec.Body.String())
@@ -108,6 +112,8 @@ func TestDriveUploadFromExternalLink(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Token", "file_write")
 	rec = httptest.NewRecorder()
+
+	withTestEditorVersion(s, r)
 	s.Router().ServeHTTP(rec, r)
 	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "import_not_found") {
 		t.Fatalf("provider failure mapping: %d — %s", rec.Code, rec.Body.String())

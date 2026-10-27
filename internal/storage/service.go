@@ -90,7 +90,9 @@ type Version struct {
 }
 
 type Service struct {
-	mu sync.RWMutex
+	problemRevisionHook ProblemFileRevisionHook
+	problemFileHead     func(string) uuid.UUID
+	mu                  sync.RWMutex
 
 	client *minio.Client
 	bucket string

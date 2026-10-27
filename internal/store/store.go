@@ -4,14 +4,17 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"github.com/google/uuid"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type Store struct {
-	DB *sql.DB
+	DB             *sql.DB
+	RestoreProblem func(context.Context, *sql.Tx, uuid.UUID, string, json.RawMessage, json.RawMessage, string) error
 }
 
 // Open connects (pgx stdlib) and pings the database.

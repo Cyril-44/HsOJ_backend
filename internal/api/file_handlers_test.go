@@ -31,7 +31,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	_, adminToken := fixUser(t, s, "file-admin@example.com")
 	owner, ownerToken := fixUser(t, s, "file-owner@example.com")
 	_, otherToken := fixUser(t, s, "file-other@example.com")
-	data := contestProblemFixture(t, s, owner.String(), "file-task", problem.VisibilityPublic)
+	data := contestProblemFixture(t, s, owner.String(), "file-task", true)
 	testID := data.Groups[0].Cases[0].Input.FileID.String()
 	asset, err := s.storageService.Put(context.Background(), storage.Assets, owner, "", "image", "image/png")
 	if err != nil {
@@ -115,7 +115,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		t.Fatalf("drive category bypass: %d", w.Code)
 	}
 	// Testdata of a private problem stays closed to non-managers.
-	private := contestProblemFixture(t, s, owner.String(), "private-file-task", problem.VisibilityPrivate)
+	private := contestProblemFixture(t, s, owner.String(), "private-file-task", false)
 	privateID := private.Groups[0].Cases[0].Input.FileID.String()
 	if w := request("GET", "/files/"+privateID+"/raw", otherToken, "file_download", ""); w.Code != 403 {
 		t.Fatalf("private problem testdata: %d", w.Code)
@@ -125,7 +125,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "upload-owner@example.com")
-	data := contestProblemFixture(t, s, owner.String(), "upload-task", problem.VisibilityPublic)
+	data := contestProblemFixture(t, s, owner.String(), "upload-task", true)
 	assetRef := data.Groups[0].Cases[0].Input
 	if assetRef.FileID == uuid.Nil || assetRef.Text != "" {
 		t.Fatal("test data must persist as a file reference")
@@ -155,7 +155,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 		t.Fatalf("binary roundtrip: %d %q", raw.Code, raw.Body.String())
 	}
 	// A different category cannot be attached as test input to exfiltrate bytes.
-	_, err = s.problemService.PublishTestdataDraft(owner, "upload-task", problem.DraftInput{
+	_, err = publishDataset(s.problemService, owner, "upload-task", datasetInput{
 		TypeCode: "traditional",
 		Groups: []problem.DraftGroup{{Name: "bad", ScoringType: "sum", Cases: []problem.DraftCase{{
 			Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(response.Data.ID)}, ExpectedOutput: problem.Asset{Text: "answer"},

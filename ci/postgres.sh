@@ -7,6 +7,7 @@ psql "$CI_POSTGRES_URL" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE $test_database"
 cleanup() { psql "$CI_POSTGRES_URL" -v ON_ERROR_STOP=1 -qc "DROP DATABASE IF EXISTS $test_database WITH (FORCE)"; }
 trap cleanup EXIT
 export LIVE_DATABASE_URL
+export UNIFIED_MODEL_TEST_DATABASE_URL
 LIVE_DATABASE_URL="$(python3 - "$test_database" <<'PY'
 import os, sys
 from urllib.parse import urlsplit, urlunsplit
@@ -16,5 +17,6 @@ if url.scheme not in ('postgres', 'postgresql'):
 print(urlunsplit(url._replace(path='/' + sys.argv[1])))
 PY
 )"
+UNIFIED_MODEL_TEST_DATABASE_URL="$LIVE_DATABASE_URL"
 psql "$LIVE_DATABASE_URL" -v ON_ERROR_STOP=1 -qf db/schema.sql
-go test -race -p 1 ./ci/integration ./internal/storage ./cmd/update-problem-file-history -count=1
+go test -race -p 1 ./ci/integration ./internal/storage ./internal/problem ./cmd/rebuild-problem-model -count=1

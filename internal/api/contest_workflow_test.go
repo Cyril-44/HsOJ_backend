@@ -12,14 +12,13 @@ import (
 
 	"hsoj/internal/domain"
 	"hsoj/internal/judge"
-	"hsoj/internal/problem"
 )
 
 func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 	s := fixServer(t)
 	owner, ownerToken := fixUser(t, s, "contest-workflow-owner@example.com")
 	reader, readerToken := fixUser(t, s, "contest-workflow-reader@example.com")
-	tests := contestProblemFixture(t, s, owner.String(), "contest-workflow-private", problem.VisibilityPrivate)
+	tests := contestProblemFixture(t, s, owner.String(), "contest-workflow-private", false)
 	now := time.Now().UTC()
 	var contest domain.Contest
 	for _, format := range []string{"fully_open", "csp", "noi", "acm", "cf"} {

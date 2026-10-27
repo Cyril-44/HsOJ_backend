@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"hsoj/internal/problem"
 )
 
 // Server-side pagination for the problems and submissions listings.
@@ -22,13 +21,15 @@ func TestProblemListPagination(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "pg-owner@hsoj.local")
 	for i := 0; i < 7; i++ {
-		mustCreateProblem(t, s, ownerID, fmt.Sprintf("pg-%02d", i), uuid.Nil, problem.VisibilityPublic, false)
+		mustCreateProblem(t, s, ownerID, fmt.Sprintf("pg-%02d", i), uuid.Nil, true, false)
 	}
 
 	fetch := func(query string) (items []string, total, page, pageSize int) {
 		request := httptest.NewRequest(http.MethodGet, "/problems"+query, nil)
 		request.Header.Set("Authorization", "Bearer "+ownerToken)
 		record := httptest.NewRecorder()
+
+		withTestEditorVersion(s, request)
 		s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusOK {
 			t.Fatalf("list %s: %d %s", query, record.Code, record.Body.String())
@@ -95,6 +96,8 @@ func TestSubmissionsPaginationAndUserSearch(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/submissions"+query, nil)
 		request.Header.Set("Authorization", "Bearer "+f.authorToken)
 		record := httptest.NewRecorder()
+
+		withTestEditorVersion(f.s, request)
 		f.s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusOK {
 			t.Fatalf("list %s: %d %s", query, record.Code, record.Body.String())
@@ -152,6 +155,8 @@ func TestSubmissionsPaginationAndUserSearch(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/submissions?limit=3", nil)
 	request.Header.Set("Authorization", "Bearer "+f.authorToken)
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(f.s, request)
 	f.s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK || !json.Valid(record.Body.Bytes()) {
 		t.Fatalf("cursor mode: %d", record.Code)
@@ -162,7 +167,7 @@ func TestProblemFileSpace(t *testing.T) {
 	s := fixServer(t)
 	ownerID, ownerToken := fixUser(t, s, "pfs-owner@hsoj.local")
 	_, outsiderToken := fixUser(t, s, "pfs-outsider@hsoj.local")
-	mustCreateProblem(t, s, ownerID, "pfs-probe", uuid.Nil, problem.VisibilityPublic, false)
+	mustCreateProblem(t, s, ownerID, "pfs-probe", uuid.Nil, true, false)
 
 	// Upload two named files (multipart).
 	body := &bytes.Buffer{}
@@ -183,6 +188,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request.Header.Set("Content-Type", form.FormDataContentType())
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record := httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", record.Code, record.Body.String())
@@ -210,6 +217,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/problems/pfs-probe/files", nil)
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("list: %d", record.Code)
@@ -236,6 +245,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/problems/pfs-probe/files", nil)
 	request.Header.Set("Authorization", "Bearer "+outsiderToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("outsider list: %d", record.Code)
@@ -252,6 +263,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request.Header.Set("Content-Type", form.FormDataContentType())
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("path upload: %d %s", record.Code, record.Body.String())
@@ -274,6 +287,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("move: %d %s", record.Code, record.Body.String())
@@ -284,6 +299,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusBadRequest {
 		t.Fatalf("traversal: %d", record.Code)
@@ -293,6 +310,8 @@ func TestProblemFileSpace(t *testing.T) {
 	request = httptest.NewRequest(http.MethodDelete, "/problems/pfs-probe/files/"+uploaded.Data.Items[0].ID, nil)
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
+	withTestEditorVersion(s, request)
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("delete: %d %s", record.Code, record.Body.String())

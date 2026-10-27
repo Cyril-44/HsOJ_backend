@@ -118,17 +118,17 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities,
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "judge-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Judge task"}}, TypeCode: "traditional",
-		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}, problem.ProblemLanguage{Language: "go"}),
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Languages: append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}, problem.ProblemLanguage{Language: "go"}),
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := problems.PublishRevision(owner.ID, "judge-task", created.CurrentRevision.ID, "publish judge fixture")
+	published, err := publishStatement(problems, owner.ID, "judge-task", created.CurrentRevision.ID, "publish judge fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedResult, err := problems.PublishTestdataDraft(owner.ID, "judge-task", problem.DraftInput{
+	publishedResult, err := publishDataset(problems, owner.ID, "judge-task", datasetInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
 			Name: "samples", ScoringType: "sum", Score: 100,
@@ -416,15 +416,15 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 			"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){}"},
 			"communication": map[string]any{"mode": "dual_source"},
 		},
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishRevision(commOwner, "comm-task", created.CurrentRevision.ID, "publish comm fixture"); err != nil {
+	if _, err := publishStatement(problems, commOwner, "comm-task", created.CurrentRevision.ID, "publish comm fixture"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishTestdataDraft(commOwner, "comm-task", problem.DraftInput{
+	if _, err := publishDataset(problems, commOwner, "comm-task", datasetInput{
 		TypeCode: "communication", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
 			Name: "all", ScoringType: "sum", Score: 100,
@@ -492,15 +492,15 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "pipeline-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Pipeline"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishRevision(owner.ID, "pipeline-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(problems, owner.ID, "pipeline-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := problems.PublishTestdataDraft(owner.ID, "pipeline-task", problem.DraftInput{
+	if _, err := publishDataset(problems, owner.ID, "pipeline-task", datasetInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
 			Name: "all", ScoringType: "sum", Score: 100,

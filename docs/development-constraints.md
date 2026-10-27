@@ -75,7 +75,7 @@ change.
     download must authenticate at the backend, including the raw byte endpoint;
     do not expose presigned MinIO URLs or embed credentials in URLs. Userdata
     requires exact owner identity. Testdata requires an explicit, persisted
-    download policy plus problem visibility. Policy changes append history and
+    download policy plus problem ACL access. Policy changes append history and
     require problem management permission and a reason. Assets require login
     but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
     Test input/answer bytes never appear in ordinary testcase/result JSON or progress.
@@ -115,7 +115,7 @@ change.
     Real penalties lock only the failed problem from judging completion;
     compiler/system failures are exempt, and score penalties never lock submits.
 
-14. Problem directories apply visibility, published/draft selection, filters,
+14. Problem directories apply ACL authorization, published/draft selection, filters,
     counting and pagination in PostgreSQL before decoding page rows. Statistics
     aggregate only current judgments for requested problem IDs. Catalog reads
     never hydrate business aggregates. Editor bootstrap reads a current snapshot;
@@ -142,3 +142,21 @@ change.
     persistence on issue, rotation and cleanup. Fixed JWT secrets and committed
     sessions must survive API restarts; browser regressions must exercise real
     production-mode cookie issuance on a non-localhost HTTP hostname.
+
+18. Problem ownership is immutable and individual. Only the author and active
+    platform administrators manage its independent versioned ACL. Domain/role
+    recipients are evaluated against current membership; view denial blocks
+    both viewing and editing. Problem content, metadata, configuration, testdata
+    and file manifests publish as one snapshot. Restore appends a draft and
+    never restores permissions implicitly. Runtime code supports only this
+    schema; source conversion belongs to the offline rebuild command.
+
+    Judge configuration and testdata are read together in one database snapshot,
+    including contest submissions and rejudges. Content-only publication reuses
+    an unchanged immutable testcase component. Resource restoration preserves
+    the draft and does not implicitly publish it.
+
+19. Profiles are visible to all authenticated users. Individuals are not domains.
+    Registration and login persistence settings share immutable revisions and
+    optimistic conflict checking. Registration closure is checked before CAPTCHA
+    and idempotency replay and again in the account-creation transaction.

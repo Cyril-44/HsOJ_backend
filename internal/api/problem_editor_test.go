@@ -12,11 +12,11 @@ func TestProblemEditorSnapshotPermissionsAndLazyHistory(t *testing.T) {
 	owner, ownerToken := fixUser(t, server, "snapshot-owner@example.com")
 	reader, readerToken := fixUser(t, server, "snapshot-editor@example.com")
 	_, outsiderToken := fixUser(t, server, "snapshot-outsider@example.com")
-	slug := mustCreateProblem(t, server, owner, "snapshot-problem", uuid.Nil, problem.VisibilityPrivate, false)
-	if _, err := server.problemService.PutBranch(owner, slug, "zh-CN", problem.LocalizedContent{Branch: "zh-CN", Title: "Current draft", Statement: "Latest content"}, "edit"); err != nil {
+	slug := mustCreateProblem(t, server, owner, "snapshot-problem", uuid.Nil, false, false)
+	if _, err := putStatementBranch(server.problemService, owner, slug, "zh-CN", problem.LocalizedContent{Branch: "zh-CN", Title: "Current draft", Statement: "Latest content"}, "edit"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.problemService.CreateGrant(owner, slug, problem.GrantInput{Subject: problem.SubjectUser, SubjectID: reader, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "delegate editing"}); err != nil {
+	if _, err := grantProblem(server.problemService, owner, slug, problem.GrantInput{Subject: problem.SubjectUser, SubjectID: reader, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "delegate editing"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, token := range []string{ownerToken, readerToken} {
@@ -38,7 +38,7 @@ func TestProblemEditorSnapshotPermissionsAndLazyHistory(t *testing.T) {
 		if !permissions.Edit || permissions.AssignPermissions != (token == ownerToken) {
 			t.Fatal("incorrect permissions", permissions)
 		}
-		history := doJSON(t, server, "GET", "/problems/"+slug+"/revisions", token, "")
+		history := doJSON(t, server, "GET", "/problems/"+slug+"/history", token, "")
 		if history.Code != 200 {
 			t.Fatal("history unavailable", history.Code)
 		}

@@ -268,6 +268,8 @@ func (s *Server) driveRestoreVersion(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
 	switch err {
+	case storage.ErrEditorRevisionConflict:
+		httpx.Fail(w, r, 409, "revision_conflict", "problem revision changed; preserve local edits and reload before retrying", nil)
 	case storage.ErrHistoryConflict:
 		httpx.Fail(w, r, http.StatusConflict, "file_history_conflict", "文件列表已变化，请刷新文件历史后重试", nil)
 	case storage.ErrNotFound:

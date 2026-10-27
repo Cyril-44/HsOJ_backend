@@ -9,37 +9,7 @@ type revisionMetadata struct {
 	Languages []ProblemLanguage `json:"languages"`
 }
 
-// A snapshot for the last published row written before revision metadata was
-// introduced. Keep it on the problem row so immutable revisions stay untouched.
-type publishedBaseline struct {
-	RevisionID uuid.UUID         `json:"revisionId"`
-	Metadata   *revisionMetadata `json:"metadata"`
-}
-
-func (p *storedProblem) preservePublishedMetadata() {
-	if p.publishedBaseline != nil {
-		return
-	}
-	for i := len(p.revisions) - 1; i >= 0; i-- {
-		revision := p.revisions[i]
-		if revision.State == StateActive && revision.PublishedAt != nil {
-			if revision.metadata == nil {
-				p.publishedBaseline = &publishedBaseline{RevisionID: revision.ID, Metadata: metadataOf(p)}
-			}
-			return
-		}
-	}
-}
-
-func (p *storedProblem) metadataFor(revision Revision) *revisionMetadata {
-	if revision.metadata != nil {
-		return revision.metadata
-	}
-	if p.publishedBaseline != nil && p.publishedBaseline.RevisionID == revision.ID {
-		return p.publishedBaseline.Metadata
-	}
-	return nil
-}
+func (p *storedProblem) metadataFor(revision Revision) *revisionMetadata { return revision.metadata }
 
 func metadataOf(p *storedProblem) *revisionMetadata {
 	return cloneMetadata(&revisionMetadata{Meta: p.meta, Languages: p.Languages})
@@ -50,8 +20,8 @@ func cloneMetadata(value *revisionMetadata) *revisionMetadata {
 		return nil
 	}
 	next := *value
-	next.Meta.TagNames = append([]string(nil), value.Meta.TagNames...)
-	next.Languages = append([]ProblemLanguage(nil), value.Languages...)
+	next.Meta.TagNames = append([]string{}, value.Meta.TagNames...)
+	next.Languages = append([]ProblemLanguage{}, value.Languages...)
 	return &next
 }
 
@@ -63,15 +33,6 @@ func applyRevisionMetadata(detail *ProblemDetail) {
 		detail.MetaUpdatedAt = metadata.Meta.UpdatedAt
 		detail.Languages = append([]ProblemLanguage(nil), metadata.Languages...)
 	}
-}
-
-// LanguagesForRevision returns the compiler settings captured with a revision.
-// Rows written before metadata snapshots retain their existing fallback.
-func LanguagesForRevision(revision Revision, fallback []ProblemLanguage) []ProblemLanguage {
-	if revision.metadata != nil {
-		return append([]ProblemLanguage(nil), revision.metadata.Languages...)
-	}
-	return append([]ProblemLanguage(nil), fallback...)
 }
 
 // PublishedDetail selects the last explicitly published revision, including

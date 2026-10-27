@@ -26,7 +26,7 @@ func scoredFixture(t *testing.T, problemType string, groups []problem.DraftGroup
 	input := SubmissionInput{Actor: owner, ProblemSlug: slug, Language: "python/3", SourceText: "print(2)", IdempotencyKey: "scored-" + uuid.NewString()}
 	if problemType == "output_only" {
 		input.Language, input.SourceText = "", ""
-		data, err := service.problems.LatestPublishedTestData(owner, slug)
+		_, data, err := service.problems.PublishedInputs(owner, slug)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,25 +44,20 @@ func scoredFixture(t *testing.T, problemType string, groups []problem.DraftGroup
 
 func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, problemType string, groups []problem.DraftGroup, typeConfig map[string]any) ([][]string, error) {
 	t.Helper()
-	store := service.problems.(interface {
-		CreateProblem(uuid.UUID, problem.ProblemInput) (problem.ProblemDetail, error)
-		PublishRevision(uuid.UUID, string, uuid.UUID, string) (problem.ProblemDetail, error)
-		PublishTestdataDraft(uuid.UUID, string, problem.DraftInput) (problem.PublishResult, error)
-		TestDataRevision(uuid.UUID, string, string) (problem.TestDataRevision, error)
-	})
+	store := service.problems.(*problem.Service)
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Scored " + slug}}, TypeCode: problemType,
 		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}),
-		TypeConfig: typeConfig, Visibility: problem.VisibilityPublic,
+		TypeConfig: typeConfig, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := store.PublishRevision(owner, slug, created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(store, owner, slug, created.CurrentRevision.ID, "publish"); err != nil {
 		return nil, err
 	}
-	result, err := store.PublishTestdataDraft(owner, slug, problem.DraftInput{
+	result, err := publishDataset(store, owner, slug, datasetInput{
 		TypeCode: problemType, SubtaskMode: len(groups) > 1, Groups: groups, Reason: "publish scored fixture",
 	})
 	if err != nil {

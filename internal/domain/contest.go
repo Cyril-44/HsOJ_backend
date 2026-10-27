@@ -205,9 +205,7 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 	if err != nil {
 		return Contest{}, err
 	}
-	// Tier gate runs before the write lock: root-domain personal contests
-	// default-allow, personal domains follow the Authorize personal branch,
-	// team domains need the role bitmap.  Authorize takes its own read lock.
+	// Root contests use the individual creation rule; team contests use domain roles.
 	if !s.identities.IsAdmin(actor) {
 		if input.DomainID == GlobalDomainID {
 			if !s.AllowedByDefault(actor, input.DomainID, PermContestCreate) {
@@ -217,12 +215,9 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 			return Contest{}, ErrForbidden
 		}
 	}
-	// Personal domains are implicit (no row in domain.domains); resolve that
-	// before taking the write lock so IsPersonalDomain's read lock is safe.
-	personal := s.IsPersonalDomain(input.DomainID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.domains[input.DomainID]; !exists && !personal {
+	if _, exists := s.domains[input.DomainID]; !exists {
 		return Contest{}, ErrNotFound
 	}
 	if created.Slug != "" {
@@ -376,7 +371,7 @@ func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
 	if s.identities.IsAdmin(actor) || c.CreatedBy == actor {
 		return true
 	}
-	if _, member := s.RoleIn(c.DomainID, actor); member {
+	if _, member := s.RoleIn(c.DomainID, actor); c.DomainID != GlobalDomainID && member {
 		return true
 	}
 	_, registered := s.ParticipantRole(c.ID, actor)
@@ -1175,6 +1170,9 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 	}
 	viewerRole, viewerRegistered := s.participants[contestID][viewer]
 	domainRole, inDomain := s.members[domainID][viewer]
+	if domainID == GlobalDomainID {
+		inDomain = false
+	}
 	submissions := s.contestSubmissionsLocked(contestID)
 	blacklisted := false
 	if _, banned := s.blacklists[domainID][viewer]; banned {

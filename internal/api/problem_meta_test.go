@@ -3,11 +3,9 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	auth0 "hsoj/internal/auth"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
@@ -15,136 +13,6 @@ import (
 
 // Tag dictionary + problem meta: reference-creates, normalization,
 // full-replacement semantics, and the autocomplete endpoint.
-func TestTagsAndProblemMeta(t *testing.T) {
-	s := fixServer(t)
-	ownerID, ownerToken := fixUser(t, s, "meta-owner@hsoj.local")
-	_, otherToken := fixUser(t, s, "meta-other@hsoj.local")
-
-	// Create with tags + difficulty; names normalize (trim/collapse) and
-	// dedupe case-insensitively.
-	created := doJSON(t, s, http.MethodPost, "/problems", ownerToken, `{
-		"slug":"meta-task","branches":[{"branch":"zh-CN","title":"元数据题"}],"typeCode":"traditional",
-		"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144,
-		"tags":["  动态  规划 ","动态规划","DP"],"difficulty":2
-	}`)
-	if created.Code != http.StatusCreated {
-		t.Fatalf("create: %d %s", created.Code, created.Body.String())
-	}
-	var parsed struct {
-		Data struct {
-			Tags       []string `json:"tags"`
-			Difficulty int      `json:"difficulty"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(created.Body.Bytes(), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	// Trim/collapse applies per name; the case-insensitive dedupe only
-	// collapses exact-case-insensitive repeats.
-	if len(parsed.Data.Tags) != 3 || parsed.Data.Tags[0] != "动态 规划" || parsed.Data.Tags[2] != "DP" {
-		t.Fatalf("normalized tags: %#v", parsed.Data.Tags)
-	}
-	if parsed.Data.Difficulty != 2 {
-		t.Fatalf("difficulty: %v", parsed.Data.Difficulty)
-	}
-
-	// Validation: over-limit count, empty name, bad difficulty.
-	for name, body := range map[string]string{
-		"too many tags":  `{"tags":["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q"]}`,
-		"empty tag":      `{"tags":["   "]}`,
-		"long tag":       `{"tags":["` + strings.Repeat("x", 33) + `"]}`,
-		"bad difficulty": `{"difficulty":-1}`,
-		"empty body":     `{}`,
-		"unknown field":  `{"topic":"x"}`,
-	} {
-		if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", ownerToken, body); record.Code != http.StatusBadRequest {
-			t.Fatalf("%s must 400: %d %s", name, record.Code, record.Body.String())
-		}
-	}
-
-	// Full replacement: set both, then clear tags with difficulty kept.
-	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", ownerToken,
-		`{"tags":["greedy","math"],"difficulty":4}`); record.Code != http.StatusOK {
-		t.Fatalf("meta update: %d %s", record.Code, record.Body.String())
-	}
-	if record := doJSON(t, s, http.MethodGet, "/problems/meta-task", ownerToken, ""); record.Code != http.StatusOK ||
-		!strings.Contains(record.Body.String(), `"difficulty":4`) ||
-		strings.Contains(record.Body.String(), "动态") {
-		t.Fatalf("replacement failed: %s", record.Body.String())
-	}
-	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", ownerToken, `{"tags":[]}`); record.Code != http.StatusOK {
-		t.Fatalf("tag clear: %d %s", record.Code, record.Body.String())
-	}
-	draft, err := s.problemService.Problem(ownerID, "meta-task")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.problemService.PublishRevision(ownerID, draft.Slug, draft.CurrentRevisionID, "publish metadata fixture"); err != nil {
-		t.Fatal(err)
-	}
-	if record := doJSON(t, s, http.MethodGet, "/problems/meta-task", otherToken, ""); !strings.Contains(record.Body.String(), `"tags":[]`) {
-		t.Fatalf("tags must read back empty after clearing: %s", record.Body.String())
-	}
-
-	// Non-editors cannot patch meta.
-	if record := doJSON(t, s, http.MethodPatch, "/problems/meta-task/meta", otherToken, `{"difficulty":2}`); record.Code != http.StatusNotFound {
-		t.Fatalf("non-editor meta patch: %d", record.Code)
-	}
-
-	// The autocomplete endpoint: usage counts and substring filter.
-	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
-		Slug: "meta-task-2", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "元数据题 2"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
-		Tags: []string{"dp", "math"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	record := doJSON(t, s, http.MethodGet, "/tags", ownerToken, "")
-	if record.Code != http.StatusOK {
-		t.Fatalf("tags: %d %s", record.Code, record.Body.String())
-	}
-	var tagList struct {
-		Data struct {
-			Items []struct {
-				Name       string `json:"name"`
-				UsageCount int64  `json:"usageCount"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(record.Body.Bytes(), &tagList); err != nil {
-		t.Fatal(err)
-	}
-	counts := map[string]int64{}
-	for _, tag := range tagList.Data.Items {
-		counts[tag.Name] = tag.UsageCount
-	}
-	// meta-task's tags were cleared above, so only meta-task-2 still
-	// references dp and math; greedy's only referencer dropped to zero.
-	// The dictionary's canonical spelling wins: "dp" (meta-task-2) resolves
-	// to the earlier "DP" entry, so DP carries the usage count.
-	if counts["math"] != 1 || counts["DP"] != 1 || counts["greedy"] != 0 {
-		t.Fatalf("usage counts mismatch: math=%d DP=%d greedy=%d (%#v)",
-			counts["math"], counts["DP"], counts["greedy"], counts)
-	}
-	// meta-task's cleared tags stay in the dictionary with zero usage.
-	for _, name := range []string{"动态 规划", "动态规划"} {
-		if counts[name] != 0 {
-			t.Fatalf("cleared tag %q must have zero usage: %#v", name, counts)
-		}
-	}
-	if len(tagList.Data.Items) == 0 || tagList.Data.Items[0].UsageCount < tagList.Data.Items[len(tagList.Data.Items)-1].UsageCount {
-		t.Fatalf("usage ordering: %#v", tagList.Data.Items)
-	}
-	filtered := doJSON(t, s, http.MethodGet, "/tags?q=ma&limit=5", ownerToken, "")
-	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), "math") || strings.Contains(filtered.Body.String(), "greedy") {
-		t.Fatalf("tag filter: %s", filtered.Body.String())
-	}
-	// Anonymous access is rejected (login required, no captcha).
-	anon := doJSON(t, s, http.MethodGet, "/tags", "", "")
-	if anon.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous tags: %d", anon.Code)
-	}
-}
 
 // Problem stats and the caller's solve state materialize on list/detail.
 func TestProblemStatsAndMyStatus(t *testing.T) {
@@ -152,16 +20,16 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "stats-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "stats-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Stats"}}, TypeCode: "traditional",
-		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, "stats-task", created.CurrentRevision.ID, "publish"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, "stats-task", created.CurrentRevision.ID, "publish"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishTestdataDraft(ownerID, "stats-task", problem.DraftInput{
+	if _, err := publishDataset(s.problemService, ownerID, "stats-task", datasetInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
 			Name: "g", ScoringType: "sum", Score: 100,
@@ -235,7 +103,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	otherID, _ := fixUser(t, s, "stats-other@hsoj.local")
 	if _, err := s.problemService.CreateProblem(otherID, problem.ProblemInput{
 		Slug: "stats-quiet", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Quiet"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +228,7 @@ func TestProblemBankFilter(t *testing.T) {
 		{"loose-task", ""},
 	} {
 		body := `{"slug":"` + tc.slug + `","branches":[{"branch":"en-US","title":"` + tc.slug + `"}],"typeCode":"traditional",
-			"visibility":"public","timeLimitMs":1000,"memoryLimitKb":262144`
+			"grants":[{"subjectKind":"domain","subjectId":"00000000-0000-0000-0000-000000000000","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144`
 		if tc.bankID != "" {
 			body += `,"bankId":"` + tc.bankID + `"`
 		}
@@ -392,7 +260,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "langpin-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "langpin-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "LangPin"}}, TypeCode: "traditional",
-		Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Languages: []problem.ProblemLanguage{
 			{Language: "cpp", Version: "17", Options: "-O2 -march=native", Template: "class X {};"},
 			{Language: "java", Version: "17"},
@@ -421,10 +289,10 @@ func TestProblemLanguagePinning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(ownerID, "langpin-task", detail0.CurrentRevision.ID, "publish langpin fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, ownerID, "langpin-task", detail0.CurrentRevision.ID, "publish langpin fixture"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishTestdataDraft(ownerID, "langpin-task", problem.DraftInput{
+	if _, err := publishDataset(s.problemService, ownerID, "langpin-task", datasetInput{
 		TypeCode: "traditional", SubtaskMode: false,
 		Groups: []problem.DraftGroup{{
 			Name: "g", ScoringType: "sum", Score: 100,
@@ -455,50 +323,10 @@ func TestProblemLanguagePinning(t *testing.T) {
 	} {
 		if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 			Slug: "langpin-bad-" + name, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Bad"}}, TypeCode: "traditional",
-			Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+			Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 			Languages: langs,
 		}); err == nil {
 			t.Fatalf("%s languages must be rejected", name)
 		}
-	}
-}
-
-func TestProblemMetaPatchLanguages(t *testing.T) {
-	s := fixServer(t)
-	ownerID, ownerToken := fixUser(t, s, "meta-lang-owner@hsoj.local")
-	mustCreateProblem(t, s, ownerID, "meta-lang", uuid.Nil, problem.VisibilityPublic, false)
-
-	patch := func(body string) (int, []problem.ProblemLanguage) {
-		request := httptest.NewRequest(http.MethodPatch, "/problems/meta-lang/meta", strings.NewReader(body))
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Authorization", "Bearer "+ownerToken)
-		record := httptest.NewRecorder()
-		s.Router().ServeHTTP(record, request)
-		var response struct {
-			Data struct {
-				Languages []problem.ProblemLanguage `json:"languages"`
-			} `json:"data"`
-		}
-		_ = json.Unmarshal(record.Body.Bytes(), &response)
-		return record.Code, response.Data.Languages
-	}
-
-	// Full replacement with pinned C++17 + Python 3 (with options/template).
-	code, langs := patch(`{"languages":[{"language":"cpp","version":"17","options":"-O2"},{"language":"python","version":"3","template":"print(1)"}]}`)
-	if code != http.StatusOK || len(langs) != 2 || langs[0].Ref() != "cpp/17" || langs[0].Options != "-O2" || langs[1].Template != "print(1)" {
-		t.Fatalf("pin languages: %d %v", code, langs)
-	}
-
-	// Unknown refs and bad options are rejected before any write.
-	if code, _ = patch(`{"languages":[{"language":"rust","version":"1"}]}`); code != http.StatusBadRequest {
-		t.Fatalf("unknown language: %d", code)
-	}
-	if code, _ = patch(`{"languages":[{"language":"cpp","version":"17","options":"; rm -rf"}]}`); code != http.StatusBadRequest {
-		t.Fatalf("unsafe options: %d", code)
-	}
-
-	// Empty array disables submissions and IDE runs.
-	if code, langs = patch(`{"languages":[]}`); code != http.StatusOK || len(langs) != 0 {
-		t.Fatalf("clear languages: %d %v", code, langs)
 	}
 }

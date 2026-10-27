@@ -52,23 +52,23 @@ func TestAuthorizePrecedence(t *testing.T) {
 	platformAdmin := identities.add("platform")
 	identities.admins[platformAdmin] = true
 
-	// Domain role baseline: members hold blog.create but not problem.manage.
+	// Domain role baseline: members hold blog.create but not domain.manage.
 	if decision := service.Authorize(member, team.ID, PermBlogCreate); !decision.Allowed || decision.Reason != "domain_role:member" {
 		t.Fatalf("member baseline: %+v", decision)
 	}
-	if decision := service.Authorize(member, team.ID, PermProblemManage); decision.Allowed {
+	if decision := service.Authorize(member, team.ID, PermDomainManage); decision.Allowed {
 		t.Fatalf("member must not manage problems: %+v", decision)
 	}
 	// Membership without the bit is an explicit deny — no fallthrough to the
 	// global baseline for domain resources.
-	if decision := service.Authorize(member, team.ID, PermProblemManage); decision.Reason != "domain_role_missing" {
+	if decision := service.Authorize(member, team.ID, PermDomainManage); decision.Reason != "domain_role_missing" {
 		t.Fatalf("deny reason: %+v", decision)
 	}
 	// Non-members fall through to the global baseline and fail closed.
 	if decision := service.Authorize(outsider, team.ID, PermBlogView); decision.Allowed {
 		t.Fatalf("outsider must fail closed: %+v", decision)
 	}
-	if decision := service.Authorize(platformAdmin, team.ID, PermProblemManage); !decision.Allowed {
+	if decision := service.Authorize(platformAdmin, team.ID, PermDomainManage); !decision.Allowed {
 		t.Fatalf("platform admin baseline: %+v", decision)
 	}
 
@@ -219,7 +219,7 @@ func TestBatchPermissionsHierarchyAndAtomicity(t *testing.T) {
 
 	// Non-admins and outsiders cannot manage permissions at all.
 	if _, err = service.BatchUpdatePermissions(member, team.ID, "domain", []BatchPermissionUpdate{
-		{UserID: member, Allow: []string{"problem.manage"}},
+		{UserID: member, Allow: []string{"domain.manage"}},
 	}, "self promotion"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("member self-service must fail: %v", err)
 	}

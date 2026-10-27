@@ -52,7 +52,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 	}
 	openProblems := func() *problem.Service {
 		s := problem.NewService(sqlProblemIdentities{accounts, domains})
-		s.SetDomainPermissions(domains)
+
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
@@ -162,7 +162,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 			return err
 		},
 		func(ctx context.Context, task *translate.Task) (translate.Job, error) {
-			detail, err := reader.Problem(uuid.Nil, task.ProblemSlug)
+			detail, err := reader.Problem(task.Actor, task.ProblemSlug)
 			if err != nil {
 				return translate.Job{}, err
 			}
@@ -196,11 +196,14 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 		t.Run(source.StatementMode, func(t *testing.T) {
 			slug := "translation-" + uuid.NewString()
 			slugs[i] = slug
-			created, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Visibility: problem.VisibilityPublic, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+			created, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := writer.PublishRevision(owner.ID, slug, created.CurrentRevisionID, "publish translation source"); err != nil {
+			if _, err := publishStatement(writer, owner.ID, slug, created.CurrentRevisionID, "publish translation source"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := grantProblem(writer, owner.ID, slug, problem.GrantInput{Subject: problem.SubjectUser, SubjectID: operator.ID, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "delegate translation"}); err != nil {
 				t.Fatal(err)
 			}
 			before := requests.Load()
@@ -225,7 +228,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 			if len(branches) != 2 || !reflect.DeepEqual(branches[0], source) || !reflect.DeepEqual(branches[1], want) {
 				t.Fatalf("statement data changed:\n got: %#v\nwant: %#v", branches, []problem.LocalizedContent{source, want})
 			}
-			if len(detail.Revisions) != 3 || detail.CurrentRevision.CreatedBy != operator.ID || detail.CurrentRevision.State != problem.StateDraft {
+			if detail.CurrentRevision.RevisionNo != 3 || detail.CurrentRevision.CreatedBy != operator.ID || detail.CurrentRevision.State != problem.StateDraft {
 				t.Fatalf("translation revision or author missing: %+v", detail.CurrentRevision)
 			}
 		})

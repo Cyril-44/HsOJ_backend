@@ -47,6 +47,7 @@ func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 	for attempt := 0; attempt < 2; attempt++ {
 		request := temporaryRequest(t, token, "same-temporary-request", metadata, files)
 		response := httptest.NewRecorder()
+
 		server.Router().ServeHTTP(response, request)
 		if response.Code != 202 {
 			t.Fatal(response.Code, response.Body.String())
@@ -103,6 +104,7 @@ func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 	}
 	bad := temporaryRequest(t, token, "missing-file", metadata, map[string]string{"one.in": "1"})
 	rec := httptest.NewRecorder()
+
 	server.Router().ServeHTTP(rec, bad)
 	if rec.Code != 400 {
 		t.Fatal("incomplete pair accepted", rec.Code)

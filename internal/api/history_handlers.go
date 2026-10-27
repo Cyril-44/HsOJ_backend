@@ -53,6 +53,8 @@ func (s *Server) adminRollbackOperation(w http.ResponseWriter, r *http.Request) 
 	switch {
 	case errors.Is(err, store.ErrChangeNotFound):
 		httpx.Fail(w, r, 404, "not_found", "operation not found", nil)
+	case errors.Is(err, store.ErrEvidenceOnly):
+		httpx.Fail(w, r, 409, "history_evidence_only", "restore through the converted resource history", nil)
 	case errors.Is(err, store.ErrHistoryConflict):
 		httpx.Fail(w, r, 409, "history_conflict", "affected data has changed; restore its current revision instead", nil)
 	case err != nil:

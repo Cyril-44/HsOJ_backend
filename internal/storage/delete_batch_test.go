@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"hsoj/internal/store"
 )
 
@@ -33,6 +35,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "delete-" + uuid.NewString()
+	workspace := wireProblemWorkspace(t, s, st.DB, owner, slug)
 	ids := []string{}
 	for i := 0; i < 60; i++ {
 		f, err := s.PutNamed(ctx, ProblemFile, owner, slug, uuid.NewString()+".in", "immutable", "text/plain")
@@ -45,7 +48,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 		t.Helper()
 		var a, h, e int
 		err := st.DB.QueryRow(`SELECT
-		 (SELECT file_count FROM storage.problem_file_revisions WHERE problem_slug=$1 ORDER BY revision_no DESC LIMIT 1),
+		 (SELECT f.file_count FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1),
 		 (SELECT count(*) FROM storage.problem_file_revisions WHERE problem_slug=$1),
 		 (SELECT count(*) FROM audit.events WHERE target_id=$1 AND action='file_delete')`, slug).Scan(&a, &h, &e)
 		if err != nil || a != active || h != history || e != events {
@@ -57,7 +60,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 		t.Fatalf("missing ID: %v", err)
 	}
 	guardError := errors.New("reference fixture")
-	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "guard", func() error { return guardError }); !errors.Is(err, guardError) {
+	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "guard", func(*sql.Tx) error { return guardError }); !errors.Is(err, guardError) {
 		t.Fatal(err)
 	}
 	assertCounts(60, 60, 0)
@@ -79,29 +82,28 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	}
 	assertCounts(60, 60, 0)
 	checks := 0
-	guard := func() error {
+	guard := func(*sql.Tx) error {
 		checks++
-		var held bool
-		// A separate transaction must be unable to acquire the business lock.
 		tx, err := st.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if err := tx.QueryRow(`SELECT pg_try_advisory_xact_lock(742103)`).Scan(&held); err != nil {
-			return err
+		var id string
+		err = tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1 FOR UPDATE NOWAIT`, slug).Scan(&id)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "55P03" {
+			return errors.New("reference guard ran without the problem row lock")
 		}
-		if held {
-			return errors.New("reference guard ran without business lock")
-		}
+
 		return nil
 	}
 	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "selection", guard); err != nil || checks != 1 {
 		t.Fatalf("delete/checks=%d: %v", checks, err)
 	}
 	assertCounts(0, 61, 1)
-	// Even with two connections, concurrent batches must leave one available
-	// for the reference guard, rather than all waiting while holding a connection.
+	// Guards reuse the write transaction, even when competing batches fill
+	// the small connection pool.
 	st.DB.SetMaxOpenConns(2)
 	parallelCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -111,10 +113,10 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			failures <- s.DeleteProblemFiles(parallelCtx, owner, slug, append([]string{}, ids...), "concurrent retry", func() error {
+			failures <- s.DeleteProblemFiles(parallelCtx, owner, slug, append([]string{}, ids...), "concurrent retry", func(guardTx *sql.Tx) error {
 				time.Sleep(10 * time.Millisecond)
 				var value int
-				return st.DB.QueryRowContext(parallelCtx, `SELECT 1`).Scan(&value)
+				return guardTx.QueryRowContext(parallelCtx, `SELECT 1`).Scan(&value)
 			})
 		}()
 	}
@@ -130,14 +132,21 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCounts(0, 61, 1)
-	history, err := s.ProblemFileHistory(ctx, slug, 0, 100)
+	history, err := workspace.History(owner, slug, "files", 1, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RestoreProblemFiles(ctx, owner, slug, history.Items[1].ID, history.CurrentRevision, "restore selection", nil); err != nil {
+	if err := func() error {
+		editor, err := workspace.Editor(owner, slug)
+		if err != nil {
+			return err
+		}
+		_, err = workspace.RestoreEditor(owner, slug, history.Items[1].ID, editor.Version, []string{"files"}, "restore selection")
+		return err
+	}(); err != nil {
 		t.Fatal(err)
 	}
-	assertCounts(60, 62, 1)
+	assertCounts(60, 61, 1)
 	if raw, err := s.Get(ctx, ids[0]); err != nil || raw != "immutable" {
 		t.Fatalf("restored bytes=%q: %v", raw, err)
 	}

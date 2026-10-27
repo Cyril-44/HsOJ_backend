@@ -27,8 +27,8 @@ type contestProblemStore struct {
 // systemProblemStore is the internal read surface used only after checking
 // the particular contest and linked problem; *problem.Service implements it.
 type systemProblemStore interface {
-	SystemProblem(slug string) (problem.ProblemDetail, error)
-	SystemLatestPublishedTestData(slug string) (problem.TestDataRevision, error)
+	ExplicitlyDenied(actor uuid.UUID, slug string) bool
+	SystemPublishedInputs(slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
 }
 
 // ContestInputs grants only the problem linked to this explicitly authorized
@@ -37,12 +37,10 @@ func (s contestProblemStore) ContestInputs(actor, contestID uuid.UUID, slug stri
 	if err := s.domains.CheckContestSubmission(actor, contestID, slug, time.Now().UTC()); err != nil {
 		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
 	}
-	detail, err := s.system.SystemProblem(slug)
-	if err != nil {
-		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
+	if s.system.ExplicitlyDenied(actor, slug) {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, domain.ErrForbidden
 	}
-	data, err := s.system.SystemLatestPublishedTestData(slug)
-	return detail, data, err
+	return s.system.SystemPublishedInputs(slug)
 }
 
 // contestSubmissionSource adapts the judge feed to the scoreboard source.
@@ -281,6 +279,10 @@ func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, domain.ErrNotRegistered)
 		return
 	}
+	if s.problemService.ExplicitlyDenied(u.ID, target.ProblemSlug) {
+		httpx.Fail(w, r, 404, "not_found", "problem not found", nil)
+		return
+	}
 	detail, err := s.problemService.SystemReaderProblem(uuid.Nil, target.ProblemSlug)
 	if err != nil {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
@@ -327,6 +329,7 @@ func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 type domainIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
+		IsActiveUser(id uuid.UUID) bool
 	}
 	domains *domain.Service
 }
@@ -341,6 +344,7 @@ func (i domainIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
 type problemIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
+		IsActiveUser(id uuid.UUID) bool
 	}
 	domains *domain.Service
 }
@@ -354,3 +358,13 @@ func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
 	}
 	return out
 }
+
+func (i problemIdentities) DomainRolesForUser(id uuid.UUID) map[uuid.UUID]domain.Role {
+	roles, err := i.domains.MemberRoles(id)
+	if err != nil {
+		panic(err)
+	}
+	return roles
+}
+
+func (i problemIdentities) IsActiveUser(id uuid.UUID) bool { return i.accounts.IsActiveUser(id) }

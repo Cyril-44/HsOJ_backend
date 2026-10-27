@@ -231,138 +231,299 @@ paths:
         "409": {description: history_conflict — later changes are protected}
   /problems/{slug}/files:
     parameters:
-      - {name: slug, in: path, required: true, schema: {type: string}}
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
     get:
       summary: List current files in a problem file space
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: search}
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: search
       responses:
-        "200": {description: Standard data envelope containing items of stored file records with path}
-        "403": {description: Problem edit permission or verification required}
+        '200':
+          description: Standard data envelope containing items of stored file records with path
+        '403':
+          description: Problem edit permission or verification required
     post:
       summary: Upload one bounded multipart batch to a problem file space
-      description: |
-        Requires problem edit permission and exactly one V3 problem_write check
+      description: 'Requires problem edit permission and exactly one V3 problem_write check
+
         for the entire batch. Accepts 1 to 500 file parts, at most 200 MiB total
+
         file bytes and at most 204 MiB including multipart metadata.
+
         Optional path fields set the directory for following file parts;
+
         an empty path resets to the root. Paths must be unique within a batch.
+
         The whole body is validated and staged before storing any file.
+
         Successful records are returned in input order. A batch is committed
+
         atomically with its whole-problem file snapshot and audit event. Storage
+
         or database failure publishes no files from the failed request. Chunks
+
         of one UI upload share operationId and appear as one history operation.
+
         A network interruption may leave an unknown outcome: refresh the file
+
         listing before retrying. No automatic retry or idempotency body cache.
+
         Old bytes, versions and history are retained when replacing a path.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
+
+        '
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: problem_write
+        minScore: 0.5
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [file]
+              required:
+              - file
               properties:
-                operationId: {type: string, format: uuid, description: Shared by chunks of one logical upload; server generates it when omitted. Bound to the same problem, actor and action.}
-                path: {type: string, maxLength: 4096, description: Directory for following file parts}
+                operationId:
+                  type: string
+                  format: uuid
+                  description: Shared by chunks of one logical upload; server generates it when omitted. Bound to
+                    the same problem
+                  actor and action.: null
+                path:
+                  type: string
+                  maxLength: 4096
+                  description: Directory for following file parts
                 file:
                   type: array
                   minItems: 1
                   maxItems: 500
-                  items: {type: string, format: binary}
+                  items:
+                    type: string
+                    format: binary
       responses:
-        "201": {description: Standard data envelope with items of stored file records including id and path, in input order}
-        "400": {description: Invalid/duplicate paths or incomplete multipart body; no files stored}
-        "401": {description: Authentication required}
-        "403": {description: Problem edit permission or verification required}
-        "413": {description: Batch exceeds file-byte or request limit; no files stored}
-        "503":
+        '201':
+          description: Standard data envelope with items of stored file records including id and path
+          in input order: null
+        '400':
+          description: Invalid/duplicate paths or incomplete multipart body; no files stored
+        '401':
+          description: Authentication required
+        '403':
+          description: Problem edit permission or verification required
+        '413':
+          description: Batch exceeds file-byte or request limit; no files stored
+        '503':
           description: Storage failure; no files from this request were published
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
   /problems/{slug}/files/{fileId}:
     parameters:
-      - {name: slug, in: path, required: true, schema: {type: string}}
-      - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: fileId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
     patch:
       summary: Move one current file and append a whole-problem snapshot
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write}
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: problem_write
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [path]
+              required:
+              - path
               properties:
-                path: {type: string}
+                path:
+                  type: string
       responses:
-        "200": {description: Standard data envelope with moved=true}
+        '200':
+          description: Standard data envelope with moved=true
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
     delete:
       summary: Hide one problem file using the same atomic reference checks as batch deletion
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write}
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: problem_write
       responses:
-        "200": {description: Standard data envelope with deleted=true, fileIds and count=1}
-        "400": {description: Invalid file UUID}
-        "403": {description: Problem edit permission required}
-        "404": {description: File does not belong to this problem}
-        "409": {description: file_in_use; error.details.references and error.details.files describe the protected file}
+        '200':
+          description: Standard data envelope with deleted=true
+          fileIds and count=1: null
+        '400':
+          description: Invalid file UUID
+        '403':
+          description: Problem edit permission required
+        '404':
+          description: File does not belong to this problem
+        '409':
+          description: file_in_use; error.details.references and error.details.files describe the protected file
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
   /problems/{slug}/files/delete-batch:
     post:
       summary: Atomically hide a selection of problem files
-      description: |
-        One V3 problem_write verification covers the entire selection. Requires
+      description: 'One V3 problem_write verification covers the entire selection. Requires
+
         problem edit permission. UUIDs are canonicalized and duplicates ignored;
+
         1 to 10000 input entries are accepted. Missing or foreign-problem files,
+
         permission loss, or references from the current testdata draft, published
+
         testdata, statement/PDF or judge-code revisions reject the entire batch.
+
         No partial deletion. Permission/reference checks are serialized with
+
         business writes. Immutable bytes and whole-problem snapshots remain;
+
         restoring history restores the complete file list. Repeating
+
         an already hidden selection does not append duplicate deletion history.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
+
+        '
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: problem_write
+        minScore: 0.5
       parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {$ref: '#/components/parameters/IdempotencyKey'}
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [fileIds]
+              required:
+              - fileIds
               properties:
-                fileIds: {type: array, minItems: 1, maxItems: 10000, items: {type: string, format: uuid}}
-                reason: {type: string, maxLength: 2048}
+                fileIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 10000
+                  items:
+                    type: string
+                    format: uuid
+                reason:
+                  type: string
+                  maxLength: 2048
       responses:
-        "200": {description: Standard data envelope with deleted=true, canonical fileIds and count; already hidden files are included}
-        "400": {description: Invalid UUIDs, empty/oversized selection or reason; nothing deleted}
-        "401": {description: Authentication required}
-        "403": {description: Problem edit permission or CAPTCHA required}
-        "404": {description: A selected file does not belong to this problem; nothing deleted}
-        "409": {description: file_in_use; error.details.files maps file UUIDs to reference arrays; nothing deleted}
+        '200':
+          description: Standard data envelope with deleted=true
+          canonical fileIds and count; already hidden files are included: null
+        '400':
+          description: Invalid UUIDs
+          empty/oversized selection or reason; nothing deleted: null
+        '401':
+          description: Authentication required
+        '403':
+          description: Problem edit permission or CAPTCHA required
+        '404':
+          description: A selected file does not belong to this problem; nothing deleted
+        '409':
+          description: file_in_use; error.details.files maps file UUIDs to reference arrays; nothing deleted
   /problems/{slug}/files/move-batch:
     post:
       summary: Atomically move or rename files, including an entire directory
-      description: One verification, transaction and history operation. Duplicate targets, foreign/hidden files or occupied destinations reject the whole selection. Swapping selected paths is allowed.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write}
+      description: One verification, transaction and history operation. Duplicate targets, foreign/hidden files or
+        occupied destinations reject the whole selection. Swapping selected paths is allowed.
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: problem_write
       parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {$ref: '#/components/parameters/IdempotencyKey'}
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [moves]
+              required:
+              - moves
               properties:
                 moves:
                   type: array
@@ -370,93 +531,31 @@ paths:
                   maxItems: 10000
                   items:
                     type: object
-                    required: [fileId, path]
+                    required:
+                    - fileId
+                    - path
                     properties:
-                      fileId: {type: string, format: uuid}
-                      path: {type: string, maxLength: 4096}
-                reason: {type: string, maxLength: 2048}
+                      fileId:
+                        type: string
+                        format: uuid
+                      path:
+                        type: string
+                        maxLength: 4096
+                reason:
+                  type: string
+                  maxLength: 2048
       responses:
-        "200": {description: Standard envelope with moved=true}
-        "400": {description: Invalid selection or paths}
-        "403": {description: Problem edit permission required}
-        "404": {description: Selected file is not current in this problem}
-        "409": {description: file_history_conflict; destination occupied, no files moved}
-  /problems/{slug}/files/history:
-    get:
-      summary: List whole-problem file operations, newest first
-      description: Problem edit permission required. All chunks sharing an operation UUID are combined; entries describe the complete file space after the operation. No file contents returned.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: read}
-      parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {name: before, in: query, schema: {type: integer, format: int64, minimum: 1}}
-        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 30}}
-      responses:
-        "200":
-          description: Standard envelope with items, currentRevision and optional nextCursor
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    required: [items, currentRevision]
-                    properties:
-                      items: {type: array, items: {$ref: '#/components/schemas/ProblemFileOperation'}}
-                      currentRevision: {type: integer, format: int64}
-                      nextCursor: {type: integer, format: int64}
-        "403": {description: Problem edit permission required}
-  /problems/{slug}/files/history/{operationId}:
-    get:
-      summary: Inspect one file operation and its complete file snapshot
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: read}
-      parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
-      responses:
-        "200":
-          description: Standard envelope with entry, files (metadata only) and changes across the operation
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      entry: {$ref: '#/components/schemas/ProblemFileOperation'}
-                      files: {type: array, items: {$ref: '#/components/schemas/ProblemFileMetadata'}}
-                      changes: {type: array, items: {$ref: '#/components/schemas/ProblemFileChange'}}
-        "403": {description: Problem edit permission required}
-        "404": {description: Operation is not in this problem}
-  /problems/{slug}/files/history/{operationId}/restore:
-    post:
-      summary: Restore the entire problem file space by appending a new snapshot
-      description: Restores the complete file list after the selected operation. Testcase configuration is independent. Existing object UUIDs/bytes and previous snapshots stay immutable, including references pinned by submissions. A stale expectedRevision rejects the whole restore.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: problem_write}
-      parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
-        - {$ref: '#/components/parameters/IdempotencyKey'}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [reason, expectedRevision]
-              properties:
-                reason: {type: string, minLength: 1, maxLength: 2048}
-                expectedRevision: {type: integer, format: int64, minimum: 0}
-      responses:
-        "200": {description: Standard envelope data.restored=true}
-        "400": {description: Missing reason or expected revision}
-        "403": {description: Problem edit permission required}
-        "404": {description: Operation not found in this problem}
-        "409": {description: file_history_conflict; refresh history before retrying}
+        '200':
+          description: Standard envelope with moved=true
+        '400':
+          description: Invalid selection or paths
+        '403':
+          description: Problem edit permission required
+        '404':
+          description: Selected file is not current in this problem
+        '409':
+          description: file_history_conflict; destination occupied
+          no files moved: null
   /healthz:
     get:
       responses:
@@ -492,9 +591,11 @@ paths:
         "401": {description: Authentication required}
         "403": {description: Platform administrator required}
     patch:
-      summary: Set the number of days to stay signed in
+      summary: Set login persistence and registration availability
       description: |
-        Appends a settings revision and audit entry. Default is 30 days.
+        Appends a settings revision and audit entry. Default is 30 days and registration enabled.
+        Registration closure is effective immediately across API instances, including
+        in-flight registrations and idempotency retries; login and refresh remain available.
         Changes apply to subsequently issued or rotated refresh tokens;
         existing tokens retain their original expiry until rotation.
         Requires platform administrator, v3 CAPTCHA action admin and a reason.
@@ -507,12 +608,15 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [persistenceDays, reason]
+              required: [persistenceDays, registrationEnabled, expectedRevision, reason]
               properties:
                 persistenceDays: {type: integer, minimum: 1, maximum: 3650, default: 30}
+                registrationEnabled: {type: boolean, default: true}
+                expectedRevision: {type: integer, minimum: 1}
                 reason: {type: string, minLength: 1, maxLength: 2048}
       responses:
         "200": {description: Newly appended revision, content: {application/json: {schema: {$ref: '#/components/schemas/LoginSettingsEnvelope'}}}}
+        "409": {description: revision_conflict — current settings changed}
         "400": {description: Invalid days or missing reason}
         "401": {description: Authentication required}
         "403": {description: Administrator or CAPTCHA requirement failed}
@@ -552,11 +656,13 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [reason]
+              required: [expectedRevision, reason]
               properties:
+                expectedRevision: {type: integer, minimum: 1}
                 reason: {type: string, minLength: 1, maxLength: 2048}
       responses:
         "200": {description: New revision copied from history, content: {application/json: {schema: {$ref: '#/components/schemas/LoginSettingsEnvelope'}}}}
+        "409": {description: revision_conflict — current settings changed}
         "400": {description: Invalid revision or missing reason}
         "401": {description: Authentication required}
         "403": {description: Administrator or CAPTCHA requirement failed}
@@ -849,6 +955,23 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ContentOperationListEnvelope'}
+  /auth/capabilities:
+    get:
+      summary: Current registration availability (CAPTCHA-exempt bootstrap)
+      description: Anonymous, Cache-Control no-store; reads the current committed settings.
+      responses:
+        "200":
+          description: Current availability
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [registrationEnabled]
+                    properties:
+                      registrationEnabled: {type: boolean}
   /auth/register:
     post:
       parameters:
@@ -874,6 +997,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthResponseEnvelope'
+        "403": {description: registration_closed — before verification and again during account creation}
         "400":
           description: Invalid registration input
           content:
@@ -1754,7 +1878,7 @@ paths:
   /contests/{contestId}/problems/{problemLabel}:
     get:
       summary: Read one contest problem (statement + safe submission config)
-      description: Eligible contestants may read this contest's linked published problem during the contest window regardless of ordinary problem visibility. Invite-only contests require registration. No global statistics, solve state, editing permissions, revision history or private judge assets are returned. Managers may prepare statements outside the window. This grants no ordinary problem/submit permission.
+      description: Eligible contestants may read this contest's linked published problem during the contest window regardless of ordinary problem ACL grants; explicit denials still apply. Invite-only contests require registration. No global statistics, solve state, editing permissions, revision history or private judge assets are returned. Managers may prepare statements outside the window. This grants no ordinary problem/submit permission.
       security: [{bearerAuth: []}]
       parameters:
         - name: contestId
@@ -1938,127 +2062,240 @@ paths:
   /problems:
     get:
       summary: List visible problems with domain/owner filters
-      description: |
-        `domainId` scopes the listing to problems whose home domain is that
-        domain (`0`/zero UUID = root-domain problems plus domain problems
-        mirrored site-wide via expose); `ownerId` filters by creator. Both
-        stack with the caller's visibility rules; without filters the
-        behaviour is unchanged (all visible).
-        Branches in list summaries include only branch, language and title.
-        Statement bodies, samples, sections and PDFs are served by the detail
-        endpoint. Directory reads do not load drafts or testdata histories.
-      security: [{bearerAuth: []}]
+      description: SQL applies ACL, scope, author, recipient domain, bank, search, metadata filters, sorting and pagination
+        before returning one page. Default scope is public for users and all for administrators. Non-administrator
+        all still enforces access. Domain filters match domain ACL recipients, not ownership.
+      security:
+      - bearerAuth: []
       parameters:
-        - {name: domainId, in: query, schema: {type: string}, description: Home-domain filter; `0` = root + exposed mirrors.}
-        - {name: ownerId, in: query, schema: {type: string, format: uuid}}
-        - {name: bankId, in: query, schema: {type: string, format: uuid}, description: Problem-bank filter (e.g. the TopCoder archive bank).}
-        - {name: bankIds, in: query, schema: {type: string}, description: Comma-separated bank UUIDs; a problem matches ANY listed bank.}
-        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over slug, any branch title and tag names.}
-        - {name: difficulty, in: query, schema: {type: integer, minimum: 0}, description: Integer rating filter — bigger = harder; 0 = unrated.}
-        - {name: tags, in: query, schema: {type: string}, description: Comma-separated tag names; every requested tag must be present (AND).}
-        - {name: visibility, in: query, schema: {type: string, enum: [public, unlisted, private, archived]}, description: Exact visibility of the current revision.}
-        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: 1-based page number for server-side pagination.}
-        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}, description: Page size (capped at 100).}
+      - name: domainId
+        in: query
+        schema:
+          type: string
+        description: ACL recipient domain UUID (0 is the root audience).
+      - name: ownerId
+        in: query
+        schema:
+          type: string
+          format: uuid
+      - name: bankId
+        in: query
+        schema:
+          type: string
+          format: uuid
+        description: Problem-bank filter (e.g. the TopCoder archive bank).
+      - name: bankIds
+        in: query
+        schema:
+          type: string
+        description: Comma-separated bank UUIDs; a problem matches ANY listed bank.
+      - name: q
+        in: query
+        schema:
+          type: string
+          maxLength: 128
+        description: Case-insensitive substring over slug
+        any branch title and tag names.: null
+      - name: difficulty
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+        description: Integer rating filter — bigger = harder; 0 = unrated.
+      - name: tags
+        in: query
+        schema:
+          type: string
+        description: Comma-separated tag names; every requested tag must be present (AND).
+      - name: page
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+        description: 1-based page number for server-side pagination.
+      - name: pageSize
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+        description: Page size (capped at 100).
+      - name: scope
+        in: query
+        schema:
+          type: string
+          enum:
+          - public
+          - owned
+          - shared
+          - all
       responses:
-        "200":
-          description: One page of visible problem summaries plus the match total; filtering, permissions and pagination execute in PostgreSQL. Only the page's current judgments supply statistics. List revisions omit statement bodies and judge configuration.
+        '200':
+          description: One page of visible problem summaries plus the match total; filtering, permissions and pagination
+            execute in PostgreSQL. Only the page's current judgments supply statistics. List revisions omit statement
+            bodies and judge configuration.
           content:
             application/json:
               schema:
                 allOf:
-                  - $ref: '#/components/schemas/ProblemSummaryListEnvelope'
-                  - type: object
-                    properties:
-                      total: {type: integer, description: Total matching problems across all pages.}
-                      page: {type: integer}
-                      pageSize: {type: integer}
+                - $ref: '#/components/schemas/ProblemSummaryListEnvelope'
+                - type: object
+                  properties:
+                    total:
+                      type: integer
+                      description: Total matching problems across all pages.
+                    page:
+                      type: integer
+                    pageSize:
+                      type: integer
     post:
       summary: Create a problem and its first immutable draft revision
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/ProblemCreateRequest'}
+            schema:
+              $ref: '#/components/schemas/ProblemCreateRequest'
       responses:
-        "201":
+        '201':
           description: Problem created
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              schema:
+                $ref: '#/components/schemas/ProblemDetailEnvelope'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Slug exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /problems/{slug}/editor:
     get:
       summary: Read the current editable problem snapshot
-      description: Requires problem edit permission. Reads only the current revision, editable metadata and permission flags; omits histories, grants, testdata and submission statistics. History is read separately through the revisions endpoint.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: read, minScore: 0.50}
+      description: Current editable statement, configuration, metadata and global revision. No history, testcase bodies,
+        ACL entries or statistics are loaded.
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      x-hsoj-recaptcha:
+        version: v3_score
+        action: read
+        minScore: 0.5
       parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-      responses:
-        "200":
-          description: Current editor snapshot, including full statement and language templates
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemEditorEnvelope'}
-        "401": {description: Login required}
-        "403": {description: Verification required or failed}
-        "404": {description: Problem missing or edit permission denied}
-  /problems/{slug}:
-    parameters:
       - name: slug
         in: path
         required: true
-        schema: {type: string}
-    get:
-      description: |
-        Editors receive their current draft. Other readers receive the last
-        published revision and its metadata, with only published history.
-        A problem that has never been published is visible to editors only.
-      security: [{bearerAuth: []}]
+        schema:
+          type: string
       responses:
-        "200":
+        '200':
+          description: Current editor snapshot, including full statement and language templates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemEditorEnvelope'
+        '401':
+          description: Login required
+        '403':
+          description: Verification required or failed
+        '404':
+          description: Problem missing or edit permission denied
+    patch:
+      summary: Save changed modules in one immutable whole-problem draft
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditorAcknowledgementEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+        '409':
+          description: revision_conflict; preserve local input and retry after resolving the conflict
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProblemEditorPatch'
+  /problems/{slug}:
+    parameters:
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      description: 'Editors receive their current draft. Other readers receive the last
+
+        published revision and its metadata, with only published history.
+
+        A problem that has never been published is visible to editors only.
+
+        '
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
           description: Problem detail and immutable revision history
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-    patch:
-      summary: Save a new immutable problem draft revision
-      description: |
-        Statement, limits and judge configuration changes stay unpublished.
-        Readers and judging continue to use the last published revision until
-        an explicit POST to /problems/{slug}/publish. Editors read the current draft.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProblemUpdateRequest'}
-      responses:
-        "200":
-          description: Updated problem
+              schema:
+                $ref: '#/components/schemas/ProblemDetailEnvelope'
+        '404':
+          description: Problem not found
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-        "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
     delete:
       summary: Retract a problem by creating a retracted revision
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+            schema:
+              $ref: '#/components/schemas/PrivilegedReason'
       responses:
-        "200": {description: Problem retracted}
+        '200':
+          description: Problem retracted
   /problems/{slug}/restore:
     post:
-      summary: Restore a retracted problem as a new active revision
+      summary: Restore a retracted problem as a new draft without publishing
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
@@ -2077,171 +2314,138 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/revisions:
-    get:
-      security: [{bearerAuth: []}]
-      parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-      responses:
-        "200":
-          description: Immutable problem revision history ordered by revisionNo descending
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemRevisionListEnvelope'}
-  /problems/{slug}/revisions/{revisionId}/restore:
-    post:
-      summary: Restore problem content and configuration into a new draft revision
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-        - name: revisionId
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/PrivilegedReason'}
-      responses:
-        "200":
-          description: New restored draft; explicit publication is required to activate it
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
   /problems/{slug}/publish:
     post:
-      summary: Publish a revision as a new immutable active revision
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      summary: Atomically publish all modules of the named draft revision
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
       parameters:
-        - name: slug
-          in: path
-          required: true
-          schema: {type: string}
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
+      - name: slug
+        in: path
         required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProblemPublishRequest'}
+        schema:
+          type: string
       responses:
-        "200":
-          description: Published problem
+        '200':
+          description: Committed result
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/expose:
-    post:
-      summary: Promote or demote a domain problem to site-wide visibility
-      description: |
-        Platform administrators only. `exposed=true` lifts a team-domain
-        problem past the domain wall (the 全域公开 tier transition);
-        `exposed=false` restores the domain boundary. Requires a non-empty
-        reason; the flag outranks domain visibility but never changes the
-        revision content.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
-      parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - $ref: '#/components/parameters/IdempotencyKey'
+              schema:
+                $ref: '#/components/schemas/EditorAcknowledgementEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+        '409':
+          description: revision_conflict; preserve local input and retry after resolving the conflict
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [exposed, reason]
-              additionalProperties: false
-              properties:
-                exposed: {type: boolean}
-                reason: {type: string, minLength: 1, maxLength: 2048}
-      responses:
-        "200":
-          description: Problem with the updated exposure flag
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              $ref: '#/components/schemas/ProblemPublishRequest'
   /problems/{slug}/files/import:
     post:
       summary: Import an allowlisted URL into the problem file space
-      description: |
-        Server-side fetch of a temp-host link (same allowlist/SSRF boundary as
+      description: 'Server-side fetch of a temp-host link (same allowlist/SSRF boundary as
+
         POST /files/import) stored into the file tree at `{dir}/{name}`
+
         (name defaults to the URL basename; paths are sanitized — traversal
+
         rejected). Same-path replace semantics apply.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+
+        '
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
       parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [url]
+              required:
+              - url
               properties:
-                url: {type: string, format: uri}
-                name: {type: string, maxLength: 255}
-                dir: {type: string, description: Target directory ('' = root).}
+                url:
+                  type: string
+                  format: uri
+                name:
+                  type: string
+                  maxLength: 255
+                dir:
+                  type: string
+                  description: Target directory ('' = root).
       responses:
-        "201": {description: Created entries (single-item items array carrying path + UUID)}
-        "400": {description: Invalid URL/name or disallowed host}
-        "404": {description: Problem not found}
+        '201':
+          description: Created entries (single-item items array carrying path + UUID)
+        '400':
+          description: Invalid URL/name or disallowed host
+        '404':
+          description: Problem not found
   /problems/{slug}/files/{fileId}/extract:
     post:
       summary: Extract an archive into the problem file space
-      description: |
-        Supported formats: zip, tar, tar.gz/tgz, tar.xz/txz, 7z, rar (4/5,
+      description: 'Supported formats: zip, tar, tar.gz/tgz, tar.xz/txz, 7z, rar (4/5,
+
         read-only). Entries land under `<archive dir>/<archive name without
+
         extension>/`; entry paths are sanitized (zip-slip rejected; invalid
+
         entries are skipped and counted). Limits: 5000 entries, 200 MiB per
+
         entry, 1 GiB total. Same-path replace semantics apply per entry.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+
+        '
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
       parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
-      responses:
-        "201":
-          description: Created entries and skipped (directory/invalid) count
-        "400": {description: Unsupported or corrupt archive}
-        "404": {description: File not in this problem's space}
-        "413": {description: Entry/total size or entry-count limit exceeded}
-  /problems/{slug}/meta:
-    patch:
-      summary: Save tags, difficulty and languages in a new problem draft revision
-      description: |
-        Saves an unpublished revision with an immutable metadata snapshot.
-        The last published language/options list remains in force for judging
-        until explicit publication. `tags` and `languages` are full replacements;
-        unknown tags are created in the dictionary on the fly. Omitted fields
-        keep their current values. Request and response shapes are unchanged.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, policy: /problems, action: problem_write, minScore: 0.50}
-      parameters:
-        - {name: slug, in: path, required: true, schema: {type: string}}
-        - $ref: '#/components/parameters/IdempotencyKey'
-      requestBody:
+      - name: slug
+        in: path
         required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProblemMetaUpdateRequest'}
+        schema:
+          type: string
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: If-Match
+        in: header
+        required: true
+        schema:
+          type: string
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
+          draft.
       responses:
-        "200":
-          description: Problem with updated metadata
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-        "403": {description: Permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "404": {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '201':
+          description: Created entries and skipped (directory/invalid) count
+        '400':
+          description: Unsupported or corrupt archive
+        '404':
+          description: File not in this problem's space
+        '413':
+          description: Entry/total size or entry-count limit exceeded
   /problems/{slug}/ide/run:
     post:
       summary: Online IDE — compile and run one sample input synchronously
@@ -2499,207 +2703,6 @@ paths:
                 properties:
                   ok: {type: boolean}
                   error: {type: string}
-  /problems/{slug}/branches:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    get:
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: Current revision statement branches
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/LocalizedContentListEnvelope'}
-    post:
-      summary: Add or replace a statement branch in a new problem revision
-      description: Every branch requires a non-blank title. Empty titles are rejected and never remove branches. Each branch can use a different statement mode.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/LocalizedContent'}
-      responses:
-        "201":
-          description: Updated problem revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/branches/{branch}:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-      - name: branch
-        in: path
-        required: true
-        schema: {type: string, minLength: 1, maxLength: 64}
-    patch:
-      summary: Replace statement branch content
-      description: The body branch must equal the path branch and its title must not be blank. Branch names are free-form (unique per revision, no path separators, ≤64 chars).
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/LocalizedContent'}
-      responses:
-        "200":
-          description: Updated problem revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-    delete:
-      summary: Remove one branch by creating a new revision
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/RevisionReason'}
-      responses:
-        "200":
-          description: Updated problem revision
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}
-  /problems/{slug}/testdata/draft:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    get:
-      summary: Read the current testdata draft
-      description: |
-        Login + problem edit permission; problem readability never grants
-        draft access.  Always 200: version=0 is the synthetic seed (current
-        published testdata, or the problem typeCode with one empty default
-        group).  Asset references are {fileId} only — content never returns.
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: Current draft snapshot
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
-        "404":
-          description: Problem not found (or no edit permission)
-    put:
-      summary: Save the testdata draft
-      description: |
-        Optimistic lock: expectedVersion must equal the current version,
-        otherwise 409 draft_conflict and nothing is written.  Inline {text}
-        assets materialize into fresh problem-bound testdata files (new
-        uuids, never overwriting); incomplete cases/groups are preserved.
-        Every successful save appends one immutable history entry.  Same
-        Idempotency-Key + same body replays the first response; a reused key
-        with a different body is a conflict.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestdataDraftSaveRequest'}
-      responses:
-        "200":
-          description: Saved draft snapshot (new version)
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
-        "400":
-          description: Invalid field types, asset ownership or reason
-        "409":
-          description: draft_conflict (stale expectedVersion or reused idempotency key)
-  /problems/{slug}/testdata/draft/history:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    get:
-      summary: Testdata draft history (newest first)
-      description: Version metadata plus per-subtask scoring summaries (name, score, scoring type, case count and dependencies). Never includes test file contents.
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: History entries
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataDraftHistoryEnvelope'}
-        "404":
-          description: Problem not found (or no edit permission)
-  /problems/{slug}/testdata/draft/restore:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    post:
-      summary: Restore a draft history version as the new current draft
-      description: |
-        Copies the full content (types, mode, group order, weights, file
-        references) of the given history version into a new current draft
-        with a new version.  Old records are never modified or deleted and
-        nothing is published.  expectedVersion is checked atomically.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestdataDraftRestoreRequest'}
-      responses:
-        "200":
-          description: Restored draft snapshot (new version)
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataDraftEnvelope'}
-        "404":
-          description: Unknown version or problem
-        "409":
-          description: draft_conflict
-  /problems/{slug}/testdata/publish:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    post:
-      summary: Atomically save the draft and publish it
-      description: |
-        One transaction: permission/version/completeness validation → draft
-        history appended → immutable published testdata revision created →
-        set as the current published data.  On a type switch a new problem
-        revision (with the valid judge config for the target type) is created
-        in the same transaction; an incompatible config is a readable 400 and
-        everything rolls back.  Failures never leave a saved draft without
-        the matching publish, and idempotent retries never publish twice.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/TestdataDraftSaveRequest'}
-      responses:
-        "200":
-          description: Draft snapshot plus the published revision id
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/TestdataPublishResultEnvelope'}
-        "400":
-          description: Completeness/validation error locating the group/case
-        "409":
-          description: draft_conflict
   /problems/{slug}/testdata/files/{fileId}/preview:
     parameters:
       - name: slug
@@ -2732,98 +2735,6 @@ paths:
           description: Problem or file not found / file belongs elsewhere
         "503":
           description: CAPTCHA service unavailable
-  /problems/{slug}/grants:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    get:
-      security: [{bearerAuth: []}]
-      responses:
-        "200":
-          description: Resource grants for a problem
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
-    post:
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProblemGrantInput'}
-      responses:
-        "201":
-          description: Created grants
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
-  /problems/{slug}/grants/batch:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-    post:
-      summary: Atomically assign or revoke problem permissions for up to 100 people and teams
-      description: Only the problem author and site administrators may assign permissions. Edit includes view but never permission assignment. Explicit denial takes priority. Every change records immutable history and a reason.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/BatchProblemGrants'}
-      responses:
-        "200":
-          description: Complete updated grant list; the entire batch commits or fails
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
-        "400":
-          description: Invalid subjects, permissions, expiry, reason or mixed revocation and assignment
-        "404":
-          description: Problem unavailable or permission assignment forbidden
-  /problems/{slug}/grants/{grantId}:
-    parameters:
-      - name: slug
-        in: path
-        required: true
-        schema: {type: string}
-      - name: grantId
-        in: path
-        required: true
-        schema: {type: string, format: uuid}
-    patch:
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProblemGrantInput'}
-      responses:
-        "200":
-          description: Updated grants
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
-    delete:
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/PrivilegedReason'}
-      responses:
-        "200":
-          description: Remaining grants
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ProblemGrantListEnvelope'}
   /workspaces:
     get:
       security: [{bearerAuth: []}]
@@ -3023,12 +2934,11 @@ paths:
         admins+ and platform admins only — others get 403; other teams'
         records never appear, including the caller's other teams).
         `scope=public` returns the public plaza: practice submissions on
-        publicly visible root-domain problems plus contest submissions whose
+        problems with a root-domain ACL viewing grant plus contest submissions whose
         contest is globally visible with scoreboardVisibility=live AND
         ownScoreVisible=true (fully_open qualifies; csp/noi hide scores,
-        frozen acm boards seal the feed); team/personal-domain problem
-        practice submissions are excluded. Plaza eligibility is
-        problem-domain based; the regular per-viewer visibility rules
+        frozen acm boards seal the feed). Problems without a sitewide ACL
+        viewing audience are excluded. Regular per-viewer access rules
         (open-source policy, ownership, admin) still apply on top.
         `problemSlug` scopes to one problem (problem submission history
         page); `contestId` to one contest; `teamId` alone to a team subject.
@@ -3940,6 +3850,331 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
+  /problems/{slug}/editor/testdata:
+    get:
+      summary: Load testcase groups for the current editing snapshot
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestdataDraftEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/history:
+    get:
+      summary: Page immutable whole-problem operations
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: page
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - name: pageSize
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      - name: kind
+        in: query
+        schema:
+          type: string
+          enum:
+          - files
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemHistoryEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/history/{revisionId}:
+    get:
+      summary: Inspect a complete historical snapshot
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemHistoryDetailEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/history/{revisionId}/files:
+    get:
+      summary: Inspect the operation file manifest and grouped changes
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemHistoryFilesEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/history/{revisionId}/restore:
+    post:
+      summary: Restore selected content modules as a new draft; permissions stay current
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EditorAcknowledgementEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+        '409':
+          description: revision_conflict; preserve local input and retry after resolving the conflict
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProblemRestoreRequest'
+  /problems/{slug}/acl:
+    get:
+      summary: Read the independent current ACL version; author or platform administrator only
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemACLEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+    post:
+      summary: Apply an ACL batch immediately, with deny precedence and version conflict checking
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemGrantListEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+        '409':
+          description: revision_conflict; preserve local input and retry after resolving the conflict
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchProblemGrants'
+  /problems/{slug}/acl/history:
+    get:
+      summary: Page immutable authorization operations
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: page
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - name: pageSize
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemACLHistoryEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/acl/history/{revisionId}:
+    get:
+      summary: Inspect one authorization snapshot
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemACLEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+  /problems/{slug}/acl/history/{revisionId}/restore:
+    post:
+      summary: Append a new ACL version copied from history; applies immediately
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: revisionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Committed result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemACLEnvelope'
+        '401':
+          description: Login required
+        '404':
+          description: Missing or permission denied
+        '409':
+          description: revision_conflict; preserve local input and retry after resolving the conflict
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProblemACLRestoreRequest'
 components:
   parameters:
     DirectoryPage:
@@ -4088,21 +4323,6 @@ components:
         contentType: {type: string}
         checksum: {type: string}
         createdAt: {type: string, format: date-time}
-    ProblemFileOperation:
-      type: object
-      required: [id, revision, firstRevision, action, actorId, actorName, reason, createdAt, fileCount, changeCount]
-      properties:
-        id: {type: string, format: uuid, description: Logical operation UUID}
-        revision: {type: integer, format: int64, description: Final revision of the operation}
-        firstRevision: {type: integer, format: int64}
-        action: {type: string, enum: [upload, import, extract, move, delete, restore, baseline]}
-        actorId: {type: string, format: uuid}
-        actorName: {type: string}
-        reason: {type: string}
-        createdAt: {type: string, format: date-time}
-        fileCount: {type: integer}
-        changeCount: {type: integer}
-        restoredFrom: {type: string, format: uuid}
     ProblemFileChange:
       type: object
       required: [kind]
@@ -4120,22 +4340,24 @@ components:
 
     BusinessOperation:
       type: object
-      required: [id, actorId, action, reason, occurredAt, rows, sources]
+      required: [id, actorId, action, reason, occurredAt, rows, sources, restorable]
       properties:
         id: {type: string, format: uuid}
         actorId: {type: string, format: uuid}
         action: {type: string}
         reason: {type: string}
         occurredAt: {type: string, format: date-time}
+        restorable: {type: boolean, description: False for imported raw evidence; restore through converted resource histories.}
         rows: {type: integer, minimum: 1, description: Whole transaction row count regardless of category filter}
         sources: {type: array, items: {type: string}}
     LoginSettingsRevision:
       type: object
-      required: [id, revisionNo, persistenceDays, changedBy, reason, createdAt]
+      required: [id, revisionNo, persistenceDays, registrationEnabled, changedBy, reason, createdAt]
       properties:
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}
         persistenceDays: {type: integer, minimum: 1, maximum: 3650, default: 30}
+        registrationEnabled: {type: boolean, default: true}
         changedBy: {type: string, format: uuid}
         reason: {type: string, maxLength: 2048}
         createdAt: {type: string, format: date-time}
@@ -4184,17 +4406,37 @@ components:
           $ref: '#/components/schemas/Error'
     User:
       type: object
-      required: [id, email, displayName, preferredLocale, role, defaultCodeOpen]
+      required:
+      - id
+      - email
+      - displayName
+      - preferredLocale
+      - role
+      - defaultCodeOpen
       properties:
-        id: {type: string, format: uuid}
-        email: {type: string, format: email}
-        displayName: {type: string, maxLength: 128}
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+          maxLength: 128
         preferredLocale:
           type: string
-          enum: [zh-CN, en-US]
-        role: {type: string, enum: [user, moderator, admin]}
-        defaultCodeOpen: {type: boolean, description: Default open-source choice for new submissions}
-        personalDomainId: {type: string, format: uuid, description: Addresses the user's implicit personal domain; by convention equals the user's own UUID}
+          enum:
+          - zh-CN
+          - en-US
+        role:
+          type: string
+          enum:
+          - user
+          - moderator
+          - admin
+        defaultCodeOpen:
+          type: boolean
+          description: Default open-source choice for new submissions
     UserEnvelope:
       type: object
       required: [data, meta]
@@ -4235,12 +4477,9 @@ components:
         meta:
           $ref: '#/components/schemas/RequestMeta'
         error: {nullable: true}
-    ProfileVisibility:
-      type: string
-      enum: [public, registered, private]
     PublicProfile:
       type: object
-      required: [userId, displayName, bio, signature, avatarUrl, profileVisibility, updatedAt]
+      required: [userId, displayName, bio, signature, avatarUrl, updatedAt]
       additionalProperties: false
       properties:
         userId: {type: string, format: uuid}
@@ -4249,10 +4488,8 @@ components:
         signature:
           type: string
           maxLength: 512
-          description: Personal-homepage signature shown only when profile visibility allows it.
+          description: Signature visible to every authenticated viewer.
         avatarUrl: {type: string, maxLength: 2048, description: Empty means no avatar; non-empty values are HTTP(S) URLs.}
-        profileVisibility:
-          $ref: '#/components/schemas/ProfileVisibility'
         updatedAt: {type: string, format: date-time}
     PublicProfileEnvelope:
       type: object
@@ -4324,8 +4561,6 @@ components:
         bio: {type: string, maxLength: 4096}
         signature: {type: string, maxLength: 512}
         avatarUrl: {type: string, maxLength: 2048, description: Empty clears the avatar; otherwise an HTTP(S) URL.}
-        profileVisibility:
-          $ref: '#/components/schemas/ProfileVisibility'
         reason: {type: string, maxLength: 2048}
     ProfileRevision:
       type: object
@@ -4402,9 +4637,6 @@ components:
         meta:
           $ref: '#/components/schemas/RequestMeta'
         error: {nullable: true}
-    ProblemVisibility:
-      type: string
-      enum: [public, unlisted, private, archived]
     RevisionState:
       type: string
       enum: [draft, active, retracted]
@@ -4749,47 +4981,122 @@ components:
             append: {type: boolean}
     ProblemRevision:
       type: object
-      required: [id, problemId, revisionNo, visibility, typeCode, typeConfig, timeLimitMs, memoryLimitKb, branches, createdBy, createdAt, state]
+      required:
+      - id
+      - problemId
+      - revisionNo
+      - typeCode
+      - typeConfig
+      - timeLimitMs
+      - memoryLimitKb
+      - branches
+      - createdBy
+      - createdAt
+      - state
       properties:
-        id: {type: string, format: uuid}
-        problemId: {type: string, format: uuid}
-        revisionNo: {type: integer, minimum: 1}
-        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
-        typeCode: {type: string}
+        id:
+          type: string
+          format: uuid
+        problemId:
+          type: string
+          format: uuid
+        revisionNo:
+          type: integer
+          minimum: 1
+        typeCode:
+          type: string
         typeConfig:
           oneOf:
-            - $ref: '#/components/schemas/ProblemTypeConfigFull'
-            - $ref: '#/components/schemas/ProblemTypeConfigReader'
-          description: |
-            Editors and managers receive the full configuration; every other
+          - $ref: '#/components/schemas/ProblemTypeConfigFull'
+          - $ref: '#/components/schemas/ProblemTypeConfigReader'
+          description: 'Editors and managers receive the full configuration; every other
+
             reader receives the submission-config projection (checker kind,
+
             communication mode, header names, wrap presence) — never secret
+
             code assets or their file ids.
-        timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427}
-        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
+
+            '
+        timeLimitMs:
+          type: integer
+          minimum: 100
+          maximum: 4611686018427
+        memoryLimitKb:
+          type: integer
+          minimum: 1024
+          maximum: 8388608
         branches:
           type: array
           minItems: 1
-          items: {$ref: '#/components/schemas/LocalizedContent'}
-        createdBy: {type: string, format: uuid}
-        reason: {type: string, maxLength: 2048}
-        createdAt: {type: string, format: date-time}
-        publishedAt: {type: string, format: date-time, nullable: true}
-        state: {$ref: '#/components/schemas/RevisionState'}
+          items:
+            $ref: '#/components/schemas/LocalizedContent'
+        createdBy:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          maxLength: 2048
+        createdAt:
+          type: string
+          format: date-time
+        publishedAt:
+          type: string
+          format: date-time
+          nullable: true
+        state:
+          $ref: '#/components/schemas/RevisionState'
+        testdataRevisionId:
+          type: string
+          format: uuid
+        fileManifestId:
+          type: string
+          format: uuid
+        action:
+          type: string
+        operationId:
+          type: string
+          format: uuid
     Problem:
       type: object
-      required: [id, bankId, domainId, slug, ownerId, currentRevisionId, createdAt, updatedAt]
+      required:
+      - id
+      - bankId
+      - slug
+      - ownerId
+      - currentRevisionId
+      - createdAt
+      - updatedAt
       properties:
-        id: {type: string, format: uuid}
-        bankId: {type: string, format: uuid}
-        domainId: {type: string, format: uuid, description: Owning domain; the zero UUID is the global root domain}
-        isGloballyExposed: {type: boolean, description: Set by platform admins to lift a domain problem to site-wide visibility}
-        slug: {type: string}
-        ownerId: {type: string, format: uuid}
-        currentRevisionId: {type: string, format: uuid}
-        createdAt: {type: string, format: date-time}
-        updatedAt: {type: string, format: date-time}
-        deletedAt: {type: string, format: date-time, nullable: true}
+        id:
+          type: string
+          format: uuid
+        bankId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        ownerId:
+          type: string
+          format: uuid
+        currentRevisionId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+        publishedRevisionId:
+          type: string
+          format: uuid
+        accessSummary:
+          $ref: '#/components/schemas/ProblemAccessSummary'
     ProblemSummary:
       allOf:
         - $ref: '#/components/schemas/Problem'
@@ -4833,17 +5140,29 @@ components:
               description: The caller's solve state — solved = at least one accepted submission, attempted = submitted without any acceptance; absent when anonymous or never submitted.
     ProblemEditorSnapshot:
       allOf:
-        - $ref: '#/components/schemas/ProblemSummary'
-        - type: object
-          required: [permissions]
-          properties:
-            permissions:
-              type: object
-              required: [edit, assignPermissions]
-              properties:
-                edit: {type: boolean, enum: [true]}
-                assignPermissions: {type: boolean}
-      description: Current draft and editable metadata only. No revisions, grants, submission statistics or solve state are included.
+      - $ref: '#/components/schemas/ProblemSummary'
+      - type: object
+        required:
+        - permissions
+        - version
+        properties:
+          permissions:
+            type: object
+            required:
+            - edit
+            - assignPermissions
+            properties:
+              edit:
+                type: boolean
+                enum:
+                - true
+              assignPermissions:
+                type: boolean
+          version:
+            type: integer
+            minimum: 1
+      description: Current draft and editable metadata only. No revisions, grants, submission statistics or solve state
+        are included.
     ProblemEditorEnvelope:
       type: object
       required: [data, meta]
@@ -5017,39 +5336,39 @@ components:
         data: {$ref: '#/components/schemas/TagList'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
-    ProblemRevisionList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: {$ref: '#/components/schemas/ProblemRevision'}
-    ProblemRevisionListEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/ProblemRevisionList'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
     ProblemCreateRequest:
       type: object
-      description: |
-        Multibranch creation via the branches array; every element follows
+      description: 'Multibranch creation via the branches array; every element follows
+
         LocalizedContent. At least one titled branch is required.
-      required: [slug, typeCode, branches]
+
+        '
+      required:
+      - slug
+      - typeCode
+      - branches
       additionalProperties: false
       properties:
-        slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
-        bankId: {type: string, format: uuid}
-        domainId: {type: string, format: uuid, description: Owning domain; defaults to the global root domain. Team domains require problem.create}
+        slug:
+          type: string
+          minLength: 2
+          maxLength: 128
+          pattern: ^[a-z0-9][a-z0-9_-]+$
+        bankId:
+          type: string
+          format: uuid
         branches:
           type: array
           minItems: 1
-          items: {$ref: '#/components/schemas/LocalizedContent'}
+          items:
+            $ref: '#/components/schemas/LocalizedContent'
           description: Complete initial branch list; mutually exclusive with top-level branch/title/body fields.
         tags:
           type: array
-          items: {type: string, minLength: 1, maxLength: 32}
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
           maxItems: 16
           description: Initial tag names; unknown names are created in the dictionary on the fly.
         difficulty:
@@ -5058,33 +5377,36 @@ components:
           description: Initial difficulty; defaults to unrated.
         languages:
           type: array
-          items: {$ref: '#/components/schemas/ProblemLanguage'}
-          description: |
-            Initial allowed executor list. Omitted defaults to
+          items:
+            $ref: '#/components/schemas/ProblemLanguage'
+          description: 'Initial allowed executor list. Omitted defaults to
+
             cpp/14, cpp/17 and cpp/20 for new problems only. An explicit
+
             empty array disables submissions and IDE runs.
-        typeCode: {type: string}
-        typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
-        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
-        timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427}
-        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
-        reason: {type: string, maxLength: 2048}
-    ProblemUpdateRequest:
-      type: object
-      minProperties: 1
-      additionalProperties: false
-      properties:
-        visibility: {$ref: '#/components/schemas/ProblemVisibility'}
-        typeCode: {type: string}
-        typeConfig: {$ref: '#/components/schemas/ProblemTypeConfigFull'}
-        timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427}
-        memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608}
-        branches:
-          description: Replaces all statement branches in a new revision. Every branch requires a non-blank title and at least one branch must remain.
+
+            '
+        typeCode:
+          type: string
+        typeConfig:
+          $ref: '#/components/schemas/ProblemTypeConfigFull'
+        timeLimitMs:
+          type: integer
+          minimum: 100
+          maximum: 4611686018427
+        memoryLimitKb:
+          type: integer
+          minimum: 1024
+          maximum: 8388608
+        reason:
+          type: string
+          maxLength: 2048
+        grants:
           type: array
-          minItems: 1
-          items: {$ref: '#/components/schemas/LocalizedContent'}
-        reason: {type: string, maxLength: 2048}
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/ProblemGrantInput'
+          description: Initial ACL; absent is author-only. Ownership is fixed to the creator.
     StoredFileEnvelope:
       type: object
       properties:
@@ -5096,7 +5418,7 @@ components:
             category: {type: string, enum: [testdata, userdata, assets]}
             ownerId: {type: string, format: uuid}
             problemSlug: {type: string}
-            objectKey: {type: string, description: Internal category/UUID key, not a download URL.}
+            objectKey: {type: string, description: Plain UUID object key, not a download URL.}
             contentType: {type: string}
             checksum: {type: string}
             size: {type: integer, format: int64}
@@ -5220,75 +5542,6 @@ components:
         data: {$ref: '#/components/schemas/TestdataDraft'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
-    TestdataDraftSaveRequest:
-      type: object
-      required: [expectedVersion, typeCode, subtaskMode, groups, reason]
-      additionalProperties: false
-      properties:
-        expectedVersion: {type: integer, minimum: 0}
-        typeCode: {type: string, enum: [traditional, interactive, communication, output_only]}
-        subtaskMode: {type: boolean}
-        groups:
-          type: array
-          items: {$ref: '#/components/schemas/TestdataDraftGroup'}
-        reason: {type: string, minLength: 1, maxLength: 2048, description: Manual save, autosave or pre-restore save — always explicit.}
-    TestdataDraftRestoreRequest:
-      type: object
-      required: [version, expectedVersion, reason]
-      additionalProperties: false
-      properties:
-        version: {type: integer, minimum: 1}
-        expectedVersion: {type: integer, minimum: 0}
-        reason: {type: string, minLength: 1, maxLength: 2048}
-    TestdataGroupSummary:
-      type: object
-      required: [name, scoringType, score, caseCount]
-      properties:
-        name: {type: string}
-        scoringType: {type: string}
-        score: {type: number}
-        caseCount: {type: integer, minimum: 0}
-        dependencyGroupNames: {type: array, items: {type: string}}
-    TestdataDraftHistoryEntry:
-      type: object
-      required: [version, typeCode, subtaskMode, updatedAt, updatedBy, groups]
-      properties:
-        version: {type: integer, minimum: 1}
-        typeCode: {type: string}
-        subtaskMode: {type: boolean}
-        reason: {type: string}
-        updatedAt: {type: string, format: date-time}
-        updatedBy: {type: string, format: uuid}
-        groups:
-          type: array
-          description: Per-version subtask scoring preview; no test file contents.
-          items: {$ref: '#/components/schemas/TestdataGroupSummary'}
-    TestdataDraftHistoryEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data:
-          type: object
-          required: [items]
-          properties:
-            items:
-              type: array
-              items: {$ref: '#/components/schemas/TestdataDraftHistoryEntry'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
-    TestdataPublishResult:
-      type: object
-      required: [draft, publishedRevisionId]
-      properties:
-        draft: {$ref: '#/components/schemas/TestdataDraft'}
-        publishedRevisionId: {type: string, format: uuid}
-    TestdataPublishResultEnvelope:
-      type: object
-      required: [data, meta]
-      properties:
-        data: {$ref: '#/components/schemas/TestdataPublishResult'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
     TestdataFilePreview:
       type: object
       required: [fileId, size, contentType, editable]
@@ -5307,7 +5560,9 @@ components:
         error: {nullable: true}
     GrantSubjectKind:
       type: string
-      enum: [user, team]
+      enum:
+      - user
+      - domain
     ProblemGrantPermission:
       type: string
       enum: [view, edit]
@@ -5316,33 +5571,100 @@ components:
       enum: [allow, deny]
     ProblemGrant:
       type: object
-      required: [id, problemId, subjectKind, subjectId, permission, effect, createdBy, createdAt]
+      required:
+      - id
+      - problemId
+      - subjectKind
+      - subjectId
+      - permission
+      - effect
+      - createdBy
+      - createdAt
       properties:
-        id: {type: string, format: uuid}
-        problemId: {type: string, format: uuid}
-        subjectKind: {$ref: '#/components/schemas/GrantSubjectKind'}
-        subjectId: {type: string, format: uuid}
-        permission: {$ref: '#/components/schemas/ProblemGrantPermission'}
-        effect: {$ref: '#/components/schemas/GrantEffect'}
-        expiresAt: {type: string, format: date-time, nullable: true}
-        createdBy: {type: string, format: uuid}
-        createdAt: {type: string, format: date-time}
+        id:
+          type: string
+          format: uuid
+        problemId:
+          type: string
+          format: uuid
+        subjectKind:
+          $ref: '#/components/schemas/GrantSubjectKind'
+        subjectId:
+          type: string
+          format: uuid
+        permission:
+          $ref: '#/components/schemas/ProblemGrantPermission'
+        effect:
+          $ref: '#/components/schemas/GrantEffect'
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdBy:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        domainRoles:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+            - member
+            - admin
+            - super_admin
+            - owner
+          description: Exact domain role set; empty matches every active member. Root domain uses empty roles and matches
+            all effective logged-in users.
     ProblemGrantInput:
       type: object
-      required: [subjectKind, subjectId, permission, effect, reason]
+      required:
+      - subjectKind
+      - subjectId
+      - permission
+      - effect
+      - reason
       additionalProperties: false
       properties:
-        reason: {type: string, minLength: 1, maxLength: 2048}
-        subjectKind: {$ref: '#/components/schemas/GrantSubjectKind'}
-        subjectId: {type: string, format: uuid}
-        permission: {$ref: '#/components/schemas/ProblemGrantPermission'}
-        effect: {$ref: '#/components/schemas/GrantEffect'}
-        expiresAt: {type: string, format: date-time, nullable: true}
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        subjectKind:
+          $ref: '#/components/schemas/GrantSubjectKind'
+        subjectId:
+          type: string
+          format: uuid
+        permission:
+          $ref: '#/components/schemas/ProblemGrantPermission'
+        effect:
+          $ref: '#/components/schemas/GrantEffect'
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        domainRoles:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+            - member
+            - admin
+            - super_admin
+            - owner
+          description: Exact domain role set; empty matches every active member. Root domain uses empty roles and matches
+            all effective logged-in users.
     BatchProblemGrants:
       type: object
       additionalProperties: false
-      required: [reason]
-      description: Supply subjects + permissions + effect, or revokeIds alone. These alternatives cannot be mixed. Inherit removes the selected explicit overrides. Unselected subjects and permissions remain unchanged.
+      required:
+      - expectedRevision
+      - reason
+      description: Subjects + permissions + allow/deny, or revokeIds. No implicit domain authority. Deny view blocks
+        view and edit; deny edit blocks editing only. Owner and active platform administrators retain full authority.
       properties:
         subjects:
           type: array
@@ -5352,32 +5674,71 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [kind, id]
+            required:
+            - kind
+            - id
             properties:
-              kind: {$ref: '#/components/schemas/GrantSubjectKind'}
-              id: {type: string, format: uuid}
+              kind:
+                $ref: '#/components/schemas/GrantSubjectKind'
+              id:
+                type: string
+                format: uuid
         permissions:
           type: array
           minItems: 1
           maxItems: 2
           uniqueItems: true
-          items: {$ref: '#/components/schemas/ProblemGrantPermission'}
-        effect: {type: string, enum: [allow, deny, inherit]}
-        expiresAt: {type: string, format: date-time, nullable: true}
+          items:
+            $ref: '#/components/schemas/ProblemGrantPermission'
+        effect:
+          type: string
+          enum:
+          - allow
+          - deny
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
         revokeIds:
           type: array
           minItems: 1
           maxItems: 200
           uniqueItems: true
-          items: {type: string, format: uuid}
-        reason: {type: string, minLength: 1, maxLength: 2048}
+          items:
+            type: string
+            format: uuid
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        domainRoles:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+            - member
+            - admin
+            - super_admin
+            - owner
+          description: Exact domain role set; empty matches every active member. Root domain uses empty roles and matches
+            all effective logged-in users.
+        expectedRevision:
+          type: integer
+          minimum: 0
     ProblemGrantList:
       type: object
-      required: [items]
       properties:
+        revision:
+          type: integer
+          minimum: 0
         items:
           type: array
-          items: {$ref: '#/components/schemas/ProblemGrant'}
+          items:
+            $ref: '#/components/schemas/ProblemGrant'
+      required:
+      - revision
+      - items
     ProblemGrantListEnvelope:
       type: object
       required: [data, meta]
@@ -5723,11 +6084,17 @@ components:
         reason: {type: string, minLength: 1, maxLength: 2048}
     ProblemPublishRequest:
       type: object
-      required: [revisionId, reason]
-      additionalProperties: false
       properties:
-        revisionId: {type: string, format: uuid}
-        reason: {type: string, minLength: 1, maxLength: 2048}
+        expectedRevision:
+          type: integer
+          minimum: 1
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+      required:
+      - expectedRevision
+      - reason
     Team:
       type: object
       required: [id, name, ownerId, createdAt]
@@ -5836,9 +6203,9 @@ components:
         error: {nullable: true}
     PermissionCode:
       type: string
-      description: Permission catalogue code; bits are assigned in iam.permissions.
+      description: Domain permission catalogue. Problem viewing, editing and ACL management use resource ACL decisions.
       enum:
-        [problem.view, problem.edit, problem.manage, problem.create,
+        [problem.create,
          contest.view, contest.create, contest.participate,
          discussion.view, discussion.create, discussion.reply, discussion.moderate,
          blog.view, blog.create, blog.comment, blog.moderate,
@@ -6815,3 +7182,286 @@ components:
               items: {$ref: '#/components/schemas/ContentOperation'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ProblemAccessSummary:
+      type: object
+      properties:
+        sitewide:
+          type: boolean
+        domains:
+          type: array
+          items:
+            type: string
+            format: uuid
+        userCount:
+          type: integer
+        hasDenials:
+          type: boolean
+      required:
+      - sitewide
+      - domains
+      - userCount
+      - hasDenials
+    ProblemEditorPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        typeCode:
+          type: string
+        typeConfig:
+          $ref: '#/components/schemas/ProblemTypeConfigFull'
+        timeLimitMs:
+          type: integer
+          minimum: 100
+          maximum: 4611686018427
+        memoryLimitKb:
+          type: integer
+          minimum: 1024
+          maximum: 8388608
+        branches:
+          description: Replaces all statement branches in a new revision. Every branch requires a non-blank title and
+            at least one branch must remain.
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/LocalizedContent'
+        reason:
+          type: string
+          maxLength: 2048
+        expectedRevision:
+          type: integer
+          minimum: 1
+        metadata:
+          $ref: '#/components/schemas/ProblemMetaUpdateRequest'
+        testdata:
+          $ref: '#/components/schemas/ProblemEditorTestdata'
+      required:
+      - expectedRevision
+      - reason
+    ProblemEditorTestdata:
+      type: object
+      properties:
+        subtaskMode:
+          type: boolean
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/TestdataDraftGroup'
+      required:
+      - groups
+      - subtaskMode
+    EditorAcknowledgement:
+      type: object
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        revisionId:
+          type: string
+          format: uuid
+        publishedRevisionId:
+          type: string
+          format: uuid
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+      - version
+      - revisionId
+      - publishedRevisionId
+      - updatedAt
+    EditorAcknowledgementEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/EditorAcknowledgement'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemRestoreRequest:
+      type: object
+      properties:
+        expectedRevision:
+          type: integer
+          minimum: 1
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        modules:
+          type: array
+          items:
+            type: string
+            enum:
+            - statement
+            - configuration
+            - metadata
+            - testdata
+            - files
+      required:
+      - expectedRevision
+      - reason
+    ProblemACLRestoreRequest:
+      type: object
+      properties:
+        expectedRevision:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+      required:
+      - expectedRevision
+      - reason
+    ProblemACLRevision:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemGrant'
+        changedBy:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        createdAt:
+          type: string
+          format: date-time
+      required:
+      - id
+      - revision
+      - changedBy
+      - reason
+      - createdAt
+    ProblemACLEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemACLRevision'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemACLHistory:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemACLRevision'
+        total:
+          type: integer
+        page:
+          type: integer
+        pageSize:
+          type: integer
+      required:
+      - items
+      - total
+      - page
+      - pageSize
+    ProblemACLHistoryEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemACLHistory'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemHistoryEntry:
+      allOf:
+      - $ref: '#/components/schemas/ProblemRevision'
+      - type: object
+        properties:
+          firstRevision:
+            type: integer
+            minimum: 1
+          fileCount:
+            type: integer
+    ProblemHistory:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemHistoryEntry'
+        total:
+          type: integer
+        page:
+          type: integer
+        pageSize:
+          type: integer
+      required:
+      - items
+      - total
+      - page
+      - pageSize
+    ProblemHistoryEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemHistory'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemHistoryDetail:
+      type: object
+      properties:
+        revision:
+          $ref: '#/components/schemas/ProblemRevision'
+        testdata:
+          $ref: '#/components/schemas/TestdataDraft'
+        tags:
+          type: array
+          items:
+            type: string
+        difficulty:
+          type: integer
+        languages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemLanguage'
+    ProblemHistoryDetailEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemHistoryDetail'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemHistoryFiles:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemFileMetadata'
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProblemFileChange'
+        revision:
+          type: integer
+          minimum: 1
+    ProblemHistoryFilesEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemHistoryFiles'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true

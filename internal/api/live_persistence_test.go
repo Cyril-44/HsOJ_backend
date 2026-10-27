@@ -31,6 +31,7 @@ func TestLivePersistence(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/auth/register",
 		strings.NewReader(`{"email":"`+email+`","password":"password1234","displayName":"Live"}`))
 	record := httptest.NewRecorder()
+
 	first.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", record.Code, record.Body.String())
@@ -40,6 +41,7 @@ func TestLivePersistence(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/auth/login",
 		strings.NewReader(`{"email":"`+email+`","password":"password1234"}`))
 	record = httptest.NewRecorder()
+
 	restarted.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("login after restart: %d %s", record.Code, record.Body.String())

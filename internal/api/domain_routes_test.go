@@ -60,6 +60,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 		strings.NewReader(`{"uuid":"`+team.ID.String()+`"}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"status":"joined"`) {
 		t.Fatalf("join open team: %d %s", record.Code, record.Body.String())
@@ -79,6 +80,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 		strings.NewReader(`{"uuid":"`+closed.ID.String()+`"}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "join_closed") {
 		t.Fatalf("closed join: %d %s", record.Code, record.Body.String())
@@ -95,6 +97,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 		strings.NewReader(`{"uuid":"`+team.ID.String()+`"}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "domain_blacklisted") {
 		t.Fatalf("blacklisted join must fail permanently: %d %s", record.Code, record.Body.String())
@@ -105,6 +108,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 		strings.NewReader(`{"uuid":"`+mustUUID(ownerID).String()+`"}`))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusNotFound {
 		t.Fatalf("non-team uuid: %d %s", record.Code, record.Body.String())
@@ -112,6 +116,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/teams/join-by-uuid",
 		strings.NewReader(`{"uuid":"`+team.ID.String()+`"}`))
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated join: %d %s", record.Code, record.Body.String())
@@ -143,6 +148,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	// Permission codes come back in stable bit order.
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"denyPermissions":["discussion.reply","blog.create"]`) {
@@ -159,6 +165,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "permission_hierarchy_violation") ||
 		!strings.Contains(record.Body.String(), superID) {
@@ -174,6 +181,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusBadRequest || !strings.Contains(record.Body.String(), "conflicting_masks") {
 		t.Fatalf("conflicting masks: %d %s", record.Code, record.Body.String())
@@ -185,6 +193,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("domain admin global scope: %d %s", record.Code, record.Body.String())
@@ -197,6 +206,7 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+memberToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("outsider batch: %d %s", record.Code, record.Body.String())
@@ -205,17 +215,17 @@ func TestBatchPermissionsRoute(t *testing.T) {
 
 // contestProblemFixture creates a published problem with one testcase,
 // returning the published testdata for result application.
-func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibility problem.Visibility) problem.TestDataRevision {
+func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibility bool) problem.TestDataRevision {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(mustUUID(ownerID), problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Task " + slug}}, TypeCode: "traditional",
-		Languages:  []problem.ProblemLanguage{{Language: "python", Version: "3"}},
-		Visibility: visibility, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
+		Grants:    testProblemGrants(visibility, uuid.Nil), TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.problemService.PublishRevision(mustUUID(ownerID), slug, created.CurrentRevision.ID, "publish contest fixture"); err != nil {
+	if _, err := publishStatement(s.problemService, mustUUID(ownerID), slug, created.CurrentRevision.ID, "publish contest fixture"); err != nil {
 		t.Fatal(err)
 	}
 	return publishTestdataFixture(t, s, mustUUID(ownerID), slug, "traditional", []problem.DraftGroup{{
@@ -228,8 +238,8 @@ func contestProblemFixture(t *testing.T, s *Server, ownerID, slug string, visibi
 
 func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	s, ownerID := domainTestServer(t)
-	testdata := contestProblemFixture(t, s, ownerID, "contest-task", problem.VisibilityPublic)
-	contestProblemFixture(t, s, ownerID, "contest-secret", problem.VisibilityPrivate)
+	testdata := contestProblemFixture(t, s, ownerID, "contest-task", true)
+	contestProblemFixture(t, s, ownerID, "contest-secret", false)
 
 	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{
 		Name: "Contest Team", IsPublic: true, JoinType: domain.JoinOpen,
@@ -265,6 +275,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 		strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+peerToken)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	// Non-open formats reject unregistered submissions with a 409 conflict.
 	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "not_registered") {
@@ -276,6 +287,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 		strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusAccepted || !strings.Contains(record.Body.String(), `"contestId":"`+contest.ID.String()+`"`) {
 		t.Fatalf("contest submit: %d %s", record.Code, record.Body.String())
@@ -298,6 +310,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 		strings.NewReader(`{"problemLabel":"B","language":"python/3","source":"print(2)"}`))
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusAccepted {
 		t.Fatalf("private problem bypass submit: %d %s", record.Code, record.Body.String())
@@ -318,6 +331,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	request = httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String()+"/contests/"+contest.ID.String()+"/scoreboard", nil)
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("scoreboard: %d %s", record.Code, record.Body.String())
@@ -362,7 +376,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 func TestContestSubmissionCapRoute(t *testing.T) {
 	s, ownerID := domainTestServer(t)
-	contestProblemFixture(t, s, ownerID, "capped-task", problem.VisibilityPublic)
+	contestProblemFixture(t, s, ownerID, "capped-task", true)
 	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{Name: "Cap Team", JoinType: domain.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +402,7 @@ func TestContestSubmissionCapRoute(t *testing.T) {
 			strings.NewReader(`{"problemLabel":"A","language":"python/3","source":"print(2)"}`))
 		request.Header.Set("Authorization", "Bearer "+token)
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		return record
 	}
@@ -423,6 +438,7 @@ func TestContestRoutesFailClosedOnCaptcha(t *testing.T) {
 		request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
 		request.Header.Set("Authorization", "Bearer "+token)
 		record := httptest.NewRecorder()
+
 		s.Router().ServeHTTP(record, request)
 		if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), endpoint.code) {
 			t.Fatalf("%s %s captcha fail-closed: %d %s", endpoint.method, endpoint.path, record.Code, record.Body.String())
@@ -432,6 +448,7 @@ func TestContestRoutesFailClosedOnCaptcha(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/domains/0/contests/00000000-0000-0000-0000-000000000000/scoreboard", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code == http.StatusForbidden && strings.Contains(record.Body.String(), "recaptcha") {
 		t.Fatalf("read-only scoreboard must not require captcha: %d %s", record.Code, record.Body.String())
@@ -443,6 +460,7 @@ func loginDomainUser(t *testing.T, s *Server, email string) string {
 	request := httptest.NewRequest(http.MethodPost, "/auth/login",
 		strings.NewReader(`{"email":"`+email+`","password":"password1234"}`))
 	record := httptest.NewRecorder()
+
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusOK {
 		t.Fatalf("login %s: %d %s", email, record.Code, record.Body.String())

@@ -81,9 +81,6 @@ const (
 type Permission uint64
 
 const (
-	PermProblemView        Permission = 1 << 0
-	PermProblemEdit        Permission = 1 << 1
-	PermProblemManage      Permission = 1 << 2
 	PermProblemCreate      Permission = 1 << 3
 	PermContestView        Permission = 1 << 4
 	PermContestCreate      Permission = 1 << 5
@@ -102,9 +99,8 @@ const (
 )
 
 var permissionCodes = map[string]Permission{
-	"problem.view": PermProblemView, "problem.edit": PermProblemEdit,
-	"problem.manage": PermProblemManage, "problem.create": PermProblemCreate,
-	"contest.view": PermContestView, "contest.create": PermContestCreate,
+	"problem.create": PermProblemCreate,
+	"contest.view":   PermContestView, "contest.create": PermContestCreate,
 	"contest.participate": PermContestParticipate,
 	"discussion.view":     PermDiscussionView, "discussion.create": PermDiscussionCreate,
 	"discussion.reply": PermDiscussionReply, "discussion.moderate": PermDiscussionModerate,
@@ -119,22 +115,20 @@ func ParsePermission(code string) (Permission, bool) {
 	return permission, ok
 }
 
-// roleBaselines mirror domain.role_permissions in db/seed.sql
-// (member ⊂ admin ⊂ super_admin ⊂ owner).
+// roleBaselines define real-domain roles (member ⊂ admin ⊂ super_admin ⊂ owner).
+// Problem viewing, editing and ACL management are separate resource decisions.
 var roleBaselines = map[Role]Permission{
-	RoleMember: PermProblemView | PermProblemCreate | PermContestView | PermContestParticipate |
+	RoleMember: PermProblemCreate | PermContestView | PermContestParticipate |
 		PermSubmissionCreate | PermDiscussionView | PermDiscussionCreate | PermDiscussionReply |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermTeamJoin,
-	RoleAdmin: PermProblemView | PermProblemCreate | PermProblemEdit | PermProblemManage |
-		PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
+	RoleAdmin: PermProblemCreate | PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate | PermTeamJoin,
-	RoleSuperAdmin: PermProblemView | PermProblemCreate | PermProblemEdit | PermProblemManage |
-		PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
+	RoleSuperAdmin: PermProblemCreate | PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
 		PermTeamJoin | PermDomainManage,
-	RoleOwner: PermProblemView | PermProblemEdit | PermProblemManage | PermProblemCreate |
+	RoleOwner: PermProblemCreate |
 		PermContestView | PermContestCreate | PermContestParticipate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
@@ -197,13 +191,6 @@ func deny(reason string) Decision  { return Decision{Allowed: false, Reason: rea
 // MaxDomainDescription bounds the domain homepage markdown intro block.
 const MaxDomainDescription = 16384
 
-// personalProfile stores implicit personal-domain homepage overrides
-// (description/icon) — personal domains have no row in domain.domains.
-type personalProfile struct {
-	Description string
-	IconURL     string
-}
-
 type Service struct {
 	db         *sql.DB
 	mu         sync.RWMutex
@@ -215,9 +202,8 @@ type Service struct {
 	invites      map[uuid.UUID]map[string]struct{}
 	joinRequests map[uuid.UUID]map[uuid.UUID]*JoinRequest
 
-	globalOverrides  map[uuid.UUID]Override
-	domainOverrides  map[uuid.UUID]map[uuid.UUID]Override
-	personalProfiles map[uuid.UUID]personalProfile
+	globalOverrides map[uuid.UUID]Override
+	domainOverrides map[uuid.UUID]map[uuid.UUID]Override
 
 	contests     map[uuid.UUID]*Contest
 	bySlug       map[string]uuid.UUID
@@ -228,18 +214,17 @@ type Service struct {
 
 func NewService(identities IdentitySource) *Service {
 	s := &Service{
-		identities:       identities,
-		domains:          map[uuid.UUID]*Domain{},
-		members:          map[uuid.UUID]map[uuid.UUID]Role{},
-		blacklists:       map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
-		invites:          map[uuid.UUID]map[string]struct{}{},
-		joinRequests:     map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
-		globalOverrides:  map[uuid.UUID]Override{},
-		domainOverrides:  map[uuid.UUID]map[uuid.UUID]Override{},
-		personalProfiles: map[uuid.UUID]personalProfile{},
-		contests:         map[uuid.UUID]*Contest{},
-		bySlug:           map[string]uuid.UUID{},
-		participants:     map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
+		identities:      identities,
+		domains:         map[uuid.UUID]*Domain{},
+		members:         map[uuid.UUID]map[uuid.UUID]Role{},
+		blacklists:      map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
+		invites:         map[uuid.UUID]map[string]struct{}{},
+		joinRequests:    map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
+		globalOverrides: map[uuid.UUID]Override{},
+		domainOverrides: map[uuid.UUID]map[uuid.UUID]Override{},
+		contests:        map[uuid.UUID]*Contest{},
+		bySlug:          map[string]uuid.UUID{},
+		participants:    map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
 	}
 	// The root domain is structural and cannot be created or deleted through
 	// the API. Leave its intro empty until a site administrator writes it.
@@ -716,8 +701,8 @@ type DomainProfileInput struct {
 }
 
 // UpdateDomainProfile applies tier-scoped homepage updates: team domains
-// need owner/super_admin (platform admins bypass); personal domains are
-// writable by their owner only; the root supports description/countdowns and is
+// need owner/super_admin (platform admins bypass);
+// the root supports description/countdowns and is
 // restricted to platform administrators.
 func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainProfileInput) (Domain, error) {
 	if s.db != nil {
@@ -798,38 +783,13 @@ func (s *Service) UpdateDomainProfile(actor, domainID uuid.UUID, input DomainPro
 		s.domains[domainID] = d
 		return s.teamViewLocked(*d, actor), nil
 	}
-	if s.identities.IsActiveUser(domainID) {
-		// Implicit personal domain: writable by its owner only.
-		if actor != domainID {
-			return Domain{}, ErrForbidden
-		}
-		profile := s.personalProfiles[domainID]
-		if input.Description != nil {
-			profile.Description = description
-		}
-		if input.IconURL != nil {
-			profile.IconURL = icon
-		}
-		s.personalProfiles[domainID] = profile
-		return s.personalViewLocked(domainID, actor), nil
-	}
-	return Domain{}, ErrNotFound
-}
 
-// personalViewLocked expects s.mu to be held.
-func (s *Service) personalViewLocked(domainID, actor uuid.UUID) Domain {
-	profile := s.personalProfiles[domainID]
-	return Domain{
-		ID: domainID, Kind: KindTeam, Name: s.identities.DisplayName(domainID) + "'s space",
-		Description: profile.Description, IconURL: profile.IconURL,
-		OwnerID: domainID, IsPublic: false, JoinType: JoinClosed,
-		IsOwner: actor == domainID, CreatedAt: time.Now().UTC(),
-	}
+	return Domain{}, ErrNotFound
 }
 
 // DomainProfile returns one domain's homepage profile with viewer-computed
 // fields.  The root domain and public teams are readable anonymously;
-// private teams need membership and personal domains are owner-only.
+// Private teams require membership.
 func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
 	if s.db != nil {
 		var dbResult0 Domain
@@ -848,12 +808,6 @@ func (s *Service) DomainProfile(actor, domainID uuid.UUID) (Domain, error) {
 	defer s.mu.RUnlock()
 	d, ok := s.domains[domainID]
 	if !ok {
-		if domainID != GlobalDomainID && s.identities.IsActiveUser(domainID) {
-			if actor != domainID && !s.identities.IsAdmin(actor) {
-				return Domain{}, ErrForbidden
-			}
-			return s.personalViewLocked(domainID, actor), nil
-		}
 		return Domain{}, ErrNotFound
 	}
 	if d.Kind == KindTeam && !d.IsPublic {
@@ -1104,48 +1058,9 @@ func (s *Service) SetJoinType(domainID uuid.UUID, joinType JoinType) error {
 // ---------------------------------------------------------------------------
 // Permission evaluator
 
-// personalOwnerPermissions is the owner bitmap of an implicit personal
-// domain: everything except discussion.create — personal domains never host
-// tieba threads (product rule: 讨论仅存在于根域与团队域).
-var personalOwnerPermissions = PermProblemView | PermProblemCreate | PermProblemEdit | PermProblemManage |
-	PermContestView | PermContestCreate | PermContestParticipate |
-	PermDiscussionView | PermDiscussionReply | PermDiscussionModerate |
-	PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
-	PermSubmissionCreate
-
-// creationPermissions are the bits that mint new domain content; inside
-// someone's personal domain they are reserved for the owner alone.
-var creationPermissions = PermProblemCreate | PermContestCreate | PermBlogCreate |
-	PermDiscussionCreate | PermDomainManage
-
-// IsPersonalDomain reports whether domainID addresses the implicit personal
-// domain of a user (convention: personal domain UUID == user UUID; no row
-// exists in domain.domains).
-func (s *Service) IsPersonalDomain(domainID uuid.UUID) bool {
-	if s.db != nil {
-		var dbResult0 bool
-		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "IsPersonalDomain", "", func(rows *Service) error {
-			dbResult0 = rows.IsPersonalDomain(domainID)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0
-	}
-
-	if domainID == uuid.Nil || domainID == GlobalDomainID {
-		return false
-	}
-	s.mu.RLock()
-	_, exists := s.domains[domainID]
-	s.mu.RUnlock()
-	return !exists && s.identities.IsActiveUser(domainID)
-}
-
 // Authorize evaluates one permission for actor inside domainID.  Precedence
 // (first layer that decides wins; deny beats allow inside a layer):
-// hard gates -> personal-domain rules -> domain override -> global override
+// hard gates -> domain override -> global override
 // -> domain role -> global baseline -> fail closed.
 func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) Decision {
 	if s.db != nil {
@@ -1166,9 +1081,6 @@ func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) De
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if _, exists := s.domains[domainID]; !exists {
-		if domainID != GlobalDomainID && s.identities.IsActiveUser(domainID) {
-			return s.personalDomainLocked(actor, domainID, permission)
-		}
 		return deny("domain_not_found")
 	}
 	if _, banned := s.blacklists[domainID][actor]; banned { // hard gate
@@ -1216,27 +1128,6 @@ func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) b
 	}
 
 	return s.Authorize(actor, domainID, permission).Allowed
-}
-
-// personalDomainLocked decides inside the implicit personal domain of user
-// domainID.  The owner holds every content permission except discussion.create
-// (personal domains never host discussions); other users get consumer-tier
-// access (read, comment, reply, submit) mirroring the root domain, but no
-// creation bits.  Requires s.mu to be held.
-func (s *Service) personalDomainLocked(actor, domainID uuid.UUID, permission Permission) Decision {
-	if actor == domainID {
-		if permission == PermDiscussionCreate {
-			return deny("personal_domain_forbids_discussions")
-		}
-		if personalOwnerPermissions&permission != 0 || s.identities.IsAdmin(actor) {
-			return allow("personal_domain_owner")
-		}
-		return deny("personal_domain_owner_missing")
-	}
-	if creationPermissions&permission != 0 {
-		return deny("personal_domain_creator_only")
-	}
-	return allow("personal_domain_public")
 }
 
 // AllowedByDefault evaluates a personal-scope action (publishing a personal

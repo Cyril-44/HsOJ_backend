@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 )
 
 func (s *Service) databaseBanks() ([]Bank, error) {
@@ -18,319 +18,25 @@ func (s *Service) databaseBanks() ([]Bank, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	banks := []Bank{}
+	out := []Bank{}
 	for rows.Next() {
 		var raw []byte
-		var bank Bank
+		var b Bank
 		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(raw, &bank); err != nil {
+		if err := json.Unmarshal(raw, &b); err != nil {
 			return nil, err
 		}
-		banks = append(banks, bank)
+		out = append(out, b)
 	}
-	sort.Slice(banks, func(i, j int) bool {
-		if banks[i].IsPrimary != banks[j].IsPrimary {
-			return banks[i].IsPrimary
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsPrimary != out[j].IsPrimary {
+			return out[i].IsPrimary
 		}
-		return banks[i].Slug < banks[j].Slug
+		return out[i].Slug < out[j].Slug
 	})
-	return banks, rows.Err()
-}
-
-func (s *Service) databaseTags(query string, limit int) ([]Tag, error) {
-	if limit < 0 {
-		limit = 0
-	}
-	rows, err := s.db.Query(`
-		WITH usage AS (
-			SELECT lower(name) AS name, count(*) AS uses
-			FROM problem.problems p,
-			     jsonb_array_elements_text(COALESCE(NULLIF(p.data->'meta'->'tagNames', 'null'::jsonb), '[]'::jsonb)) AS name
-			WHERE p.deleted_at IS NULL AND p.data->'problem'->>'deletedAt' IS NULL
-			GROUP BY lower(name)
-		)
-		SELECT t.data->>'id', t.data->>'name', COALESCE(usage.uses, 0)
-		FROM problem.tags t LEFT JOIN usage ON usage.name = t.id
-		WHERE t.deleted_at IS NULL AND strpos(lower(t.data->>'name'), $1) > 0
-		ORDER BY COALESCE(usage.uses, 0) DESC, t.data->>'name' COLLATE "C"
-		LIMIT NULLIF($2, 0)`, strings.ToLower(strings.TrimSpace(query)), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	tags := []Tag{}
-	for rows.Next() {
-		var tag Tag
-		if err := rows.Scan(&tag.ID, &tag.Name, &tag.UsageCount); err != nil {
-			return nil, err
-		}
-		tags = append(tags, tag)
-	}
-	return tags, rows.Err()
-}
-
-// Directory filters and pagination run before any problem JSON is decoded.
-// Permission facts are scoped to this read; no state survives the request.
-type directoryQuery struct {
-	args  []any
-	where []string
-}
-
-func (q *directoryQuery) param(v any) string {
-	q.args = append(q.args, v)
-	return fmt.Sprintf("$%d", len(q.args))
-}
-func directoryCandidates(f ListFilter, slug string) directoryQuery {
-	q := directoryQuery{where: []string{"p.deleted_at IS NULL", "p.data->'problem'->>'deletedAt' IS NULL"}}
-	if slug != "" {
-		q.where = append(q.where, "p.data->'problem'->>'slug'="+q.param(strings.ToLower(strings.TrimSpace(slug))))
-	}
-	if f.DomainID != nil {
-		value := q.param(f.DomainID.String())
-		condition := "COALESCE(p.data->'problem'->>'domainId','00000000-0000-0000-0000-000000000000')=" + value
-		if *f.DomainID == uuid.Nil {
-			condition = "(" + condition + " OR COALESCE((p.data->'problem'->>'isGloballyExposed')::bool,false))"
-		}
-		q.where = append(q.where, condition)
-	}
-	if f.OwnerID != uuid.Nil {
-		q.where = append(q.where, "p.data->'problem'->>'ownerId'="+q.param(f.OwnerID.String()))
-	}
-	banks := []string{}
-	if len(f.BankIDs) > 0 {
-		for _, id := range f.BankIDs {
-			banks = append(banks, id.String())
-		}
-	} else if f.BankID != uuid.Nil {
-		banks = append(banks, f.BankID.String())
-	}
-	if len(banks) == 1 {
-		q.where = append(q.where, "p.data->'problem'->>'bankId'="+q.param(banks[0]))
-	} else if len(banks) > 1 {
-		q.where = append(q.where, "p.data->'problem'->>'bankId'=ANY("+q.param(banks)+"::text[])")
-	}
-	return q
-}
-func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []any) {
-	admin := s.identities != nil && actor != uuid.Nil && s.identities.IsAdmin(actor)
-	teams := []string{}
-	if !admin && s.identities != nil && actor != uuid.Nil {
-		for _, id := range s.identities.TeamIDsForUser(actor) {
-			teams = append(teams, id.String())
-		}
-	}
-	who, super, groups := q.param(actor.String()), q.param(admin), q.param(teams)
-	privileged := "(" + super + "::bool OR p.data->'problem'->>'ownerId'=" + who + ")"
-	prefix := `WITH candidates AS NOT MATERIALIZED (SELECT p.id,p.data FROM problem.problems p WHERE ` + strings.Join(q.where, " AND ") + `),
- rights AS NOT MATERIALIZED (
- SELECT p.id,p.data, ` + privileged + ` AS owner,
- (` + privileged + ` OR COALESCE(g.edit_allow AND NOT g.edit_deny,false)) AS can_edit,
- (` + privileged + ` OR COALESCE(g.view_allow AND NOT g.view_deny,false)) AS can_view
- FROM candidates p LEFT JOIN LATERAL (
-  SELECT bool_or(data->>'effect'='allow' AND data->>'permission' IN ('edit','manage')) AS edit_allow,
-         bool_or(data->>'effect'='deny' AND data->>'permission' IN ('edit','manage')) AS edit_deny,
-         bool_or(data->>'effect'='allow') AS view_allow, bool_or(data->>'effect'='deny') AS view_deny
-  FROM problem.grants WHERE parent_id=p.id AND deleted_at IS NULL
-   AND NOT ` + privileged + `
-   AND data->>'permission' IN ('view','edit','manage')
-   AND (data->>'expiresAt' IS NULL OR (data->>'expiresAt')::timestamptz>CURRENT_TIMESTAMP)
-   AND ((data->>'subjectKind'='user' AND data->>'subjectId'=` + who + `) OR
-        (data->>'subjectKind'='team' AND data->>'subjectId'=ANY(` + groups + `::text[])))
- ) g ON true
- )`
-	return prefix, q.args
-}
-func (s *Service) directoryVisible(actor uuid.UUID, f ListFilter, slug string) (string, []any, error) {
-	q := directoryCandidates(f, slug)
-	// Resolve each candidate domain once, before opening the row transaction.
-	// This also supports deployments with a single database connection.
-	allowed := []string{}
-	if s.domains != nil {
-		rows, err := s.db.Query("SELECT DISTINCT COALESCE(p.data->'problem'->>'domainId','00000000-0000-0000-0000-000000000000') FROM problem.problems p WHERE "+strings.Join(q.where, " AND "), q.args...)
-		if err != nil {
-			return "", nil, err
-		}
-		ids := []uuid.UUID{}
-		for rows.Next() {
-			var raw string
-			if err := rows.Scan(&raw); err != nil {
-				rows.Close()
-				return "", nil, err
-			}
-			id, err := uuid.Parse(raw)
-			if err != nil {
-				rows.Close()
-				return "", nil, err
-			}
-			ids = append(ids, id)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return "", nil, err
-		}
-		for _, id := range ids {
-			if id != uuid.Nil && s.domains.Authorized(actor, id, domain.PermProblemView) {
-				allowed = append(allowed, id.String())
-			}
-		}
-	}
-	prefix, args := s.directoryRights(actor, q)
-	q.args = args
-	unrestricted, domains := q.param(s.domains == nil), q.param(allowed)
-	publicVisibility := "revision->>'visibility'='public'"
-	if slug != "" {
-		publicVisibility = "revision->>'visibility' IN ('public','unlisted')"
-	}
-	prefix += `, selected AS NOT MATERIALIZED (
- SELECT p.*, r.id AS revision_id, r.data AS revision,
- CASE WHEN p.can_edit THEN jsonb_build_object('meta',p.data->'meta','languages',p.data->'problem'->'languages')
- ELSE COALESCE(NULLIF(r.data->'metadata','null'::jsonb),
-   CASE WHEN p.data->'publishedBaseline'->>'revisionId'=r.id THEN NULLIF(p.data->'publishedBaseline'->'metadata','null'::jsonb) END,
-   jsonb_build_object('meta',p.data->'meta','languages',p.data->'problem'->'languages')) END AS metadata
- FROM rights p JOIN problem.revisions r ON r.parent_id=p.id AND r.deleted_at IS NULL
- AND r.id=CASE WHEN p.can_edit THEN p.data->'problem'->>'currentRevisionId' ELSE
- (SELECT id FROM problem.revisions WHERE parent_id=p.id AND deleted_at IS NULL AND data->>'state'='active' AND data->>'publishedAt' IS NOT NULL ORDER BY (data->>'revisionNo')::int DESC LIMIT 1) END
- ), visible AS NOT MATERIALIZED (
- SELECT * FROM selected WHERE (
-  (` + publicVisibility + ` AND (` + unrestricted + `::bool OR COALESCE((data->'problem'->>'isGloballyExposed')::bool,false)
-   OR COALESCE(data->'problem'->>'domainId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000'
-   OR data->'problem'->>'domainId'=ANY(` + domains + `::text[])))
-  OR (NOT (` + publicVisibility + `) AND can_view))`
-	if f.Visibility != "" {
-		prefix += " AND revision->>'visibility'=" + q.param(f.Visibility)
-	}
-	if f.Difficulty != 0 {
-		prefix += " AND COALESCE((metadata->'meta'->>'difficulty')::int,0)=" + q.param(int(f.Difficulty))
-	}
-	for _, tag := range f.Tags {
-		prefix += " AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(metadata->'meta'->'tagNames','null'::jsonb),'[]')) t(name) WHERE lower(name)=" + q.param(strings.ToLower(strings.TrimSpace(tag))) + ")"
-	}
-	if text := strings.ToLower(strings.TrimSpace(f.Q)); text != "" {
-		value := q.param(text)
-		prefix += ` AND (strpos(lower(data->'problem'->>'slug'),` + value + `)>0
-   OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(NULLIF(metadata->'meta'->'tagNames','null'::jsonb),'[]')) t(name) WHERE strpos(lower(name),` + value + `)>0)
-   OR EXISTS (SELECT 1 FROM jsonb_array_elements(revision->'branches') b WHERE strpos(lower(b->>'title'),` + value + `)>0))`
-	}
-	return prefix + ")", q.args, nil
-}
-
-func decodeDirectorySummary(rawProblem, rawRevision, rawBank, rawMeta []byte) (ProblemSummary, error) {
-	var p problemRow
-	var r revisionRow
-	var bank Bank
-	var meta revisionMetadata
-	for _, entry := range []struct {
-		raw  []byte
-		into any
-	}{{rawProblem, &p}, {rawRevision, &r}, {rawBank, &bank}, {rawMeta, &meta}} {
-		if err := json.Unmarshal(entry.raw, entry.into); err != nil {
-			return ProblemSummary{}, err
-		}
-	}
-	result := ProblemSummary{Problem: p.Problem, Bank: bank, CurrentRevision: r.Revision}
-	result.CurrentRevisionID = r.ID
-	result.Tags = append([]string{}, meta.Meta.TagNames...)
-	result.Difficulty = meta.Meta.Difficulty
-	result.MetaUpdatedBy, result.MetaUpdatedAt = meta.Meta.UpdatedBy, meta.Meta.UpdatedAt
-	result.Languages = meta.Languages
-	return result, nil
-}
-func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
-	prefix, args, err := s.directoryVisible(actor, f, "")
-	if err != nil {
-		return nil, 0, err
-	}
-	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		return nil, 0, err
-	}
-	defer tx.Rollback()
-	offset := int64(0)
-	if pageSize > 0 && page > 1 {
-		if int64(page-1) > int64(^uint64(0)>>1)/int64(pageSize) {
-			offset = int64(^uint64(0) >> 1)
-		} else {
-			offset = int64(page-1) * int64(pageSize)
-		}
-	}
-	statement, args := directoryPageStatement(prefix, args, pageSize, offset)
-	rows, err := tx.Query(statement, args...)
-	if err != nil {
-		return nil, 0, err
-	}
-	var total int
-
-	items := []ProblemSummary{}
-	for rows.Next() {
-		var p, r, b, m []byte
-		if err := rows.Scan(&total, &p, &r, &b, &m); err != nil {
-			rows.Close()
-			return nil, 0, err
-		}
-		if p == nil {
-			continue
-		}
-		item, err := decodeDirectorySummary(p, r, b, m)
-		if err != nil {
-			rows.Close()
-			return nil, 0, err
-		}
-		for i := range item.Languages {
-			item.Languages[i].Template = ""
-		}
-		items = append(items, item)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, 0, err
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, 0, err
-	}
-	return items, total, nil
-}
-
-// Share only matching keys between count and page. Full revision JSON is read
-// for page keys after LIMIT, never materialized for the entire catalog.
-func directoryPageStatement(prefix string, args []any, pageSize int, offset int64) (string, []any) {
-	q := directoryQuery{args: args}
-	limit, skip := q.param(pageSize), q.param(offset)
-	statement := prefix + `, matches AS MATERIALIZED (
- SELECT id,revision_id,can_edit,data->'problem'->>'slug' AS slug FROM visible
- ), page_keys AS (
- SELECT * FROM matches ORDER BY slug COLLATE "C" LIMIT NULLIF(` + limit + `,0) OFFSET ` + skip + `
- )
- SELECT totals.total,page.problem,page.revision,page.bank,page.metadata
- FROM (SELECT count(*) AS total FROM matches) totals LEFT JOIN LATERAL (
- SELECT k.slug,p.data-'publishedBaseline' AS problem,
- jsonb_build_object('id',r.id,'problemId',r.data->'problemId','revisionNo',r.data->'revisionNo',
- 'visibility',r.data->'visibility','typeCode',r.data->'typeCode','typeConfig','{}'::jsonb,
- 'timeLimitMs',r.data->'timeLimitMs','memoryLimitKb',r.data->'memoryLimitKb',
- 'state',r.data->'state','createdAt',r.data->'createdAt','createdBy',r.data->'createdBy','publishedAt',r.data->'publishedAt',
- 'branches',(SELECT COALESCE(jsonb_agg(jsonb_build_object('branch',b->>'branch','language',b->>'language','title',b->>'title')),'[]') FROM jsonb_array_elements(r.data->'branches') b)) AS revision,
- COALESCE(bank.data,'{}') AS bank,
- CASE WHEN k.can_edit THEN jsonb_build_object('meta',p.data->'meta','languages',p.data->'problem'->'languages')
- ELSE COALESCE(NULLIF(r.data->'metadata','null'::jsonb),
- CASE WHEN p.data->'publishedBaseline'->>'revisionId'=r.id THEN NULLIF(p.data->'publishedBaseline'->'metadata','null'::jsonb) END,
- jsonb_build_object('meta',p.data->'meta','languages',p.data->'problem'->'languages')) END AS metadata
- FROM page_keys k JOIN problem.problems p ON p.parent_id='' AND p.id=k.id AND p.deleted_at IS NULL
- JOIN problem.revisions r ON r.parent_id=k.id AND r.id=k.revision_id AND r.deleted_at IS NULL
- LEFT JOIN problem.banks bank ON bank.parent_id='' AND bank.id=p.data->'problem'->>'bankId' AND bank.deleted_at IS NULL
- ) page ON true ORDER BY page.slug COLLATE "C"`
-	return statement, q.args
-}
-
-func (s *Service) databaseProblemDirectory(actor uuid.UUID, filters ...ListFilter) ([]ProblemSummary, error) {
-	var f ListFilter
-	if len(filters) > 0 {
-		f = filters[0]
-	}
-	items, _, err := s.databaseProblemPage(actor, f, 1, 0)
-	return items, err
+	return out, rows.Err()
 }
 func (s *Service) databaseTypes() ([]TypeDefinition, error) {
 	rows, err := s.db.Query(`SELECT data FROM problem.types WHERE deleted_at IS NULL ORDER BY (data->>'ordinal')::int,id`)
@@ -341,33 +47,268 @@ func (s *Service) databaseTypes() ([]TypeDefinition, error) {
 	out := []TypeDefinition{}
 	for rows.Next() {
 		var raw []byte
-		var value typeRow
+		var v typeRow
 		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(raw, &value); err != nil {
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, err
 		}
-		out = append(out, value.Definition)
+		out = append(out, v.Definition)
+	}
+	return out, rows.Err()
+}
+func (s *Service) databaseTags(query string, limit int) ([]Tag, error) {
+	rows, err := s.db.Query(`WITH usage AS (
+ SELECT lower(tag) name,count(*) uses FROM problem.problems p JOIN problem.revisions r ON r.id=p.published_revision_id JOIN problem.content_versions c ON c.id=r.content_id,
+ jsonb_array_elements_text(COALESCE(NULLIF(c.summary->'metadata'->'meta'->'tagNames','null'::jsonb),'[]'::jsonb)) tag WHERE p.deleted_at IS NULL GROUP BY lower(tag))
+ SELECT t.data->>'id',t.data->>'name',COALESCE(u.uses,0) FROM problem.tags t LEFT JOIN usage u ON u.name=t.id
+ WHERE t.deleted_at IS NULL AND strpos(lower(t.data->>'name'),$1)>0 ORDER BY COALESCE(u.uses,0) DESC,t.data->>'name' COLLATE "C" LIMIT NULLIF($2,0)`, strings.ToLower(strings.TrimSpace(query)), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Tag{}
+	for rows.Next() {
+		var t Tag
+		if err := rows.Scan(&t.ID, &t.Name, &t.UsageCount); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
 
-// ListProblemPage preserves exact totals while materializing at most one page.
+type directoryQuery struct {
+	args  []any
+	where []string
+}
+
+func (q *directoryQuery) param(v any) string {
+	q.args = append(q.args, v)
+	return fmt.Sprintf("$%d", len(q.args))
+}
+func directoryCandidates(f ListFilter, slug string) directoryQuery {
+	q := directoryQuery{where: []string{"p.deleted_at IS NULL"}}
+	if slug != "" {
+		q.where = append(q.where, "p.slug="+q.param(strings.ToLower(strings.TrimSpace(slug))))
+	}
+	if f.OwnerID != uuid.Nil {
+		q.where = append(q.where, "p.owner_id="+q.param(f.OwnerID))
+	}
+	banks := []string{}
+	for _, b := range f.BankIDs {
+		banks = append(banks, b.String())
+	}
+	if len(banks) == 0 && f.BankID != uuid.Nil {
+		banks = append(banks, f.BankID.String())
+	}
+	if len(banks) > 0 {
+		q.where = append(q.where, "p.bank_id=ANY("+q.param(banks)+"::text[])")
+	}
+	if f.DomainID != nil {
+		q.where = append(q.where, `EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.domain_id=`+q.param(f.DomainID.String())+` AND a.effect='allow' AND (a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))`)
+	}
+	return q
+}
+
+// One SQL authority for directories, details, editor bootstrap and explicit
+// denial checks. Matching membership is evaluated in this statement's snapshot.
+func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []any) {
+	who := q.param(actor)
+	prefix := `WITH viewer AS (SELECT ` + who + `::uuid id,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active) active,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active AND role='admin') admin),
+ viewer_roles AS MATERIALIZED(SELECT m.parent_id domain_id,m.data#>>'{}' role FROM domain.members m JOIN domain.domains d ON d.id=m.parent_id AND d.deleted_at IS NULL CROSS JOIN viewer v WHERE m.id=v.id::text AND m.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)),
+ candidates AS NOT MATERIALIZED (SELECT p.* FROM problem.problems p WHERE ` + strings.Join(q.where, " AND ") + `),
+ rights AS NOT MATERIALIZED (SELECT p.*,v.admin,
+ (v.active AND (v.admin OR p.owner_id=v.id)) owner,
+ (v.active AND (v.admin OR p.owner_id=v.id OR COALESCE(g.view_allow,false) AND NOT COALESCE(g.view_deny,false))) can_view,
+ (v.active AND (v.admin OR p.owner_id=v.id OR COALESCE(g.edit_allow,false) AND NOT COALESCE(g.view_deny,false) AND NOT COALESCE(g.edit_deny,false))) can_edit,
+ (v.active AND NOT(v.admin OR p.owner_id=v.id) AND COALESCE(g.view_deny,false)) explicitly_denied,
+ COALESCE(g.shared,false) shared,
+ COALESCE(g.site_allow,false) AND NOT COALESCE(g.site_deny,false) sitewide,COALESCE(g.site_deny,false) site_denied
+ FROM candidates p CROSS JOIN viewer v
+ LEFT JOIN LATERAL(SELECT
+ bool_or(a.effect='allow') view_allow,bool_or(a.effect='allow' AND a.permission='edit') edit_allow,
+ bool_or(a.effect='deny' AND a.permission='view') view_deny,bool_or(a.effect='deny' AND a.permission='edit') edit_deny,
+ bool_or(a.effect='allow' AND (a.domain_id IS NULL OR a.domain_id<>'` + zeroID + `')) shared,
+ bool_or(a.effect='allow' AND a.domain_id='` + zeroID + `') site_allow,
+ bool_or(a.effect='deny' AND a.permission='view' AND a.domain_id='` + zeroID + `') site_deny
+ FROM problem.acl_entries a LEFT JOIN viewer_roles m ON m.domain_id=a.domain_id
+ WHERE a.revision_id=p.acl_revision_id AND (a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP) AND
+ (a.user_id=v.id OR a.domain_id='` + zeroID + `' OR m.domain_id IS NOT NULL AND(cardinality(a.domain_roles)=0 OR m.role=ANY(a.domain_roles))))g ON true)`
+	return prefix, q.args
+}
+func (s *Service) directoryVisible(actor uuid.UUID, f ListFilter, slug string) (string, []any, error) {
+	q := directoryCandidates(f, slug)
+	prefix, args := s.directoryRights(actor, q)
+	q.args = args
+	prefix += `, selected AS NOT MATERIALIZED(SELECT p.*,CASE WHEN p.can_edit THEN p.current_revision_id ELSE p.published_revision_id END revision_id FROM rights p WHERE p.can_view), visible AS NOT MATERIALIZED(SELECT p.* FROM selected p`
+	if f.Q != "" || f.Difficulty != 0 || len(f.Tags) > 0 {
+		prefix += ` JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id`
+	}
+	prefix += ` WHERE p.revision_id IS NOT NULL`
+	if slug == "" {
+		scope := q.param(f.Scope)
+		prefix += ` AND (` + scope + `='all' OR ` + scope + `='owned' AND p.owner_id=` + q.param(actor) + ` OR ` + scope + `='shared' AND p.shared AND p.owner_id<>` + q.param(actor) + ` OR ` + scope + `='public' AND p.sitewide OR ` + scope + `='' AND (p.admin OR p.sitewide))`
+	}
+	if f.Q != "" {
+		v := q.param(strings.ToLower(strings.TrimSpace(f.Q)))
+		prefix += ` AND(strpos(lower(p.slug),` + v + `)>0 OR EXISTS(SELECT 1 FROM jsonb_array_elements(c.summary->'branches') b WHERE strpos(lower(b->>'title'),` + v + `)>0) OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(c.summary->'metadata'->'meta'->'tagNames') t WHERE strpos(lower(t),` + v + `)>0))`
+	}
+	if f.Difficulty != 0 {
+		prefix += ` AND (c.summary->'metadata'->'meta'->>'difficulty')::int=` + q.param(f.Difficulty)
+	}
+	for _, t := range f.Tags {
+		prefix += ` AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(c.summary->'metadata'->'meta'->'tagNames') t WHERE lower(t)=` + q.param(strings.ToLower(t)) + `)`
+	}
+	prefix += `)`
+	return prefix, q.args, nil
+}
+
+func (s *Service) databasePermission(actor uuid.UUID, slug string, permission Permission) bool {
+	prefix, args := s.directoryRights(actor, directoryCandidates(ListFilter{}, slug))
+	field := "can_view"
+	if permission == PermissionEdit {
+		field = "can_edit"
+	} else if permission == PermissionManage {
+		field = "owner"
+	}
+	var allowed bool
+	err := s.db.QueryRow(prefix+` SELECT `+field+` FROM rights`, args...).Scan(&allowed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panic(err)
+	}
+	return allowed
+}
+func (s *Service) ExplicitlyDenied(actor uuid.UUID, slug string) bool {
+	if actor == uuid.Nil {
+		return true
+	}
+	if s.db != nil {
+		prefix, args := s.directoryRights(actor, directoryCandidates(ListFilter{}, slug))
+		var denied bool
+		err := s.db.QueryRow(prefix+` SELECT explicitly_denied FROM rights`, args...).Scan(&denied)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			panic(err)
+		}
+		return denied
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	return p == nil || s.explicitDenialLocked(actor, p, PermissionView)
+}
+
+func summaryDocument(d contentDocument) contentDocument {
+	d.TypeConfig = map[string]any{}
+	d.Branches = append([]LocalizedContent{}, d.Branches...)
+	for i, b := range d.Branches {
+		d.Branches[i] = LocalizedContent{Branch: b.Branch, Language: b.Language, Title: b.Title}
+	}
+	d.Metadata = cloneMetadata(d.Metadata)
+	if d.Metadata != nil {
+		for i := range d.Metadata.Languages {
+			d.Metadata.Languages[i].Template = ""
+		}
+	}
+	return d
+}
+func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
+	prefix, args, err := s.directoryVisible(actor, f, "")
+	if err != nil {
+		return nil, 0, err
+	}
+	q := directoryQuery{args: args}
+	limit, offset := q.param(pageSize), q.param((page-1)*pageSize)
+	statement := prefix + `, matches AS MATERIALIZED(SELECT * FROM visible), page AS(SELECT * FROM matches ORDER BY slug COLLATE "C" LIMIT NULLIF(` + limit + `,0) OFFSET ` + offset + `)
+ SELECT total.n,record.problem,record.revision,record.bank,record.access FROM (SELECT count(*) n FROM matches)total LEFT JOIN LATERAL(
+ SELECT p.slug,jsonb_build_object('id',p.id,'slug',p.slug,'ownerId',p.owner_id,'bankId',p.bank_id,'currentRevisionId',r.id,'publishedRevisionId',p.published_revision_id,'createdAt',p.created_at,'updatedAt',p.updated_at) problem,
+ c.summary||jsonb_build_object('id',r.id,'problemId',p.id,'revisionNo',r.revision_no,'state',r.state,'createdBy',r.created_by,'createdAt',r.created_at,'publishedAt',r.published_at) revision,b.data bank,
+ CASE WHEN p.admin THEN jsonb_build_object('sitewide',p.sitewide,'domains',CASE WHEN p.site_denied THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(DISTINCT domain_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.domain_id<>'` + zeroID + `' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)),'[]') END,
+ 'userCount',CASE WHEN p.site_denied THEN 0 ELSE (SELECT count(DISTINCT user_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.user_id<>p.owner_id AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)) END,
+ 'hasDenials',EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='deny' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))) ELSE NULL END access
+ FROM page p JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id)record ON true ORDER BY record.slug COLLATE "C"`
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(statement, q.args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out, total := []ProblemSummary{}, 0
+	for rows.Next() {
+		var pr, rr, br, ar []byte
+		if err := rows.Scan(&total, &pr, &rr, &br, &ar); err != nil {
+			return nil, 0, err
+		}
+		if len(pr) == 0 {
+			continue
+		}
+		item, err := decodeSummary(pr, rr, br)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(ar) > 0 {
+			if err := json.Unmarshal(ar, &item.AccessSummary); err != nil {
+				return nil, 0, err
+			}
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+func decodeSummary(problemRaw, revisionRaw, bankRaw []byte) (ProblemSummary, error) {
+	var out ProblemSummary
+	var doc contentDocument
+	if err := json.Unmarshal(problemRaw, &out.Problem); err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(revisionRaw, &out.CurrentRevision); err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(revisionRaw, &doc); err != nil {
+		return out, err
+	}
+	doc.apply(&out.CurrentRevision)
+	if len(bankRaw) > 0 {
+		if err := json.Unmarshal(bankRaw, &out.Bank); err != nil {
+			return out, err
+		}
+	}
+	if doc.Metadata != nil {
+		out.Tags = append([]string{}, doc.Metadata.Meta.TagNames...)
+		out.Difficulty = doc.Metadata.Meta.Difficulty
+		out.Languages = doc.Metadata.Languages
+	}
+	return out, nil
+}
+func (s *Service) databaseProblemDirectory(actor uuid.UUID, filters ...ListFilter) ([]ProblemSummary, error) {
+	f := ListFilter{}
+	if len(filters) > 0 {
+		f = filters[0]
+	}
+	out, _, err := s.databaseProblemPage(actor, f, 1, 0)
+	return out, err
+}
 func (s *Service) ListProblemPage(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
 	if s.db != nil {
 		return s.databaseProblemPage(actor, f, page, pageSize)
 	}
-	items := s.ListProblems(actor, f)
-	total := len(items)
-	start := 0
-	if page > 1 {
-		if page-1 > total/pageSize {
-			start = total
-		} else {
-			start = (page - 1) * pageSize
-		}
-	}
-	end := min(start+pageSize, total)
-	return items[start:end], total, nil
+	all := s.ListProblems(actor, f)
+	total := len(all)
+	start := min((page-1)*pageSize, total)
+	return all[start:min(start+pageSize, total)], total, nil
 }
