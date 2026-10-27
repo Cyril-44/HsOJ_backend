@@ -26,8 +26,12 @@ func inventoryObjectReferences(ctx context.Context, src pgx.Tx, model *legacyMod
 		slugs[p.Problem.ID.String()] = p.Problem.Slug
 	}
 	missing := map[uuid.UUID]*missingObject{}
+	ids := []string{}
+	for id := range slugs {
+		ids = append(ids, id)
+	}
 	for _, table := range []string{"problem.revisions", "problem.drafts", "problem.testdata"} {
-		rows, err := src.Query(ctx, `SELECT parent_id,id,data FROM `+qualified(table).Sanitize()+` ORDER BY parent_id,id`)
+		rows, err := src.Query(ctx, `SELECT parent_id,id,data FROM `+qualified(table).Sanitize()+` WHERE parent_id=ANY($1::text[]) ORDER BY parent_id,id`, ids)
 		if err != nil {
 			return err
 		}

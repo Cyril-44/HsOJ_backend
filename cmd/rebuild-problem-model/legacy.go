@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -81,7 +82,7 @@ type problemSource struct {
 	Files      []legacyFileManifest
 }
 
-func readLegacy(ctx context.Context, src pgx.Tx, result *report, identityArchive string) (*legacyModel, error) {
+func readLegacy(ctx context.Context, src pgx.Tx, result *report, identityArchive, bank string) (*legacyModel, error) {
 	model := &legacyModel{Aliases: map[uuid.UUID]uuid.UUID{}, Users: map[uuid.UUID]legacyAccount{}, Domains: map[uuid.UUID]bool{}, Files: map[uuid.UUID]bool{}, PersonalProfiles: map[uuid.UUID]map[string]any{}}
 	rows, err := src.Query(ctx, `SELECT table_schema||'.'||table_name FROM information_schema.tables WHERE table_schema=ANY($1::text[]) AND table_type='BASE TABLE' ORDER BY table_schema,table_name`, []string{"auth", "domain", "problem", "content", "judge", "translate", "storage", "audit"})
 	if err != nil {
@@ -170,7 +171,14 @@ func readLegacy(ctx context.Context, src pgx.Tx, result *report, identityArchive
 			return nil, err
 		}
 	}
-	rows, err = src.Query(ctx, `SELECT id,data FROM problem.problems ORDER BY id`)
+	var bankID string
+	if bank != "" {
+		if err := src.QueryRow(ctx, `SELECT id FROM problem.banks WHERE lower(data->>'slug')=$1 AND deleted_at IS NULL`, strings.ToLower(strings.TrimSpace(bank))).Scan(&bankID); err != nil {
+			return nil, fmt.Errorf("selected problem bank does not exist")
+		}
+		result.Bank = strings.ToLower(strings.TrimSpace(bank))
+	}
+	rows, err = src.Query(ctx, `SELECT id,data FROM problem.problems WHERE $1='' OR data->'problem'->>'bankId'=$1 ORDER BY id`, bankID)
 	if err != nil {
 		return nil, fmt.Errorf("source must use the previous entity-table schema")
 	}
@@ -199,6 +207,12 @@ func readLegacy(ctx context.Context, src pgx.Tx, result *report, identityArchive
 	}
 	rows.Close()
 	result.Problems = len(model.Problems)
+	result.SkippedProblems = int(result.SourceTables["problem.problems"]) - result.Problems
+	if bank != "" {
+		if err := validateSelectedDependencies(ctx, src, model); err != nil {
+			return nil, err
+		}
+	}
 	if err := inventoryObjectReferences(ctx, src, model, result); err != nil {
 		return nil, err
 	}

@@ -17,6 +17,8 @@ import (
 )
 
 type report struct {
+	Bank            string            `json:"bank,omitempty"`
+	SkippedProblems int               `json:"skippedProblems,omitempty"`
 	MissingObjects  []missingObject   `json:"missingObjects,omitempty"`
 	IdentityAliases map[string]string `json:"identityAliases,omitempty"`
 	Blockers        []string          `json:"blockers,omitempty"`
@@ -43,6 +45,7 @@ func run(ctx context.Context, args []string) error {
 	apply := flags.Bool("apply", false, "write an empty destination; default only validates")
 	schema := flags.String("schema", "db/schema.sql", "fresh current schema")
 	identityArchive := flags.String("identity-archive", "", "checksum-verified historical user archive for unique-email identity mapping")
+	bank := flags.String("bank", "", "convert only this bank slug; other problems remain in the unchanged source")
 	output := flags.String("report", "", "private JSON report path")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -96,7 +99,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer src.Rollback(ctx)
-	model, err := readLegacy(ctx, src, result, *identityArchive)
+	model, err := readLegacy(ctx, src, result, *identityArchive, *bank)
 	if err != nil {
 		result.Blockers = append(result.Blockers, err.Error())
 		return err

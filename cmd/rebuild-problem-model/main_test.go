@@ -100,6 +100,9 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	if _, err := source.Exec(ctx, `INSERT INTO domain.domains(parent_id,id,data) VALUES('',$1,$2)`, uuid.Nil.String(), jsonBytes(map[string]any{"id": uuid.Nil, "kind": "global", "name": "Root"})); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := source.Exec(ctx, `INSERT INTO domain.participants(parent_id,id,data) VALUES($1,$2,'"manager"'::jsonb)`, uuid.NewString(), owner.String()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := source.Exec(ctx, `INSERT INTO problem.banks(parent_id,id,data) VALUES('',$1,$2)`, bank.String(), jsonBytes(map[string]any{"id": bank, "slug": "main", "displayName": "Main", "kind": "local", "isPrimary": true})); err != nil {
 		t.Fatal(err)
 	}
@@ -127,12 +130,29 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	otherBank, otherID, otherRevision, unavailable := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if _, err := source.Exec(ctx, `INSERT INTO problem.banks(parent_id,id,data) VALUES('',$1,$2)`, otherBank.String(), jsonBytes(map[string]any{"id": otherBank, "slug": "synced", "displayName": "Synced"})); err != nil {
+		t.Fatal(err)
+	}
+	var outside legacyProblem
+	outside.Problem.ID, outside.Problem.OwnerID, outside.Problem.BankID, outside.Problem.Slug = otherID, owner, otherBank, "sync-excluded"
+	outside.Problem.CurrentRevisionID = otherRevision
+	outside.Problem.CreatedAt, outside.Problem.UpdatedAt = now, now
+	outsideVersion := legacyRevision{Revision: problem.Revision{ID: otherRevision, ProblemID: otherID, RevisionNo: 1, CreatedBy: owner, CreatedAt: now, Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Synced"}}, TypeConfig: map[string]any{"checker": map[string]any{"fileId": unavailable}}}}
+	for _, row := range []struct {
+		table, parent, id string
+		value             any
+	}{{"problem.problems", "", otherID.String(), outside}, {"problem.revisions", otherID.String(), otherRevision.String(), outsideVersion}} {
+		if _, err := source.Exec(ctx, `INSERT INTO `+qualified(row.table).Sanitize()+`(parent_id,id,data)VALUES($1,$2,$3)`, row.parent, row.id, jsonBytes(row.value)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Setenv("SOURCE_DATABASE_URL", sourceURL)
 	t.Setenv("TARGET_DATABASE_URL", targetURL)
 	directory := t.TempDir()
 	schema := filepath.Join("..", "..", "db", "schema.sql")
 	blockedReport := filepath.Join(directory, "blocked.json")
-	if err := run(ctx, []string{"--apply", "--schema", schema, "--report", blockedReport}); err == nil {
+	if err := run(ctx, []string{"--bank", "main", "--apply", "--schema", schema, "--report", blockedReport}); err == nil {
 		t.Fatal("conversion accepted a missing historical file reference")
 	}
 	var blocked report
@@ -143,7 +163,23 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	if _, err := source.Exec(ctx, `INSERT INTO storage.files(id,category,owner_id,object_key) VALUES($1,'assets',$2,$3)`, missingFile, owner, missingFile.String()); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(ctx, []string{"--schema", schema, "--report", filepath.Join(directory, "check.json")}); err != nil {
+	if err := run(ctx, []string{"--schema", schema, "--report", filepath.Join(directory, "all-blocked.json")}); err == nil {
+		t.Fatal("full conversion ignored a missing unselected-bank file")
+	}
+	dependencyTx, err := source.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dependencyTx.Exec(ctx, `INSERT INTO judge.submissions(parent_id,id,data)VALUES('',$1,$2)`, uuid.NewString(), jsonBytes(map[string]any{"submission": map[string]any{"problemSlug": "sync-excluded"}})); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSelectedDependencies(ctx, dependencyTx, &legacyModel{Problems: []legacyProblem{p}}); err == nil {
+		t.Fatal("bank selection accepted dangling submission references")
+	}
+	if err := dependencyTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(ctx, []string{"--bank", "main", "--schema", schema, "--report", filepath.Join(directory, "check.json")}); err != nil {
 		t.Fatal(err)
 	}
 	target, err := pgx.Connect(ctx, targetURL)
@@ -155,7 +191,7 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	if err := target.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='problem'`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("preflight wrote destination")
 	}
-	if err := run(ctx, []string{"--apply", "--schema", schema, "--report", filepath.Join(directory, "applied.json")}); err != nil {
+	if err := run(ctx, []string{"--bank", "main", "--apply", "--schema", schema, "--report", filepath.Join(directory, "applied.json")}); err != nil {
 		t.Fatal(err)
 	}
 	var hash string
@@ -165,6 +201,10 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	}
 	if hash != "retained-password-hash" || profile["profileVisibility"] != nil || profile["personalDomainId"] != nil {
 		t.Fatal("account conversion invalid")
+	}
+	var participantRole string
+	if err := target.QueryRow(ctx, `SELECT data#>>'{}' FROM domain.participants WHERE id=$1`, owner.String()).Scan(&participantRole); err != nil || participantRole != "manager" {
+		t.Fatal("scalar JSON participant role changed during COPY", err)
 	}
 	if profile["bio"] != "Existing biography\n\nPersonal introduction" || profile["avatarUrl"] != "https://example.test/avatar.png" {
 		t.Fatal("personal profile was lost")
@@ -182,12 +222,18 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	if err := target.QueryRow(ctx, `SELECT count(*) FROM problem.problems WHERE id=$1 AND owner_id=$2 AND published_revision_id IS NOT NULL`, pid, owner).Scan(&count); err != nil || count != 1 {
 		t.Fatal("problem missing")
 	}
+	if err := target.QueryRow(ctx, `SELECT count(*) FROM problem.problems`).Scan(&count); err != nil || count != 1 {
+		t.Fatal("unselected bank was migrated", err)
+	}
+	if err := source.QueryRow(ctx, `SELECT count(*) FROM problem.problems`).Scan(&count); err != nil || count != 2 {
+		t.Fatal("bank selection changed the original database", err)
+	}
 	if err := run(ctx, []string{"--apply", "--schema", schema, "--report", filepath.Join(directory, "repeated.json")}); err == nil {
 		t.Fatal("repeated apply accepted")
 	}
 	var reportData report
 	raw, err := os.ReadFile(filepath.Join(directory, "applied.json"))
-	if err != nil || json.Unmarshal(raw, &reportData) != nil || !reportData.Applied {
+	if err != nil || json.Unmarshal(raw, &reportData) != nil || !reportData.Applied || reportData.Bank != "main" || reportData.SkippedProblems != 1 {
 		t.Fatal("missing conversion receipt")
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func copyCommonTables(ctx context.Context, src, dst pgx.Tx, model *legacyModel, result *report) error {
@@ -146,6 +147,22 @@ func copyTable(ctx context.Context, src, dst pgx.Tx, table string, model *legacy
 			} else if !restorable {
 				values[position("restorable")] = false
 			}
+		}
+		// Values decodes jsonb scalars to Go strings/bools/numbers. COPY treats
+		// a Go string as already encoded JSON, so a role such as "manager"
+		// must be encoded again. Preserve JSON null separately from SQL NULL.
+		for i, field := range fields {
+			if field.DataTypeOID != pgtype.JSONBOID && field.DataTypeOID != pgtype.JSONOID {
+				continue
+			}
+			if values[i] == nil && rows.RawValues()[i] == nil {
+				continue
+			}
+			encoded, err := json.Marshal(values[i])
+			if err != nil {
+				return err
+			}
+			values[i] = encoded
 		}
 		chunk = append(chunk, values)
 		if len(chunk) == cap(chunk) {
