@@ -49,7 +49,7 @@ type JudgeFileIO struct {
 }
 
 // JudgeChecker selects the comparison strategy.  Kind "default" is the
-// worker's built-in comparison, "token" ignores all whitespace, and "testlib"
+// worker's trailing-whitespace comparison, and "testlib"
 // compiles the provided testlib-compatible checker source.
 type JudgeChecker struct {
 	Kind   string      `json:"kind"`
@@ -112,6 +112,12 @@ func ParseJudgeConfig(raw map[string]any) (JudgeConfig, error) {
 	if err := decoder.Decode(&extra); err == nil {
 		return JudgeConfig{}, errors.New("typeConfig contains more than one JSON value")
 	}
+	if config.Checker != nil && config.Checker.Kind != "" && config.Checker.Kind != "default" && config.Checker.Kind != "testlib" {
+		return JudgeConfig{}, errors.New("checker.kind must be default or testlib")
+	}
+	if config.Checker != nil && config.Checker.Source.NonEmpty() {
+		config.Checker.Kind = "testlib"
+	}
 	return config, nil
 }
 
@@ -119,7 +125,7 @@ func ParseJudgeConfig(raw map[string]any) (JudgeConfig, error) {
 func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 	if config.Checker != nil {
 		switch config.Checker.Kind {
-		case "", "default", "token":
+		case "", "default":
 			if config.Checker.Source.NonEmpty() {
 				return errors.New("checker.source is only valid with kind=testlib")
 			}
@@ -128,7 +134,7 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 				return fmt.Errorf("checker kind=testlib requires a source: %w", err)
 			}
 		default:
-			return errors.New("checker.kind must be default, token or testlib")
+			return errors.New("checker.kind must be default or testlib")
 		}
 	}
 	if config.Interactor.NonEmpty() {

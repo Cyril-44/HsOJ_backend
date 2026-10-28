@@ -15,17 +15,28 @@ import (
 	"hsoj/internal/store"
 )
 
-type temporaryObjects map[string]judge.StoredObject
+type temporaryObjects map[string]struct {
+	record  judge.StoredObject
+	content string
+}
 
 func (o temporaryObjects) Put(ctx context.Context, owner uuid.UUID, slug, content, mime string) (judge.StoredObject, error) {
 	record, err := (testObjects{}).Put(ctx, owner, slug, content, mime)
 	record.OwnerID = owner
-	o[record.ID] = record
+	o[record.ID] = struct {
+		record  judge.StoredObject
+		content string
+	}{record, content}
 	return record, err
 }
-func (o temporaryObjects) Record(id string) (judge.StoredObject, bool)       { r, ok := o[id]; return r, ok }
+func (o temporaryObjects) Record(id string) (judge.StoredObject, bool) {
+	r, ok := o[id]
+	return r.record, ok
+}
 func (o temporaryObjects) PinnedRecord(id string) (judge.StoredObject, bool) { return o.Record(id) }
-func (o temporaryObjects) Get(context.Context, string) (string, error)       { return "", nil }
+func (o temporaryObjects) Get(_ context.Context, id string) (string, error) {
+	return o[id].content, nil
+}
 
 func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
 	if os.Getenv("LIVE_DATABASE_URL") == "" {
@@ -72,7 +83,11 @@ func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
 	if err := db.DB.QueryRow(`SELECT count(*) FROM problem.problems`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	request := judge.SubmissionInput{Actor: owner.ID, Language: "cpp/17", SourceText: "int main(){}", IdempotencyKey: uuid.NewString(), Temporary: &judge.TemporaryInput{Cases: []judge.TemporaryCaseInput{{Name: "one", InputFileID: uuid.MustParse(input.ID), AnswerFileID: uuid.MustParse(answer.ID)}}}}
+	source, err := objects.Put(context.Background(), owner.ID, "", "int main(){}", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := judge.SubmissionInput{Actor: owner.ID, Language: "cpp/17", IdempotencyKey: uuid.NewString(), Temporary: &judge.TemporaryInput{TypeCode: "traditional", SourceFileID: uuid.MustParse(source.ID), Files: []judge.TemporaryFile{{Name: "main.cpp", FileID: uuid.MustParse(source.ID)}, {Name: "one.in", FileID: uuid.MustParse(input.ID)}, {Name: "one.out", FileID: uuid.MustParse(answer.ID)}}}}
 	first, err := open().Create(context.Background(), request, func(context.Context, judge.Job) error { t.Fatal("published before commit"); return nil })
 	if err != nil {
 		t.Fatal(err)

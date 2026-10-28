@@ -250,12 +250,12 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	var temporary *TemporarySnapshot
 	var err error
 	if input.Temporary != nil {
-		if input.TeamID != uuid.Nil || input.ContestID != uuid.Nil || input.ProblemSlug != "" || strings.TrimSpace(input.SourceText) == "" || input.PartnerSourceText != "" || len(input.Answers) > 0 || input.OpenSource != nil && *input.OpenSource {
+		if input.TeamID != uuid.Nil || input.ContestID != uuid.Nil || input.ProblemSlug != "" || input.SourceText != "" || input.PartnerSourceText != "" || len(input.Answers) > 0 || input.OpenSource != nil && *input.OpenSource {
 			return SubmissionView{}, ErrInvalidSubmission
 		}
 		copyInput := *input.Temporary
 		input.Temporary = &copyInput
-		detail, contestTests, temporary, err = s.temporaryInputs(input.Actor, input.Temporary, input.Language)
+		detail, contestTests, temporary, input.SourceText, err = s.temporaryInputs(ctx, input.Actor, input.Temporary, input.Language)
 		if err != nil {
 			return SubmissionView{}, err
 		}
@@ -1302,7 +1302,16 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 	}
 	job.Sources = []Source{}
 	if job.ProblemType != "output_only" {
-		mainID, err := m.text(ctx, source, "source", "text/plain; charset=utf-8")
+		var mainID string
+		var err error
+		if stored.Temporary {
+			if stored.temporary == nil || stored.temporary.SourceFileID == uuid.Nil {
+				return Job{}, ErrInvalidSubmission
+			}
+			mainID, err = m.asset(ctx, problem.Asset{FileID: stored.temporary.SourceFileID}, "source", "text/plain; charset=utf-8")
+		} else {
+			mainID, err = m.text(ctx, source, "source", "text/plain; charset=utf-8")
+		}
 		if err != nil {
 			return Job{}, err
 		}
@@ -1519,8 +1528,7 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 	if (job.ProblemType == "interactive" || job.ProblemType == "communication") && config.ScoreMax > 0 {
 		job.Config.Judge = &JudgeOptions{ScoreMax: config.ScoreMax}
 	}
-	switch job.ProblemType {
-	case "traditional", "output_only":
+	if job.ProblemType == "traditional" || job.ProblemType == "output_only" || job.ProblemType == "interactive" && config.Checker != nil {
 		checker := &CheckerConfig{Kind: "default"}
 		if config.Checker != nil && config.Checker.Kind != "" {
 			checker.Kind = config.Checker.Kind
@@ -1533,6 +1541,8 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 			checker.Source = &FileRef{FileID: id}
 		}
 		job.Config.Checker = checker
+	}
+	switch job.ProblemType {
 	case "interactive", "communication":
 		interactorID, err := m.judgeAsset(ctx, *config.Interactor, "interactor", "text/x-c++src")
 		if err != nil {

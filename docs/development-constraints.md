@@ -133,8 +133,12 @@ change.
     execution configuration and actor-owned userdata references with immutable
     submission history. Author/platform-admin visibility applies to details,
     source, lists, previews and streams. Rejudges reuse the original data, including
-    after restart; each file preview remains bounded to 1 KiB. One complete
-    multipart upload uses one submission verification, never one per file.
+    after restart; each file preview remains bounded to 1 KiB. One private multipart staging batch (local files, links or ZIP) uses one
+    submission verification, never one per file. Creating the submission accepts
+    only owned uploaded source/data references and traditional/interactive formats.
+    Ordinary comparison ignores trailing line whitespace and final newlines;
+    a checker asset selects special comparison. No inline temporary source or
+    token-comparison selection is accepted.
 
 17. Refresh-cookie transport follows direct TLS or a single protocol header from
     a configured trusted immediate proxy, independently of application mode.

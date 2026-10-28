@@ -84,3 +84,8 @@ PDF 引用、翻译失败不覆盖已有题面，以及任务和题目历史；�
 
 `TestSQLProblemReadHTTPBudget` 是可选 HTTP 验收，使用相同隔离库中的规模 fixture，
 验证真实鉴权及响应开销。运行方式和实测值见 `docs/read-performance.md`。
+
+临时提交文件流程覆盖本地多选、允许域名的链接 ZIP、路径/重复名/格式拒绝、
+传统与交互格式、可选 checker、缺失 interactor、跨用户文件引用及私有预览。
+固定源码和数据 UUID 在 PostgreSQL 跨实例、幂等重试和重测后保持一致。
+普通比较不再提供 token 选项；checker 资产存在时推导特殊比较。

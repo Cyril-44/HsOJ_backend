@@ -29,7 +29,7 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	branches := cloneBranches(active.CurrentRevision.Branches)
 	branches[0].Title = "Unpublished title"
 	limit := 2000
-	config := map[string]any{"checker": map[string]any{"kind": "token"}}
+	config := map[string]any{"checker": map[string]any{"kind": "default"}}
 	draft, err := s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &branches, TimeLimitMS: &limit, TypeConfig: &config})
 	if err != nil || draft.CurrentRevision.State != StateDraft || draft.CurrentRevision.PublishedAt != nil {
 		t.Fatalf("edit became published: %+v %v", draft.CurrentRevision, err)

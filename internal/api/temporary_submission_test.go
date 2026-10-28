@@ -1,12 +1,12 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -15,39 +15,77 @@ import (
 	"hsoj/internal/judge"
 )
 
-func temporaryRequest(t *testing.T, token, key, metadata string, files map[string]string) *http.Request {
+func temporaryUpload(t *testing.T, server *Server, token string, files map[string]string, urls string) []judge.TemporaryFile {
+	t.Helper()
+	response := temporaryUploadResponse(t, server, token, files, urls)
+	if response.Code != 201 {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	var envelope struct {
+		Data struct {
+			Items []temporaryUploadedFile `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	result := []judge.TemporaryFile{}
+	for _, file := range envelope.Data.Items {
+		if len(file.Preview) > 1024 {
+			t.Fatal("unbounded preview")
+		}
+		result = append(result, judge.TemporaryFile{Name: file.Name, FileID: uuid.MustParse(file.FileID)})
+	}
+	return result
+}
+func temporaryUploadResponse(t *testing.T, server *Server, token string, files map[string]string, urls string) *httptest.ResponseRecorder {
 	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	if err := writer.WriteField("metadata", metadata); err != nil {
-		t.Fatal(err)
+	if urls != "" {
+		if err := writer.WriteField("urls", urls); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for name, content := range files {
 		part, err := writer.CreateFormFile("files", name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		part.Write([]byte(content))
+		if _, err = part.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	writer.Close()
-	request := httptest.NewRequest("POST", "/submissions/temporary", &body)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/submissions/temporary/files", &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Idempotency-Key", key)
-	return request
+	response := httptest.NewRecorder()
+	server.Router().ServeHTTP(response, request)
+	return response
 }
 func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 	server := fixServer(t)
 	owner, token := fixUser(t, server, "temporary-owner@example.com")
 	_, otherToken := fixUser(t, server, "temporary-other@example.com")
 	before := len(server.problemService.ListProblems(owner))
-	metadata := `{"language":"python/3","source":"print(2)","timeLimitMs":120000,"memoryLimitKb":262144,"checker":"token","cases":[{"name":"one","input":"one.in","answer":"one.out"},{"name":"empty","input":"empty.in","answer":"empty.out"}]}`
-	files := map[string]string{"one.in": strings.Repeat("1", 2048), "one.out": "2\n", "empty.in": "", "empty.out": ""}
+	files := temporaryUpload(t, server, token, map[string]string{"main.py": "print(2)", "one.in": strings.Repeat("1", 2048), "one.out": "2\n", "empty.in": "", "empty.out": ""}, "")
+	metadata := temporaryMetadata{Language: "python/3", TemporaryInput: judge.TemporaryInput{TypeCode: "traditional", TimeLimitMS: 120000, Files: files}}
+	for _, file := range files {
+		if file.Name == "main.py" {
+			metadata.SourceFileID = file.FileID
+		}
+	}
+	raw, _ := json.Marshal(metadata)
 	var view judge.SubmissionView
 	for attempt := 0; attempt < 2; attempt++ {
-		request := temporaryRequest(t, token, "same-temporary-request", metadata, files)
+		request := httptest.NewRequest("POST", "/submissions/temporary", bytes.NewReader(raw))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Idempotency-Key", "same-temporary-request")
 		response := httptest.NewRecorder()
-
 		server.Router().ServeHTTP(response, request)
 		if response.Code != 202 {
 			t.Fatal(response.Code, response.Body.String())
@@ -86,7 +124,7 @@ func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 	if err := server.judgeService.ApplyResult(result); err != nil {
 		t.Fatal(err)
 	}
-	preview := fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s/previews", view.ID, details.CurrentRevision.ID, pinned.Tests[0].CaseID)
+	preview := fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s/previews", view.ID, details.CurrentRevision.ID, pinned.Tests[1].CaseID)
 	response := doJSON(t, server, "GET", preview, token, "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), `"truncated":true`) || !strings.Contains(response.Body.String(), `"status":"ready"`) {
 		t.Fatal("temporary previews missing", response.Code, response.Body.String())
@@ -102,11 +140,61 @@ func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 			t.Fatal("invalid sort was ignored", query, response.Code)
 		}
 	}
-	bad := temporaryRequest(t, token, "missing-file", metadata, map[string]string{"one.in": "1"})
-	rec := httptest.NewRecorder()
+	metadata.Files = nil
+	bad, _ := json.Marshal(metadata)
+	if response := doJSON(t, server, "POST", "/submissions/temporary", token, string(bad)); response.Code != 400 {
+		t.Fatal("incomplete pair accepted", response.Code)
+	}
+}
 
-	server.Router().ServeHTTP(rec, bad)
-	if rec.Code != 400 {
-		t.Fatal("incomplete pair accepted", rec.Code)
+func TestTemporaryLinkZipAndInvalidBatches(t *testing.T) {
+	server := fixServer(t)
+	_, token := fixUser(t, server, "temporary-zip@example.com")
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	for name, content := range map[string]string{"main.cpp": "int main(){}", "1.in": "", "1.out": "", "checker.cpp": "int main(){}"} {
+		file, err := writer.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Write([]byte(content))
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	link := "https://zip4.tempfilestorage.link/public/fixture/tests.zip"
+	stub := &importStub{responses: map[string]stubResponse{link: {status: 200, headers: map[string]string{"Content-Type": "application/zip"}, body: archive.String()}}}
+	server.importTransport = stub
+	files := temporaryUpload(t, server, token, nil, `[{"url":"`+link+`"}]`)
+	if len(files) != 4 || len(stub.calls) != 1 {
+		t.Fatal("ZIP link did not import in one batch")
+	}
+	for _, file := range files {
+		record, err := server.storageService.Record(file.FileID.String())
+		if err != nil || string(record.Category) != "userdata" || record.ProblemSlug != "" {
+			t.Fatal("temporary file entered public or problem storage", err)
+		}
+	}
+	for name, content := range map[string]string{"../secret.in": "bad", "broken.zip": "not a zip"} {
+		if response := temporaryUploadResponse(t, server, token, map[string]string{name: content}, ""); response.Code != 400 {
+			t.Fatalf("%s: %d", name, response.Code)
+		}
+	}
+	var badArchive bytes.Buffer
+	badZip := zip.NewWriter(&badArchive)
+	entry, _ := badZip.Create("../outside.in")
+	entry.Write([]byte("bad"))
+	badZip.Close()
+	if response := temporaryUploadResponse(t, server, token, map[string]string{"bad.zip": badArchive.String()}, ""); response.Code != 400 {
+		t.Fatal("archive path accepted", response.Code)
+	}
+	if response := temporaryUploadResponse(t, server, token, nil, `[{"url":"http://127.0.0.1/private"}]`); response.Code != 400 {
+		t.Fatal("invalid link accepted", response.Code)
+	}
+	if len(stub.calls) != 1 {
+		t.Fatal("invalid URL reached network")
+	}
+	if response := doJSON(t, server, "POST", "/submissions/temporary", token, `{"language":"cpp/17","source":"int main(){}","typeCode":"traditional"}`); response.Code != 400 {
+		t.Fatal("inline source accepted")
 	}
 }

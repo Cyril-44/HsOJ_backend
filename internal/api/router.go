@@ -407,6 +407,7 @@ func (s *Server) Router() http.Handler {
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
 			// it deliberately sits outside the withIdempotency group.
 			r.Post("/files/upload", s.uploadFileMultipart)
+			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
 			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary", s.createTemporarySubmission)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)

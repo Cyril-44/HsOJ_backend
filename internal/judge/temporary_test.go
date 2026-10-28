@@ -12,8 +12,9 @@ func TestTemporarySubmissionPinsOwnedFilesWithoutCreatingProblem(t *testing.T) {
 	before := len(problems.ListProblems(owner))
 	input, _ := objects.Put(context.Background(), owner, "", strings.Repeat("1", 2048), "text/plain")
 	answer, _ := objects.Put(context.Background(), owner, "", "2\n", "text/plain")
-	metadata := &TemporaryInput{TimeLimitMS: 120000, MemoryLimitKB: 262144, Checker: "token", Cases: []TemporaryCaseInput{{Name: "one", InputFileID: uuid.MustParse(input.ID), AnswerFileID: uuid.MustParse(answer.ID)}}}
-	request := SubmissionInput{Actor: owner, Language: "python/3", SourceText: "print(2)", Temporary: metadata, IdempotencyKey: "temporary-fixture"}
+	source, _ := objects.Put(context.Background(), owner, "", "print(2)", "text/plain")
+	metadata := &TemporaryInput{TypeCode: "traditional", SourceFileID: uuid.MustParse(source.ID), TimeLimitMS: 120000, MemoryLimitKB: 262144, Files: []TemporaryFile{{Name: "main.py", FileID: uuid.MustParse(source.ID)}, {Name: "one.in", FileID: uuid.MustParse(input.ID)}, {Name: "one.out", FileID: uuid.MustParse(answer.ID)}}}
+	request := SubmissionInput{Actor: owner, Language: "python/3", Temporary: metadata, IdempotencyKey: "temporary-fixture"}
 	var job Job
 	view, err := s.Create(context.Background(), request, func(_ context.Context, value Job) error { job = value; return nil })
 	if err != nil {
@@ -22,7 +23,7 @@ func TestTemporarySubmissionPinsOwnedFilesWithoutCreatingProblem(t *testing.T) {
 	if !view.Temporary || view.ProblemID != uuid.Nil || view.ProblemSlug != "" || len(problems.ListProblems(owner)) != before {
 		t.Fatal("temporary data created or exposed a problem")
 	}
-	if job.ProblemID != view.ID.String() || job.Tests[0].Input != input.ID || job.Tests[0].Answer != answer.ID || job.Limits.CPUMs != 120000 {
+	if job.ProblemID != view.ID.String() || job.Tests[0].Input != input.ID || job.Tests[0].Answer != answer.ID || job.Limits.CPUMs != 120000 || job.Sources[0].FileID != source.ID || job.Config.Checker.Kind != "default" {
 		t.Fatal("temporary job lost pinned data", job)
 	}
 	if err := job.Validate(); err != nil {
@@ -62,7 +63,8 @@ func TestTemporarySubmissionPinsOwnedFilesWithoutCreatingProblem(t *testing.T) {
 	}
 	foreign, _ := objects.Put(context.Background(), uuid.New(), "", "secret", "text/plain")
 	bad := *metadata
-	bad.Cases = []TemporaryCaseInput{{Name: "foreign", InputFileID: uuid.MustParse(foreign.ID), AnswerFileID: uuid.MustParse(answer.ID)}}
+	bad.Files = append([]TemporaryFile(nil), metadata.Files...)
+	bad.Files[1].FileID = uuid.MustParse(foreign.ID)
 	request.Temporary = &bad
 	request.IdempotencyKey = "foreign"
 	if _, err := s.Create(context.Background(), request, nil); err != ErrInvalidSubmission {
@@ -116,5 +118,74 @@ func TestSubmissionMetricSortingPrecedesPagination(t *testing.T) {
 	sortSubmissionViews(hidden, order)
 	if hidden[0].ID != once {
 		t.Fatal("hidden results influenced sorting")
+	}
+}
+
+func TestTemporaryFileRolesAndOwnership(t *testing.T) {
+	s, _, _, owner, _, _, objects := newJudgeFixture(t)
+	add := func(name, content string) TemporaryFile {
+		object, err := objects.Put(context.Background(), owner, "", content, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return TemporaryFile{Name: name, FileID: uuid.MustParse(object.ID)}
+	}
+	source, input, answer, checker, interactor := add("main.py", "print(2)"), add("1.in", ""), add("1.out", "2"), add("checker.cpp", "int main(){}"), add("interactor.cpp", "int main(){}")
+	for _, fixture := range []struct {
+		name, kind  string
+		files       []TemporaryFile
+		wantChecker bool
+		invalid     bool
+	}{
+		{"normal", "traditional", []TemporaryFile{source, input, answer}, false, false},
+		{"special", "traditional", []TemporaryFile{source, input, answer, checker}, true, false},
+		{"interactive", "interactive", []TemporaryFile{source, input, interactor}, false, false},
+		{"interactive-checker", "interactive", []TemporaryFile{source, input, interactor, checker}, true, false},
+		{"missing-answer", "traditional", []TemporaryFile{source, input}, false, true},
+		{"missing-interactor", "interactive", []TemporaryFile{source, input, answer}, false, true},
+		{"unsupported-format", "communication", []TemporaryFile{source, input, answer}, false, true},
+		{"unrelated-code", "traditional", []TemporaryFile{source, input, answer, add("unused.cpp", "code")}, false, true},
+		{"ambiguous-answer", "traditional", []TemporaryFile{source, input, answer, add("1.ans", "2")}, false, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			request := SubmissionInput{Actor: owner, Language: "python/3", Temporary: &TemporaryInput{TypeCode: fixture.kind, SourceFileID: source.FileID, Files: fixture.files}}
+			var job Job
+			_, err := s.Create(context.Background(), request, func(_ context.Context, j Job) error { job = j; return nil })
+			if fixture.invalid {
+				if err != ErrInvalidSubmission {
+					t.Fatalf("expected invalid submission, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := job.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			if fixture.wantChecker && (job.Config.Checker == nil || job.Config.Checker.Source.FileID != checker.FileID.String()) {
+				t.Fatal("checker was not pinned", job.Config)
+			}
+			if fixture.kind == "interactive" && job.Config.Interactor.FileID != interactor.FileID.String() {
+				t.Fatal("interactor was not pinned")
+			}
+		})
+	}
+	foreign, _ := objects.Put(context.Background(), uuid.New(), "", "secret", "text/plain")
+	for _, role := range []string{"main.py", "checker.cpp", "interactor.cpp", "1.in"} {
+		files := []TemporaryFile{source, input, answer, checker, interactor}
+		sourceID := source.FileID
+		for i := range files {
+			if files[i].Name == role {
+				files[i].FileID = uuid.MustParse(foreign.ID)
+				if role == "main.py" {
+					sourceID = files[i].FileID
+				}
+			}
+		}
+		_, err := s.Create(context.Background(), SubmissionInput{Actor: owner, Language: "python/3", Temporary: &TemporaryInput{TypeCode: "interactive", SourceFileID: sourceID, Files: files}}, nil)
+		if err != ErrInvalidSubmission {
+			t.Fatalf("foreign %s accepted: %v", role, err)
+		}
 	}
 }

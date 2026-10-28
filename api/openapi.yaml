@@ -3003,45 +3003,75 @@ paths:
         "400": {description: "Invalid submission — error.code distinguishes unsupported_language (language gate), problem_not_ready (revision unpublished), judge_config_invalid (e.g. missing interactor), partner_source_mismatch (dual-source needs both sources), testdata_unpublished (publish test data first) and generic invalid_input", content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Problem or team permission denied; active registered contestants must use the contest submission endpoint (contest_submission_required), content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-  /submissions/temporary:
+  /submissions/temporary/files:
     post:
-      summary: Upload independent private testcases and queue a temporary submission
+      summary: Stage a private batch of files for temporary tests
       description: |
-        Requires submission.create in the global domain. Creates no problem,
-        statement or testdata-catalog rows. Metadata must be the first part;
-        repeated files parts must match every declared safe filename exactly
-        once, with no extra files. Each file <=64 MiB, total <=128 MiB,
-        1..500 paired input/answer cases; empty files are valid. Source <=1 MiB.
-        A single submission_create reCAPTCHA check covers the complete multipart
-        request. Idempotency compares code, settings and ordered testcase content
-        hashes, independent of newly uploaded UUIDs. Files and configuration are
-        immutable, and rejudges reuse the original references after restart.
-        Only the author and platform administrators can view source, results,
-        previews, event streams or rejudge. Previews remain bounded to 1 KiB.
+        Requires global submission.create. One verification covers all files,
+        optional URL imports, and ZIP expansion. UUIDs belong only to the actor
+        (userdata category). Supports direct HTTPS links from the existing import
+        allowlist, including tempfilestorage.link. ZIP entries must be regular
+        files with plain names (no directories, paths or links). Each expanded
+        file <=64 MiB, total <=128 MiB, at most 1064 files. The response contains
+        at most 1 KiB of UTF-8 preview per file; execution always uses full bytes.
+        No problem, statement, cloud-drive node or catalog entry is created.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: submission_create, minScore: 0.50}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: temporary_files, minScore: 0.50}
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [metadata, files]
               additionalProperties: false
               properties:
-                metadata:
-                  type: string
-                  description: JSON-encoded TemporarySubmissionMetadata, before every file part.
-                  example: '{"language":"cpp/17","source":"int main(){}","timeLimitMs":1000,"memoryLimitKb":262144,"checker":"token","cases":[{"name":"1","input":"1.in","answer":"1.out"}]}'
-                files:
-                  type: array
-                  minItems: 1
-                  maxItems: 1000
-                  items: {type: string, format: binary}
+                files: {type: array, maxItems: 1064, items: {type: string, format: binary}}
+                urls: {type: string, description: 'JSON array of {url, name?}; at most 32 links. May be combined with files.'}
+      responses:
+        "201":
+          description: Privately staged files
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/TemporaryUploadedFile'}}
+        "400": {description: Invalid names, ZIP entries, URL, duplicates or size/count limits}
+        "403": {description: Permission or verification denied}
+        "503": {description: Storage unavailable}
+  /submissions/temporary:
+    post:
+      summary: Queue a private temporary test using uploaded files
+      description: |
+        Supports traditional and interactive formats only. Source, checker.cpp,
+        interactor.cpp and .h/.hpp headers are read from actor-owned uploaded
+        files. Exactly one contestant source is selected by sourceFileId; all
+        other files must be recognized data or auxiliary files. Source and each
+        auxiliary code file <=1 MiB, 1..500 cases, total <=128 MiB.
+        .in files pair with same-stem .out or .ans; duplicate answers are invalid.
+        Traditional cases require answers. Interactive cases require
+        interactor.cpp; answers are optional. Without checker.cpp traditional
+        comparison ignores trailing line whitespace and final newlines. With
+        checker.cpp, use a testlib-compatible special checker. For interactive
+        tests a supplied checker checks the complete result file written by the
+        interactor to argv[2], after a successful interaction; otherwise the
+        interactor decides the result. No inline code or comparison selector.
+        Rejudges pin the original files and configuration. Only the author and
+        platform admins can view data, code, results and streams. Previews <=1 KiB.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: submission_create, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TemporarySubmissionMetadata'}
       responses:
         "202": {description: Queued private temporary submission, content: {application/json: {schema: {$ref: '#/components/schemas/SubmissionEnvelope'}}}}
-        "400": {description: Invalid metadata, missing/duplicate/extra file, unsupported language or exceeded data limits}
+        "400": {description: Invalid source, file roles, format, pairs or limits}
         "401": {description: Authentication required}
         "403": {description: Submission permission denied or verification failed}
         "409": {description: Idempotency key reused for different content}
@@ -4827,9 +4857,9 @@ components:
         checker:
           type: object
           additionalProperties: false
-          required: [kind]
+          description: Providing source selects special comparison; an absent source uses ordinary comparison.
           properties:
-            kind: {type: string, enum: [default, token, testlib]}
+            kind: {type: string, enum: [default, testlib], description: Derived from source when provided.}
             source:
               type: object
               additionalProperties: false
@@ -4960,7 +4990,7 @@ components:
           additionalProperties: false
           required: [kind]
           properties:
-            kind: {type: string, enum: [default, token, testlib]}
+            kind: {type: string, enum: [default, testlib]}
         communication:
           type: object
           additionalProperties: false
@@ -5893,27 +5923,36 @@ components:
           items: {$ref: '#/components/schemas/SubmissionCaseResult'}
         createdAt: {type: string, format: date-time}
         finishedAt: {type: string, format: date-time, nullable: true}
+    TemporaryUploadedFile:
+      type: object
+      required: [name, fileId, size, preview, truncated]
+      properties:
+        name: {type: string}
+        fileId: {type: string, format: uuid}
+        size: {type: integer, format: int64, minimum: 0}
+        preview: {type: string, description: UTF-8 preview limited to 1024 bytes.}
+        truncated: {type: boolean}
     TemporarySubmissionMetadata:
       type: object
-      required: [language, source, cases]
+      required: [typeCode, language, sourceFileId, files]
       additionalProperties: false
       properties:
+        typeCode: {type: string, enum: [traditional, interactive]}
         language: {type: string, example: cpp/17}
-        source: {type: string, minLength: 1, maxLength: 1048576}
+        sourceFileId: {type: string, format: uuid}
         timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427, default: 1000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608, default: 262144}
-        checker: {type: string, enum: [token, default], default: token}
-        cases:
+        files:
           type: array
-          minItems: 1
-          maxItems: 500
+          minItems: 2
+          maxItems: 1064
           items:
             type: object
-            required: [name, input, answer]
+            additionalProperties: false
+            required: [name, fileId]
             properties:
-              name: {type: string, minLength: 1, maxLength: 128, description: Unique within this submission}
-              input: {type: string, description: Exact safe input filename}
-              answer: {type: string, description: Exact safe answer filename}
+              name: {type: string, maxLength: 128, description: Plain filename, unique within the submission.}
+              fileId: {type: string, format: uuid}
     Submission:
       type: object
       required: [id, userId, problemId, problemSlug, language, currentRevisionId, createdAt, updatedAt]

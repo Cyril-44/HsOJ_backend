@@ -1,15 +1,17 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
@@ -18,40 +20,84 @@ import (
 )
 
 type temporaryMetadata struct {
-	Language      string `json:"language"`
-	Source        string `json:"source"`
-	TimeLimitMS   int    `json:"timeLimitMs"`
-	MemoryLimitKB int    `json:"memoryLimitKb"`
-	Checker       string `json:"checker"`
-	Cases         []struct {
-		Name   string `json:"name"`
-		Input  string `json:"input"`
-		Answer string `json:"answer"`
-	} `json:"cases"`
+	Language string `json:"language"`
+	judge.TemporaryInput
+}
+type temporaryUploadedFile struct {
+	Name      string `json:"name"`
+	FileID    string `json:"fileId"`
+	Size      int64  `json:"size"`
+	Preview   string `json:"preview"`
+	Truncated bool   `json:"truncated"`
 }
 
-// A complete temporary data set is uploaded in one request and one verification.
-// File contents never enter the problem catalog or the judge request payload.
-func (s *Server) createTemporarySubmission(w http.ResponseWriter, r *http.Request) {
+func (s *Server) temporaryAllowed(w http.ResponseWriter, r *http.Request) bool {
 	actor, _ := s.auth.ContextUser(r.Context())
 	if !s.domainService.AllowedByDefault(actor.ID, domain.GlobalDomainID, domain.PermSubmissionCreate) {
 		httpx.Fail(w, r, 403, "forbidden", "submission permission denied", nil)
+		return false
+	}
+	return true
+}
+
+// One verification covers a whole private upload batch, including link imports
+// and bounded ZIP expansion. Metadata and file bytes never enter a problem.
+func (s *Server) uploadTemporaryFiles(w http.ResponseWriter, r *http.Request) {
+	if !s.temporaryAllowed(w, r) {
 		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	fail := func() {
+		httpx.Fail(w, r, 400, "invalid_input", "use plain filenames; each file <=64 MiB, total <=128 MiB, at most 1064 files", nil)
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, judge.MaxTemporaryBytes+(2<<20))
 	reader, err := r.MultipartReader()
 	if err != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "multipart form required", nil)
+		fail()
 		return
 	}
-	var metadata temporaryMetadata
-	seenMetadata := false
-	allowed := map[string]bool{}
-	files := map[string]uuid.UUID{}
+	type upload struct{ name, content string }
+	uploads := []upload{}
+	names := map[string]bool{}
 	var total int64
-	fail := func() {
-		httpx.Fail(w, r, 400, "invalid_input", "provide code and matching input/answer files within the temporary data limits", nil)
+	add := func(name, content string) bool {
+		if !problem.ValidSubmissionFileName(name) || names[name] || len(content) > 64<<20 || len(uploads) >= judge.MaxTemporaryFiles {
+			return false
+		}
+		total += int64(len(content))
+		if total > judge.MaxTemporaryBytes {
+			return false
+		}
+		names[name] = true
+		uploads = append(uploads, upload{name, content})
+		return true
 	}
+	expand := func(name, content string) bool {
+		if !strings.HasSuffix(strings.ToLower(name), ".zip") {
+			return add(name, content)
+		}
+		archive, err := zip.NewReader(strings.NewReader(content), int64(len(content)))
+		if err != nil || len(archive.File) > judge.MaxTemporaryFiles {
+			return false
+		}
+		for _, entry := range archive.File {
+			// Only regular plain filenames are accepted; no directories, links or paths.
+			if !entry.Mode().IsRegular() || !problem.ValidSubmissionFileName(entry.Name) || entry.UncompressedSize64 > 64<<20 || entry.UncompressedSize64 > uint64(judge.MaxTemporaryBytes-total) {
+				return false
+			}
+			part, err := entry.Open()
+			if err != nil {
+				return false
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(part, (64<<20)+1))
+			closeErr := part.Close()
+			if readErr != nil || closeErr != nil || !add(entry.Name, string(raw)) {
+				return false
+			}
+		}
+		return true
+	}
+	seenURLs := false
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
@@ -66,68 +112,93 @@ func (s *Server) createTemporarySubmission(w http.ResponseWriter, r *http.Reques
 			fail()
 			return
 		}
-		if params["name"] == "metadata" && params["filename"] == "" {
-			if seenMetadata {
+		if params["name"] == "urls" && params["filename"] == "" {
+			if seenURLs {
 				fail()
 				return
 			}
-			seenMetadata = true
-			raw, err := io.ReadAll(io.LimitReader(part, (1<<20)+(64<<10)+1))
-			if err != nil || len(raw) > (1<<20)+(64<<10) {
+			seenURLs = true
+			raw, err := io.ReadAll(io.LimitReader(part, (64<<10)+1))
+			if err != nil || len(raw) > 64<<10 {
 				fail()
 				return
+			}
+			var urls []struct {
+				URL  string `json:"url"`
+				Name string `json:"name,omitempty"`
 			}
 			decoder := json.NewDecoder(bytes.NewReader(raw))
 			decoder.DisallowUnknownFields()
-			if decoder.Decode(&metadata) != nil || decoder.Decode(new(any)) != io.EOF || strings.TrimSpace(metadata.Source) == "" || len(metadata.Source) > 1<<20 || !problem.ValidLanguageRef(metadata.Language) || len(metadata.Cases) == 0 || len(metadata.Cases) > judge.MaxTemporaryCases {
+			if decoder.Decode(&urls) != nil || decoder.Decode(new(any)) != io.EOF || len(urls) > 32 {
 				fail()
 				return
 			}
-			if judge.ValidateTemporaryConfiguration(&judge.TemporaryInput{TimeLimitMS: metadata.TimeLimitMS, MemoryLimitKB: metadata.MemoryLimitKB, Checker: metadata.Checker}) != nil {
-				fail()
-				return
-			}
-			names := map[string]bool{}
-			for _, item := range metadata.Cases {
-				if strings.TrimSpace(item.Name) == "" || len(item.Name) > 128 || names[item.Name] || !problem.ValidSubmissionFileName(item.Input) || !problem.ValidSubmissionFileName(item.Answer) {
+			for _, link := range urls {
+				fetched, err := s.fetchImport(r.Context(), link.URL, link.Name)
+				if err != nil {
+					var imp *importError
+					if errors.As(err, &imp) {
+						httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+					} else {
+						httpx.Fail(w, r, 502, "import_failed", "file import failed", nil)
+					}
+					return
+				}
+				if !expand(fetched.Name, fetched.Content) {
 					fail()
 					return
 				}
-				names[item.Name] = true
-				allowed[item.Input] = true
-				allowed[item.Answer] = true
 			}
 			continue
 		}
-		name := params["filename"]
-		if !seenMetadata || params["name"] != "files" || !allowed[name] || files[name] != uuid.Nil {
+		if params["name"] != "files" || !problem.ValidSubmissionFileName(params["filename"]) {
 			fail()
 			return
 		}
-		content, err := io.ReadAll(io.LimitReader(part, (64<<20)+1))
-		total += int64(len(content))
-		if err != nil || len(content) > 64<<20 || total > judge.MaxTemporaryBytes {
+		// ZIP compression is bounded separately from its expanded content.
+		raw, err := io.ReadAll(io.LimitReader(part, judge.MaxTemporaryBytes+1))
+		if err != nil || int64(len(raw)) > judge.MaxTemporaryBytes || !expand(params["filename"], string(raw)) {
 			fail()
-			return
-		}
-		record, err := s.storageService.PutNamed(r.Context(), storage.UserData, actor.ID, "", name, string(content), "application/octet-stream")
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		files[name], err = uuid.Parse(record.ID)
-		if err != nil {
-			s.writeStorageError(w, r, err)
 			return
 		}
 	}
-	if !seenMetadata || len(files) != len(allowed) {
+	if len(uploads) == 0 {
 		fail()
 		return
 	}
-	temporary := &judge.TemporaryInput{TimeLimitMS: metadata.TimeLimitMS, MemoryLimitKB: metadata.MemoryLimitKB, Checker: metadata.Checker}
-	for _, item := range metadata.Cases {
-		temporary.Cases = append(temporary.Cases, judge.TemporaryCaseInput{Name: item.Name, InputFileID: files[item.Input], AnswerFileID: files[item.Answer]})
+	files := make([]temporaryUploadedFile, 0, len(uploads))
+	for _, item := range uploads {
+		record, err := s.storageService.PutNamed(r.Context(), storage.UserData, actor.ID, "", item.name, item.content, "application/octet-stream")
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
+		// UTF-8 replacement can expand binary bytes; truncate the resulting text too.
+		preview := strings.ToValidUTF8(item.content[:min(len(item.content), 1024)], "�")
+		if len(preview) > 1024 {
+			end := 1024
+			for end > 0 && !utf8.RuneStart(preview[end]) {
+				end--
+			}
+			preview = preview[:end]
+		}
+		files = append(files, temporaryUploadedFile{Name: item.name, FileID: record.ID, Size: int64(len(item.content)), Preview: preview, Truncated: len(item.content) > 1024})
+	}
+	httpx.Write(w, r, 201, map[string]any{"items": files})
+}
+
+func (s *Server) createTemporarySubmission(w http.ResponseWriter, r *http.Request) {
+	if !s.temporaryAllowed(w, r) {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	var metadata temporaryMetadata
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&metadata) != nil || decoder.Decode(new(any)) != io.EOF || !problem.ValidLanguageRef(metadata.Language) {
+		httpx.Fail(w, r, 400, "invalid_input", "provide uploaded source, matching test files and valid execution limits", nil)
+		return
 	}
 	var publisher judge.JobPublisher
 	if s.redis != nil {
@@ -136,7 +207,7 @@ func (s *Server) createTemporarySubmission(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 	}
-	view, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{Actor: actor.ID, Language: metadata.Language, SourceText: metadata.Source, Temporary: temporary, Reason: "temporary submission", IdempotencyKey: r.Header.Get("Idempotency-Key")}, publisher)
+	view, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{Actor: actor.ID, Language: metadata.Language, Temporary: &metadata.TemporaryInput, Reason: "temporary submission", IdempotencyKey: r.Header.Get("Idempotency-Key")}, publisher)
 	if err != nil {
 		s.writeJudgeError(w, r, err)
 		return
