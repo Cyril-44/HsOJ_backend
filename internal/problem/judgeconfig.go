@@ -301,6 +301,7 @@ func (a *JudgeAsset) NonEmpty() bool {
 
 // SubmissionConfig is the safe projection of a revision's judge config.
 type SubmissionConfig struct {
+	FileIO        *JudgeFileIO       `json:"fileIO,omitempty"`
 	Checker       *SubmissionChecker `json:"checker,omitempty"`
 	Communication *SubmissionMode    `json:"communication,omitempty"`
 	Headers       []string           `json:"headers,omitempty"`
@@ -334,6 +335,10 @@ func ProjectSubmissionConfig(raw map[string]any) SubmissionConfig {
 		return SubmissionConfig{}
 	}
 	projected := SubmissionConfig{}
+	if config.FileIO != nil {
+		fileIO := *config.FileIO
+		projected.FileIO = &fileIO
+	}
 	if config.Checker != nil {
 		kind := config.Checker.Kind
 		if kind == "" {

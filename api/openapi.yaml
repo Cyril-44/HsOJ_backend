@@ -4985,6 +4985,14 @@ components:
         compile hints. Secret code assets (checker/interactor/harness/header/
         wrap sources and their file ids) never appear.
       properties:
+        fileIO:
+          type: object
+          additionalProperties: false
+          required: [input, output]
+          description: Public filenames required for file-based input/output; no testcase contents or private file references.
+          properties:
+            input: {type: string}
+            output: {type: string}
         checker:
           type: object
           additionalProperties: false
