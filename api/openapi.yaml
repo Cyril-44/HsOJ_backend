@@ -2301,6 +2301,10 @@ paths:
         immutable statement, configuration, testdata and file manifest into new
         actor-owned objects. No ACL, submissions or previous history is copied.
         The only initial revision records `forked from <slug> version <number>`.
+        slug is the required new problem identifier; existing identifiers,
+        including retracted problems, cannot be reused. File bindings and the
+        initial manifest commit with the new problem, so concurrent conflicts
+        cannot attach copied files to another problem.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: problem_write, operation: problem_edit, minScore: 0.50}
       parameters:
@@ -2315,16 +2319,17 @@ paths:
           application/json:
             schema:
               type: object
-              required: [revisionId]
+              required: [revisionId, slug]
               additionalProperties: false
               properties:
                 revisionId: {type: string, format: uuid}
+                slug: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{1,127}$', minLength: 2, maxLength: 128}
       responses:
         "201": {description: New private draft, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}}}}
-        "400": {description: Invalid revision or assets}
+        "400": {description: Invalid target slug, revision or assets}
         "403": {description: Creation permission denied or verification failed}
         "404": {description: Revision missing or source edit permission denied}
-        "409": {description: Idempotency key reused for different content}
+        "409": {description: Target slug already exists or idempotency key reused for different content}
   /problems/{slug}/restore:
     post:
       summary: Restore a retracted problem as a new draft without publishing

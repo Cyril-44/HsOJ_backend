@@ -96,20 +96,22 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied, err := problems.Fork(owner.ID, plain.Slug, plain.CurrentRevision.ID, nil)
+	copied, err := problems.Fork(owner.ID, plain.Slug, plain.Slug+"-copy", plain.CurrentRevision.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if copied.OwnerID != owner.ID || copied.CurrentRevision.RevisionNo != 1 || len(copied.Revisions) != 1 {
 		t.Fatal("incorrect SQL fork")
 	}
-	withFiles, err := problems.Fork(owner.ID, slug, published.RevisionID, func(snapshot *problem.HistoryDetail, target, reason string) (uuid.UUID, error) {
+	withFiles, err := problems.Fork(owner.ID, slug, slug+"-copy", published.RevisionID, func(snapshot *problem.HistoryDetail, target, reason string) (problem.FinishFork, error) {
 		cloned, err := files.ClonePinned(ctx, file.ID, owner.ID, storage.ProblemFile, target, "one.in")
 		if err != nil {
-			return uuid.Nil, err
+			return nil, err
 		}
 		snapshot.Testdata.Groups[0].Cases[0].Input.FileID = uuid.MustParse(cloned.ID)
-		return files.StageForkManifest(ctx, owner.ID, target, reason, []storage.FileRecord{cloned})
+		return func(tx *sql.Tx, slug, reason string) (uuid.UUID, error) {
+			return files.CommitProblemFork(ctx, tx, owner.ID, target, slug, reason, []storage.FileRecord{cloned})
+		}, nil
 	})
 	if err != nil {
 		t.Fatal("SQL fork with files", err)
@@ -125,6 +127,68 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 	copyHistory, err := problems.History(owner.ID, withFiles.Slug, "", 1, 20)
 	if err != nil || len(copyHistory.Items) != 1 || withFiles.PublishedRevisionID != uuid.Nil {
 		t.Fatal("SQL fork inherited history/publication", err)
+	}
+	// Competing target slugs and failed commits must leave staged files private.
+	failedSlug := "failed-" + uuid.NewString()
+	var stagedID, staging string
+	_, err = problems.Fork(owner.ID, slug, failedSlug, published.RevisionID, func(snapshot *problem.HistoryDetail, stage, reason string) (problem.FinishFork, error) {
+		cloned, err := files.ClonePinned(ctx, file.ID, owner.ID, storage.ProblemFile, stage, "one.in")
+		if err != nil {
+			return nil, err
+		}
+		stagedID, staging = cloned.ID, stage
+		return func(tx *sql.Tx, target, reason string) (uuid.UUID, error) {
+			if _, err := files.CommitProblemFork(ctx, tx, owner.ID, stage, target, reason, []storage.FileRecord{cloned}); err != nil {
+				return uuid.Nil, err
+			}
+			return uuid.Nil, problem.ErrInvalidInput
+		}, nil
+	})
+	if err != problem.ErrInvalidInput {
+		t.Fatal("failed commit accepted", err)
+	}
+	var leaked bool
+	if err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.problems WHERE slug=$1) OR EXISTS(SELECT 1 FROM storage.problem_file_revisions WHERE problem_slug=$1)`, failedSlug).Scan(&leaked); err != nil || leaked {
+		t.Fatal("failed fork left visible state", err)
+	}
+	staged, err := files.Record(stagedID)
+	if err != nil || staged.ProblemSlug != staging {
+		t.Fatal("failed fork exposed staged file", err)
+	}
+	competingTarget := "competing-" + uuid.NewString()
+	outcomes := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := problems.Fork(owner.ID, slug, competingTarget, published.RevisionID, func(snapshot *problem.HistoryDetail, stage, reason string) (problem.FinishFork, error) {
+				cloned, err := files.ClonePinned(ctx, file.ID, owner.ID, storage.ProblemFile, stage, "one.in")
+				if err != nil {
+					return nil, err
+				}
+				snapshot.Testdata.Groups[0].Cases[0].Input.FileID = uuid.MustParse(cloned.ID)
+				return func(tx *sql.Tx, target, reason string) (uuid.UUID, error) {
+					return files.CommitProblemFork(ctx, tx, owner.ID, stage, target, reason, []storage.FileRecord{cloned})
+				}, nil
+			})
+			outcomes <- err
+		}()
+	}
+	succeeded, conflicts := 0, 0
+	for range 2 {
+		err := <-outcomes
+		if err == nil {
+			succeeded++
+		} else if err == problem.ErrSlugExists {
+			conflicts++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if succeeded != 1 || conflicts != 1 {
+		t.Fatal("slug conflict was not atomic", succeeded, conflicts)
+	}
+	var bound int
+	if err = db.QueryRow(`SELECT count(*) FROM storage.files WHERE problem_slug=$1`, competingTarget).Scan(&bound); err != nil || bound != 1 {
+		t.Fatal("losing fork attached files", bound, err)
 	}
 	judging := judge.NewService(problems, identities{accounts})
 	judging.SetObjectStore(objects{db})

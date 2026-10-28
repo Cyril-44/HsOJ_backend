@@ -34,7 +34,13 @@ func TestProblemForkCopiesFilesOnceAndRetainsSource(t *testing.T) {
 	if _, err = grantProblem(s.problemService, owner, created.Slug, problem.GrantInput{Subject: problem.SubjectUser, SubjectID: reader, Permission: problem.PermissionView, Effect: problem.EffectAllow, Reason: "view"}); err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"revisionId":%q}`, saved.RevisionID)
+	for _, target := range []string{"", "bad/slug", "a", strings.Repeat("x", 129)} {
+		response := doJSON(t, s, "POST", "/problems/fork-source/fork", token, fmt.Sprintf(`{"revisionId":%q,"slug":%q}`, saved.RevisionID, target))
+		if response.Code != 400 {
+			t.Fatal("invalid target accepted", target, response.Code)
+		}
+	}
+	body := fmt.Sprintf(`{"revisionId":%q,"slug":"fork-copy"}`, saved.RevisionID)
 	denied := doJSON(t, s, "POST", "/problems/fork-source/fork", readerToken, body)
 	if denied.Code != 404 {
 		t.Fatal("reader forked private data", denied.Code, denied.Body.String())
@@ -48,6 +54,12 @@ func TestProblemForkCopiesFilesOnceAndRetainsSource(t *testing.T) {
 	}
 	json.Unmarshal(response.Body.Bytes(), &envelope)
 	fork := envelope.Data
+	if fork.Slug != "fork-copy" {
+		t.Fatal("custom slug was not retained")
+	}
+	if duplicate := doJSON(t, s, "POST", "/problems/fork-source/fork", token, body); duplicate.Code != 409 {
+		t.Fatal("duplicate target accepted", duplicate.Code)
+	}
 	data, err := s.problemService.EditorTestdata(owner, fork.Slug)
 	if err != nil {
 		t.Fatal(err)

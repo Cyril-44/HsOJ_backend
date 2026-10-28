@@ -1,18 +1,27 @@
 package problem
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// ForkFiles stages independent private file objects and rewrites the selected
-// snapshot's UUIDs. The fork contains no inherited ACL, submission or lineage.
-type ForkFiles func(snapshot *HistoryDetail, targetSlug, reason string) (uuid.UUID, error)
+// FinishFork binds copied objects inside the new problem's transaction.
+type FinishFork func(tx *sql.Tx, targetSlug, reason string) (uuid.UUID, error)
 
-func (s *Service) Fork(actor uuid.UUID, slug string, revisionID uuid.UUID, copyFiles ForkFiles) (ProblemDetail, error) {
+// ForkFiles stages independent private objects and rewrites snapshot UUIDs.
+type ForkFiles func(snapshot *HistoryDetail, stagingSlug, reason string) (FinishFork, error)
+
+func (s *Service) Fork(actor uuid.UUID, slug, targetSlug string, revisionID uuid.UUID, copyFiles ForkFiles) (ProblemDetail, error) {
+	targetSlug = strings.ToLower(strings.TrimSpace(targetSlug))
+	if !validSlug(targetSlug) {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	snapshot, err := s.HistoryDetail(actor, slug, revisionID)
 	if err != nil {
 		return ProblemDetail{}, err
@@ -21,11 +30,26 @@ func (s *Service) Fork(actor uuid.UUID, slug string, revisionID uuid.UUID, copyF
 	if err != nil {
 		return ProblemDetail{}, err
 	}
-	targetSlug := slug[:min(len(slug), 80)] + "-fork-" + uuid.NewString()
+	if s.db != nil {
+		var exists bool
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.problems WHERE slug=$1)`, targetSlug).Scan(&exists); err != nil {
+			return ProblemDetail{}, err
+		}
+		if exists {
+			return ProblemDetail{}, ErrSlugExists
+		}
+	} else {
+		s.mu.RLock()
+		_, exists := s.problemsBySlug[targetSlug]
+		s.mu.RUnlock()
+		if exists {
+			return ProblemDetail{}, ErrSlugExists
+		}
+	}
 	reason := fmt.Sprintf("forked from %s version %d", slug, snapshot.Revision.RevisionNo)
-	var manifest uuid.UUID
+	var finish FinishFork
 	if copyFiles != nil {
-		manifest, err = copyFiles(&snapshot, targetSlug, reason)
+		finish, err = copyFiles(&snapshot, "fork-"+uuid.NewString(), reason)
 		if err != nil {
 			return ProblemDetail{}, err
 		}
@@ -36,9 +60,30 @@ func (s *Service) Fork(actor uuid.UUID, slug string, revisionID uuid.UUID, copyF
 		if !next.Can(actor, slug, PermissionEdit) {
 			return ErrNotFound
 		}
+		var manifest uuid.UUID
+		if next.transaction != nil {
+			var exists bool
+			if err := next.transaction.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.problems WHERE slug=$1)`, targetSlug).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return ErrSlugExists
+			}
+		} else if finish != nil {
+			manifest, err = finish(nil, targetSlug, reason)
+			if err != nil {
+				return err
+			}
+		}
 		detail, err := next.CreateProblem(actor, input)
 		if err != nil {
 			return err
+		}
+		if next.transaction != nil && finish != nil {
+			manifest, err = finish(next.transaction, targetSlug, reason)
+			if err != nil {
+				return err
+			}
 		}
 		next.mu.Lock()
 		defer next.mu.Unlock()
@@ -64,6 +109,10 @@ func (s *Service) Fork(actor uuid.UUID, slug string, revisionID uuid.UUID, copyF
 		err = create(s)
 	}
 	if err != nil {
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) && pg.Code == "23505" {
+			return ProblemDetail{}, ErrSlugExists
+		}
 		return ProblemDetail{}, err
 	}
 	return result, nil

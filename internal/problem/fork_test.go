@@ -19,11 +19,11 @@ func TestProblemForkHasOnePrivateIndependentSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied, err := s.Fork(editor, slug, saved.RevisionID, nil)
+	copied, err := s.Fork(editor, slug, "workspace-copy", saved.RevisionID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if copied.OwnerID != editor || copied.ID == view.ID || copied.PublishedRevisionID != uuid.Nil || copied.CurrentRevision.RevisionNo != 1 || !strings.HasPrefix(copied.CurrentRevision.Reason, "forked from workspace version ") {
+	if copied.Slug != "workspace-copy" || copied.OwnerID != editor || copied.ID == view.ID || copied.PublishedRevisionID != uuid.Nil || copied.CurrentRevision.RevisionNo != 1 || !strings.HasPrefix(copied.CurrentRevision.Reason, "forked from workspace version ") {
 		t.Fatalf("incorrect fork: %+v", copied)
 	}
 	if len(copied.Grants) != 0 || s.Can(reader, copied.Slug, PermissionView) || s.Can(owner, copied.Slug, PermissionView) {
@@ -49,7 +49,37 @@ func TestProblemForkHasOnePrivateIndependentSnapshot(t *testing.T) {
 	if original.Groups[0].Score != 17 {
 		t.Fatal("fork edited source")
 	}
-	if _, err = s.Fork(reader, slug, saved.RevisionID, nil); err != ErrNotFound {
+	if _, err = s.Fork(reader, slug, "reader-copy", saved.RevisionID, nil); err != ErrNotFound {
 		t.Fatal("reader copied private test data", err)
+	}
+}
+
+func TestForkRejectsInvalidOrExistingSlugBeforeCopying(t *testing.T) {
+	s, _, owner, _, slug := workspaceFixture(t)
+	view, _ := s.Editor(owner, slug)
+	calls := 0
+	copyFiles := func(*HistoryDetail, string, string) (FinishFork, error) { calls++; return nil, nil }
+	for _, target := range []string{"", "a", "bad/slug", strings.Repeat("x", 129)} {
+		if _, err := s.Fork(owner, slug, target, view.CurrentRevision.ID, copyFiles); err != ErrInvalidInput {
+			t.Fatal("invalid target", target, err)
+		}
+	}
+	for _, target := range []string{slug, strings.ToUpper(slug)} {
+		if _, err := s.Fork(owner, slug, target, view.CurrentRevision.ID, copyFiles); err != ErrSlugExists {
+			t.Fatal("existing target", err)
+		}
+	}
+	if err := s.DeleteProblem(owner, slug, "retract fixture"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreateProblem(owner, ProblemInput{Slug: "other-source", TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Other"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Fork(owner, other.Slug, slug, other.CurrentRevision.ID, copyFiles); err != ErrSlugExists {
+		t.Fatal("retracted slug reused", err)
+	}
+	if calls != 0 {
+		t.Fatal("invalid/existing target copied files")
 	}
 }

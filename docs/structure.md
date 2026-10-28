@@ -35,7 +35,7 @@ The canonical [problem workspace contract](problem-workspace.md) defines immutab
 
 Editor bootstrap reads only the selected current snapshot. Histories, testcase groups and file-operation views load on demand. List filters, ordering, counts, permissions and pagination run in SQL before page summaries are decoded. Statistics aggregate the requested page's current judgments only. No business cache or service checkpoint is used.
 
-Editors can fork a selected whole revision into a private actor-owned draft. Private data and judge files receive independent UUIDs through server-side object copies. The first revision alone records the source slug and version; ACL, old history and submissions are excluded. Temporary submissions have a separate author/admin-only fork that exports editable data and judge configuration without contestant source, a problem record or fork history.
+Editors can fork a selected whole revision into a private actor-owned draft with a required custom slug. Private data and judge files receive independent UUIDs through server-side object copies, staged under a private random namespace until the new problem, bindings and initial manifest commit together. Existing slugs, including retracted problems, cannot be reused. The first revision alone records the source slug and version; ACL, old history and submissions are excluded. Temporary submissions have a separate author/admin-only fork that exports editable data and judge configuration without contestant source, a problem record or fork history.
 
 ## Identity and settings
 

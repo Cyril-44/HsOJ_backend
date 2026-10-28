@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"time"
 
@@ -49,37 +50,67 @@ func (s *Service) ClonePinned(ctx context.Context, id string, owner uuid.UUID, c
 	return record, err
 }
 
-// StageForkManifest publishes no problem pointer: the creator attaches this
-// complete manifest to the fork's first revision in the problem transaction.
-func (s *Service) StageForkManifest(ctx context.Context, actor uuid.UUID, slug, reason string, files []FileRecord) (uuid.UUID, error) {
-	if len(files) == 0 {
-		return uuid.Nil, nil
+// CommitProblemFork binds private staging objects and the initial manifest in
+// the creator's transaction. A conflicting slug rolls back every binding.
+func (s *Service) CommitProblemFork(ctx context.Context, tx *sql.Tx, actor uuid.UUID, staging, slug, reason string, staged []FileRecord) (uuid.UUID, error) {
+	files := []FileRecord{}
+	for _, file := range staged {
+		if file.OwnerID != actor || file.ProblemSlug != staging || (file.Category != ProblemFile && file.Category != TestData) {
+			return uuid.Nil, ErrInvalid
+		}
+		if file.Category == ProblemFile {
+			file.ProblemSlug = slug
+			files = append(files, file)
+		}
 	}
 	id, operation := uuid.New(), uuid.New()
 	now := time.Now().UTC()
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.problemHistory[slug] = []problemFileSnapshot{{ManifestID: id, Entry: fileOperation{Revision: 1, ID: operation, Action: "baseline", ActorID: actor, Reason: reason, CreatedAt: now}, Files: append([]FileRecord(nil), files...)}}
+		for _, file := range staged {
+			record := s.files[file.ID]
+			if record == nil || record.ProblemSlug != staging || record.OwnerID != actor {
+				return uuid.Nil, ErrInvalid
+			}
+		}
+		for _, file := range staged {
+			s.files[file.ID].ProblemSlug = slug
+		}
+		if len(files) == 0 {
+			return uuid.Nil, nil
+		}
+		s.problemHistory[slug] = []problemFileSnapshot{{ManifestID: id, Entry: fileOperation{Revision: 1, ID: operation, Action: "baseline", ActorID: actor, Reason: reason, CreatedAt: now}, Files: files}}
 		return id, nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return uuid.Nil, err
+	if tx == nil {
+		return uuid.Nil, ErrInvalid
 	}
-	defer tx.Rollback()
+	for _, file := range staged {
+		result, err := tx.ExecContext(ctx, `UPDATE storage.files SET problem_slug=$2,updated_at=now() WHERE id=$1 AND problem_slug=$3 AND owner_id=$4 AND deleted_at IS NULL`, file.ID, slug, staging, actor)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if count != 1 {
+			return uuid.Nil, ErrInvalid
+		}
+	}
+	if len(files) == 0 {
+		return uuid.Nil, nil
+	}
 	changes, _ := json.Marshal(ProblemFileChanges(nil, files))
-	_, err = tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_slug,revision_no,operation_id,action,actor_id,reason,file_count,changes,created_at)VALUES($1,$2,1,$3,'baseline',$4,$5,$6,$7,$8)`, id, slug, operation, actor, reason, len(files), changes, now)
+	_, err := tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_slug,revision_no,operation_id,action,actor_id,reason,file_count,changes,created_at)VALUES($1,$2,1,$3,'baseline',$4,$5,$6,$7,$8)`, id, slug, operation, actor, reason, len(files), changes, now)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	for _, file := range files {
-		if file.Category != ProblemFile || file.ProblemSlug != slug || file.OwnerID != actor {
-			return uuid.Nil, ErrInvalid
-		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO storage.problem_file_entries(revision_id,file_id,path)VALUES($1,$2,$3)`, id, file.ID, file.Path); err != nil {
 			return uuid.Nil, err
 		}
 	}
-	return id, tx.Commit()
+	return id, nil
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -22,13 +23,14 @@ func (s *Server) forkProblem(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		RevisionID uuid.UUID `json:"revisionId"`
+		Slug       string    `json:"slug"`
 	}
 	if decode(r, &input) != nil || input.RevisionID == uuid.Nil {
 		httpx.Fail(w, r, 400, "invalid_input", "choose a problem revision to copy", nil)
 		return
 	}
 	slug := chi.URLParam(r, "slug")
-	result, err := s.problemService.Fork(actor.ID, slug, input.RevisionID, func(snapshot *problem.HistoryDetail, target, reason string) (uuid.UUID, error) {
+	result, err := s.problemService.Fork(actor.ID, slug, input.Slug, input.RevisionID, func(snapshot *problem.HistoryDetail, target, reason string) (problem.FinishFork, error) {
 		return s.copyProblemSnapshot(r.Context(), actor.ID, slug, target, reason, snapshot)
 	})
 	if err != nil {
@@ -38,33 +40,34 @@ func (s *Server) forkProblem(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 201, result)
 }
 
-func (s *Server) copyProblemSnapshot(ctx context.Context, actor uuid.UUID, source, target, reason string, snapshot *problem.HistoryDetail) (uuid.UUID, error) {
+func (s *Server) copyProblemSnapshot(ctx context.Context, actor uuid.UUID, source, target, reason string, snapshot *problem.HistoryDetail) (problem.FinishFork, error) {
 	files, err := s.storageService.ProblemFilesAt(ctx, source, snapshot.Revision.FileManifestID)
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
 	paths := map[uuid.UUID]string{}
 	ids := map[uuid.UUID]bool{}
 	for _, file := range files {
 		id, err := uuid.Parse(file.ID)
 		if err != nil {
-			return uuid.Nil, err
+			return nil, err
 		}
 		ids[id] = true
 		paths[id] = file.Path
 	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
 	var document any
 	if err = json.Unmarshal(raw, &document); err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
 	_, err = problem.RemapFileIDs(document, func(id uuid.UUID) (uuid.UUID, error) { ids[id] = true; return id, nil })
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
+	requestCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan uuid.UUID, len(ids))
@@ -111,25 +114,24 @@ func (s *Server) copyProblemSnapshot(ctx context.Context, actor uuid.UUID, sourc
 	}
 	workers.Wait()
 	if copyErr != nil {
-		return uuid.Nil, copyErr
+		return nil, copyErr
 	}
 	remapped, err := problem.RemapFileIDs(document, func(id uuid.UUID) (uuid.UUID, error) { return uuid.Parse(copies[id].ID) })
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
 	raw, err = json.Marshal(remapped)
 	if err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
 	if err = json.Unmarshal(raw, snapshot); err != nil {
-		return uuid.Nil, err
+		return nil, err
 	}
-	manifest := make([]storage.FileRecord, 0, len(files))
-	for _, file := range files {
-		id := uuid.MustParse(file.ID)
-		next := copies[id]
-		next.Path = file.Path
-		manifest = append(manifest, next)
+	staged := make([]storage.FileRecord, 0, len(copies))
+	for _, file := range copies {
+		staged = append(staged, file)
 	}
-	return s.storageService.StageForkManifest(ctx, actor, target, reason, manifest)
+	return func(tx *sql.Tx, slug, reason string) (uuid.UUID, error) {
+		return s.storageService.CommitProblemFork(requestCtx, tx, actor, target, slug, reason, staged)
+	}, nil
 }
