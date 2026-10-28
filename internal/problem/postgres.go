@@ -283,7 +283,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 				snapshot.testdata[r.TestdataID] = true
 			}
 			raw, _ := json.Marshal(documentOf(r))
-			snapshot.contents[string(raw)] = cid
+			snapshot.contents[p.ID.String()+"\x00"+string(raw)] = cid
 		}
 		err = revs.Err()
 		revs.Close()
@@ -462,13 +462,13 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			if err != nil {
 				return err
 			}
-			cid, ok := before.contents[string(raw)]
+			cid, ok := before.contents[p.ID.String()+"\x00"+string(raw)]
 			if !ok {
 				cid = uuid.New()
 				if _, err := tx.Exec(`INSERT INTO problem.content_versions(id,problem_id,data,summary) VALUES($1,$2,$3,$4)`, cid, p.ID, raw, summaryJSON(r)); err != nil {
 					return err
 				}
-				before.contents[string(raw)] = cid
+				before.contents[p.ID.String()+"\x00"+string(raw)] = cid
 			}
 			op := r.OperationID
 			if op == uuid.Nil {

@@ -35,6 +35,8 @@ The canonical [problem workspace contract](problem-workspace.md) defines immutab
 
 Editor bootstrap reads only the selected current snapshot. Histories, testcase groups and file-operation views load on demand. List filters, ordering, counts, permissions and pagination run in SQL before page summaries are decoded. Statistics aggregate the requested page's current judgments only. No business cache or service checkpoint is used.
 
+Editors can fork a selected whole revision into a private actor-owned draft. Private data and judge files receive independent UUIDs through server-side object copies. The first revision alone records the source slug and version; ACL, old history and submissions are excluded. Temporary submissions have a separate author/admin-only fork that exports editable data and judge configuration without contestant source, a problem record or fork history.
+
 ## Identity and settings
 
 Content routes require an effective logged-in account. Home, email login, registration, refresh and necessary initialization retain anonymous entry points. Profiles are public to authenticated users. Individuals are not domains; real root/team domains continue to manage memberships and non-problem business capabilities.
@@ -52,3 +54,5 @@ Contest temporary access is isolated to contest endpoints; CSP seals results exc
 ## Contracts and operations
 
 [OpenAPI](../api/openapi.yaml) describes implemented HTTP routes, schemas and security. [Domain authorization](domain-authorization.md) documents the remaining domain capabilities. [Development constraints](development-constraints.md) are mandatory for contributors. [Offline model rebuild](rebuild-problem-model.md) documents the one-time source conversion, private backup, coordinated Web/API switch and rollback; old-format parsing lives only in that maintenance command.
+
+`DATABASE_URL` supplies credentials to `go run ./cmd/rename-problem --from old_slug --to new_slug` (preflight only). Stop API writes before repeating with `--apply`. The command appends a rename revision and audit event, preserving the stable problem UUID, recorded submissions and historical manifests. Current contest links change in the same transaction with immutable before/after history. Reversing the two arguments appends a rollback revision. Pending translations must finish before renaming.

@@ -2293,6 +2293,38 @@ paths:
       responses:
         '200':
           description: Problem retracted
+  /problems/{slug}/fork:
+    post:
+      summary: Copy a whole problem revision into a private draft
+      description: |
+        Requires source edit and problem creation permission. Copies the selected
+        immutable statement, configuration, testdata and file manifest into new
+        actor-owned objects. No ACL, submissions or previous history is copied.
+        The only initial revision records `forked from <slug> version <number>`.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: problem_write, operation: problem_edit, minScore: 0.50}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revisionId]
+              additionalProperties: false
+              properties:
+                revisionId: {type: string, format: uuid}
+      responses:
+        "201": {description: New private draft, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemDetailEnvelope'}}}}
+        "400": {description: Invalid revision or assets}
+        "403": {description: Creation permission denied or verification failed}
+        "404": {description: Revision missing or source edit permission denied}
+        "409": {description: Idempotency key reused for different content}
   /problems/{slug}/restore:
     post:
       summary: Restore a retracted problem as a new draft without publishing
@@ -3092,6 +3124,39 @@ paths:
               schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
         "403": {description: Submission permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Submission not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /submissions/{submissionId}/fork:
+    post:
+      summary: Copy temporary test data and configuration for editing
+      description: |
+        Only temporary submissions can be copied, by their author or a platform
+        administrator with submission permission. Copies pinned data and auxiliary
+        judge files to independent actor-owned userdata UUIDs. Contestant source,
+        results and history are excluded. Creates neither a problem nor a new
+        submission. Edit files through owned file downloads and temporary batch
+        upload; submit the resulting files with a newly uploaded contestant source.
+        Returned previews remain limited to 1 KiB per file.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: temporary_fork, minScore: 0.50}
+      parameters:
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        "200":
+          description: Editable private copy of execution files and settings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {$ref: '#/components/schemas/TemporaryFork'}
+        "400": {description: Submission is not temporary}
+        "403": {description: Author/admin or submission permission required}
+        "404": {description: Submission not found}
+        "409": {description: Idempotency key reused for different content}
   /submissions/{submissionId}/result:
     get:
       security: [{bearerAuth: []}]
@@ -5931,6 +5996,15 @@ components:
           items: {$ref: '#/components/schemas/SubmissionCaseResult'}
         createdAt: {type: string, format: date-time}
         finishedAt: {type: string, format: date-time, nullable: true}
+    TemporaryFork:
+      type: object
+      required: [typeCode, language, timeLimitMs, memoryLimitKb, files]
+      properties:
+        typeCode: {type: string, enum: [traditional, interactive]}
+        language: {type: string, example: cpp/17}
+        timeLimitMs: {type: integer}
+        memoryLimitKb: {type: integer}
+        files: {type: array, items: {$ref: '#/components/schemas/TemporaryUploadedFile'}}
     TemporaryUploadedFile:
       type: object
       required: [name, fileId, size, preview, truncated]

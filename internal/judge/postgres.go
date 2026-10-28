@@ -80,10 +80,32 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 			return err
 		}
 	}
+	slugs := map[uuid.UUID]string{}
+	problemRows, err := u.Tx.Query(`SELECT DISTINCT p.id,p.slug FROM problem.problems p JOIN judge.submissions s ON (s.data->'submission'->>'problemId')::uuid=p.id WHERE s.deleted_at IS NULL AND ($1='' OR s.id=$1 OR s.parent_id=$1)`, scope)
+	if err != nil {
+		return err
+	}
+	for problemRows.Next() {
+		var id uuid.UUID
+		var slug string
+		if err := problemRows.Scan(&id, &slug); err != nil {
+			problemRows.Close()
+			return err
+		}
+		slugs[id] = slug
+	}
+	err = problemRows.Err()
+	problemRows.Close()
+	if err != nil {
+		return err
+	}
 	if err := load("judge.submissions", scope, func(row store.Row) error {
 		value, err := store.DecodeRow[submissionRow](row)
 		if err != nil {
 			return err
+		}
+		if slug, ok := slugs[value.Submission.ProblemID]; ok {
+			value.Submission.ProblemSlug = slug
 		}
 		next.items[value.Submission.ID] = &StoredSubmission{Submission: value.Submission, temporary: value.Temporary, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
 		return nil

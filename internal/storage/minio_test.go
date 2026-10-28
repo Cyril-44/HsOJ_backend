@@ -39,6 +39,17 @@ func s3Fixture(t *testing.T) string {
 		}
 		switch r.Method {
 		case "PUT":
+			if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+				raw, ok := objects["/"+strings.TrimPrefix(source, "/")]
+				if !ok {
+					w.WriteHeader(404)
+					return
+				}
+				objects[r.URL.Path] = append([]byte(nil), raw...)
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprint(w, `<CopyObjectResult><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>`)
+				return
+			}
 			var reader io.Reader = r.Body
 			if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
 				reader = httputil.NewChunkedReader(reader)

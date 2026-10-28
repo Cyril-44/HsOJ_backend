@@ -29,7 +29,7 @@ func (s *Service) ProblemFilesAt(ctx context.Context, slug string, manifest uuid
 		return []FileRecord{}, nil
 	}
 	if s.db != nil {
-		rows, err := s.db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.id=$1 AND r.problem_slug=$2 ORDER BY e.path`, manifest, slug)
+		rows, err := s.db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.id=$1 AND EXISTS(SELECT 1 FROM problem.revisions pr JOIN problem.problems p ON p.id=pr.problem_id WHERE p.slug=$2 AND pr.file_manifest_id=r.id) ORDER BY e.path`, manifest, slug)
 		if err != nil {
 			return nil, err
 		}

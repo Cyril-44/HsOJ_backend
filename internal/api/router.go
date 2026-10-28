@@ -392,6 +392,7 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Post("/problems", s.createProblem)
+				r.Post("/problems/{slug}/fork", s.forkProblem)
 				r.Patch("/problems/{slug}/editor", s.patchProblemEditor)
 				r.Post("/problems/{slug}/publish", s.publishProblemEditor)
 				r.Post("/problems/{slug}/history/{revisionId}/restore", s.restoreProblemHistory)
@@ -486,6 +487,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("submission", true))
 				r.Post("/submissions", s.createSubmission)
+				r.Post("/submissions/{submissionId}/fork", s.forkTemporarySubmission)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)

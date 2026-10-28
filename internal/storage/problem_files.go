@@ -68,7 +68,7 @@ func validProblemPath(value string) bool {
 }
 
 func snapshotFiles(ctx context.Context, db fileQuery, slug string, revision int64) ([]FileRecord, error) {
-	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.problem_slug=$1 AND r.revision_no=CASE WHEN $2::bigint=-1 THEN (SELECT f.revision_no FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1) ELSE $2 END ORDER BY e.path`, slug, revision)
+	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE (($2::bigint=-1 AND r.id=(SELECT head.file_manifest_id FROM problem.problems p JOIN problem.revisions head ON head.id=p.current_revision_id WHERE p.slug=$1)) OR ($2::bigint<>-1 AND r.revision_no=$2 AND EXISTS(SELECT 1 FROM problem.revisions pr JOIN problem.problems p ON p.id=pr.problem_id WHERE p.slug=$1 AND pr.file_manifest_id=r.id))) ORDER BY e.path`, slug, revision)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +270,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	sequence := number + 1
 	if tx != nil {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0)+1 FROM storage.problem_file_revisions WHERE problem_slug=$1`, slug).Scan(&sequence); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(f.revision_no),0)+1 FROM storage.problem_file_revisions f WHERE f.problem_slug=$1 OR EXISTS(SELECT 1 FROM problem.revisions r JOIN problem.problems p ON p.id=r.problem_id WHERE p.slug=$1 AND r.file_manifest_id=f.id)`, slug).Scan(&sequence); err != nil {
 			return err
 		}
 	}

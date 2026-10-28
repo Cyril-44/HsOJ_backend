@@ -52,11 +52,11 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	where := []string{"s.deleted_at IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	if query.ProblemSlug != "" {
-		where = append(where, "s.data->'submission'->>'problemSlug'="+param(strings.ToLower(strings.TrimSpace(query.ProblemSlug))))
+		where = append(where, "s.data->'submission'->>'problemId'=(SELECT id::text FROM problem.problems WHERE slug="+param(strings.ToLower(strings.TrimSpace(query.ProblemSlug)))+")")
 	}
 	if text := strings.ToLower(strings.TrimSpace(query.Q)); text != "" {
 		value := param(text)
-		where = append(where, "(strpos(lower(s.data->'submission'->>'problemSlug'),"+value+")>0 OR starts_with(s.id,"+value+"))")
+		where = append(where, "(strpos(lower(COALESCE(p.slug,s.data->'submission'->>'problemSlug')),"+value+")>0 OR starts_with(s.id,"+value+"))")
 	}
 	if len(query.UserIDs) > 0 {
 		ids := []string{}
@@ -84,9 +84,9 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 			where = append(where, "s.data->'submission'->>'teamId'="+team)
 		}
 	}
-	rows, err := s.db.Query(`SELECT s.data->'submission',
+	rows, err := s.db.Query(`SELECT (s.data->'submission')||jsonb_build_object('problemSlug',COALESCE(p.slug,s.data->'submission'->>'problemSlug')),
  (r.data->'revision')-'cases'-'compileOutput'-'progress' || jsonb_build_object('cases','[]'::jsonb,'maxTimeMs',COALESCE((SELECT max((c->>'timeMs')::bigint) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.data->'revision'->'cases')='array' THEN r.data->'revision'->'cases' ELSE '[]'::jsonb END) c),0))
- FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE `+strings.Join(where, " AND "), args...)
+ FROM judge.submissions s LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE `+strings.Join(where, " AND "), args...)
 	if err != nil {
 		return nil, 0, err
 	}
