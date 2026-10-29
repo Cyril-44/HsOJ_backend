@@ -55,7 +55,7 @@ func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domai
 		out = append(out, domain.ContestSubmission{
 			ID: item.ID, UserID: item.UserID, ProblemSlug: item.ProblemSlug,
 			CreatedAt: item.CreatedAt, Status: string(item.Status),
-			Verdict: item.Verdict, VerdictCode: item.VerdictCode, Score: item.Score, FinishedAt: item.FinishedAt,
+			Verdict: item.Verdict, VerdictCode: item.VerdictCode, Score: item.Score, FinishedAt: item.FinishedAt, TotalTimeMS: item.TotalTimeMS,
 		})
 	}
 	return out
@@ -188,6 +188,30 @@ func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": views})
 }
 
+// Contest records retain the normal owner/manager visibility and result policy.
+func (s *Server) contestSubmissions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "contestId"))
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid contest id", nil)
+		return
+	}
+	if _, err := s.domainService.ContestAccess(u.ID, id, time.Now().UTC()); err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	query := r.URL.Query()
+	query.Set("contestId", id.String())
+	query.Set("scope", "mine")
+	query.Del("teamId")
+	query.Del("subject")
+	if query.Get("page") == "" {
+		query.Set("page", "1")
+	}
+	r.URL.RawQuery = query.Encode()
+	s.submissions(w, r)
+}
+
 func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
@@ -198,6 +222,10 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	var input submissionRequest
 	if decodeSubmission(w, r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
+		return
+	}
+	if input.TeamID != nil && *input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest submissions must be private personal submissions", nil)
 		return
 	}
 	now := time.Now().UTC()
@@ -216,10 +244,6 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	teamID := uuid.Nil
-	if input.TeamID != nil {
-		teamID = *input.TeamID
-	}
 	var publisher judge.JobPublisher
 	if s.redis != nil {
 		publisher = func(ctx context.Context, job judge.Job) error {
@@ -228,9 +252,9 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
-		Actor: u.ID, TeamID: teamID, ContestID: contestID, ProblemSlug: target.ProblemSlug,
+		Actor: u.ID, ContestID: contestID, ProblemSlug: target.ProblemSlug,
 		Language: input.Language, Answers: input.Answers, SourceText: input.Source, PartnerSourceText: input.PartnerSource,
-		DefaultOpen:    u.DefaultCodeOpen,
+		DefaultOpen:    false,
 		OpenSource:     input.OpenSource,
 		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),

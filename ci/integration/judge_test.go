@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -38,6 +39,18 @@ func (testObjects) Put(_ context.Context, _ uuid.UUID, slug, content, _ string) 
 }
 func (testObjects) Record(string) (judge.StoredObject, bool)    { return judge.StoredObject{}, false }
 func (testObjects) Get(context.Context, string) (string, error) { return "", storage.ErrNotFound }
+
+type sqlContestProblemStore struct {
+	*problem.Service
+	domains *domain.Service
+}
+
+func (s sqlContestProblemStore) ContestInputs(actor, id uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
+	if err := s.domains.CheckContestSubmission(actor, id, slug, time.Now().UTC()); err != nil {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
+	}
+	return s.PublishedInputs(actor, slug)
+}
 
 func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if os.Getenv("LIVE_DATABASE_URL") == "" {
@@ -79,7 +92,8 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := func() *judge.Service {
-		s := judge.NewService(problems, sqlJudgeIdentities{accounts, domains})
+		s := judge.NewService(sqlContestProblemStore{problems, domains}, sqlJudgeIdentities{accounts, domains})
+		s.SetContestVisibilitySource(domains)
 		s.SetObjectStore(testObjects{})
 		s.SetStorageInfo("127.0.0.1:9000", "fixture", false)
 		if err := s.UseDatabase(db.DB); err != nil {
@@ -132,9 +146,17 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err := first.ApplyProgress("1-1", live); err != nil {
 		t.Fatal(err)
 	}
+	live.Phase = judge.ProgressCompiled
+	if err := open().ApplyProgress("1-2", live); err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := second.View(owner.ID, view.ID)
+	if err != nil || compiled.CurrentRevision.CompilationFinishedAt == nil || compiled.CurrentRevision.CompilationStatus != "succeeded" {
+		t.Fatal("compilation checkpoint did not survive restart", err)
+	}
 	live.Phase = judge.ProgressCaseStarted
 	live.Case = &judge.CaseProgress{CaseID: sent.Tests[0].CaseID, CaseNo: 1}
-	if err := second.ApplyProgress("1-2", live); err != nil {
+	if err := second.ApplyProgress("1-3", live); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := open().View(owner.ID, view.ID)
@@ -144,7 +166,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	live.Phase = judge.ProgressCaseFinished
 	live.Case.Verdict = "accepted"
 	live.Case.Score = 100
-	if err := open().ApplyProgress("1-3", live); err != nil {
+	if err := open().ApplyProgress("1-4", live); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err = open().View(owner.ID, view.ID)
@@ -152,7 +174,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal("live scoring did not persist")
 	}
 	var progressHistory int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.revisions' AND entity_id=$1 AND action='ApplyProgress'`, view.CurrentRevision.ID.String()).Scan(&progressHistory); err != nil || progressHistory != 3 {
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.revisions' AND entity_id=$1 AND action='ApplyProgress'`, view.CurrentRevision.ID.String()).Scan(&progressHistory); err != nil || progressHistory != 4 {
 		t.Fatalf("missing immutable progress history: %d %v", progressHistory, err)
 	}
 	results := judge.JobResult{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseCount: 1, Verdict: "accepted", Score: 100, CaseResults: []judge.CaseResult{{JobID: sent.JobID, RunID: sent.RunID, CaseID: sent.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
@@ -362,4 +384,81 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Exercise the real filtered SQL feed and stable CSP projection across instances.
+	now := time.Now().UTC()
+	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{Name: "SQL CSP", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 200}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statsBefore, statesBefore, err := open().ProblemReadStats(owner.ID, []uuid.UUID{detail.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	practiceBefore, _ := json.Marshal([]any{statsBefore, statesBefore})
+	contestRequest := request
+	contestRequest.ContestID = contest.ID
+	contestRequest.DefaultOpen = true
+	contestRequest.IdempotencyKey = uuid.NewString()
+	sealed, err := open().Create(ctx, contestRequest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealed.TeamID != uuid.Nil || sealed.CurrentRevision.IsOpenSource {
+		t.Fatal("SQL contest submission is not private/personal")
+	}
+	progress := judge.JobProgress{JobID: sealed.CurrentRevision.JobID.String(), RunID: sealed.CurrentRevision.RunID, Attempt: 1, Phase: judge.ProgressCompiled}
+	if err := open().ApplyProgress("600-1", progress); err != nil {
+		t.Fatal(err)
+	}
+	before, err := open().View(owner.ID, sealed.ID)
+	if err != nil || before.CurrentRevision.CompilationStatus != "succeeded" {
+		t.Fatal("SQL compile checkpoint missing", err)
+	}
+	beforeJSON, _ := json.Marshal(before)
+	_, contestData, err := problems.PublishedInputs(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress.Phase = judge.ProgressCaseStarted
+	progress.Case = &judge.CaseProgress{CaseID: contestData.Groups[0].Cases[0].ID.String(), CaseNo: 1}
+	if err := open().ApplyProgress("600-2", progress); err != nil {
+		t.Fatal(err)
+	}
+	terminal := judge.JobResult{JobID: progress.JobID, RunID: progress.RunID, Attempt: 1, Verdict: "accepted", Score: 100, CaseCount: 1, TotalTimeMS: 123, CaseResults: []judge.CaseResult{{JobID: progress.JobID, RunID: progress.RunID, CaseID: progress.Case.CaseID, CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 123}}}
+	if err := open().ApplyResult(terminal); err != nil {
+		t.Fatal(err)
+	}
+	after, err := open().View(owner.ID, sealed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterJSON, _ := json.Marshal(after)
+	if string(beforeJSON) != string(afterJSON) {
+		t.Fatal("SQL result completion changed sealed CSP representation")
+	}
+	statsAfter, statesAfter, err := open().ProblemReadStats(owner.ID, []uuid.UUID{detail.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	practiceAfter, _ := json.Marshal([]any{statsAfter, statesAfter})
+	if string(practiceAfter) != string(practiceBefore) {
+		t.Fatal("SQL contest completion changed ordinary problem statistics")
+	}
+	feed := open().ContestSubmissions(contest.ID)
+	if len(feed) != 1 || feed[0].ID != sealed.ID || feed[0].TotalTimeMS != 123 || feed[0].Status != judge.SubmissionStatusDone || feed[0].Score != 10 {
+		t.Fatalf("scoped SQL scoreboard feed: %+v", feed)
+	}
+	page, total, err := open().ListPaged(owner.ID, judge.SubmissionQuery{ContestID: contest.ID, Page: 1, PageSize: 1})
+	if err != nil || total != 1 || len(page) != 1 || page[0].ID != sealed.ID || page[0].CurrentRevision.CompilationStatus != "succeeded" {
+		t.Fatalf("scoped SQL contest page: %+v %d %v", page, total, err)
+	}
+	end := time.Now().UTC().Add(-time.Second)
+	if _, err := domains.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{EndsAt: &end, Reason: "complete SQL fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	revealed, err := open().View(owner.ID, sealed.ID)
+	if err != nil || revealed.ResultVisibility != "full" || revealed.CurrentRevision.TotalTimeMS != 123 || revealed.CurrentRevision.Score != 10 {
+		t.Fatal("SQL contest end did not reveal results", err)
+	}
+
 }

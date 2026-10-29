@@ -67,6 +67,19 @@ func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 		// its own artifact and is the only diagnostic allowed in contest views.
 		r.Message = ""
 		if !results {
+			wasRunning := r.Status != SubmissionStatusQueued
+			r.Status = SubmissionStatusQueued
+			r.CompilationStatus = "pending"
+			if r.Progress != nil || wasRunning {
+				r.Status = SubmissionStatusRunning
+				r.CompilationStatus = "compiling"
+			}
+			if r.CompilationFinishedAt != nil {
+				r.Status, r.CompilationStatus = SubmissionStatusDone, "succeeded"
+				if r.CompileOutput != nil {
+					r.Status, r.CompilationStatus = SubmissionStatusFailed, "failed"
+				}
+			}
 			r.Verdict, r.VerdictCode = "submitted", "pending"
 			r.Score, r.MaxScore, r.SubtaskResults = 0, nil, nil
 			r.TotalTimeMS, r.MaxTimeMS, r.PeakMemoryKB = 0, 0, 0
@@ -74,6 +87,12 @@ func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 		}
 		if r.ID == view.CurrentRevisionID {
 			view.CurrentRevision = *r
+		}
+	}
+	if !results {
+		view.UpdatedAt = view.CurrentRevision.CreatedAt
+		if view.CurrentRevision.CompilationFinishedAt != nil {
+			view.UpdatedAt = *view.CurrentRevision.CompilationFinishedAt
 		}
 	}
 }

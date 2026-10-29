@@ -8,3 +8,4 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_domain ON problem.acl_entrie
 CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;

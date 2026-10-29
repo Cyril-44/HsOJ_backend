@@ -74,7 +74,7 @@ func TestFakePenaltyOnlyAddsRankingTime(t *testing.T) {
 	now := time.Now().UTC()
 	start := now.Add(-time.Hour)
 	c := Contest{Format: FormatACM, StartsAt: start, PenaltyMinutes: 20, PenaltyMode: "score", Problems: []ContestProblem{{Label: "A", ProblemSlug: "alpha"}}}
-	items := []ContestSubmission{{ProblemSlug: "alpha", Verdict: "compile_error", CreatedAt: start.Add(time.Minute)}, {ProblemSlug: "alpha", Verdict: "wrong_answer", CreatedAt: start.Add(2 * time.Minute)}, {ProblemSlug: "alpha", Verdict: "accepted", CreatedAt: start.Add(3 * time.Minute)}}
+	items := []ContestSubmission{{ProblemSlug: "alpha", Status: "failed", Verdict: "compile_error", CreatedAt: start.Add(time.Minute)}, {ProblemSlug: "alpha", Status: "done", Verdict: "wrong_answer", CreatedAt: start.Add(2 * time.Minute)}, {ProblemSlug: "alpha", Status: "done", Verdict: "accepted", CreatedAt: start.Add(3 * time.Minute)}}
 	if got := buildScoreboardEntry(c, uuid.New(), items, false, time.Time{}); got.PenaltyMinutes != 23 {
 		t.Fatalf("fake penalty or compiler exclusion: %+v", got)
 	}

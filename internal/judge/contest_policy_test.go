@@ -83,3 +83,56 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 		t.Fatal("manager policy or contest file restriction changed", err)
 	}
 }
+
+// Compiled views remain byte-for-byte stable through every testcase and the
+// terminal result. This also freezes updatedAt, not only the visible score.
+func TestContestCompilationCheckpointHidesJudgingDuration(t *testing.T) {
+	s, owner, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
+	s.items[view.ID].ContestID = uuid.New()
+	s.SetContestVisibilitySource(&contestPolicyFixture{manager: uuid.New()})
+	event := JobProgress{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Phase: ProgressCompiling}
+	if err := s.ApplyProgress("100-1", event); err != nil {
+		t.Fatal(err)
+	}
+	event.Phase = ProgressCompiled
+	if err := s.ApplyProgress("100-2", event); err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := s.View(owner, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compiled.CurrentRevision.CompilationStatus != "succeeded" || compiled.CurrentRevision.Status != SubmissionStatusDone || compiled.CurrentRevision.CompilationFinishedAt == nil {
+		t.Fatalf("compile checkpoint not immediately visible: %+v", compiled)
+	}
+	before, _ := json.Marshal(compiled)
+	event.Phase = ProgressCaseStarted
+	event.Case = &CaseProgress{CaseID: ids[0][0], CaseNo: 1}
+	if err := s.ApplyProgress("100-3", event); err != nil {
+		t.Fatal(err)
+	}
+	event.Phase = ProgressCaseFinished
+	event.Case.Verdict = "accepted"
+	event.Case.Score = 100
+	event.Case.TimeMS = 987
+	if err := s.ApplyProgress("100-4", event); err != nil {
+		t.Fatal(err)
+	}
+	during, _ := s.View(owner, view.ID)
+	raw, _ := json.Marshal(during)
+	if string(raw) != string(before) {
+		t.Fatalf("testcase progress changed CSP view:\n%s\n%s", before, raw)
+	}
+	result := JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, TotalTimeMS: 987, Score: 100, CaseResults: []CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 987}}}
+	if err := s.ApplyResult(result); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.ProblemStats()) != 0 || len(s.ProblemActorStatus(owner)) != 0 {
+		t.Fatal("contest completion leaked via practice statistics")
+	}
+	final, _ := s.View(owner, view.ID)
+	raw, _ = json.Marshal(final)
+	if string(raw) != string(before) {
+		t.Fatalf("terminal result revealed judging completion:\n%s\n%s", before, raw)
+	}
+}

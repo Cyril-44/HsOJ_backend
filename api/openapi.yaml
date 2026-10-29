@@ -1903,6 +1903,27 @@ paths:
         "404":
           description: Contest, label or problem not found
       x-required-roles: [authenticated]
+  /contests/{contestId}/submissions:
+    get:
+      summary: List private submissions within a contest
+      description: Server-scoped contest filtering, search and pagination. Participants see their own records; contest managers see all records. CSP exposes compilation status only until the end, including to managers. Sources remain private and testcase files are never exposed.
+      tags: [Contests]
+      parameters:
+        - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: q, in: query, schema: {type: string}}
+        - {name: user, in: query, schema: {type: string}}
+        - {name: problemSlug, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: One page of authorized submissions
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}
+        '400': {description: Invalid contest ID or query filter}
+        '403': {description: Contest access denied}
+        '404': {description: Contest not found}
   /contests/{contestId}/submit:
     post:
       summary: Submit code or answer files to a contest problem and create submission revision 1
@@ -5943,7 +5964,7 @@ components:
     SubmissionRevision:
       type: object
       required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, createdAt]
-      description: CSP participant views omit all judging metrics, verdicts, cases and progress until the contest ends. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
+      description: CSP views (including managers) omit all judging metrics, verdicts, cases and progress until the contest ends. Status becomes done or failed immediately at the durable compilation checkpoint; updatedAt remains fixed and SSE suppresses identical sealed snapshots, hiding test execution duration. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
       oneOf:
         - required: [resultVisibility]
           properties:
@@ -5953,6 +5974,8 @@ components:
             resultVisibility: {enum: [full]}
       properties:
         resultVisibility: {type: string, enum: [full, compile_only]}
+        compilationFinishedAt: {type: string, format: date-time, description: Immutable compilation checkpoint for this evaluation run.}
+        compilationStatus: {type: string, enum: [pending, compiling, succeeded, failed]}
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}
         trigger: {type: string, enum: [submit, rejudge, appeal, admin]}
@@ -6419,11 +6442,6 @@ components:
         partnerSource:
           type: string
           description: Required for dual-source communication problems, rejected otherwise.
-        openSource: {type: boolean}
-        teamId:
-          type: string
-          format: uuid
-          description: Optional team subject; defaults to the submitting user.
         reason: {type: string, maxLength: 2048}
     ScoreboardFreeze:
       type: object
@@ -6437,8 +6455,10 @@ components:
           description: True when the viewer is a contest manager/admin and sees the live board.
     ScoreboardProblemEntry:
       type: object
-      required: [label, score]
+      required: [label, score, runtimeMs]
       properties:
+        submissionId: {type: string, format: uuid, description: Selected scoring submission; detail access still requires owner or contest-manager permission.}
+        runtimeMs: {type: integer, format: int64, minimum: 0, description: Total testcase CPU time of the selected submission.}
         label: {type: string}
         score: {type: number}
         isSolved: {type: boolean}
@@ -6450,8 +6470,9 @@ components:
           description: True when this cell changed inside the ACM freeze window and is masked.
     ScoreboardEntry:
       type: object
-      required: [rank, userId, problems]
+      required: [rank, userId, problems, runtimeMs]
       properties:
+        runtimeMs: {type: integer, format: int64, minimum: 0, description: Sum of selected scoring submissions runtime.}
         rank: {type: integer}
         userId: {type: string, format: uuid}
         displayName: {type: string}

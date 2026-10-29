@@ -49,7 +49,7 @@ func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAcce
 		Manage: manage, Registered: registered,
 		ReadProblems: manage || eligible && c.Running(now),
 		Submit:       c.Running(now) && (manage || eligible && (registered || c.Participation == ParticipationOpen)),
-		Scoreboard:   !c.HideScoreboard && (manage || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)),
+		Scoreboard:   !c.HideScoreboard && (c.Format != FormatCSP || !now.Before(c.EndsAt)) && (manage || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)),
 	}, nil
 }
 
@@ -61,7 +61,7 @@ func (s *Service) ContestSubmissionAccess(actor, id uuid.UUID, now time.Time) (m
 	if err != nil || !ok {
 		return false, false, false
 	}
-	return access.Manage, access.Manage || c.Format != FormatCSP || !now.Before(c.EndsAt),
+	return access.Manage, c.Format != FormatCSP || !now.Before(c.EndsAt),
 		!c.HideScoreboard && c.Visibility == VisibilityGlobal && (!now.Before(c.EndsAt) || c.Format == FormatFullyOpen && c.ScoreboardVisibility == ScoreboardLive)
 }
 

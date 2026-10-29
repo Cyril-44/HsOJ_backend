@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"hsoj/internal/problem"
@@ -125,4 +126,40 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 		query.Subject = ""
 	}
 	return next.ListPaged(actor, query)
+}
+
+// The scoreboard needs current metrics only, never source or testcase artifacts.
+func (s *Service) contestSubmissionsDatabase(id uuid.UUID) ([]ContestSubmission, error) {
+	rows, err := s.db.Query(`SELECT s.id, s.data->'submission'->>'userId', COALESCE(p.slug,s.data->'submission'->>'problemSlug'), s.data->'submission'->>'createdAt',
+ r.data->'revision'->>'status', r.data->'revision'->>'verdict', COALESCE((r.data->'revision'->>'score')::float8,0), COALESCE((r.data->'revision'->>'totalTimeMs')::bigint,0), r.data->'revision'->>'finishedAt'
+ FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
+ LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid
+ WHERE s.deleted_at IS NULL AND s.data->'submission'->>'contestId'=$1 ORDER BY s.data->'submission'->>'createdAt',s.id`, id.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContestSubmission{}
+	for rows.Next() {
+		var item ContestSubmission
+		var created string
+		var finished *string
+		if err := rows.Scan(&item.ID, &item.UserID, &item.ProblemSlug, &created, &item.Status, &item.Verdict, &item.Score, &item.TotalTimeMS, &finished); err != nil {
+			return nil, err
+		}
+		item.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			return nil, err
+		}
+		if finished != nil {
+			t, e := time.Parse(time.RFC3339Nano, *finished)
+			if e != nil {
+				return nil, e
+			}
+			item.FinishedAt = &t
+		}
+		item.VerdictCode = VerdictCode(item.Verdict)
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }

@@ -34,7 +34,7 @@ func (s *Service) ProblemReadStats(actor uuid.UUID, ids []uuid.UUID) (map[uuid.U
  bool_or(s.data->'submission'->>'userId'=$2 AND COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000'),
  bool_or(s.data->'submission'->>'userId'=$2 AND COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000' AND r.data->'revision'->>'verdictCode'='accepted')
  FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
- WHERE s.deleted_at IS NULL AND s.data->'submission'->>'problemId'=ANY($1::text[]) AND r.data->'revision'->>'status' IN ('done','failed')
+ WHERE s.deleted_at IS NULL AND COALESCE(s.data->'submission'->>'contestId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000' AND s.data->'submission'->>'problemId'=ANY($1::text[]) AND r.data->'revision'->>'status' IN ('done','failed')
  GROUP BY s.data->'submission'->>'problemId'`, keys, actor.String())
 	if err != nil {
 		return nil, nil, err

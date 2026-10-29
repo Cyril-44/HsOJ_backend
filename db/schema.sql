@@ -256,3 +256,5 @@ CREATE INDEX problem_acl_domain ON problem.acl_entries(domain_id,revision_id);
 CREATE INDEX problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
 CREATE INDEX domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
+
+CREATE INDEX judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;

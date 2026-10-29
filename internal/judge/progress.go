@@ -127,7 +127,14 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 		} else {
 			r.CaseResults = append([]CaseRecord(nil), r.CaseResults...)
 		}
+		if event.Phase == ProgressCompiled && r.CompilationFinishedAt == nil {
+			now := time.Now().UTC()
+			r.CompilationFinishedAt, r.CompilationStatus = &now, "succeeded"
+		}
 		phase := "compiling"
+		if r.CompilationFinishedAt != nil {
+			phase = "judging"
+		}
 		if event.Case != nil {
 			phase = "judging"
 			c := event.Case

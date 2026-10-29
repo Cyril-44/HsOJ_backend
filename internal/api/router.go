@@ -498,6 +498,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
+			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -1546,8 +1547,18 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	view, err := s.judgeService.View(u.ID, id)
+	var previous []byte
 	if err == nil {
 		writeEvent(w, flusher, "submission.snapshot", view)
+		previous, _ = json.Marshal(view)
+	}
+	writeChanged := func(current judge.SubmissionView) {
+		raw, err := json.Marshal(current)
+		if err != nil || current.ResultVisibility == "compile_only" && bytes.Equal(previous, raw) {
+			return
+		}
+		previous = raw
+		writeEvent(w, flusher, "submission.updated", current)
 	}
 	for {
 		select {
@@ -1555,8 +1566,12 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-heartbeat.C:
 			// Keep the connection alive through proxies and recheck permissions.
-			if _, err := s.judgeService.View(u.ID, id); err != nil {
+			current, err := s.judgeService.View(u.ID, id)
+			if err != nil {
 				return
+			}
+			if view.ResultVisibility == "compile_only" {
+				writeChanged(current)
 			}
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
 				return
@@ -1572,7 +1587,7 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 			if viewErr != nil {
 				return
 			}
-			writeEvent(w, flusher, "submission.updated", current)
+			writeChanged(current)
 		}
 	}
 }

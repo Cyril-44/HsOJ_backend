@@ -199,13 +199,9 @@ func TestScoreboardCSPHiddenThenLastBasis(t *testing.T) {
 	if _, err := f.service.Scoreboard(f.userA, f.team.ID, f.contest.ID, now); !errors.Is(err, ErrScoreboardHidden) {
 		t.Fatalf("csp board must be hidden during the contest: %v", err)
 	}
-	// ...but the contest manager (the creator) always sees the live board.
-	managerBoard, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now)
-	if err != nil {
-		t.Fatalf("manager must see the hidden board: %v", err)
-	}
-	if managerBoard.Entries[0].TotalScore != 90 {
-		t.Fatalf("manager board uses last submission: %+v", managerBoard.Entries[0])
+	// CSP stays sealed for managers as well: their own timings cannot escape via the board.
+	if _, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now); !errors.Is(err, ErrScoreboardHidden) {
+		t.Fatal("CSP manager board disclosed live judging", err)
 	}
 	// After the contest ends the board becomes public and keeps the
 	// last-submission basis.
@@ -327,5 +323,32 @@ func TestScoreboardDomainVisibilityGuards(t *testing.T) {
 	// Cross-domain lookups are 404s, not leaks.
 	if _, err := f.service.Scoreboard(f.userA, GlobalDomainID, f.contest.ID, now); !errors.Is(err, ErrContestNotFound) {
 		t.Fatalf("mismatched domain must be a 404: %v", err)
+	}
+}
+
+func TestScoreboardSelectsMatchingSubmissionAndRuntime(t *testing.T) {
+	start := time.Now().UTC().Add(-time.Hour)
+	first, best, last := uuid.New(), uuid.New(), uuid.New()
+	items := []ContestSubmission{
+		{ID: first, ProblemSlug: "alpha", Status: "done", Verdict: "wrong_answer", Score: 30, TotalTimeMS: 11, CreatedAt: start.Add(time.Minute)},
+		{ID: best, ProblemSlug: "alpha", Status: "done", Verdict: "accepted", Score: 100, TotalTimeMS: 22, CreatedAt: start.Add(2 * time.Minute)},
+		{ID: last, ProblemSlug: "alpha", Status: "done", Verdict: "wrong_answer", Score: 50, TotalTimeMS: 33, CreatedAt: start.Add(3 * time.Minute)},
+		{ID: uuid.New(), ProblemSlug: "alpha", Status: "running", Verdict: "running", Score: 100, TotalTimeMS: 999, CreatedAt: start.Add(4 * time.Minute)},
+	}
+	for _, format := range []ContestFormat{FormatFullyOpen, FormatNOI, FormatCF, FormatCSP, FormatACM} {
+		c := Contest{Format: format, StartsAt: start, PenaltyMinutes: 20, Problems: []ContestProblem{{Label: "A", ProblemSlug: "alpha", Points: 100}}}
+		got := buildScoreboardEntry(c, uuid.New(), items, false, time.Time{})
+		expected, runtime := best, int64(22)
+		if format == FormatCSP {
+			expected, runtime = last, 33
+		}
+		cell := got.Problems[0]
+		if cell.SubmissionID == nil || *cell.SubmissionID != expected || cell.RuntimeMS != runtime || got.RuntimeMS != runtime || cell.Attempts != 3 {
+			t.Fatalf("%s score/link/runtime mismatch: %+v", format, got)
+		}
+		frozen := buildScoreboardEntry(c, uuid.New(), items, true, start.Add(90*time.Second)).Problems[0]
+		if !frozen.Frozen || frozen.SubmissionID == nil || *frozen.SubmissionID != first || frozen.RuntimeMS != 11 {
+			t.Fatalf("freeze leaked selected result: %+v", frozen)
+		}
 	}
 }

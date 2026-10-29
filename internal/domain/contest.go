@@ -145,6 +145,7 @@ type ContestSubmission struct {
 	Score       float64    `json:"score"`
 	VerdictCode string     `json:"verdictCode"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	TotalTimeMS int64      `json:"totalTimeMs"`
 }
 
 type ContestInput struct {
@@ -1114,6 +1115,8 @@ type FreezeInfo struct {
 }
 
 type ScoreboardProblemEntry struct {
+	SubmissionID   *uuid.UUID `json:"submissionId,omitempty"`
+	RuntimeMS      int64      `json:"runtimeMs"`
 	Label          string     `json:"label"`
 	Score          float64    `json:"score"`
 	IsSolved       bool       `json:"isSolved"`
@@ -1124,6 +1127,7 @@ type ScoreboardProblemEntry struct {
 }
 
 type ScoreboardEntry struct {
+	RuntimeMS      int64                    `json:"runtimeMs"`
 	Rank           int                      `json:"rank"`
 	UserID         uuid.UUID                `json:"userId"`
 	DisplayName    string                   `json:"displayName,omitempty"`
@@ -1203,7 +1207,7 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 
 	// csp/noi keep the board sealed until the contest ends; managers and
 	// domain/platform admins always see the live board.
-	if c.DeletedAt != nil || c.HideScoreboard || !privileged && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
+	if c.DeletedAt != nil || c.HideScoreboard || (c.Format == FormatCSP || !privileged) && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
 		return Scoreboard{}, ErrScoreboardHidden
 	}
 
@@ -1310,7 +1314,7 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 			hasLateSubmissions[index] = true
 			continue
 		}
-		if submission.Verdict != "" && submission.Verdict != "queued" {
+		if submission.Status == "done" || submission.Status == "failed" {
 			finished = append(finished, submission)
 		}
 	}
@@ -1323,10 +1327,13 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 			wrong[index]++
 		}
 		target.Attempts++
+		selected := target.SubmissionID == nil
 		switch c.Format {
 		case FormatACM:
 			if submission.Verdict == "accepted" && !target.IsSolved {
 				target.IsSolved = true
+				selected = true
+				target.Score = c.Problems[index].Points
 				solvedAt := submission.CreatedAt
 				target.FirstSolvedAt = &solvedAt
 				target.PenaltyMinutes = int(submission.CreatedAt.Sub(c.StartsAt).Minutes())
@@ -1335,19 +1342,32 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 				}
 			}
 		case FormatCSP:
+			selected = true
 			target.Score = submission.Score // last submission counts
+			target.IsSolved = submission.Verdict == "accepted"
 			if submission.Verdict == "accepted" && target.FirstSolvedAt == nil {
 				solvedAt := submission.CreatedAt
 				target.FirstSolvedAt = &solvedAt
 			}
 		default: // fully_open / noi: best score, first accepted breaks ties
 			if submission.Score > target.Score {
+				selected = true
 				target.Score = submission.Score
 			}
 			if submission.Verdict == "accepted" && target.FirstSolvedAt == nil {
 				solvedAt := submission.CreatedAt
 				target.FirstSolvedAt = &solvedAt
 				target.IsSolved = true
+			}
+		}
+		if selected {
+			id := submission.ID
+			target.SubmissionID, target.RuntimeMS = &id, submission.TotalTimeMS
+			if c.Format != FormatACM {
+				target.PenaltyMinutes = int(submission.CreatedAt.Sub(c.StartsAt).Minutes())
+				if c.PenaltyMode != "submission_lock" {
+					target.PenaltyMinutes += wrong[index] * c.PenaltyMinutes
+				}
 			}
 		}
 		if submission.Score > running[index] {
@@ -1360,6 +1380,7 @@ func buildScoreboardEntry(c Contest, userID uuid.UUID, items []ContestSubmission
 			problem.Frozen = true
 		}
 		entry.TotalScore += problem.Score
+		entry.RuntimeMS += problem.RuntimeMS
 		if problem.IsSolved {
 			entry.SolvedCount++
 			entry.PenaltyMinutes += problem.PenaltyMinutes

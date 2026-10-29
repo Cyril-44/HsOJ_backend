@@ -108,7 +108,7 @@ change.
     Registered contestants use contest submission endpoints for linked problems;
     ordinary submission and IDE paths must not bypass competition rules.
     CSP participant results expose only compilation information until the end,
-    including history, lists and live events. Every contest format hides all
+    including history, lists and live events. Compilation completion must be published before testcase execution; sealed status/timestamps and SSE must not disclose later judgment completion. Contest submissions are private and personal; clients cannot select a team or publish source. Every contest format hides all
     testcase file details and downloads, including stored artifact UUIDs.
     Managers can edit contest rules; invalid edits must be atomic and successful
     edits retain immutable history. Zero freeze/penalty values are meaningful.

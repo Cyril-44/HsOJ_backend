@@ -72,27 +72,29 @@ type SubmissionInput struct {
 }
 
 type SubmissionRevision struct {
-	ResultVisibility   string           `json:"resultVisibility,omitempty"`
-	ID                 uuid.UUID        `json:"id"`
-	RevisionNo         int              `json:"revisionNo"`
-	Trigger            string           `json:"trigger"`
-	JobID              uuid.UUID        `json:"jobId"`
-	RunID              string           `json:"runId"`
-	ProblemRevisionID  uuid.UUID        `json:"problemRevisionId"`
-	TestdataRevisionID uuid.UUID        `json:"testdataRevisionId"`
-	SourceSHA256       string           `json:"sourceSha256"`
-	IsOpenSource       bool             `json:"isOpenSource"`
-	RequestedBy        uuid.UUID        `json:"requestedBy"`
-	Reason             string           `json:"reason,omitempty"`
-	Status             SubmissionStatus `json:"status"`
-	Verdict            string           `json:"verdict"`
-	VerdictCode        string           `json:"verdictCode,omitempty"`
-	Score              float64          `json:"score"`
-	MaxScore           *float64         `json:"maxScore,omitempty"`
-	SubtaskResults     []SubtaskResult  `json:"subtaskResults,omitempty"`
-	Message            string           `json:"message,omitempty"`
-	CompileOutput      *Artifact        `json:"compileOutput,omitempty"`
-	TotalTimeMS        int64            `json:"totalTimeMs"`
+	ResultVisibility      string           `json:"resultVisibility,omitempty"`
+	CompilationFinishedAt *time.Time       `json:"compilationFinishedAt,omitempty"`
+	CompilationStatus     string           `json:"compilationStatus,omitempty"`
+	ID                    uuid.UUID        `json:"id"`
+	RevisionNo            int              `json:"revisionNo"`
+	Trigger               string           `json:"trigger"`
+	JobID                 uuid.UUID        `json:"jobId"`
+	RunID                 string           `json:"runId"`
+	ProblemRevisionID     uuid.UUID        `json:"problemRevisionId"`
+	TestdataRevisionID    uuid.UUID        `json:"testdataRevisionId"`
+	SourceSHA256          string           `json:"sourceSha256"`
+	IsOpenSource          bool             `json:"isOpenSource"`
+	RequestedBy           uuid.UUID        `json:"requestedBy"`
+	Reason                string           `json:"reason,omitempty"`
+	Status                SubmissionStatus `json:"status"`
+	Verdict               string           `json:"verdict"`
+	VerdictCode           string           `json:"verdictCode,omitempty"`
+	Score                 float64          `json:"score"`
+	MaxScore              *float64         `json:"maxScore,omitempty"`
+	SubtaskResults        []SubtaskResult  `json:"subtaskResults,omitempty"`
+	Message               string           `json:"message,omitempty"`
+	CompileOutput         *Artifact        `json:"compileOutput,omitempty"`
+	TotalTimeMS           int64            `json:"totalTimeMs"`
 	// Derived on read, so historical rows do not need to be rewritten.
 	MaxTimeMS       int64               `json:"maxTimeMs,omitempty"`
 	PeakMemoryKB    int64               `json:"peakMemoryKb"`
@@ -235,6 +237,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if s.problems == nil || s.identities == nil {
 		return SubmissionView{}, ErrJudgeUnavailable
 	}
+	if input.ContestID != uuid.Nil && (input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource) {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
 	if input.TeamID != uuid.Nil && !s.identities.IsTeamMember(input.TeamID, input.Actor) {
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
@@ -318,6 +323,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	if input.OpenSource != nil {
 		isOpen = *input.OpenSource
+	}
+	if input.ContestID != uuid.Nil {
+		isOpen = false
 	}
 	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
 	if len(idempotencyKey) > 255 {
@@ -638,10 +646,9 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	if query.Scope != "public" {
 		return true
 	}
-	// Public plaza.  Contest submissions: only globally visible contests
-	// with live scoreboards and public own scores.
+	// Contest submissions stay in personal/contest records, never the public plaza.
 	if stored.ContestID != uuid.Nil {
-		return s.contestVisibility != nil && s.contestVisibility.ContestPubliclyVisible(stored.ContestID)
+		return false
 	}
 	// Practice submissions require both the caller's own access and a
 	// sitewide ACL viewing audience.
@@ -669,6 +676,9 @@ func (s *Service) ProblemStats() map[uuid.UUID]problem.ProblemStats {
 	defer s.mu.RUnlock()
 	out := map[uuid.UUID]problem.ProblemStats{}
 	for _, stored := range s.items {
+		if stored.ContestID != uuid.Nil {
+			continue
+		}
 		revision := stored.currentRevision()
 		if revision.Status != SubmissionStatusDone && revision.Status != SubmissionStatusFailed {
 			continue
@@ -702,7 +712,7 @@ func (s *Service) ProblemActorStatus(actor uuid.UUID) map[uuid.UUID]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, stored := range s.items {
-		if stored.UserID != actor || stored.TeamID != uuid.Nil {
+		if stored.UserID != actor || stored.TeamID != uuid.Nil || stored.ContestID != uuid.Nil {
 			continue
 		}
 		revision := stored.currentRevision()
@@ -730,6 +740,7 @@ type ContestSubmission struct {
 	Score       float64
 	VerdictCode string
 	FinishedAt  *time.Time
+	TotalTimeMS int64
 }
 
 // ContestSubmissions returns every submission linked to a contest in
@@ -737,12 +748,11 @@ type ContestSubmission struct {
 // filtering happens in the scoreboard layer, not here.
 func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
 	if s.db != nil {
-		var v0 []ContestSubmission
-		err := s.runDatabase("", uuid.Nil, false, "ContestSubmissions", "", func(rows *Service) error { v0 = rows.ContestSubmissions(contestID); return nil })
+		items, err := s.contestSubmissionsDatabase(contestID)
 		if err != nil {
 			panic(err)
 		}
-		return v0
+		return items
 	}
 
 	s.mu.RLock()
@@ -756,7 +766,7 @@ func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
 		items = append(items, ContestSubmission{
 			ID: stored.ID, UserID: stored.UserID, ProblemSlug: stored.ProblemSlug,
 			CreatedAt: stored.CreatedAt, Status: current.Status, Verdict: current.Verdict,
-			Score:       current.Score,
+			Score: current.Score, TotalTimeMS: current.TotalTimeMS,
 			VerdictCode: VerdictCode(current.Verdict), FinishedAt: current.FinishedAt,
 		})
 	}
@@ -1022,6 +1032,10 @@ func (s *Service) ApplyResult(result JobResult) error {
 			}
 
 			stored.revisions[i].CompileOutput = s.storeArtifactLocked(stored.ID, compileLog)
+			if stored.revisions[i].CompilationFinishedAt == nil {
+				stored.revisions[i].CompilationFinishedAt = &now
+				stored.revisions[i].CompilationStatus = "failed"
+			}
 		}
 		stored.revisions[i].FinishedAt = &now
 		if progress := stored.revisions[i].Progress; progress != nil {
@@ -1125,13 +1139,8 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 		return actor == stored.UserID || s.identities.IsAdmin(actor)
 	}
 	if stored.ContestID != uuid.Nil {
-		manage, _, shared := s.contestAccess(actor, stored.ContestID)
-		if manage || s.isSubmissionSubject(actor, stored) {
-			return true
-		}
-		if !shared {
-			return false
-		}
+		manage, _, _ := s.contestAccess(actor, stored.ContestID)
+		return manage || actor == stored.UserID
 	}
 	if s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor) {
 		return true
@@ -1144,8 +1153,8 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
 	if stored.ContestID != uuid.Nil {
-		manage, _, shared := s.contestAccess(actor, stored.ContestID)
-		return manage || s.isSubmissionSubject(actor, stored) || shared && stored.currentRevision().IsOpenSource
+		manage, _, _ := s.contestAccess(actor, stored.ContestID)
+		return manage || actor == stored.UserID
 	}
 	return stored.currentRevision().IsOpenSource || s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor)
 }

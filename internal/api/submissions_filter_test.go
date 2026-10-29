@@ -75,7 +75,7 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	submit := func(slug string, contestID uuid.UUID, teamID uuid.UUID) {
 		if _, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
 			Actor: authorID, TeamID: teamID, ContestID: contestID, ProblemSlug: slug,
-			Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(true),
+			Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(contestID == uuid.Nil),
 			IdempotencyKey: "sf-" + slug + uuid.NewString()[:8],
 		}, nil); err != nil {
 			t.Fatalf("submit %s: %v", slug, err)
@@ -163,13 +163,13 @@ func TestSubmissionsPublicScope(t *testing.T) {
 	for _, slug := range got {
 		counts[slug]++
 	}
-	if counts["sf-root-a"] != 3 || counts["sf-root-b"] != 1 || len(got) != 4 {
+	if counts["sf-root-a"] != 2 || counts["sf-root-b"] != 1 || len(got) != 3 {
 		t.Fatalf("public plaza mismatch: %v (counts %v)", got, counts)
 	}
 
 	// problemSlug + public narrows to that problem's public records only.
 	got = f.list(t, f.viewerToken, "?scope=public&problemSlug=sf-root-a")
-	if len(got) != 3 {
+	if len(got) != 2 {
 		t.Fatalf("problemSlug+public: %v", got)
 	}
 	for _, slug := range got {
@@ -293,7 +293,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	memberToken := loginForSubFilter(t, s, "sf-teamuser@hsoj.local")
 	record := requestSubmissions(t, s, memberToken, "?scope=team&teamId="+f.team.ID.String())
 	slugs := record.slugs
-	if len(slugs) != 5 {
+	if len(slugs) != 4 {
 		t.Fatalf("team stream size: %d %v", len(slugs), slugs)
 	}
 	for _, id := range record.ids {

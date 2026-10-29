@@ -39,6 +39,10 @@ Contest read and submit requests must identify the contest and one linked proble
 | NOI | Best | Hidden | Visible |
 | ACM / CF | Best | Frozen policy | Visible |
 
+Contest submissions do not contribute to ordinary problem statistics/solve state, so sealed completion cannot be inferred from those counters. Contest submissions are personal and private: no team subject or public-source setting. `GET /contests/{id}/submissions` uses the same owner/contest-manager visibility as submission details, with server-side contest scope, search and pagination. Scoreboard links identify the actual selected scoring submission; following a link still checks private-record access. Runtime is the selected submission's total testcase CPU time; CSP/NOI display runtime, other formats display penalty below the score. Frozen cells retain only pre-freeze references and metrics.
+
+CSP seals results for managers too. The Worker emits `compiled` immediately after contestant compilation, before checker preparation or testcase scheduling. The API stores an immutable compilation checkpoint per evaluation; sealed `status` and `updatedAt` stop changing at that checkpoint. SSE emits no frames for later identical sealed snapshots and does not close on judgment completion. Compilation errors expose only their compilation log. Contest-end permissions reveal full metrics without changing the stored run.
+
 Freeze and penalty zeroes are meaningful. Score penalties add to elapsed time; submission-lock penalties temporarily lock the failed problem. Compilation and system errors do not create submission locks. Every format hides testcase input/answer/artifact details in contest views. Rejudges preserve old scoring/evaluation references and append history.
 
 ## Logs and restore

@@ -2,8 +2,10 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,6 +67,24 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := created.Data
+	if v.CurrentRevision.IsOpenSource || v.TeamID != uuid.Nil {
+		t.Fatal("contest submission was not private/personal")
+	}
+	for _, extra := range []string{`"openSource":true`, `"teamId":"` + uuid.NewString() + `"`} {
+		r := doJSON(t, s, "POST", base+"/submit", readerToken, `{"problemLabel":"A","language":"python/3","source":"print(2)",`+extra+`}`)
+		if r.Code != 400 {
+			t.Fatal("contest subject/sharing override accepted", r.Code, r.Body.String())
+		}
+	}
+	list := doJSON(t, s, "GET", base+"/submissions?page=1&pageSize=1", readerToken, "")
+	if list.Code != 200 || !strings.Contains(list.Body.String(), v.ID.String()) || !strings.Contains(list.Body.String(), `"total":1`) {
+		t.Fatal("contest records missing", list.Code, list.Body.String())
+	}
+	_, otherToken := fixUser(t, s, "contest-workflow-other@example.com")
+	other := doJSON(t, s, "GET", base+"/submissions?page=1", otherToken, "")
+	if other.Code != 200 || strings.Contains(other.Body.String(), v.ID.String()) {
+		t.Fatal("private contest submission listed for another contestant", other.Code, other.Body.String())
+	}
 	if v.UserID != reader || v.ContestID != contest.ID {
 		t.Fatal("contest linkage lost")
 	}
@@ -128,4 +148,87 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 	if r := doJSON(t, s, "GET", "/submissions/"+v.ID.String(), readerToken, ""); r.Code != 200 || !strings.Contains(r.Body.String(), `"verdictCode":"compile_error"`) {
 		t.Fatal("results did not become visible after the end", r.Code, r.Body.String())
 	}
+}
+
+func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
+	s := fixServer(t)
+	owner, token := fixUser(t, s, "sealed-stream@example.com")
+	tests := contestProblemFixture(t, s, owner.String(), "sealed-stream", false)
+	now := time.Now().UTC()
+	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := doJSON(t, s, "POST", "/contests/"+c.ID.String()+"/submit", token, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`)
+	var created struct {
+		Data judge.SubmissionView `json:"data"`
+	}
+	if r.Code != 202 || json.Unmarshal(r.Body.Bytes(), &created) != nil {
+		t.Fatal(r.Code, r.Body.String())
+	}
+	v := created.Data
+	server := httptest.NewServer(s.Router())
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/submissions/"+v.ID.String()+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	snapshots := make(chan judge.SubmissionView, 16)
+	go func() {
+		defer close(snapshots)
+		scan := bufio.NewScanner(response.Body)
+		for scan.Scan() {
+			line := scan.Text()
+			if strings.HasPrefix(line, "data: ") {
+				var next judge.SubmissionView
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &next) == nil && next.ID == v.ID {
+					snapshots <- next
+				}
+			}
+		}
+	}()
+	read := func() judge.SubmissionView {
+		t.Helper()
+		select {
+		case next := <-snapshots:
+			return next
+		case <-ctx.Done():
+			t.Fatal("missing compilation event")
+			return judge.SubmissionView{}
+		}
+	}
+	read()
+	event := judge.JobProgress{JobID: v.CurrentRevision.JobID.String(), RunID: v.CurrentRevision.RunID, Attempt: 1, Phase: judge.ProgressCompiling}
+	if err := s.judgeService.ApplyProgress("500-1", event); err != nil {
+		t.Fatal(err)
+	}
+	read()
+	event.Phase = judge.ProgressCompiled
+	if err := s.judgeService.ApplyProgress("500-2", event); err != nil {
+		t.Fatal(err)
+	}
+	compiled := read()
+	if compiled.ResultVisibility != "compile_only" || compiled.CurrentRevision.CompilationStatus != "succeeded" {
+		t.Fatal("manager's own submission was not sealed immediately")
+	}
+	event.Phase = judge.ProgressCaseStarted
+	event.Case = &judge.CaseProgress{CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1}
+	if err := s.judgeService.ApplyProgress("500-3", event); err != nil {
+		t.Fatal(err)
+	}
+	result := judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, Score: 100, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: event.Case.CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
+	if err := s.judgeService.ApplyResult(result); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case extra := <-snapshots:
+		t.Fatalf("judging completion emitted a sealed event: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+	response.Body.Close()
 }
