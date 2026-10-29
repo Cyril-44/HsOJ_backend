@@ -377,6 +377,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/domains/{domainId}/users", s.domainUsers)
 			r.Get("/problems/{slug}/acl", s.problemACL)
 			r.Get("/problems/{slug}/acl/history", s.problemACLHistory)
+			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
 			r.With(s.requireEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)

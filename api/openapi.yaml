@@ -4210,6 +4210,7 @@ paths:
   /problems/{slug}/acl/history/{revisionId}:
     get:
       summary: Inspect one authorization snapshot
+      description: Returns an immutable ACL snapshot belonging to this problem. Only the author and effective platform administrators may inspect it; other users and revisions belonging to another problem receive 404.
       security:
       - bearerAuth: []
         recaptchaToken: []
@@ -4235,6 +4236,8 @@ paths:
                 $ref: '#/components/schemas/ProblemACLEnvelope'
         '401':
           description: Login required
+        '400':
+          description: Malformed revision UUID
         '404':
           description: Missing or permission denied
   /problems/{slug}/acl/history/{revisionId}/restore:

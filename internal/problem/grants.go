@@ -3,6 +3,7 @@ package problem
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -296,10 +297,16 @@ func (s *Service) ACLHistoryDetail(actor uuid.UUID, slug string, id uuid.UUID) (
 		}
 		defer tx.Rollback()
 		var problemID uuid.UUID
-		if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1`, slug).Scan(&problemID); err != nil {
+		if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&problemID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ACLRevision{}, ErrNotFound
+			}
 			return ACLRevision{}, err
 		}
 		out, err := readACL(tx, problemID, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ACLRevision{}, ErrNotFound
+		}
 		if err != nil {
 			return out, err
 		}

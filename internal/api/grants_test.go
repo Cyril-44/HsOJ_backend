@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -22,6 +23,39 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	payload := fmt.Sprintf(`{"subjects":[{"kind":"user","id":%q}],"permissions":["edit"],"effect":"allow","expectedRevision":0,"reason":"delegate editing"}`, editor)
 	if w := doJSON(t, s, http.MethodPost, "/problems/"+slug+"/acl", ownerToken, payload); w.Code != http.StatusOK {
 		t.Fatalf("batch grant: %d %s", w.Code, w.Body.String())
+	}
+	history, err := s.problemService.ACL(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyPath := "/problems/" + slug + "/acl/history/" + history.ID.String()
+	response := doJSON(t, s, http.MethodGet, historyPath, ownerToken, "")
+	if response.Code != 200 {
+		t.Fatal("owner cannot inspect ACL history", response.Code, response.Body.String())
+	}
+	var snapshot struct {
+		Data problem.ACLRevision `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Data.ID != history.ID || len(snapshot.Data.Items) != 1 || snapshot.Data.Items[0].SubjectID != editor || snapshot.Data.Items[0].Permission != problem.PermissionEdit {
+		t.Fatal("incorrect ACL snapshot")
+	}
+	otherSlug := mustCreateProblem(t, s, owner, "other-acl-history", uuid.Nil, false, false)
+	for _, test := range []struct {
+		path, token string
+		status      int
+	}{
+		{historyPath, "", 401},
+		{historyPath, editorToken, 404},
+		{"/problems/" + otherSlug + "/acl/history/" + history.ID.String(), ownerToken, 404},
+		{"/problems/" + slug + "/acl/history/" + uuid.NewString(), ownerToken, 404},
+		{"/problems/" + slug + "/acl/history/invalid", ownerToken, 400},
+	} {
+		if got := doJSON(t, s, http.MethodGet, test.path, test.token, ""); got.Code != test.status {
+			t.Fatal("ACL history boundary", test.path, got.Code, got.Body.String())
+		}
 	}
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		path := "/problems/" + slug + "/acl"

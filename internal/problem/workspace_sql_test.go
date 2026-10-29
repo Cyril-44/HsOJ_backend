@@ -78,6 +78,20 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	initialACL, err := first.ACL(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historicalACL, err := second.ACLHistoryDetail(owner.ID, slug, initialACL.ID)
+	if err != nil || historicalACL.ID != initialACL.ID || len(historicalACL.Items) != 1 {
+		t.Fatal("SQL ACL history missing", err)
+	}
+	if _, err = second.ACLHistoryDetail(reader.ID, slug, initialACL.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("reader accessed ACL history", err)
+	}
+	if _, err = second.ACLHistoryDetail(owner.ID, slug, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Fatal("missing SQL ACL snapshot must return not found", err)
+	}
 	published, err := first.PublishEditor(owner.ID, slug, created.CurrentRevision.RevisionNo, "publish statement")
 	if err != nil {
 		t.Fatal(err)
