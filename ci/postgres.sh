@@ -19,4 +19,4 @@ PY
 )"
 UNIFIED_MODEL_TEST_DATABASE_URL="$LIVE_DATABASE_URL"
 psql "$LIVE_DATABASE_URL" -v ON_ERROR_STOP=1 -qf db/schema.sql
-go test -race -p 1 ./ci/integration ./internal/storage ./internal/problem ./cmd/rebuild-problem-model ./cmd/rename-problem -count=1
+go test -race -p 1 ./ci/integration ./internal/storage ./internal/problem ./cmd/rebuild-problem-model ./cmd/rename-problem ./cmd/update-read-indexes -count=1

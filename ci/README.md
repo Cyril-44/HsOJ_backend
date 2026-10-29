@@ -68,8 +68,12 @@ PDF 引用、翻译失败不覆盖已有题面，以及任务和题目历史；�
 题目读取回归以 6,000 道题、18,000 份修订验证真实 SQL 分页、题库隔离、
 草稿/发布筛选、按需历史、编辑权限，以及无关行格式异常不会影响题型目录和当前编辑快照。
 统计覆盖原评测、重测排队后的过期结果排除，以及持久化后的当前判定。
-`go run ./cmd/update-read-indexes` 使用表所有者权限的独立维护账户为已有数据库并发补索引，
-不清理或改写业务数据；API 账户保持原有权限。测量条件与结果见 `docs/read-performance.md`。
+`go run ./cmd/update-read-indexes` 必须通过环境变量 `MAINTENANCE_DATABASE_URL` 指定目标库的表所有者维护账户，
+不会回退使用 API 配置的受限账户。补齐索引后，安装脚本使用
+`go run ./cmd/update-read-indexes --check` 读取 API 配置并只读检查索引是否有效，
+无需表所有者权限，不清理或改写业务数据；API 账户保持原有权限。
+`ci/integration/read_indexes_test.go` 覆盖缺失索引、重复补齐、无 DDL 权限的检查及业务历史不变。
+测量条件与结果见 `docs/read-performance.md`。
 
 `internal/judge/temporary_test.go` 与 `internal/api/temporary_submission_test.go` 验证单题多关键字
 排序先于分页、未知/隐藏指标、完整配对上传、幂等、私有权限、1 KiB 预览和重测。
