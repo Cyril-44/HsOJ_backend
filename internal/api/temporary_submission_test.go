@@ -195,6 +195,27 @@ func TestTemporaryLinkZipAndInvalidBatches(t *testing.T) {
 		t.Fatal("invalid URL reached network")
 	}
 	if response := doJSON(t, server, "POST", "/submissions/temporary", token, `{"language":"cpp/17","source":"int main(){}","typeCode":"traditional"}`); response.Code != 400 {
-		t.Fatal("inline source accepted")
+		t.Fatal("source without test data accepted")
+	}
+}
+
+func TestTemporaryEditorHTTPAcceptsFullCodeWithoutSourceUpload(t *testing.T) {
+	s := fixServer(t)
+	_, token := fixUser(t, s, "temporary-editor@example.com")
+	files := temporaryUpload(t, s, token, map[string]string{"1.in": "1", "1.out": "2"}, "")
+	code := "print(2)\n#" + strings.Repeat("\\", 300000) + "EDITOR-TAIL"
+	raw, _ := json.Marshal(map[string]any{"language": "python/3", "typeCode": "traditional", "source": code, "files": files})
+	response := doJSON(t, s, "POST", "/submissions/temporary", token, string(raw))
+	if response.Code != 202 {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	var result struct {
+		Data judge.SubmissionView `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Data.Source == nil || *result.Data.Source != code {
+		t.Fatal("HTTP source did not retain complete editor contents")
 	}
 }

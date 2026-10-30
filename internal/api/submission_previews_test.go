@@ -3,10 +3,16 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"hsoj/internal/recaptcha"
+	"hsoj/internal/storage"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -91,5 +97,90 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	}
 	if op := recaptcha.Match("GET", path); op == nil || op.Action != "file_read" {
 		t.Fatal("preview lacks reusable read verification")
+	}
+}
+
+// Both files must start reading before either object can finish. Serial reads
+// exhaust the request deadline; parallel range reads return both bounded previews.
+func TestSubmissionPreviewsFetchInputAndAnswerConcurrently(t *testing.T) {
+	var ranges atomic.Int32
+	together := make(chan struct{})
+	payload := strings.Repeat("x", 2048)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`)
+			return
+		}
+		if r.Method == "PUT" {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+			return
+		}
+		if r.Method == "HEAD" {
+			return
+		}
+		if r.Method != "GET" || r.Header.Get("Range") != "bytes=0-1027" {
+			t.Error("unexpected object read", r.Method, r.Header.Get("Range"))
+			w.WriteHeader(400)
+			return
+		}
+		if ranges.Add(1) == 2 {
+			close(together)
+		}
+		select {
+		case <-together:
+		case <-r.Context().Done():
+			return
+		}
+		http.ServeContent(w, r, "data", time.Unix(1, 0), strings.NewReader(payload))
+	}))
+	defer provider.Close()
+	s := fixServer(t)
+	owner, token := fixUser(t, s, "parallel-preview@example.com")
+	objects, err := storage.New(strings.TrimPrefix(provider.URL, "http://"), "fixture", "fixture", "fixture", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.storageService = objects
+	s.judgeService.SetObjectStore(objectStoreAdapter{service: objects})
+	input, err := objects.PutNamed(context.Background(), storage.UserData, owner, "", "1.in", payload, "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := objects.PutNamed(context.Background(), storage.UserData, owner, "", "1.out", payload, "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job judge.Job
+	v, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{Actor: owner, Language: "python/3", Temporary: &judge.TemporaryInput{TypeCode: "traditional", Source: "print(2)", Files: []judge.TemporaryFile{{Name: "1.in", FileID: uuid.MustParse(input.ID)}, {Name: "1.out", FileID: uuid.MustParse(answer.ID)}}}}, func(_ context.Context, j judge.Job) error { job = j; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Output: "ok"}}}); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s/previews", v.ID, v.CurrentRevision.ID, job.Tests[0].CaseID)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	request := httptest.NewRequest("GET", path, nil).WithContext(ctx)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	s.Router().ServeHTTP(response, request)
+	var result struct {
+		Data struct {
+			Artifacts map[string]caseFilePreview `json:"artifacts"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"input", "answer"} {
+		preview := result.Data.Artifacts[kind]
+		if preview.Status != "ready" || preview.Preview == nil || *preview.Preview != strings.Repeat("x", 1024) || preview.Bytes != 2048 || !preview.Truncated {
+			t.Fatalf("%s range preview failed: %+v", kind, preview)
+		}
+	}
+	if ranges.Load() != 2 {
+		t.Fatal("unexpected repeated object reads", ranges.Load())
 	}
 }

@@ -29,6 +29,7 @@ type TemporaryCaseInput struct {
 type TemporaryInput struct {
 	TypeCode      string          `json:"typeCode"`
 	SourceFileID  uuid.UUID       `json:"sourceFileId"`
+	Source        string          `json:"source,omitempty"`
 	TimeLimitMS   int             `json:"timeLimitMs"`
 	MemoryLimitKB int             `json:"memoryLimitKb"`
 	Files         []TemporaryFile `json:"files"`
@@ -61,7 +62,8 @@ func (s *Service) temporaryInputs(ctx context.Context, actor uuid.UUID, input *T
 	fail := func() (problem.ProblemDetail, problem.TestDataRevision, *TemporarySnapshot, string, error) {
 		return problem.ProblemDetail{}, problem.TestDataRevision{}, nil, "", ErrInvalidSubmission
 	}
-	if ValidateTemporaryConfiguration(input) != nil || input.SourceFileID == uuid.Nil || len(input.Files) < 2 || len(input.Files) > MaxTemporaryFiles || !validSubmissionLanguage(language) {
+	inline := input.Source != ""
+	if ValidateTemporaryConfiguration(input) != nil || inline == (input.SourceFileID != uuid.Nil) || len(input.Source) > 1<<20 || inline && strings.TrimSpace(input.Source) == "" || len(input.Files) < 2 || len(input.Files) > MaxTemporaryFiles || !validSubmissionLanguage(language) {
 		return fail()
 	}
 	objects, _, err := s.objectPipeline()
@@ -73,8 +75,8 @@ func (s *Service) temporaryInputs(ctx context.Context, actor uuid.UUID, input *T
 	config := problem.JudgeConfig{}
 	pairs := map[string]*TemporaryCaseInput{}
 	names, ids := map[string]bool{}, map[uuid.UUID]bool{}
-	sourceFound := false
-	var total int64
+	sourceFound := inline
+	total := int64(len(input.Source))
 	digests := []string{}
 	for _, file := range files {
 		if !problem.ValidSubmissionFileName(file.Name) || names[file.Name] || ids[file.FileID] {
@@ -145,12 +147,19 @@ func (s *Service) temporaryInputs(ctx context.Context, actor uuid.UUID, input *T
 	if !sourceFound || len(pairs) == 0 || len(pairs) > MaxTemporaryCases || problem.ValidateJudgeConfig(input.TypeCode, config) != nil {
 		return fail()
 	}
-	source, err := objects.Get(ctx, input.SourceFileID.String())
-	if err != nil {
-		return problem.ProblemDetail{}, problem.TestDataRevision{}, nil, "", err
+	source := input.Source
+	if !inline {
+		source, err = objects.Get(ctx, input.SourceFileID.String())
+		if err != nil {
+			return problem.ProblemDetail{}, problem.TestDataRevision{}, nil, "", err
+		}
 	}
 	if len(source) > 1<<20 || strings.TrimSpace(source) == "" {
 		return fail()
+	}
+	if inline {
+		hash := sha256.Sum256([]byte(source))
+		digests = append(digests, "inline_source", hex.EncodeToString(hash[:]))
 	}
 	now := time.Now().UTC()
 	revisionID, testID, groupID := uuid.New(), uuid.New(), uuid.New()

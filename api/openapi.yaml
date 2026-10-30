@@ -3102,11 +3102,12 @@ paths:
         "503": {description: Storage unavailable}
   /submissions/temporary:
     post:
-      summary: Queue a private temporary test using uploaded files
+      summary: Queue a private temporary test with editable code and uploaded data
       description: |
-        Supports traditional and interactive formats only. Source, checker.cpp,
-        interactor.cpp and .h/.hpp headers are read from actor-owned uploaded
-        files. Exactly one contestant source is selected by sourceFileId; all
+        Supports traditional and interactive formats only. Contestant source may
+        be supplied as editor text in source or selected by sourceFileId, exclusively.
+        checker.cpp, interactor.cpp and .h/.hpp headers use actor-owned uploaded
+        files. Exactly one contestant source is required; all
         other files must be recognized data or auxiliary files. Source and each
         auxiliary code file <=1 MiB, 1..500 cases, total <=128 MiB.
         .in files pair with same-stem .out or .ans; duplicate answers are invalid.
@@ -3116,7 +3117,7 @@ paths:
         checker.cpp, use a testlib-compatible special checker. For interactive
         tests a supplied checker checks the complete result file written by the
         interactor to argv[2], after a successful interaction; otherwise the
-        interactor decides the result. No inline code or comparison selector.
+        interactor decides the result. No comparison selector.
         Rejudges pin the original files and configuration. Only the author and
         platform admins can view data, code, results and streams. Previews <=1 KiB.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
@@ -6047,12 +6048,18 @@ components:
         truncated: {type: boolean}
     TemporarySubmissionMetadata:
       type: object
-      required: [typeCode, language, sourceFileId, files]
+      required: [typeCode, language, files]
+      oneOf:
+        - required: [source]
+          not: {required: [sourceFileId]}
+        - required: [sourceFileId]
+          not: {required: [source]}
       additionalProperties: false
       properties:
         typeCode: {type: string, enum: [traditional, interactive]}
         language: {type: string, example: cpp/17}
-        sourceFileId: {type: string, format: uuid}
+        source: {type: string, minLength: 1, maxLength: 1048576, description: Nonblank source text, at most 1 MiB in UTF-8; preserved in full independently of file previews.}
+        sourceFileId: {type: string, format: uuid, description: Select an owned uploaded source file instead of source text.}
         timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427, default: 1000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608, default: 262144}
         files:

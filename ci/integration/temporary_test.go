@@ -39,6 +39,12 @@ func (o temporaryObjects) Get(_ context.Context, id string) (string, error) {
 }
 
 func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
+	for _, inline := range []bool{false, true} {
+		t.Run(map[bool]string{false: "source file", true: "editor source"}[inline], func(t *testing.T) { testSQLTemporarySubmission(t, inline) })
+	}
+}
+
+func testSQLTemporarySubmission(t *testing.T, inline bool) {
 	if os.Getenv("LIVE_DATABASE_URL") == "" {
 		t.Skip("run with ci/postgres.sh")
 	}
@@ -88,6 +94,11 @@ func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := judge.SubmissionInput{Actor: owner.ID, Language: "cpp/17", IdempotencyKey: uuid.NewString(), Temporary: &judge.TemporaryInput{TypeCode: "traditional", SourceFileID: uuid.MustParse(source.ID), Files: []judge.TemporaryFile{{Name: "main.cpp", FileID: uuid.MustParse(source.ID)}, {Name: "one.in", FileID: uuid.MustParse(input.ID)}, {Name: "one.out", FileID: uuid.MustParse(answer.ID)}}}}
+	if inline {
+		request.Temporary.SourceFileID = uuid.Nil
+		request.Temporary.Source = "int main(){}"
+		request.Temporary.Files = request.Temporary.Files[1:]
+	}
 	first, err := open().Create(context.Background(), request, func(context.Context, judge.Job) error { t.Fatal("published before commit"); return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -121,6 +132,13 @@ func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
 	if err := open().ApplyResult(result); err != nil {
 		t.Fatal(err)
 	}
+	files, err := open().CaseFileContext(context.Background(), owner.ID, first.ID, first.CurrentRevision.ID, sent.Tests[0].CaseID)
+	if err != nil || len(files.Files) < 2 || files.UserID != owner.ID {
+		t.Fatalf("targeted SQL case previews lost pinned files: %+v %v", files, err)
+	}
+	if _, err := open().CaseFiles(outsider.ID, first.ID, first.CurrentRevision.ID, sent.Tests[0].CaseID); !errors.Is(err, judge.ErrSubmissionForbidden) {
+		t.Fatal("SQL case preview exposed private data", err)
+	}
 	view, err := open().View(owner.ID, first.ID)
 	if err != nil || view.CurrentRevision.MaxTimeMS != 17 {
 		t.Fatal("SQL result lost", err)
@@ -141,6 +159,10 @@ func TestSQLTemporarySubmissionRetainsDataAndRejudgeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	dispatch()
+	code, err := objects.Get(context.Background(), sent.Sources[0].FileID)
+	if err != nil || code != "int main(){}" {
+		t.Fatal("SQL rejudge changed source", err)
+	}
 	if sent.Attempt != 2 || sent.Tests[0].Input != input.ID || sent.Tests[0].Answer != answer.ID {
 		t.Fatal("rejudge lost immutable files")
 	}

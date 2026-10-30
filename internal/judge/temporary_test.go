@@ -189,3 +189,54 @@ func TestTemporaryFileRolesAndOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestTemporaryEditorCodePinsExactTextAndRejectsAmbiguousSource(t *testing.T) {
+	s, _, _, owner, _, _, objects := newJudgeFixture(t)
+	input, _ := objects.Put(context.Background(), owner, "", "1\n", "")
+	answer, _ := objects.Put(context.Background(), owner, "", "2\n", "")
+	code := "print(2)\n#" + strings.Repeat("x", 4096) + "\n# EDITOR-TAIL"
+	metadata := TemporaryInput{TypeCode: "traditional", Source: code, Files: []TemporaryFile{{Name: "1.in", FileID: uuid.MustParse(input.ID)}, {Name: "1.out", FileID: uuid.MustParse(answer.ID)}}}
+	request := SubmissionInput{Actor: owner, Language: "python/3", Temporary: &metadata, IdempotencyKey: "editor-inline"}
+	var job Job
+	view, err := s.Create(context.Background(), request, func(_ context.Context, j Job) error { job = j; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := objects.Get(context.Background(), job.Sources[0].FileID)
+	if err != nil || actual != code || view.Source == nil || *view.Source != code {
+		t.Fatal("editor source was truncated or replaced", err)
+	}
+	replay, err := s.Create(context.Background(), request, nil)
+	if err != nil || replay.ID != view.ID {
+		t.Fatal("editor replay changed submission", err)
+	}
+	if _, err := s.Rejudge(context.Background(), owner, view.ID, "repeat editor source", func(_ context.Context, j Job) error {
+		actual, e := objects.Get(context.Background(), j.Sources[0].FileID)
+		if e != nil || actual != code {
+			t.Fatal("rejudge lost editor code", e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"", " \n", strings.Repeat("x", (1<<20)+1)} {
+		bad := metadata
+		bad.Source = value
+		if _, err := s.Create(context.Background(), SubmissionInput{Actor: owner, Language: "python/3", Temporary: &bad}, nil); err != ErrInvalidSubmission {
+			t.Fatal("invalid editor source accepted", err)
+		}
+	}
+	other := metadata
+	other.Source = code + "\n# changed"
+	request.Temporary = &other
+	if _, err := s.Create(context.Background(), request, nil); err != ErrInvalidSubmission {
+		t.Fatal("same idempotency key accepted changed code", err)
+	}
+	source, _ := objects.Put(context.Background(), owner, "", "print(3)", "")
+	both := metadata
+	both.SourceFileID = uuid.MustParse(source.ID)
+	both.Files = append(both.Files, TemporaryFile{Name: "main.py", FileID: both.SourceFileID})
+	if _, err := s.Create(context.Background(), SubmissionInput{Actor: owner, Language: "python/3", Temporary: &both}, nil); err != ErrInvalidSubmission {
+		t.Fatal("two competing sources accepted", err)
+	}
+}

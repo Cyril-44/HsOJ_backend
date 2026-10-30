@@ -135,10 +135,9 @@ change.
     source, lists, previews and streams. Rejudges reuse the original data, including
     after restart; each file preview remains bounded to 1 KiB. One private multipart staging batch (local files, links or ZIP) uses one
     submission verification, never one per file. Creating the submission accepts
-    only owned uploaded source/data references and traditional/interactive formats.
+    traditional/interactive formats, actor-owned uploaded testdata and exactly one source: editor text or an owned source-file reference.
     Ordinary comparison ignores trailing line whitespace and final newlines;
-    a checker asset selects special comparison. No inline temporary source or
-    token-comparison selection is accepted.
+    a checker asset selects special comparison. Editor code is pinned in the submission and materialized as an immutable object for each judge run; full source is never replaced by a preview. No token-comparison selection is accepted.
 
 17. Refresh-cookie transport follows direct TLS or a single protocol header from
     a configured trusted immediate proxy, independently of application mode.

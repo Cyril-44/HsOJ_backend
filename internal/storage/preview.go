@@ -35,6 +35,11 @@ func (s *Service) Preview(ctx context.Context, id string) (string, int64, bool, 
 	if err != nil {
 		return "", 0, false, err
 	}
+	return s.PreviewRecord(ctx, record)
+}
+
+// PreviewRecord reads an already resolved and authorized immutable file record.
+func (s *Service) PreviewRecord(ctx context.Context, record FileRecord) (string, int64, bool, error) {
 	limit := min(record.Size, int64(PreviewBytes+utf8.UTFMax))
 	var data []byte
 	if limit == 0 {

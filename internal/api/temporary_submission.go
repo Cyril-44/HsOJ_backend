@@ -192,12 +192,13 @@ func (s *Server) createTemporarySubmission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	// One MiB of source may expand to six MiB after JSON escaping.
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	var metadata temporaryMetadata
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&metadata) != nil || decoder.Decode(new(any)) != io.EOF || !problem.ValidLanguageRef(metadata.Language) {
-		httpx.Fail(w, r, 400, "invalid_input", "provide uploaded source, matching test files and valid execution limits", nil)
+		httpx.Fail(w, r, 400, "invalid_input", "provide source text or one uploaded source file, matching test files and valid execution limits", nil)
 		return
 	}
 	var publisher judge.JobPublisher

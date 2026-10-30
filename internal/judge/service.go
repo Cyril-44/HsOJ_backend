@@ -1314,10 +1314,14 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 		var mainID string
 		var err error
 		if stored.Temporary {
-			if stored.temporary == nil || stored.temporary.SourceFileID == uuid.Nil {
+			if stored.temporary == nil {
 				return Job{}, ErrInvalidSubmission
 			}
-			mainID, err = m.asset(ctx, problem.Asset{FileID: stored.temporary.SourceFileID}, "source", "text/plain; charset=utf-8")
+			if stored.temporary.SourceFileID != uuid.Nil {
+				mainID, err = m.asset(ctx, problem.Asset{FileID: stored.temporary.SourceFileID}, "source", "text/plain; charset=utf-8")
+			} else {
+				mainID, err = m.text(ctx, source, "source", "text/plain; charset=utf-8")
+			}
 		} else {
 			mainID, err = m.text(ctx, source, "source", "text/plain; charset=utf-8")
 		}
