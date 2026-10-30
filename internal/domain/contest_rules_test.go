@@ -59,14 +59,14 @@ func TestContestEditsAreAtomicAndRespectManagement(t *testing.T) {
 	if _, err := f.service.UpdateContest(f.userA, f.contest.ID, ContestUpdate{Name: &name, Reason: "not a manager"}); !errors.Is(err, ErrForbidden) {
 		t.Fatal(err)
 	}
-	intro, hide, zero := "# Updated introduction", true, 0
+	intro, zero := "# Updated introduction", 0
 	problems := []ContestProblem{{Label: "C", ProblemSlug: "gamma", Points: 200}}
-	updated, err := f.service.UpdateContest(f.owner, f.contest.ID, ContestUpdate{Name: &name, Description: &intro, HideScoreboard: &hide, FreezeMinutes: &zero, PenaltyMinutes: &zero, Problems: &problems, Reason: "edit contest"})
+	updated, err := f.service.UpdateContest(f.owner, f.contest.ID, ContestUpdate{Name: &name, Description: &intro, FreezeMinutes: &zero, PenaltyMinutes: &zero, Problems: &problems, Reason: "edit contest"})
 	if err != nil || updated.ID != f.contest.ID || updated.Description != intro || updated.Problems[0].Label != "C" || updated.PenaltyMinutes != 0 || updated.FreezeMinutes != 0 {
 		t.Fatalf("edit: %+v %v", updated, err)
 	}
-	if _, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now); !errors.Is(err, ErrScoreboardHidden) {
-		t.Fatal("disabled scoreboard remained available", err)
+	if _, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now); err != nil {
+		t.Fatal("manager lost scoreboard access after edit", err)
 	}
 }
 
@@ -81,5 +81,53 @@ func TestFakePenaltyOnlyAddsRankingTime(t *testing.T) {
 	c.PenaltyMode = "submission_lock"
 	if got := buildScoreboardEntry(c, uuid.New(), items, false, time.Time{}); got.PenaltyMinutes != 3 {
 		t.Fatalf("real penalty counted twice: %+v", got)
+	}
+}
+
+func TestScoreboardAccessFollowsFormatAndManagement(t *testing.T) {
+	now := time.Now().UTC()
+	for _, format := range []ContestFormat{FormatFullyOpen, FormatCSP, FormatNOI, FormatACM, FormatCF} {
+		t.Run(string(format), func(t *testing.T) {
+			f := newContestFixture(t, format, now.Add(-time.Hour), now.Add(time.Hour), func(input *ContestInput) { input.MaxSubmissionsPerProblem = 3 })
+			identities := f.service.identities.(*fakeIdentities)
+			admin := identities.add("platform-board-admin")
+			identities.admins[admin] = true
+			if err := f.service.SetParticipantRole(f.owner, f.contest.ID, f.userA, ParticipantManager); err != nil {
+				t.Fatal(err)
+			}
+			f.feed.byContest[f.contest.ID] = []ContestSubmission{{UserID: f.userB, ProblemSlug: "alpha", CreatedAt: now.Add(-time.Minute), Status: "done", Verdict: "accepted", Score: 100}}
+			for _, actor := range []uuid.UUID{f.owner, f.userA, admin} {
+				access, err := f.service.ContestAccess(actor, f.contest.ID, now)
+				if err != nil || !access.Manage || !access.Scoreboard {
+					t.Fatalf("manager access: %+v %v", access, err)
+				}
+				board, err := f.service.Scoreboard(actor, f.team.ID, f.contest.ID, now)
+				if err != nil || len(board.Entries) != 1 || board.Entries[0].TotalScore != 100 {
+					t.Fatalf("manager board: %+v %v", board, err)
+				}
+				if format == FormatCSP {
+					_, results, _ := f.service.ContestSubmissionAccess(actor, f.contest.ID, now)
+					if results {
+						t.Fatal("scoreboard access changed sealed submission details")
+					}
+				}
+			}
+			access, err := f.service.ContestAccess(f.userB, f.contest.ID, now)
+			hidden := format == FormatCSP || format == FormatNOI
+			if err != nil || access.Scoreboard == hidden {
+				t.Fatalf("participant access: %+v %v", access, err)
+			}
+			_, err = f.service.Scoreboard(f.userB, f.team.ID, f.contest.ID, now)
+			if hidden && !errors.Is(err, ErrScoreboardHidden) || !hidden && err != nil {
+				t.Fatalf("participant board: %v", err)
+			}
+			after := now.Add(2 * time.Hour)
+			if access, err := f.service.ContestAccess(f.userB, f.contest.ID, after); err != nil || !access.Scoreboard {
+				t.Fatalf("post-contest access: %+v %v", access, err)
+			}
+			if _, err := f.service.Scoreboard(f.userB, f.team.ID, f.contest.ID, after); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

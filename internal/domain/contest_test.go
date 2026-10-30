@@ -199,9 +199,9 @@ func TestScoreboardCSPHiddenThenLastBasis(t *testing.T) {
 	if _, err := f.service.Scoreboard(f.userA, f.team.ID, f.contest.ID, now); !errors.Is(err, ErrScoreboardHidden) {
 		t.Fatalf("csp board must be hidden during the contest: %v", err)
 	}
-	// CSP stays sealed for managers as well: their own timings cannot escape via the board.
-	if _, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now); !errors.Is(err, ErrScoreboardHidden) {
-		t.Fatal("CSP manager board disclosed live judging", err)
+	// Managers can inspect the live board while participant results remain sealed.
+	if board, err := f.service.Scoreboard(f.owner, f.team.ID, f.contest.ID, now); err != nil || board.Entries[0].TotalScore != 90 {
+		t.Fatal("CSP manager board unavailable", err)
 	}
 	// After the contest ends the board becomes public and keeps the
 	// last-submission basis.

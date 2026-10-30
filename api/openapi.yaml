@@ -1972,8 +1972,8 @@ paths:
       summary: Contest scoreboard with format-aware ranking and ACM freeze handling
       description: |
         Ranking semantics per format. fully_open: live board, best score,
-        earliest-solve tiebreak. csp: `403 scoreboard_hidden` while the contest
-        runs; the board appears after ends_at and scores use the last
+        earliest-solve tiebreak. csp: ordinary participants receive
+        `403 scoreboard_hidden` while the contest runs; their board appears after ends_at and scores use the last
         submission per problem. noi: board hidden to participants during the
         contest; own scores are visible in real time elsewhere. acm: rank by
         solved count then penalty; while `ends_at - freeze_minutes <= now <
@@ -1981,7 +1981,10 @@ paths:
         from submissions created before the freeze start, affected rows carry
         `frozen: true` and masked scores, and `data.freeze` reports the
         window. Contest managers (role=manager), domain admins and site admins
-        always receive the live board (`data.freeze.bypassed=true`).
+        always receive the live board for every format, including CSP/NOI.
+        `data.freeze.bypassed=true` identifies a manager bypass during a freeze.
+        Scoreboard availability is derived from the format; there is no independent hide switch.
+        CSP submission details remain compilation-only until the end even for managers.
       security: [{bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/DomainId'
@@ -7062,7 +7065,6 @@ components:
         scoreboardUnfrozenAt: {type: string, format: date-time, nullable: true}
         penaltyMode: {type: string, enum: [score, submission_lock], default: score, description: Score penalties add ranking time; submission_lock blocks the same problem after an unsuccessful judgment. Compilation/system errors are exempt.}
         description: {type: string, description: Markdown contest introduction.}
-        hideScoreboard: {type: boolean, default: false}
         permissions: {$ref: '#/components/schemas/ContestAccess'}
         penaltyMinutes: {type: integer}
         maxSubmissionsPerProblem: {type: integer}
@@ -7110,7 +7112,6 @@ components:
       properties:
         description: {type: string, maxLength: 1048576}
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
-        hideScoreboard: {type: boolean, default: false}
         domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain; a user UUID = that user's personal domain; a team UUID = team domain"}
         name: {type: string, minLength: 1, maxLength: 128}
         slug: {type: string}
@@ -7141,7 +7142,6 @@ components:
       properties:
         description: {type: string, maxLength: 1048576}
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
-        hideScoreboard: {type: boolean, default: false}
         format: {$ref: '#/components/schemas/ContestFormat'}
         participation: {type: string, enum: [open, domain_members, invite]}
         problems: {type: array, minItems: 1, items: {$ref: '#/components/schemas/ContestProblem'}}

@@ -42,6 +42,13 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 		if result.Data.PenaltyMinutes != penalty || result.Data.FreezeMinutes != freeze {
 			t.Fatalf("wrong %s defaults: %+v", format, result.Data)
 		}
+		base := "/contests/" + result.Data.ID.String()
+		if detail := doJSON(t, s, "GET", base, ownerToken, ""); detail.Code != 200 || !strings.Contains(detail.Body.String(), `"scoreboard":true`) {
+			t.Fatalf("%s manager has no scoreboard tab: %d %s", format, detail.Code, detail.Body.String())
+		}
+		if board := doJSON(t, s, "GET", "/domains/"+result.Data.DomainID.String()+base+"/scoreboard", ownerToken, ""); board.Code != 200 {
+			t.Fatalf("%s manager cannot load scoreboard: %d %s", format, board.Code, board.Body.String())
+		}
 		if format == "csp" {
 			contest = result.Data
 		}

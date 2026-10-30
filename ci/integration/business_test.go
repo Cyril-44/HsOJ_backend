@@ -272,7 +272,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatalf("discussion changes lost: %+v %v", current, err)
 	}
 	now := time.Now().UTC()
-	contest, err := first.CreateContest(owner.ID, domain.ContestInput{DomainID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
+	contest, err := first.CreateContest(owner.ID, domain.ContestInput{DomainID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,14 +283,21 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	name, description, mode := "Edited SQL contest", "Updated introduction", "submission_lock"
-	penalty, hidden := 7, true
-	if _, err := second.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{Name: &name, Description: &description, PenaltyMode: &mode, PenaltyMinutes: &penalty, HideScoreboard: &hidden, Reason: "edit SQL contest"}); err != nil {
+	penalty := 7
+	if _, err := second.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{Name: &name, Description: &description, PenaltyMode: &mode, PenaltyMinutes: &penalty, Reason: "edit SQL contest"}); err != nil {
 		t.Fatal(err)
 	}
 	third := openDomain()
 	edited, ok := third.Contest(contest.ID)
-	if !ok || edited.Name != name || edited.Description != description || edited.PenaltyMode != mode || edited.PenaltyMinutes != penalty || !edited.HideScoreboard {
+	if !ok || edited.Name != name || edited.Description != description || edited.PenaltyMode != mode || edited.PenaltyMinutes != penalty {
 		t.Fatalf("contest edit did not survive reopen: %+v", edited)
+	}
+	access, err := third.ContestAccess(owner.ID, contest.ID, time.Now().UTC())
+	if err != nil || !access.Manage || !access.Scoreboard {
+		t.Fatalf("persisted manager scoreboard: %+v %v", access, err)
+	}
+	if _, err := third.Scoreboard(owner.ID, contest.DomainID, contest.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
 	}
 	invalidPenalty := -1
 	if _, err := first.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{PenaltyMinutes: &invalidPenalty, Reason: "invalid SQL contest edit"}); err != domain.ErrInvalidInput {
@@ -304,7 +311,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, _ := second.Contest(contest.ID)
-	if restored.Name != contest.Name || restored.Description != "" || restored.PenaltyMinutes != 0 || restored.HideScoreboard {
+	if restored.Name != contest.Name || restored.Description != "" || restored.PenaltyMinutes != 0 {
 		t.Fatalf("contest rule restore failed: %+v", restored)
 	}
 	var contestHistory int

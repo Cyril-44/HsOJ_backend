@@ -117,7 +117,6 @@ type Contest struct {
 	PenaltyMinutes           int                  `json:"penaltyMinutes"`
 	PenaltyMode              string               `json:"penaltyMode"`
 	Description              string               `json:"description"`
-	HideScoreboard           bool                 `json:"hideScoreboard"`
 	MaxSubmissionsPerProblem int                  `json:"maxSubmissionsPerProblem,omitempty"`
 	Problems                 []ContestProblem     `json:"problems"`
 	CreatedBy                uuid.UUID            `json:"createdBy"`
@@ -161,7 +160,6 @@ type ContestInput struct {
 	PenaltyMinutes           int
 	PenaltyMode              string
 	Description              string
-	HideScoreboard           bool
 	MaxSubmissionsPerProblem int
 	Problems                 []ContestProblem
 	// Now overrides time.Now for the creation timestamp in tests.
@@ -315,7 +313,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 		ScoreBasis: defaults.basis, ScoreboardVisibility: defaults.board,
 		OwnScoreVisible: defaults.ownScore, FreezeMinutes: freeze,
 		PenaltyMinutes: penalty, MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
-		PenaltyMode: mode, Description: input.Description, HideScoreboard: input.HideScoreboard,
+		PenaltyMode: mode, Description: input.Description,
 		Problems: problems, CreatedBy: actor, CreatedAt: now,
 	}, nil
 }
@@ -343,7 +341,7 @@ func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
 	if !ok {
 		return false
 	}
-	return c.DeletedAt == nil && !c.HideScoreboard && c.Visibility == VisibilityGlobal &&
+	return c.DeletedAt == nil && c.Visibility == VisibilityGlobal &&
 		c.ScoreboardVisibility == ScoreboardLive && c.OwnScoreVisible
 }
 
@@ -415,7 +413,6 @@ type ContestUpdate struct {
 	Format                   *ContestFormat
 	Participation            *ContestParticipation
 	PenaltyMode              *string
-	HideScoreboard           *bool
 	Problems                 *[]ContestProblem
 	Reason                   string
 }
@@ -495,9 +492,6 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 	if update.PenaltyMode != nil {
 		c.PenaltyMode = *update.PenaltyMode
 	}
-	if update.HideScoreboard != nil {
-		c.HideScoreboard = *update.HideScoreboard
-	}
 	if update.Problems != nil {
 		c.Problems = append([]ContestProblem(nil), (*update.Problems)...)
 	}
@@ -505,7 +499,7 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 		DomainID: c.DomainID, Name: c.Name, Slug: c.Slug, StartsAt: c.StartsAt, EndsAt: c.EndsAt,
 		Format: c.Format, Visibility: c.Visibility, Participation: c.Participation,
 		FreezeMinutes: c.FreezeMinutes, PenaltyMinutes: c.PenaltyMinutes, PenaltyMode: c.PenaltyMode,
-		Description: c.Description, HideScoreboard: c.HideScoreboard,
+		Description:              c.Description,
 		MaxSubmissionsPerProblem: c.MaxSubmissionsPerProblem, Problems: c.Problems,
 	}, time.Now().UTC())
 	if err != nil {
@@ -1172,11 +1166,12 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 		s.mu.RUnlock()
 		return Scoreboard{}, ErrContestNotFound
 	}
-	viewerRole, viewerRegistered := s.participants[contestID][viewer]
-	domainRole, inDomain := s.members[domainID][viewer]
+	_, viewerRegistered := s.participants[contestID][viewer]
+	_, inDomain := s.members[domainID][viewer]
 	if domainID == GlobalDomainID {
 		inDomain = false
 	}
+	privileged := s.isContestManagerLocked(c, viewer)
 	submissions := s.contestSubmissionsLocked(contestID)
 	blacklisted := false
 	if _, banned := s.blacklists[domainID][viewer]; banned {
@@ -1193,12 +1188,9 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 	if blacklisted {
 		return Scoreboard{}, ErrForbidden
 	}
-	if !s.identities.IsAdmin(viewer) && c.Visibility == VisibilityDomain && !inDomain && !viewerRegistered {
+	if !privileged && c.Visibility == VisibilityDomain && !inDomain && !viewerRegistered {
 		return Scoreboard{}, ErrForbidden
 	}
-	privileged := c.CreatedBy == viewer || s.identities.IsAdmin(viewer) ||
-		(viewerRegistered && viewerRole == ParticipantManager) ||
-		(inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin))
 
 	board := Scoreboard{
 		ContestID: c.ID, Format: c.Format, GeneratedAt: now,
@@ -1207,7 +1199,7 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 
 	// csp/noi keep the board sealed until the contest ends; managers and
 	// domain/platform admins always see the live board.
-	if c.DeletedAt != nil || c.HideScoreboard || (c.Format == FormatCSP || !privileged) && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
+	if c.DeletedAt != nil || !privileged && c.ScoreboardVisibility == ScoreboardHidden && now.Before(c.EndsAt) {
 		return Scoreboard{}, ErrScoreboardHidden
 	}
 

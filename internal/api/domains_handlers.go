@@ -561,7 +561,6 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		PenaltyMinutes           *int                    `json:"penaltyMinutes"`
 		PenaltyMode              string                  `json:"penaltyMode"`
 		Description              string                  `json:"description"`
-		HideScoreboard           bool                    `json:"hideScoreboard"`
 		MaxSubmissionsPerProblem int                     `json:"maxSubmissionsPerProblem"`
 		Problems                 []domain.ContestProblem `json:"problems"`
 	}
@@ -586,7 +585,7 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		Participation:  domain.ContestParticipation(input.Participation),
 		FreezeMinutes:  contestRuleDefault(input.Format, input.FreezeMinutes, 60),
 		PenaltyMinutes: contestRuleDefault(input.Format, input.PenaltyMinutes, 20),
-		PenaltyMode:    input.PenaltyMode, Description: input.Description, HideScoreboard: input.HideScoreboard,
+		PenaltyMode:    input.PenaltyMode, Description: input.Description,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
 		Problems:                 input.Problems,
 	})
@@ -646,7 +645,6 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		Format                   *domain.ContestFormat        `json:"format"`
 		Participation            *domain.ContestParticipation `json:"participation"`
 		PenaltyMode              *string                      `json:"penaltyMode"`
-		HideScoreboard           *bool                        `json:"hideScoreboard"`
 		Problems                 *[]domain.ContestProblem     `json:"problems"`
 		Reason                   string                       `json:"reason"`
 	}
@@ -671,7 +669,7 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		FreezeMinutes: input.FreezeMinutes, PenaltyMinutes: input.PenaltyMinutes,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem, Reason: input.Reason,
 		Description: input.Description, Format: input.Format, Participation: input.Participation,
-		PenaltyMode: input.PenaltyMode, HideScoreboard: input.HideScoreboard, Problems: input.Problems,
+		PenaltyMode: input.PenaltyMode, Problems: input.Problems,
 	})
 	if err != nil {
 		s.writeDomainError(w, r, err)
