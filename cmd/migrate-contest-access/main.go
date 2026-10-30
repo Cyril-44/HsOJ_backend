@@ -37,6 +37,7 @@ func main() {
 	}
 }
 func run() error {
+	expectedDB := flag.String("expect-database", "", "refuse to operate on a different database name")
 	apply := flag.Bool("apply", false, "apply to the stopped target API database")
 	out := flag.String("backup", "", "private path for reversible migration evidence")
 	rollback := flag.String("rollback", "", "restore the unchanged rows from a previous conversion backup")
@@ -51,6 +52,14 @@ func run() error {
 		return fmt.Errorf("cannot connect to maintenance database")
 	}
 	defer db.DB.Close()
+	var database string
+	if err = db.DB.QueryRow(`SELECT current_database()`).Scan(&database); err != nil {
+		return err
+	}
+	if *expectedDB != "" && database != *expectedDB {
+		return fmt.Errorf("database does not match --expect-database; operation stopped")
+	}
+	fmt.Printf("Target database: %q.\n", database)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if *rollback != "" {

@@ -13,7 +13,7 @@ go build -o bin/migrate-contest-access ./cmd/migrate-contest-access
 bin/migrate-contest-access
 ```
 
-Preflight is read-only and checks identities/references. Rehearse against a disposable database first. The maintenance account must own the affected tables or be a database administrator. The application account remains unprivileged and does not execute DDL.
+Preflight prints its actual database name and checks identities/references without writing. The maintenance URL must name the same database as the running API; an old credentials file may default to a different database. Pass `--expect-database "$HSOJ_TARGET_DATABASE"` to guard every preflight/apply/rollback invocation against the wrong target. Rehearse against a disposable database first. The maintenance account must own the affected tables or be a database administrator. The application account remains unprivileged and does not execute DDL.
 
 ## Coordinated switch
 

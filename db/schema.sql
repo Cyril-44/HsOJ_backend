@@ -260,6 +260,8 @@ CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->
 CREATE INDEX judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;
 
 -- Current contest authorization is an immutable ACL revision, independent of rules.
+ALTER TABLE audit.row_history ADD COLUMN IF NOT EXISTS restorable boolean NOT NULL DEFAULT true;
+CREATE UNIQUE INDEX IF NOT EXISTS domain_identity ON domain.domains(id);
 CREATE UNIQUE INDEX IF NOT EXISTS contest_identity ON domain.contests(id);
 CREATE TABLE IF NOT EXISTS domain.contest_acl_revisions (
  id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES domain.contests(id) DEFERRABLE INITIALLY DEFERRED,
