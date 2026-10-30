@@ -67,7 +67,6 @@ func (s *Server) withIdempotency(next http.Handler) http.Handler {
 				return
 			}
 			if existing.status == 0 {
-				s.idempotency.mu.Unlock()
 				httpx.Fail(w, r, http.StatusConflict, "idempotency_in_progress", "request with the same Idempotency-Key is still running", nil)
 				return
 			}

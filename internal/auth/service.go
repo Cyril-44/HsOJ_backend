@@ -93,15 +93,15 @@ func New(as, rs string, at, rt time.Duration) *Service {
 	return &Service{users: map[string]*account{}, refresh: map[string]uuid.UUID{}, rotated: map[string]rotatedToken{}, accessSecret: as, refreshSecret: rs, accessTTL: at, refreshTTL: rt}
 }
 
-func (s *Service) RecordCaptchaVerification(verification CaptchaVerification) {
+func (s *Service) RecordCaptchaVerification(ctx context.Context, verification CaptchaVerification) error {
 	if s.db != nil {
-		s.sqlCaptcha(verification)
-		return
+		return s.sqlCaptcha(ctx, verification)
 	}
 	verification.VerifiedAt = time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.captchaVerifications = append(s.captchaVerifications, verification)
+	return nil
 }
 func (s *Service) Register(email, password, name string) (User, string, error) {
 	if s.db != nil {

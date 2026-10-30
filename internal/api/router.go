@@ -841,9 +841,12 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			}
 			slog.Info("recaptcha verified",
 				"requestId", httpx.RequestID(r), "action", action, "score", result.Score, "host", responseHost)
-			s.auth.RecordCaptchaVerification(auth.CaptchaVerification{
+			if err := s.auth.RecordCaptchaVerification(r.Context(), auth.CaptchaVerification{
 				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
-			})
+			}); err != nil {
+				httpx.Fail(w, r, 503, "database_error", "cannot record verification", nil)
+				return
+			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
 		})
 	}

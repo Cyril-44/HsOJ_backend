@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -51,17 +52,32 @@ func BeginUnit(db *sql.DB, ctx context.Context, write bool, actor uuid.UUID, act
 	if write {
 		isolation = sql.LevelReadCommitted
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: isolation, ReadOnly: !write})
-	if err != nil {
-		return nil, err
-	}
-	if write {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742103)`); err != nil {
-			tx.Rollback()
+	// Waiting writers must release their pool connection. The winning writer
+	// reads auth/domain facts through other repositories, so a blocking advisory
+	// lock can consume the entire pool and prevent that writer from committing.
+	for {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: isolation, ReadOnly: !write})
+		if err != nil {
 			return nil, err
 		}
+		locked := !write
+		if write {
+			if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(742103)`).Scan(&locked); err != nil {
+				tx.Rollback()
+				return nil, err
+			}
+		}
+		if locked {
+			return &Unit{Tx: tx, ctx: ctx, changeID: uuid.New(), actor: actor, action: action, reason: reason, before: map[string]Row{}}, nil
+		}
+		tx.Rollback()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	return &Unit{Tx: tx, ctx: ctx, changeID: uuid.New(), actor: actor, action: action, reason: reason, before: map[string]Row{}}, nil
+
 }
 
 // Load scopes an aggregate by its parent or ID. Empty scope is a table query

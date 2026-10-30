@@ -271,13 +271,14 @@ func (s *Service) sqlPassword(id uuid.UUID, current, next string) error {
 	return err
 }
 
-func (s *Service) sqlCaptcha(verification CaptchaVerification) {
+func (s *Service) sqlCaptcha(ctx context.Context, verification CaptchaVerification) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	verification.VerifiedAt = time.Now().UTC()
 	raw, err := json.Marshal(verification)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	if _, err := s.db.ExecContext(context.Background(), `INSERT INTO auth.captcha_verifications(data) VALUES($1)`, raw); err != nil {
-		panic(err)
-	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO auth.captcha_verifications(data) VALUES($1)`, raw)
+	return err
 }
