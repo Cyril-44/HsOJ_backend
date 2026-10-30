@@ -164,3 +164,5 @@ change.
     Registration and login persistence settings share immutable revisions and
     optimistic conflict checking. Registration closure is checked before CAPTCHA
     and idempotency replay and again in the account-creation transaction.
+
+20. Contests have immutable individual ownership and independent versioned view/edit ACLs, with the same deny precedence and domain-role recipients as problems. Domain context and registration never grant access implicitly. Root-domain grants implement sitewide visibility; no participation mode or expose endpoint is supported. Accepted password invitations grant view access only while their current revision is enabled and unexpired, never join a team, and never bypass a view denial. Content restore preserves current ACLs; ACL/invitation restore appends history. Passwords remain server-side hashes, absent from URLs, responses and audit details. Contest directory pagination and authorization execute in SQL.

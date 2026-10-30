@@ -158,6 +158,24 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 	}
 	restored := []Row{}
 	for _, c := range changes {
+		if c.row.Table == "domain.participants" {
+			for _, raw := range []json.RawMessage{c.before, c.after} {
+				if raw == nil {
+					continue
+				}
+				var registered bool
+				if json.Unmarshal(raw, &registered) != nil {
+					return ErrEvidenceOnly
+				}
+			}
+		}
+		if c.row.Table == "domain.contests" && s.RestoreContest != nil {
+			var err error
+			c.before, c.after, err = s.RestoreContest(ctx, u.Tx, actor, c.row.ID, c.before, c.after, reason)
+			if err != nil {
+				return err
+			}
+		}
 		if c.row.Table == "problem.problems" {
 			if s.RestoreProblem == nil {
 				return ErrHistoryConflict

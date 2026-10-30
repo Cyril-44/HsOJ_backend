@@ -1,6 +1,7 @@
 package judge
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -130,7 +131,17 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 
 // The scoreboard needs current metrics only, never source or testcase artifacts.
 func (s *Service) contestSubmissionsDatabase(id uuid.UUID) ([]ContestSubmission, error) {
-	rows, err := s.db.Query(`SELECT s.id, s.data->'submission'->>'userId', COALESCE(p.slug,s.data->'submission'->>'problemSlug'), s.data->'submission'->>'createdAt',
+	return contestSubmissionsQuery(s.db, id)
+}
+
+// ContestSubmissionsInTransaction keeps scoreboard reads on their caller's connection.
+func (s *Service) ContestSubmissionsInTransaction(tx *sql.Tx, id uuid.UUID) ([]ContestSubmission, error) {
+	return contestSubmissionsQuery(tx, id)
+}
+func contestSubmissionsQuery(query interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, id uuid.UUID) ([]ContestSubmission, error) {
+	rows, err := query.Query(`SELECT s.id, s.data->'submission'->>'userId', COALESCE(p.slug,s.data->'submission'->>'problemSlug'), s.data->'submission'->>'createdAt',
  r.data->'revision'->>'status', r.data->'revision'->>'verdict', COALESCE((r.data->'revision'->>'score')::float8,0), COALESCE((r.data->'revision'->>'totalTimeMs')::bigint,0), r.data->'revision'->>'finishedAt'
  FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid

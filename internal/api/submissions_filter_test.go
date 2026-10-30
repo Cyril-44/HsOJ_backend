@@ -55,16 +55,14 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	now := time.Now().UTC()
 	openContest, err := s.domainService.CreateContest(authorID, domain.ContestInput{
 		DomainID: domain.GlobalDomainID, Name: "SF Open", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootA, Points: 100}},
+		Format: domain.FormatFullyOpen, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootA, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	frozenContest, err := s.domainService.CreateContest(authorID, domain.ContestInput{
 		DomainID: domain.GlobalDomainID, Name: "SF ACM", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatACM, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootB, Points: 100}},
+		Format: domain.FormatACM, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootB, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -98,3 +98,5 @@ pixeldrain 的 /u/{id}、/l/{id} 分享页链接会被自动解析为直链，�
 | `discussion_locked` | 403 | 讨论已锁定 |
 | `contest_submission_required` | 403 | 已报名的赛题必须从比赛入口提交；普通提交和在线运行不可绕过赛制 |
 | `contest_submission_locked` | 429 | 真罚时暂时禁止再次提交本题，`details.until` 为结束时间；其他题目不受影响 |
+
+Contest invitations return `invitation_unavailable` (404) when disabled, expired or missing, `invitation_password_invalid` (403) for an incorrect password, and `rate_limited` (429) after ten failed checks per user/invitation in five minutes. Invitation and ACL writes use `revision_conflict` (409) for stale expected revisions; `forbidden` (403) protects permission administration.

@@ -386,7 +386,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	}
 	// Exercise the real filtered SQL feed and stable CSP projection across instances.
 	now := time.Now().UTC()
-	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{Name: "SQL CSP", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 200}}})
+	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{Name: "SQL CSP", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 200}}})
 	if err != nil {
 		t.Fatal(err)
 	}

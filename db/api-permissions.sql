@@ -32,4 +32,7 @@ END $$;
 REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
  problem.acl_revisions,problem.acl_entries,audit.events,audit.row_history,
  auth.profile_revisions,auth.login_settings,auth.recaptcha_settings,
- storage.problem_file_revisions,storage.problem_file_entries FROM hsoj_api;
+ storage.problem_file_revisions,storage.problem_file_entries,
+ domain.contest_acl_revisions,domain.contest_acl_entries,
+ domain.contest_invitation_revisions,domain.contest_invitation_acceptances,
+ domain.contest_invitation_attempts FROM hsoj_api;

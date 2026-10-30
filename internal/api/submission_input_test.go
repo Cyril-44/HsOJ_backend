@@ -116,7 +116,7 @@ func TestAnswerSubmissionMultipartAndPublicFileNames(t *testing.T) {
 	if _, err := s.domainService.JoinByUUID(participant, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(participant, contest.ID, ""); err != nil {
+	if err := s.domainService.Register(participant, contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	contestDetail := doJSON(t, s, http.MethodGet, "/contests/"+contest.ID.String()+"/problems/A", participantToken, "")

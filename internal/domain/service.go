@@ -82,9 +82,7 @@ type Permission uint64
 
 const (
 	PermProblemCreate      Permission = 1 << 3
-	PermContestView        Permission = 1 << 4
 	PermContestCreate      Permission = 1 << 5
-	PermContestParticipate Permission = 1 << 6
 	PermDiscussionView     Permission = 1 << 7
 	PermDiscussionCreate   Permission = 1 << 8
 	PermDiscussionReply    Permission = 1 << 9
@@ -99,10 +97,9 @@ const (
 )
 
 var permissionCodes = map[string]Permission{
-	"problem.create": PermProblemCreate,
-	"contest.view":   PermContestView, "contest.create": PermContestCreate,
-	"contest.participate": PermContestParticipate,
-	"discussion.view":     PermDiscussionView, "discussion.create": PermDiscussionCreate,
+	"problem.create":  PermProblemCreate,
+	"contest.create":  PermContestCreate,
+	"discussion.view": PermDiscussionView, "discussion.create": PermDiscussionCreate,
 	"discussion.reply": PermDiscussionReply, "discussion.moderate": PermDiscussionModerate,
 	"blog.view": PermBlogView, "blog.create": PermBlogCreate,
 	"blog.comment": PermBlogComment, "blog.moderate": PermBlogModerate,
@@ -118,18 +115,18 @@ func ParsePermission(code string) (Permission, bool) {
 // roleBaselines define real-domain roles (member ⊂ admin ⊂ super_admin ⊂ owner).
 // Problem viewing, editing and ACL management are separate resource decisions.
 var roleBaselines = map[Role]Permission{
-	RoleMember: PermProblemCreate | PermContestView | PermContestParticipate |
+	RoleMember: PermProblemCreate |
 		PermSubmissionCreate | PermDiscussionView | PermDiscussionCreate | PermDiscussionReply |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermTeamJoin,
-	RoleAdmin: PermProblemCreate | PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
+	RoleAdmin: PermProblemCreate | PermContestCreate | PermSubmissionCreate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate | PermTeamJoin,
-	RoleSuperAdmin: PermProblemCreate | PermContestView | PermContestCreate | PermContestParticipate | PermSubmissionCreate |
+	RoleSuperAdmin: PermProblemCreate | PermContestCreate | PermSubmissionCreate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
 		PermTeamJoin | PermDomainManage,
 	RoleOwner: PermProblemCreate |
-		PermContestView | PermContestCreate | PermContestParticipate |
+		PermContestCreate |
 		PermDiscussionView | PermDiscussionCreate | PermDiscussionReply | PermDiscussionModerate |
 		PermBlogView | PermBlogCreate | PermBlogComment | PermBlogModerate |
 		PermSubmissionCreate | PermTeamJoin | PermDomainManage,
@@ -205,26 +202,33 @@ type Service struct {
 	globalOverrides map[uuid.UUID]Override
 	domainOverrides map[uuid.UUID]map[uuid.UUID]Override
 
-	contests     map[uuid.UUID]*Contest
-	bySlug       map[string]uuid.UUID
-	participants map[uuid.UUID]map[uuid.UUID]ParticipantRole
+	contests          map[uuid.UUID]*Contest
+	bySlug            map[string]uuid.UUID
+	participants      map[uuid.UUID]map[uuid.UUID]bool
+	contestACLs       map[uuid.UUID][]ContestACLRevision
+	pendingContestACL []ContestACLRevision
+	contestInvitees   map[uuid.UUID]map[uuid.UUID]bool
+	contestRoleFacts  map[uuid.UUID]map[uuid.UUID]Role
 
 	submissions SubmissionSource
 }
 
 func NewService(identities IdentitySource) *Service {
 	s := &Service{
-		identities:      identities,
-		domains:         map[uuid.UUID]*Domain{},
-		members:         map[uuid.UUID]map[uuid.UUID]Role{},
-		blacklists:      map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
-		invites:         map[uuid.UUID]map[string]struct{}{},
-		joinRequests:    map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
-		globalOverrides: map[uuid.UUID]Override{},
-		domainOverrides: map[uuid.UUID]map[uuid.UUID]Override{},
-		contests:        map[uuid.UUID]*Contest{},
-		bySlug:          map[string]uuid.UUID{},
-		participants:    map[uuid.UUID]map[uuid.UUID]ParticipantRole{},
+		identities:       identities,
+		domains:          map[uuid.UUID]*Domain{},
+		members:          map[uuid.UUID]map[uuid.UUID]Role{},
+		blacklists:       map[uuid.UUID]map[uuid.UUID]BlacklistEntry{},
+		invites:          map[uuid.UUID]map[string]struct{}{},
+		joinRequests:     map[uuid.UUID]map[uuid.UUID]*JoinRequest{},
+		globalOverrides:  map[uuid.UUID]Override{},
+		domainOverrides:  map[uuid.UUID]map[uuid.UUID]Override{},
+		contests:         map[uuid.UUID]*Contest{},
+		bySlug:           map[string]uuid.UUID{},
+		participants:     map[uuid.UUID]map[uuid.UUID]bool{},
+		contestACLs:      map[uuid.UUID][]ContestACLRevision{},
+		contestInvitees:  map[uuid.UUID]map[uuid.UUID]bool{},
+		contestRoleFacts: map[uuid.UUID]map[uuid.UUID]Role{},
 	}
 	// The root domain is structural and cannot be created or deleted through
 	// the API. Leave its intro empty until a site administrator writes it.

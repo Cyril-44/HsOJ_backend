@@ -231,13 +231,13 @@ func TestFixPostAndContestExpose(t *testing.T) {
 	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), createdContest.Data.ID) {
 		t.Fatalf("domain contest must stay hidden pre-expose: %s", record.Body.String())
 	}
-	request = httptest.NewRequest(http.MethodPost, "/contests/"+createdContest.Data.ID+"/expose",
-		strings.NewReader(`{"exposed":true,"reason":"公开"}`))
+	request = httptest.NewRequest(http.MethodPost, "/contests/"+createdContest.Data.ID+"/acl",
+		strings.NewReader(`{"expectedRevision":1,"subjects":[{"kind":"domain","id":"00000000-0000-0000-0000-000000000000"}],"permissions":["view"],"effect":"allow","reason":"公开"}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"visibility":"global"`) {
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revision":2`) {
 		t.Fatalf("expose contest: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodGet, "/contests", nil)
@@ -311,7 +311,7 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 		{http.MethodPost, "/teams", `{"name":"T"}`},
 		{http.MethodPost, "/contests", `{"name":"C"}`},
 		{http.MethodPost, "/posts/x/expose", `{"exposed":true,"reason":"r"}`},
-		{http.MethodPost, "/contests/" + zero + "/expose", `{"exposed":true,"reason":"r"}`},
+		{http.MethodPost, "/contests/" + zero + "/acl", `{"expectedRevision":1,"reason":"r"}`},
 	} {
 		request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
 		request.Header.Set("Authorization", "Bearer "+closedToken)

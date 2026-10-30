@@ -14,6 +14,7 @@ import (
 
 type Store struct {
 	DB             *sql.DB
+	RestoreContest func(context.Context, *sql.Tx, uuid.UUID, string, json.RawMessage, json.RawMessage, string) (json.RawMessage, json.RawMessage, error)
 	RestoreProblem func(context.Context, *sql.Tx, uuid.UUID, string, json.RawMessage, json.RawMessage, string) error
 }
 

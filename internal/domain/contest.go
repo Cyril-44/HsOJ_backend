@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,21 +55,6 @@ const (
 	FormatCF        ContestFormat = "cf"
 )
 
-type ContestVisibility string
-
-const (
-	VisibilityDomain ContestVisibility = "domain"
-	VisibilityGlobal ContestVisibility = "global"
-)
-
-type ContestParticipation string
-
-const (
-	ParticipationOpen          ContestParticipation = "open"
-	ParticipationDomainMembers ContestParticipation = "domain_members"
-	ParticipationInvite        ContestParticipation = "invite"
-)
-
 type ScoreBasis string
 
 const (
@@ -84,14 +70,6 @@ const (
 	ScoreboardFrozen ScoreboardVisibility = "frozen"
 )
 
-type ParticipantRole string
-
-const (
-	ParticipantContestant ParticipantRole = "contestant"
-	ParticipantObserver   ParticipantRole = "observer"
-	ParticipantManager    ParticipantRole = "manager"
-)
-
 type ContestProblem struct {
 	Label          string  `json:"label"`
 	ProblemSlug    string  `json:"problemSlug"`
@@ -100,6 +78,7 @@ type ContestProblem struct {
 }
 
 type Contest struct {
+	ACLRevisionID            uuid.UUID            `json:"aclRevisionId"`
 	ID                       uuid.UUID            `json:"id"`
 	DomainID                 uuid.UUID            `json:"domainId"`
 	Name                     string               `json:"name"`
@@ -107,8 +86,6 @@ type Contest struct {
 	StartsAt                 time.Time            `json:"startsAt"`
 	EndsAt                   time.Time            `json:"endsAt"`
 	Format                   ContestFormat        `json:"format"`
-	Visibility               ContestVisibility    `json:"visibility"`
-	Participation            ContestParticipation `json:"participation"`
 	ScoreBasis               ScoreBasis           `json:"scoreBasis"`
 	ScoreboardVisibility     ScoreboardVisibility `json:"scoreboardVisibility"`
 	OwnScoreVisible          bool                 `json:"ownScoreVisible"`
@@ -154,8 +131,6 @@ type ContestInput struct {
 	StartsAt                 time.Time
 	EndsAt                   time.Time
 	Format                   ContestFormat
-	Visibility               ContestVisibility
-	Participation            ContestParticipation
 	FreezeMinutes            int
 	PenaltyMinutes           int
 	PenaltyMode              string
@@ -163,7 +138,8 @@ type ContestInput struct {
 	MaxSubmissionsPerProblem int
 	Problems                 []ContestProblem
 	// Now overrides time.Now for the creation timestamp in tests.
-	Now time.Time
+	Now    time.Time
+	Grants []ContestGrant
 }
 
 // formatDefaults mirror the contract table in docs/domain-authorization.md.
@@ -180,9 +156,21 @@ var formatDefaults = map[ContestFormat]struct {
 }
 
 // CreateContest validates the rules snapshot and registers the contest; the
-// creator becomes its manager participant.  Requires contest.create in the
+// creator retains immutable ownership.  Requires contest.create in the
 // domain (or platform admin).
 func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, error) {
+	if len(input.Grants) > 100 {
+		return Contest{}, ErrInvalidInput
+	}
+	if s.db != nil {
+		subjects := make([]ContestGrantSubject, 0, len(input.Grants))
+		for _, g := range input.Grants {
+			subjects = append(subjects, ContestGrantSubject{g.SubjectKind, g.SubjectID})
+		}
+		if err := s.validateContestSubjects(subjects); err != nil {
+			return Contest{}, err
+		}
+	}
 	if s.db != nil {
 		var dbResult0 Contest
 		var dbResult1 error
@@ -224,14 +212,39 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 			return Contest{}, ErrInvalidInput
 		}
 	}
+	items := make([]ContestGrant, 0, len(input.Grants)+2)
+	if created.DomainID != GlobalDomainID {
+		items = append(items, ContestGrant{SubjectKind: "domain", SubjectID: created.DomainID, Permission: "view", Effect: "allow"}, ContestGrant{SubjectKind: "domain", SubjectID: created.DomainID, DomainRoles: []Role{RoleAdmin, RoleSuperAdmin, RoleOwner}, Permission: "edit", Effect: "allow"})
+	}
+	items = append(items, input.Grants...)
+	for i := range items {
+		g := &items[i]
+		if g.Permission != "view" && g.Permission != "edit" || g.Effect != "allow" && g.Effect != "deny" || g.SubjectKind != "user" && g.SubjectKind != "domain" {
+			return Contest{}, ErrInvalidInput
+		}
+		if g.SubjectKind == "user" && (g.SubjectID == uuid.Nil || len(g.DomainRoles) > 0 || !s.identities.IsActiveUser(g.SubjectID)) || g.SubjectKind == "domain" && g.SubjectID == GlobalDomainID && len(g.DomainRoles) > 0 || g.ExpiresAt != nil && !g.ExpiresAt.After(time.Now().UTC()) {
+			return Contest{}, ErrInvalidInput
+		}
+		slices.Sort(g.DomainRoles)
+		for j, role := range g.DomainRoles {
+			if role != RoleMember && role != RoleAdmin && role != RoleSuperAdmin && role != RoleOwner || j > 0 && role == g.DomainRoles[j-1] {
+				return Contest{}, ErrInvalidInput
+			}
+		}
+		g.ID = uuid.New()
+		g.ContestID = created.ID
+		g.CreatedBy = actor
+		g.CreatedAt = time.Now().UTC()
+	}
+	s.appendContestACL(&created, actor, "create contest authorization", items)
 	s.contests[created.ID] = &created
 	if created.Slug != "" {
 		s.bySlug[created.Slug] = created.ID
 	}
 	if s.participants[created.ID] == nil {
-		s.participants[created.ID] = map[uuid.UUID]ParticipantRole{}
+		s.participants[created.ID] = map[uuid.UUID]bool{}
 	}
-	s.participants[created.ID][actor] = ParticipantManager
+	s.participants[created.ID][actor] = true
 	return created, nil
 }
 
@@ -251,23 +264,6 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 		return Contest{}, ErrInvalidInput
 	}
 	if input.Format == FormatNOI && input.MaxSubmissionsPerProblem <= 0 {
-		return Contest{}, ErrInvalidInput
-	}
-	visibility := input.Visibility
-	if visibility == "" {
-		visibility = VisibilityDomain
-		if input.DomainID == GlobalDomainID {
-			visibility = VisibilityGlobal
-		}
-	}
-	if visibility != VisibilityDomain && visibility != VisibilityGlobal {
-		return Contest{}, ErrInvalidInput
-	}
-	participation := input.Participation
-	if participation == "" {
-		participation = ParticipationDomainMembers
-	}
-	if participation != ParticipationOpen && participation != ParticipationDomainMembers && participation != ParticipationInvite {
 		return Contest{}, ErrInvalidInput
 	}
 	penalty := input.PenaltyMinutes
@@ -309,7 +305,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	return Contest{
 		ID: uuid.New(), DomainID: input.DomainID, Name: input.Name, Slug: slug,
 		StartsAt: input.StartsAt, EndsAt: input.EndsAt,
-		Format: input.Format, Visibility: visibility, Participation: participation,
+		Format:     input.Format,
 		ScoreBasis: defaults.basis, ScoreboardVisibility: defaults.board,
 		OwnScoreVisible: defaults.ownScore, FreezeMinutes: freeze,
 		PenaltyMinutes: penalty, MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
@@ -341,40 +337,20 @@ func (s *Service) ContestPubliclyVisible(contestID uuid.UUID) bool {
 	if !ok {
 		return false
 	}
-	return c.DeletedAt == nil && c.Visibility == VisibilityGlobal &&
+	return c.DeletedAt == nil && s.contestSitewideLocked(c.ID) &&
 		c.ScoreboardVisibility == ScoreboardLive && c.OwnScoreVisible
 }
 
-// CanViewContest reports whether actor may see the contest at all: global
-// contests are open, domain contests go to members, registered participants,
-// the creator, and platform admins.
+// CanViewContest evaluates only individual ownership and the current ACL.
 func (s *Service) CanViewContest(actor uuid.UUID, c Contest) bool {
 	if s.db != nil {
-		var dbResult0 bool
-		databaseError := s.runDatabase("", actor, false, "CanViewContest", "", func(rows *Service) error {
-			dbResult0 = rows.CanViewContest(actor, c)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0
+		var out bool
+		err := s.runDatabase(c.ID.String(), actor, false, "CanViewContest", "", func(rows *Service) error { out = rows.CanViewContest(actor, c); return nil })
+		return err == nil && out
 	}
-
-	if c.DeletedAt != nil {
-		return false
-	}
-	if c.Visibility == VisibilityGlobal {
-		return true
-	}
-	if s.identities.IsAdmin(actor) || c.CreatedBy == actor {
-		return true
-	}
-	if _, member := s.RoleIn(c.DomainID, actor); c.DomainID != GlobalDomainID && member {
-		return true
-	}
-	_, registered := s.ParticipantRole(c.ID, actor)
-	return registered
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.contestDecisionLocked(&c, actor).View
 }
 
 func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
@@ -400,8 +376,7 @@ func (s *Service) Contest(id uuid.UUID) (Contest, bool) {
 	return *c, true
 }
 
-// ContestUpdate mutates the contest rules snapshot; only contest managers,
-// domain admins and platform admins may apply it.
+// ContestUpdate mutates the contest rules snapshot with current edit permission.
 type ContestUpdate struct {
 	Name                     *string
 	StartsAt                 *time.Time
@@ -411,7 +386,6 @@ type ContestUpdate struct {
 	MaxSubmissionsPerProblem *int
 	Description              *string
 	Format                   *ContestFormat
-	Participation            *ContestParticipation
 	PenaltyMode              *string
 	Problems                 *[]ContestProblem
 	Reason                   string
@@ -486,9 +460,6 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 	if update.Format != nil {
 		c.Format = *update.Format
 	}
-	if update.Participation != nil {
-		c.Participation = *update.Participation
-	}
 	if update.PenaltyMode != nil {
 		c.PenaltyMode = *update.PenaltyMode
 	}
@@ -497,7 +468,7 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 	}
 	validated, err := buildContest(c.CreatedBy, ContestInput{
 		DomainID: c.DomainID, Name: c.Name, Slug: c.Slug, StartsAt: c.StartsAt, EndsAt: c.EndsAt,
-		Format: c.Format, Visibility: c.Visibility, Participation: c.Participation,
+		Format:        c.Format,
 		FreezeMinutes: c.FreezeMinutes, PenaltyMinutes: c.PenaltyMinutes, PenaltyMode: c.PenaltyMode,
 		Description:              c.Description,
 		MaxSubmissionsPerProblem: c.MaxSubmissionsPerProblem, Problems: c.Problems,
@@ -507,11 +478,12 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 	}
 	validated.ID, validated.CreatedBy, validated.CreatedAt = c.ID, c.CreatedBy, c.CreatedAt
 	validated.ScoreboardUnfrozenAt = c.ScoreboardUnfrozenAt
+	validated.ACLRevisionID = c.ACLRevisionID
 	s.contests[contestID] = &validated
 	return validated, nil
 }
 
-// DeleteContest retracts a contest logically; managers/domain admins only.
+// DeleteContest retracts a contest logically with current edit permission.
 func (s *Service) DeleteContest(actor, contestID uuid.UUID, reason string) error {
 	if s.db != nil {
 		var dbResult0 error
@@ -544,51 +516,8 @@ func (s *Service) DeleteContest(actor, contestID uuid.UUID, reason string) error
 	return nil
 }
 
-// ExposeContest flips a contest between domain visibility and site-wide
-// visibility; platform administrators only (the 全域暴露 tier transition).
-func (s *Service) ExposeContest(actor, contestID uuid.UUID, exposed bool, reason string) (Contest, error) {
-	if s.db != nil {
-		var dbResult0 Contest
-		var dbResult1 error
-		databaseError := s.runDatabase(contestID.String(), actor, true, "ExposeContest", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ExposeContest(actor, contestID, exposed, reason)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
-	}
-
-	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
-		return Contest{}, ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.contests[contestID]
-	if !ok || c.DeletedAt != nil {
-		return Contest{}, ErrContestNotFound
-	}
-	if !s.identities.IsAdmin(actor) {
-		return Contest{}, ErrForbidden
-	}
-	if exposed {
-		c.Visibility = VisibilityGlobal
-	} else {
-		c.Visibility = VisibilityDomain
-	}
-	return *c, nil
-}
-
 func (s *Service) isContestManagerLocked(c *Contest, actor uuid.UUID) bool {
-	if c.CreatedBy == actor || s.identities.IsAdmin(actor) {
-		return true
-	}
-	if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantManager {
-		return true
-	}
-	domainRole, inDomain := s.members[c.DomainID][actor]
-	return inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin)
+	return s.contestDecisionLocked(c, actor).Edit
 }
 
 // ContestListQuery is the contest listing contract (q, sort, order, limit,
@@ -609,29 +538,22 @@ type ContestListQuery struct {
 }
 
 // ContestPage is one cursor page of contests.
+type ContestListItem struct {
+	Contest
+	Sitewide bool `json:"sitewide"`
+}
 type ContestPage struct {
-	Total      int       `json:"total"`
-	Page       int       `json:"page,omitempty"`
-	PageSize   int       `json:"pageSize,omitempty"`
-	Items      []Contest `json:"items"`
-	NextCursor string    `json:"nextCursor"`
+	Total      int               `json:"total"`
+	Page       int               `json:"page,omitempty"`
+	PageSize   int               `json:"pageSize,omitempty"`
+	Items      []ContestListItem `json:"items"`
+	NextCursor string            `json:"nextCursor"`
 }
 
-// ListContests returns contests visible to the caller: global-visibility
-// contests plus domain contests where the caller is a member (or the
-// creator), sorted with cursor paging.
+// ListContests applies the current resource ACL before pagination.
 func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFilter *uuid.UUID) (ContestPage, error) {
 	if s.db != nil {
-		var dbResult0 ContestPage
-		var dbResult1 error
-		databaseError := s.runDatabase("", actor, false, "ListContests", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ListContests(actor, query, domainFilter)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
+		return s.listContestsDatabase(actor, query, domainFilter)
 	}
 
 	if query.Sort == "" {
@@ -670,13 +592,22 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 	}
 	needle := strings.ToLower(query.Q)
 	s.mu.RLock()
-	items := make([]Contest, 0, 8)
+	items := make([]ContestListItem, 0, 8)
 	for _, c := range s.contests {
 		if c.DeletedAt != nil {
 			continue
 		}
-		if domainFilter != nil && *domainFilter != c.DomainID {
-			continue
+		if domainFilter != nil && *domainFilter != GlobalDomainID {
+			matched := false
+			for _, g := range s.contestACLItems(c.ID) {
+				if g.SubjectKind == "domain" && g.SubjectID == *domainFilter && g.Effect == "allow" && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now().UTC())) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
 		}
 		if query.OwnerID != uuid.Nil && c.CreatedBy != query.OwnerID {
 			continue
@@ -698,17 +629,14 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, domainFi
 				continue
 			}
 		}
-		if c.Visibility != VisibilityGlobal {
-			if !s.identities.IsAdmin(actor) {
-				if _, member := s.members[c.DomainID][actor]; !member && c.CreatedBy != actor {
-					continue
-				}
-			}
+		if !s.contestDecisionLocked(c, actor).View {
+			continue
 		}
+
 		if needle != "" && !strings.Contains(strings.ToLower(c.Name), needle) {
 			continue
 		}
-		items = append(items, *c)
+		items = append(items, ContestListItem{Contest: *c, Sitewide: s.contestSitewideLocked(c.ID)})
 	}
 	s.mu.RUnlock()
 	sort.Slice(items, func(i, j int) bool {
@@ -770,112 +698,28 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 	return ContestProblem{}, false
 }
 
-// ContestParticipantRole reports a user's registration in a contest.
-// Contest in-contest reads (problem statements, submission configs) are
-// granted to contestants and managers; observers never qualify.
-func (s *Service) ContestParticipantRole(contestID, user uuid.UUID) (ParticipantRole, bool) {
+// Register records attendance only; current view permission remains necessary.
+func (s *Service) Register(actor, contestID uuid.UUID) error {
 	if s.db != nil {
-		var dbResult0 ParticipantRole
-		var dbResult1 bool
-		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ContestParticipantRole", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ContestParticipantRole(contestID, user)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0, dbResult1
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	role, registered := s.participants[contestID][user]
-	return role, registered
-}
-
-// Register records a contest participant, enforcing the participation
-// policy: open accepts anyone, domain_members requires domain membership
-// with contest.participate, invite requires a valid token.
-// RegisterRecord is the register-endpoint outcome.
-type RegisterRecord struct {
-	Registered bool `json:"registered"`
-}
-
-func (s *Service) Register(actor, contestID uuid.UUID, inviteToken string) error {
-	if s.db != nil {
-		var dbResult0 error
-		databaseError := s.runDatabase(contestID.String(), actor, true, "Register", "", func(rows *Service) error {
-			dbResult0 = rows.Register(actor, contestID, inviteToken)
-			return dbResult0
-		})
-		if databaseError != nil {
-			return databaseError
-		}
-		return dbResult0
-	}
-
-	if !s.identities.IsActiveUser(actor) {
-		return ErrForbidden
-	}
-	contest, found := s.Contest(contestID)
-	if !found || contest.DeletedAt != nil {
-		return ErrContestNotFound
-	}
-	participate := s.Authorized(actor, contest.DomainID, PermContestParticipate)
-	if contest.DomainID == GlobalDomainID {
-		participate = s.AllowedByDefault(actor, contest.DomainID, PermContestParticipate)
+		return s.runDatabase(contestID.String(), actor, true, "Register", "register contest", func(rows *Service) error { return rows.Register(actor, contestID) })
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.contests[contestID]
-	if !ok || c.DeletedAt != nil {
-		return ErrContestNotFound
-	}
-	if _, banned := s.blacklists[c.DomainID][actor]; banned {
+	c := s.contests[contestID]
+	if c == nil || !s.contestDecisionLocked(c, actor).View {
 		return ErrForbidden
 	}
-	if _, exists := s.participants[contestID][actor]; exists {
+	if s.participants[contestID] == nil {
+		s.participants[contestID] = map[uuid.UUID]bool{}
+	}
+	if _, ok := s.participants[contestID][actor]; ok {
 		return ErrAlreadyRegistered
 	}
-	switch c.Participation {
-	case ParticipationOpen:
-	case ParticipationDomainMembers:
-		if !participate {
-			return ErrForbidden
-		}
-	case ParticipationInvite:
-		// Invite-only contests admit contest managers, domain admins and
-		// platform admins (plus holders of a valid invite token).
-		token := strings.TrimSpace(inviteToken)
-		if _, valid := s.invites[contestID][token]; token != "" && !valid {
-			return ErrForbidden
-		}
-		if token == "" && !s.inviteAllowedLocked(c, actor) {
-			return ErrForbidden
-		}
-	}
-	if s.participants[contestID] == nil {
-		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
-	}
-	s.participants[contestID][actor] = ParticipantContestant
+	s.participants[contestID][actor] = true
 	return nil
 }
 
-// inviteAllowedLocked expects s.mu to be held: contest manager, domain
-// admin or platform admin.
-func (s *Service) inviteAllowedLocked(c *Contest, actor uuid.UUID) bool {
-	if s.identities.IsAdmin(actor) {
-		return true
-	}
-	if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantManager {
-		return true
-	}
-	domainRole, inDomain := s.members[c.DomainID][actor]
-	return inDomain && RoleRank(domainRole) >= RoleRank(RoleAdmin)
-}
-
-// Withdraw cancels the caller's registration; submitting afterwards requires
-// re-registering (open formats auto-register on first submit).
+// Withdraw records an attendance withdrawal without changing the ACL.
 func (s *Service) Withdraw(actor, contestID uuid.UUID, reason string) error {
 	if s.db != nil {
 		var dbResult0 error
@@ -904,66 +748,23 @@ func (s *Service) Withdraw(actor, contestID uuid.UUID, reason string) error {
 	return nil
 }
 
-// SetParticipantRole manages observer/manager assignments (administrative
-// seam used by tests and future manager endpoints).
-func (s *Service) SetParticipantRole(actor, contestID, userID uuid.UUID, role ParticipantRole) error {
+func (s *Service) ContestRegistered(contestID, user uuid.UUID) bool {
 	if s.db != nil {
-		var dbResult0 error
-		databaseError := s.runDatabase(contestID.String(), actor, true, "SetParticipantRole", "", func(rows *Service) error {
-			dbResult0 = rows.SetParticipantRole(actor, contestID, userID, role)
-			return dbResult0
-		})
-		if databaseError != nil {
-			return databaseError
-		}
-		return dbResult0
+		var found bool
+		err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM domain.participants WHERE parent_id=$1 AND id=$2 AND deleted_at IS NULL)`, contestID.String(), user.String()).Scan(&found)
+		return err == nil && found
 	}
-
-	if role != ParticipantContestant && role != ParticipantObserver && role != ParticipantManager {
-		return ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.contests[contestID]
-	if !ok {
-		return ErrContestNotFound
-	}
-	if !s.isDomainAdminLocked(c.DomainID, actor) {
-		return ErrForbidden
-	}
-	if s.participants[contestID] == nil {
-		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
-	}
-	s.participants[contestID][userID] = role
-	return nil
-}
-
-func (s *Service) ParticipantRole(contestID, userID uuid.UUID) (ParticipantRole, bool) {
-	if s.db != nil {
-		var dbResult0 ParticipantRole
-		var dbResult1 bool
-		databaseError := s.runDatabase(contestID.String(), uuid.Nil, false, "ParticipantRole", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ParticipantRole(contestID, userID)
-			return nil
-		})
-		if databaseError != nil {
-			panic(databaseError)
-		}
-		return dbResult0, dbResult1
-	}
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	role, ok := s.participants[contestID][userID]
-	return role, ok
+	return s.participants[contestID][user]
 }
 
 // autoRegisterLocked expects s.mu to be held.
 func (s *Service) autoRegisterLocked(contestID, actor uuid.UUID) error {
 	if s.participants[contestID] == nil {
-		s.participants[contestID] = map[uuid.UUID]ParticipantRole{}
+		s.participants[contestID] = map[uuid.UUID]bool{}
 	}
-	s.participants[contestID][actor] = ParticipantContestant
+	s.participants[contestID][actor] = true
 	return nil
 }
 
@@ -991,7 +792,7 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 		return ContestProblem{}, Contest{}, ErrForbidden
 	}
 	access, accessErr := s.ContestAccess(actor, contestID, now)
-	// Write lock: open formats auto-register the submitter below, and map
+	// Write lock: a first submission records attendance below, and map
 	// mutation under a read lock would race.
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1002,8 +803,11 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 	if !c.Running(now) {
 		return ContestProblem{}, Contest{}, ErrContestNotRunning
 	}
-	if accessErr != nil || !access.Submit {
-		return ContestProblem{}, Contest{}, ErrNotRegistered
+	if accessErr != nil {
+		return ContestProblem{}, Contest{}, accessErr
+	}
+	if !access.Submit {
+		return ContestProblem{}, Contest{}, ErrForbidden
 	}
 	label = strings.ToUpper(strings.TrimSpace(label))
 	for _, problem := range c.Problems {
@@ -1048,7 +852,7 @@ func (s *Service) HasActiveContestProblem(actor uuid.UUID, problemSlug string, n
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, c := range s.contests {
-		if c.DeletedAt != nil || !c.Running(now) || s.isContestManagerLocked(c, actor) {
+		if c.DeletedAt != nil || !c.Running(now) || !s.contestDecisionLocked(c, actor).View || s.isContestManagerLocked(c, actor) {
 			continue
 		}
 		linked := false
@@ -1061,7 +865,7 @@ func (s *Service) HasActiveContestProblem(actor uuid.UUID, problemSlug string, n
 		if !linked {
 			continue
 		}
-		if role, registered := s.participants[c.ID][actor]; registered && role == ParticipantContestant {
+		if role, registered := s.participants[c.ID][actor]; registered && role == true {
 			return true
 		}
 	}
@@ -1088,11 +892,10 @@ func (s *Service) UnfreezeScoreboard(actor, contestID uuid.UUID) error {
 	if !ok {
 		return ErrContestNotFound
 	}
-	if role, registered := s.participants[contestID][actor]; !registered || role != ParticipantManager {
-		if !s.isDomainAdminLocked(c.DomainID, actor) {
-			return ErrForbidden
-		}
+	if !s.isContestManagerLocked(c, actor) {
+		return ErrForbidden
 	}
+
 	now := time.Now().UTC()
 	c.ScoreboardUnfrozenAt = &now
 	return nil
@@ -1166,29 +969,11 @@ func (s *Service) Scoreboard(viewer, domainID, contestID uuid.UUID, now time.Tim
 		s.mu.RUnlock()
 		return Scoreboard{}, ErrContestNotFound
 	}
-	_, viewerRegistered := s.participants[contestID][viewer]
-	_, inDomain := s.members[domainID][viewer]
-	if domainID == GlobalDomainID {
-		inDomain = false
-	}
-	privileged := s.isContestManagerLocked(c, viewer)
+	decision := s.contestDecisionLocked(c, viewer)
+	privileged := decision.Edit
 	submissions := s.contestSubmissionsLocked(contestID)
-	blacklisted := false
-	if _, banned := s.blacklists[domainID][viewer]; banned {
-		blacklisted = true
-	}
 	s.mu.RUnlock()
-
-	// Board access: domain-visibility contests require membership or
-	// registration; global contests are readable by any authenticated
-	// caller; blacklisted callers never see the board.
-	if !s.identities.IsActiveUser(viewer) {
-		return Scoreboard{}, ErrForbidden
-	}
-	if blacklisted {
-		return Scoreboard{}, ErrForbidden
-	}
-	if !privileged && c.Visibility == VisibilityDomain && !inDomain && !viewerRegistered {
+	if !decision.View {
 		return Scoreboard{}, ErrForbidden
 	}
 

@@ -15,6 +15,7 @@ import (
 // A unit reads entity rows for one business operation and commits changed rows
 // and their history together. It never keeps business rows between operations.
 type Unit struct {
+	EvidenceOnly   bool
 	Tx             *sql.Tx
 	ctx            context.Context
 	changeID       uuid.UUID
@@ -100,6 +101,16 @@ func (u *Unit) Load(table string, scope string) ([]Row, error) {
 	return out, rows.Err()
 }
 
+// LoadOne tracks only the exact row that will be updated by this operation.
+func (u *Unit) LoadOne(table, parent, id string) (Row, error) {
+	r := Row{Table: table, Parent: parent, ID: id}
+	err := u.Tx.QueryRowContext(u.ctx, `SELECT data FROM `+tableName(table)+` WHERE parent_id=$1 AND id=$2 AND deleted_at IS NULL`, parent, id).Scan(&r.Raw)
+	if err == nil {
+		u.before[rowKey(r)] = r
+	}
+	return r, err
+}
+
 // Ignore leaves a queried row outside this operation untouched.
 func (u *Unit) Ignore(r Row) { delete(u.before, rowKey(r)) }
 
@@ -170,7 +181,7 @@ func (u *Unit) record(before, after Row, created, hidden bool) error {
 	if !hidden {
 		newData = json.RawMessage(after.Raw)
 	}
-	_, err := u.Tx.ExecContext(u.ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, u.changeID, after.Table, after.Parent, after.ID, old, newData, u.actor, u.action, u.reason)
+	_, err := u.Tx.ExecContext(u.ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason,restorable) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, u.changeID, after.Table, after.Parent, after.ID, old, newData, u.actor, u.action, u.reason, !u.EvidenceOnly)
 	if err != nil {
 		return err
 	}

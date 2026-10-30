@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -46,10 +47,25 @@ func (s contestProblemStore) ContestInputs(actor, contestID uuid.UUID, slug stri
 // contestSubmissionSource adapts the judge feed to the scoreboard source.
 type contestSubmissionSource struct {
 	judge *judge.Service
+	tx    *sql.Tx
+}
+
+func (s contestSubmissionSource) WithTransaction(tx *sql.Tx) domain.SubmissionSource {
+	s.tx = tx
+	return s
 }
 
 func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domain.ContestSubmission {
-	items := s.judge.ContestSubmissions(contestID)
+	var items []judge.ContestSubmission
+	if s.tx == nil {
+		items = s.judge.ContestSubmissions(contestID)
+	} else {
+		var err error
+		items, err = s.judge.ContestSubmissionsInTransaction(s.tx, contestID)
+		if err != nil {
+			panic(err)
+		}
+	}
 	out := make([]domain.ContestSubmission, 0, len(items))
 	for _, item := range items {
 		out = append(out, domain.ContestSubmission{
@@ -72,6 +88,22 @@ func parseDomainID(raw string) (uuid.UUID, error) {
 }
 
 func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, domain.ErrContestACLConflict) {
+		httpx.Fail(w, r, 409, "revision_conflict", "contest authorization changed; reload and retry", nil)
+		return
+	}
+	if errors.Is(err, domain.ErrContestInvitation) {
+		httpx.Fail(w, r, 404, "invitation_unavailable", "invitation is expired, disabled or unavailable", nil)
+		return
+	}
+	if errors.Is(err, domain.ErrInvitationPassword) {
+		httpx.Fail(w, r, 403, "invitation_password_invalid", "invitation password is incorrect", nil)
+		return
+	}
+	if errors.Is(err, domain.ErrInvitationRate) {
+		httpx.Fail(w, r, 429, "rate_limited", "too many invitation attempts; retry later", nil)
+		return
+	}
 	var rankErr *domain.RankError
 	var penaltyErr *domain.ContestPenaltyError
 	switch {

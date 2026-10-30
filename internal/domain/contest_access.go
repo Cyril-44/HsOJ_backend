@@ -9,11 +9,13 @@ import (
 )
 
 type ContestAccess struct {
-	Manage       bool `json:"manage"`
-	ReadProblems bool `json:"readProblems"`
-	Submit       bool `json:"submit"`
-	Scoreboard   bool `json:"scoreboard"`
-	Registered   bool `json:"registered"`
+	AssignPermissions bool `json:"assignPermissions"`
+	Sitewide          bool `json:"sitewide"`
+	Manage            bool `json:"manage"`
+	ReadProblems      bool `json:"readProblems"`
+	Submit            bool `json:"submit"`
+	Scoreboard        bool `json:"scoreboard"`
+	Registered        bool `json:"registered"`
 }
 
 func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAccess, error) {
@@ -30,27 +32,12 @@ func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAcce
 	if !ok || c.DeletedAt != nil || !s.CanViewContest(actor, c) || !s.identities.IsActiveUser(actor) {
 		return ContestAccess{}, ErrContestNotFound
 	}
-	eligible := c.Participation == ParticipationOpen
-	if c.Participation == ParticipationDomainMembers {
-		eligible = s.Authorized(actor, c.DomainID, PermContestParticipate)
-		if c.DomainID == GlobalDomainID {
-			eligible = s.AllowedByDefault(actor, c.DomainID, PermContestParticipate)
-		}
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, banned := s.blacklists[c.DomainID][actor]; banned {
-		return ContestAccess{}, ErrForbidden
-	}
-	role, registered := s.participants[id][actor]
-	manage := s.isContestManagerLocked(&c, actor)
-	eligible = (eligible || registered && role != ParticipantObserver) && role != ParticipantObserver
-	return ContestAccess{
-		Manage: manage, Registered: registered,
-		ReadProblems: manage || eligible && c.Running(now),
-		Submit:       c.Running(now) && (manage || eligible && (registered || c.Participation == ParticipationOpen)),
-		Scoreboard:   manage || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt),
-	}, nil
+	decision := s.contestDecisionLocked(&c, actor)
+	_, registered := s.participants[id][actor]
+	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
+
 }
 
 // ContestSubmissionAccess is consumed by every judge-result read path.
@@ -62,7 +49,7 @@ func (s *Service) ContestSubmissionAccess(actor, id uuid.UUID, now time.Time) (m
 		return false, false, false
 	}
 	return access.Manage, c.Format != FormatCSP || !now.Before(c.EndsAt),
-		c.Visibility == VisibilityGlobal && (!now.Before(c.EndsAt) || c.Format == FormatFullyOpen && c.ScoreboardVisibility == ScoreboardLive)
+		access.Sitewide && (!now.Before(c.EndsAt) || c.Format == FormatFullyOpen && c.ScoreboardVisibility == ScoreboardLive)
 }
 
 type ContestPenaltyError struct{ Until time.Time }

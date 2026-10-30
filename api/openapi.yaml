@@ -1665,10 +1665,9 @@ paths:
     post:
       summary: Register for (or withdraw from) a contest
       description: |
-        Required before submitting unless the contest's participation is
-        `open` (open contests may auto-register on first submission).
-        `domain_members` contests register any current domain member;
-        `invite` contests require the contest manager or a domain admin.
+        Requires current view access and records attendance only. First submission
+        also registers attendance. Withdrawing does not revoke ACL access;
+        prior registration never bypasses a revoked grant or disabled invitation.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1788,11 +1787,11 @@ paths:
       summary: Create a contest in a domain
       description: |
         Tier gate: root-domain personal contests default-allow for active
-        users; personal domains (domainId == the caller's UUID) allow the
-        owner; team domains require contest.create in the role bitmap.
+        users; team creation requires contest.create. The author is an immutable
+        individual. Team creation adds explicit team view and staff edit ACL rules.
         Format defaults (score basis, scoreboard visibility, freeze) follow
         docs/domain-authorization.md. The creator becomes the contest
-        manager. New problem links require edit rights or a published, globally
+        owner. New problem links require edit rights or a published, globally
         readable problem; unrelated private problems cannot be linked.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
@@ -1814,7 +1813,7 @@ paths:
     parameters:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
-      summary: Contest detail behind the visibility gate
+      summary: Contest detail behind the current contest ACL
       description: Includes current per-viewer permissions. The problems array is empty until scoped statement access is available.
       security: [{bearerAuth: []}]
       responses:
@@ -1825,7 +1824,7 @@ paths:
               schema: {$ref: '#/components/schemas/ContestEnvelope'}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     patch:
-      summary: Update contest rules (creator, managers, domain or site admins)
+      summary: Update contest rules with effective edit permission
       description: Rules, Markdown introduction and linked problems are validated atomically and audited. Omitted fields are unchanged, including when switching format; explicit zero values remain zero.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
@@ -1843,7 +1842,7 @@ paths:
               schema: {$ref: '#/components/schemas/ContestEnvelope'}
         "403": {description: Manager permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
     delete:
-      summary: Retract a contest (managers, domain admins; reason required)
+      summary: Retract a contest with effective edit permission and a reason
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
@@ -1854,31 +1853,212 @@ paths:
             schema: {$ref: '#/components/schemas/PrivilegedReason'}
       responses:
         "200": {description: Retracted}
-  /contests/{contestId}/expose:
+  /contests/{contestId}/acl:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read the current contest ACL (author or platform admin)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestACLEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
     post:
-      summary: Promote or demote a contest between domain and site-wide visibility
-      description: Platform administrators only; exposed=true sets visibility=global, false restores the domain wall.
+      summary: Batch grant or revoke contest access
+      description: Deny view overrides every grant and invitation; deny edit blocks editing only. Edit grants include view. Role and membership changes take effect on the next read. Sitewide access is a root-domain grant; revoke its IDs to withdraw it.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
-      parameters:
-        - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
-        - $ref: '#/components/parameters/IdempotencyKey'
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/ExposeRequest'}
+            schema: {$ref: '#/components/schemas/ContestACLChange'}
       responses:
         "200":
-          description: Contest with the new visibility
+          description: Success
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/ContestEnvelope'}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+              schema: {$ref: '#/components/schemas/ContestACLEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+        "409": {description: Stale revision; retain local edits and reload.}
+  /contests/{contestId}/acl/history:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      summary: Read paginated immutable contest ACL history
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestACLHistoryEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+  /contests/{contestId}/acl/history/{revisionId}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read one contest ACL revision
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestACLEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+  /contests/{contestId}/invitations:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      summary: List contest invitations (20 per page; author or platform admin)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationPageEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+    post:
+      summary: Create a password invitation without team membership
+      description: Passwords are 8-72 bytes, stored only as hashes and never returned. Links contain only the invitation UUID. Expiry or disabling removes all access derived from this invitation.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestInvitationChange'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+        "409": {description: Stale revision; retain local edits and reload.}
+  /contests/{contestId}/invitations/{invitationId}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: invitationId, in: path, required: true, schema: {type: string, format: uuid}}
+    patch:
+      summary: Update an invitation and append immutable history
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestInvitationChange'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+        "409": {description: Stale revision; retain local edits and reload.}
+  /contests/{contestId}/invitations/{invitationId}/history:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: invitationId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      summary: Read invitation history (20 per page, without password hashes)
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationHistoryEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+  /contests/{contestId}/invitations/{invitationId}/restore:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: invitationId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Restore invitation settings and password by appending a revision
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestInvitationRestore'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+        "409": {description: Stale revision; retain local edits and reload.}
+  /contest-invitations/{invitationId}:
+    parameters:
+      - {name: invitationId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Preview an active invitation after login
+      description: Returns only the contest name, format and dates. Inactive or expired invitations are unavailable.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationPreviewEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+  /contest-invitations/{invitationId}/accept:
+    parameters:
+      - {name: invitationId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Accept a password invitation after login
+      description: The password stays in the body. Ten failed attempts per user and invitation within five minutes produce 429. Explicit view denial still wins. Acceptance grants no team membership or ordinary problem access.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: '/contest-invitations/{invitationId}/accept', action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ContestInvitationPassword'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestInvitationAcceptEnvelope'}
+        "403": {description: Current access or permission administration denied.}
+        "404": {description: Contest or invitation unavailable.}
+        "409": {description: Stale revision; retain local edits and reload.}
   /contests/{contestId}/problems/{problemLabel}:
     get:
       summary: Read one contest problem (statement + safe submission config)
-      description: Eligible contestants may read this contest's linked published problem during the contest window regardless of ordinary problem ACL grants; explicit denials still apply. Invite-only contests require registration. No global statistics, solve state, editing permissions, revision history or private judge assets are returned. Managers may prepare statements outside the window. This grants no ordinary problem/submit permission.
+      description: Eligible contestants may read this contest's linked published problem during the contest window regardless of ordinary problem ACL grants; explicit denials still apply. Attendance alone never grants access; current contest ACL and accepted active invitations decide access. No global statistics, solve state, editing permissions, revision history or private judge assets are returned. Managers may prepare statements outside the window. This grants no ordinary problem/submit permission.
       security: [{bearerAuth: []}]
       parameters:
         - name: contestId
@@ -1896,8 +2076,6 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ContestProblemViewEnvelope'}
-        "409":
-          description: Registration required (not_registered)
         "403":
           description: Contest window closed for contestants (contest_not_running)
         "404":
@@ -1928,9 +2106,8 @@ paths:
     post:
       summary: Submit code or answer files to a contest problem and create submission revision 1
       description: |
-        Requires an open contest window and participation eligibility. Open
-        contests auto-register at submission; domain-members/invite contests
-        require registration. Scoped access includes private linked problems
+        Requires a running contest and current ACL or invitation view access.
+        First submission records attendance. Scoped access includes private linked problems
         without granting ordinary problem permissions. Submission caps and
         real-penalty locks are rechecked when creating the judge record.
         Results follow the same contest policy as detail/history/live reads.
@@ -1960,7 +2137,7 @@ paths:
         "400": {description: Invalid submission or problem label, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403":
           description: |
-            Not registered, contest not running, submission cap reached
+            Contest not running, submission cap reached
             (submission_limit_exceeded), or problem permission denied.
           content:
             application/json:
@@ -1980,7 +2157,7 @@ paths:
         scoreboard_unfrozen_at` the non-privileged response is computed only
         from submissions created before the freeze start, affected rows carry
         `frozen: true` and masked scores, and `data.freeze` reports the
-        window. Contest managers (role=manager), domain admins and site admins
+        window. The author, explicit ACL editors and active platform administrators
         always receive the live board for every format, including CSP/NOI.
         `data.freeze.bypassed=true` identifies a manager bypass during a freeze.
         Scoreboard availability is derived from the format; there is no independent hide switch.
@@ -6368,7 +6545,7 @@ components:
       description: Domain permission catalogue. Problem viewing, editing and ACL management use resource ACL decisions.
       enum:
         [problem.create,
-         contest.view, contest.create, contest.participate,
+         contest.create,
          discussion.view, discussion.create, discussion.reply, discussion.moderate,
          blog.view, blog.create, blog.comment, blog.moderate,
          submission.create, team.join, domain.manage]
@@ -6434,6 +6611,154 @@ components:
         data: {$ref: '#/components/schemas/BatchPermissionsResult'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+
+    ContestGrantInput:
+      type: object
+      required: [subjectKind, subjectId, permission, effect]
+      properties:
+        subjectKind: {type: string, enum: [user, domain]}
+        subjectId: {type: string, format: uuid}
+        domainRoles: {type: array, uniqueItems: true, items: {type: string, enum: [member, admin, super_admin, owner]}}
+        permission: {type: string, enum: [view, edit]}
+        effect: {type: string, enum: [allow, deny]}
+        expiresAt: {type: string, format: date-time, nullable: true}
+    ContestGrant:
+      allOf:
+        - {$ref: '#/components/schemas/ContestGrantInput'}
+        - type: object
+          required: [id, contestId, createdBy, createdAt]
+          properties:
+            id: {type: string, format: uuid}
+            contestId: {type: string, format: uuid}
+            createdBy: {type: string, format: uuid}
+            createdAt: {type: string, format: date-time}
+    ContestACLChange:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, reason]
+      properties:
+        expectedRevision: {type: integer, minimum: 1}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+        subjects: {type: array, maxItems: 100, items: {type: object, required: [kind, id], properties: {kind: {type: string, enum: [user, domain]}, id: {type: string, format: uuid}}}}
+        domainRoles: {type: array, uniqueItems: true, items: {type: string, enum: [member, admin, super_admin, owner]}}
+        permissions: {type: array, maxItems: 2, uniqueItems: true, items: {type: string, enum: [view, edit]}}
+        effect: {type: string, enum: [allow, deny]}
+        revokeIds: {type: array, maxItems: 200, items: {type: string, format: uuid}}
+        expiresAt: {type: string, format: date-time, nullable: true}
+    ContestACLRevision:
+      type: object
+      required: [id, contestId, revision, items, changedBy, reason, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        revision: {type: integer}
+        items: {type: array, items: {$ref: '#/components/schemas/ContestGrant'}}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    ContestInvitation:
+      type: object
+      required: [id, contestId, revision, disabled, createdBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        revision: {type: integer}
+        disabled: {type: boolean}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        createdBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+    ContestInvitationRevision:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        revision: {type: integer}
+        disabled: {type: boolean}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    ContestInvitationChange:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        expectedRevision: {type: integer, minimum: 1, description: Required when updating.}
+        password: {type: string, maxLength: 72, writeOnly: true, description: Creation requires 8-72 bytes; omission on update preserves the current password.}
+        disabled: {type: boolean, default: false}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    ContestInvitationRestore:
+      type: object
+      additionalProperties: false
+      required: [revisionId, expectedRevision, reason]
+      properties:
+        revisionId: {type: string, format: uuid}
+        expectedRevision: {type: integer, minimum: 1}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    ContestInvitationPassword:
+      type: object
+      additionalProperties: false
+      required: [password]
+      properties:
+        password: {type: string, maxLength: 72, writeOnly: true}
+    ContestInvitationPreview:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        name: {type: string}
+        format: {$ref: '#/components/schemas/ContestFormat'}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+    ContestACLEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ContestACLRevision'
+    ContestACLHistoryEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ContestACLRevision'}}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+    ContestInvitationEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ContestInvitation'
+    ContestInvitationPageEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ContestInvitation'}}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+    ContestInvitationHistoryEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ContestInvitationRevision'}}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+    ContestInvitationPreviewEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/ContestInvitationPreview'
+    ContestInvitationAcceptEnvelope:
+      type: object
+      properties:
+        data: {type: object, required: [contestId], properties: {contestId: {type: string, format: uuid}}}
     ContestFormat:
       type: string
       enum: [fully_open, csp, noi, acm, cf]
@@ -7030,9 +7355,11 @@ components:
         reason: {type: string, minLength: 1, maxLength: 2048}
     ContestAccess:
       type: object
-      required: [manage, readProblems, submit, scoreboard, registered]
+      required: [manage, assignPermissions, sitewide, readProblems, submit, scoreboard, registered]
       properties:
-        manage: {type: boolean}
+        manage: {type: boolean, description: Effective edit permission.}
+        assignPermissions: {type: boolean, description: Only the immutable author and active platform administrators.}
+        sitewide: {type: boolean, description: Current root-domain view grant without a root view denial.}
         readProblems: {type: boolean, description: Grants only scoped contest statements during the running window; managers may prepare them beforehand.}
         submit: {type: boolean}
         scoreboard: {type: boolean}
@@ -7047,8 +7374,10 @@ components:
         maxSubmissions: {type: integer, minimum: 0}
     ContestRules:
       type: object
-      required: [id, domainId, name, startsAt, endsAt, format, visibility, participation, scoreBasis, scoreboardVisibility, ownScoreVisible, penaltyMinutes, problems, createdBy, createdAt]
+      required: [id, domainId, name, startsAt, endsAt, format, aclRevisionId, scoreBasis, scoreboardVisibility, ownScoreVisible, penaltyMinutes, problems, createdBy, createdAt]
       properties:
+        aclRevisionId: {type: string, format: uuid}
+        sitewide: {type: boolean, description: Computed from the current root-domain ACL; returned on list entries only.}
         id: {type: string, format: uuid}
         domainId: {type: string, format: uuid}
         name: {type: string}
@@ -7056,8 +7385,6 @@ components:
         startsAt: {type: string, format: date-time}
         endsAt: {type: string, format: date-time}
         format: {$ref: '#/components/schemas/ContestFormat'}
-        visibility: {type: string, enum: [domain, global]}
-        participation: {type: string, enum: [open, domain_members, invite]}
         scoreBasis: {type: string, enum: [best, last]}
         scoreboardVisibility: {type: string, enum: [live, hidden, frozen]}
         ownScoreVisible: {type: boolean}
@@ -7110,16 +7437,15 @@ components:
       required: [name, startsAt, endsAt, format, problems]
       additionalProperties: false
       properties:
+        grants: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/ContestGrantInput'}}
         description: {type: string, maxLength: 1048576}
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
-        domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain; a user UUID = that user's personal domain; a team UUID = team domain"}
+        domainId: {type: string, description: "Omitted, `0` or the zero UUID = root domain; a team UUID = creation context, with explicit initial team view and staff edit grants"}
         name: {type: string, minLength: 1, maxLength: 128}
         slug: {type: string}
         startsAt: {type: string, format: date-time}
         endsAt: {type: string, format: date-time}
         format: {$ref: '#/components/schemas/ContestFormat'}
-        visibility: {type: string, enum: [domain, global]}
-        participation: {type: string, enum: [open, domain_members, invite]}
         freezeMinutes: {type: integer, minimum: 0, maximum: 525600, description: Defaults to 60 for ACM/CF and 0 otherwise; an explicit zero disables freezing.}
         penaltyMinutes: {type: integer, minimum: 0, maximum: 525600, description: Defaults to 20 for ACM/CF and 0 otherwise; an explicit zero disables penalties.}
         maxSubmissionsPerProblem: {type: integer, minimum: 0, description: Required for noi format}
@@ -7143,7 +7469,6 @@ components:
         description: {type: string, maxLength: 1048576}
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
         format: {$ref: '#/components/schemas/ContestFormat'}
-        participation: {type: string, enum: [open, domain_members, invite]}
         problems: {type: array, minItems: 1, items: {$ref: '#/components/schemas/ContestProblem'}}
         name: {type: string, minLength: 1, maxLength: 128}
         startsAt: {type: string, format: date-time}

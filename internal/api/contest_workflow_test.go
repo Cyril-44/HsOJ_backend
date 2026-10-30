@@ -24,7 +24,7 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 	now := time.Now().UTC()
 	var contest domain.Contest
 	for _, format := range []string{"fully_open", "csp", "noi", "acm", "cf"} {
-		payload := fmt.Sprintf(`{"name":"Workflow %s","startsAt":%q,"endsAt":%q,"format":%q,"participation":"open","maxSubmissionsPerProblem":3,"problems":[{"label":"A","problemSlug":"contest-workflow-private","points":100}]}`, format, now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339), format)
+		payload := fmt.Sprintf(`{"name":"Workflow %s","startsAt":%q,"endsAt":%q,"grants":[{"subjectKind":"domain","subjectId":"00000000-0000-0000-0000-000000000000","permission":"view","effect":"allow"}],"format":%q,"maxSubmissionsPerProblem":3,"problems":[{"label":"A","problemSlug":"contest-workflow-private","points":100}]}`, format, now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339), format)
 		r := doJSON(t, s, "POST", "/contests", ownerToken, payload)
 		if r.Code != 201 {
 			t.Fatalf("create %s: %d %s", format, r.Code, r.Body.String())
@@ -162,7 +162,7 @@ func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 	owner, token := fixUser(t, s, "sealed-stream@example.com")
 	tests := contestProblemFixture(t, s, owner.String(), "sealed-stream", false)
 	now := time.Now().UTC()
-	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
+	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}

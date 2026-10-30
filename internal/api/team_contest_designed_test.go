@@ -219,115 +219,52 @@ func TestTeamProfilePatchAndMemberBlacklistLifecycle(t *testing.T) {
 	}
 }
 
-// Acceptance 4: contest register/withdraw drives submit permission.
+// Attendance is recorded separately from versioned access grants.
 func TestContestRegisterFlow(t *testing.T) {
 	s := fixServer(t)
-	ownerID, ownerToken := fixUser(t, s, "reg-owner@hsoj.local")
-	contenderID, contenderToken := fixUser(t, s, "reg-contender@hsoj.local")
-	contestProblemFixture(t, s, ownerID.String(), "register-task", true)
-
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "RegTeam", JoinType: domain.JoinOpen})
+	owner, token := fixUser(t, s, "reg-owner@hsoj.local")
+	member, memberToken := fixUser(t, s, "reg-member@hsoj.local")
+	outsider, outsiderToken := fixUser(t, s, "reg-outsider@hsoj.local")
+	contestProblemFixture(t, s, owner.String(), "register-task", true)
+	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Registration", JoinType: domain.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.domainService.JoinByUUID(contenderID, team.ID, "", ""); err != nil {
+	if _, err = s.domainService.JoinByUUID(member, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
-		DomainID: team.ID, Name: "Register Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Participation: domain.ParticipationDomainMembers,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}},
-	})
+	c, err := s.domainService.CreateContest(owner, domain.ContestInput{DomainID: team.ID, Name: "ACL Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	submit := func() int {
-		record := doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/submit", contenderToken,
-			`{"problemLabel":"A","language":"python/3","source":"print(2)"}`)
-		return record.Code
+	path := "/contests/" + c.ID.String()
+	request := func(method, suffix, bearer, body string, want int) {
+		t.Helper()
+		r := doJSON(t, s, method, path+suffix, bearer, body)
+		if r.Code != want {
+			t.Fatalf("%s %s: %d %s", method, suffix, r.Code, r.Body.String())
+		}
 	}
-
-	// Unregistered submit on a non-open format: 409 not_registered.
-	if code := submit(); code != http.StatusConflict {
-		t.Fatalf("unregistered submit: %d", code)
+	request(http.MethodPost, "/submit", outsiderToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`, http.StatusNotFound)
+	request(http.MethodPost, "/submit", memberToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`, http.StatusAccepted)
+	if !s.domainService.ContestRegistered(c.ID, member) {
+		t.Fatal("first submission must register attendance")
 	}
-	// Register → 200 {registered:true}; duplicate → 409.
-	record := doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/register", contenderToken, `{"reason":"报名"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"registered":true`) {
-		t.Fatalf("register: %d %s", record.Code, record.Body.String())
-	}
-	record = doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/register", contenderToken, `{"reason":"again"}`)
-	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "already_registered") {
-		t.Fatalf("duplicate register: %d %s", record.Code, record.Body.String())
-	}
-	// Registered → submit passes the registration gate.
-	if code := submit(); code == http.StatusConflict {
-		t.Fatalf("registered submit must pass the gate, got %d", code)
-	}
-	// Withdraw → submit conflicts again; double withdraw → 409.
-	record = doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/register", contenderToken,
-		`{"withdrawn":true,"reason":"有事"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"registered":false`) {
-		t.Fatalf("withdraw: %d %s", record.Code, record.Body.String())
-	}
-	if code := submit(); code != http.StatusConflict {
-		t.Fatalf("post-withdraw submit: %d", code)
-	}
-	record = doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/register", contenderToken,
-		`{"withdrawn":true,"reason":"again"}`)
-	if record.Code != http.StatusConflict {
-		t.Fatalf("double withdraw: %d", record.Code)
-	}
-	// Reason is required by the contract.
-	record = doJSON(t, s, http.MethodPost, "/contests/"+contest.ID.String()+"/register", contenderToken, `{}`)
-	if record.Code != http.StatusBadRequest {
-		t.Fatalf("register without reason: %d", record.Code)
-	}
-
-	// Open contests auto-register on first submit and invite contests admit
-	// only managers/domain admins.
-	openContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
-		DomainID: team.ID, Name: "Open Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Participation: domain.ParticipationOpen,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	record = doJSON(t, s, http.MethodPost, "/contests/"+openContest.ID.String()+"/submit", contenderToken,
-		`{"problemLabel":"A","language":"python/3","source":"print(2)"}`)
-	if record.Code != http.StatusAccepted {
-		t.Fatalf("open contest auto-register submit: %d %s", record.Code, record.Body.String())
-	}
-	if _, registered := s.domainService.ParticipantRole(openContest.ID, contenderID); !registered {
-		t.Fatal("open contest must auto-register on first submit")
-	}
-	inviteContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
-		DomainID: team.ID, Name: "Invite Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Participation: domain.ParticipationInvite,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	record = doJSON(t, s, http.MethodPost, "/contests/"+inviteContest.ID.String()+"/register", contenderToken, `{"reason":"想参加"}`)
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("invite contest registration for a member: %d", record.Code)
-	}
-	// The creator is already registered as the contest manager.
-	record = doJSON(t, s, http.MethodPost, "/contests/"+inviteContest.ID.String()+"/register", ownerToken, `{"reason":"organizer"}`)
-	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "already_registered") {
-		t.Fatalf("creator re-registration on an invite contest: %d %s", record.Code, record.Body.String())
-	}
-	// A domain admin may register for an invite contest.
-	adminID, adminToken := fixUser(t, s, "reg-admin@hsoj.local")
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, adminID, domain.RoleAdmin); err != nil {
-		t.Fatal(err)
-	}
-	record = doJSON(t, s, http.MethodPost, "/contests/"+inviteContest.ID.String()+"/register", adminToken, `{"reason":"staff"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"registered":true`) {
-		t.Fatalf("invite contest registration for a domain admin: %d %s", record.Code, record.Body.String())
-	}
+	request(http.MethodPost, "/register", memberToken, `{"reason":"again"}`, http.StatusConflict)
+	request(http.MethodPost, "/register", memberToken, `{"withdrawn":true,"reason":"withdraw"}`, http.StatusOK)
+	request(http.MethodPost, "/register", memberToken, `{"withdrawn":true,"reason":"again"}`, http.StatusConflict)
+	request(http.MethodPost, "/register", memberToken, `{}`, http.StatusBadRequest)
+	request(http.MethodPost, "/register", memberToken, `{"reason":"return"}`, http.StatusOK)
+	// A team member cannot edit permissions; the creator can deny access immediately.
+	grant := `{"expectedRevision":1,"subjects":[{"kind":"user","id":"` + member.String() + `"}],"permissions":["view"],"effect":"deny","reason":"withdraw access"}`
+	request(http.MethodPost, "/acl", memberToken, grant, http.StatusForbidden)
+	request(http.MethodPost, "/acl", token, grant, http.StatusOK)
+	request(http.MethodPost, "/submit", memberToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`, http.StatusNotFound)
+	request(http.MethodGet, "", memberToken, "", http.StatusNotFound)
+	// Individual edit grants include view, but never permission administration.
+	grant = `{"expectedRevision":2,"subjects":[{"kind":"user","id":"` + outsider.String() + `"}],"permissions":["edit"],"effect":"allow","reason":"collaborate"}`
+	request(http.MethodPost, "/acl", token, grant, http.StatusOK)
+	request(http.MethodPatch, "", outsiderToken, `{"description":"collaboration","reason":"edit"}`, http.StatusOK)
+	request(http.MethodGet, "/acl", outsiderToken, "", http.StatusForbidden)
 }

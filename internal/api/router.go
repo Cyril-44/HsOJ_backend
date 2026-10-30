@@ -131,6 +131,7 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		if opened, err := store.Open(cfg.DatabaseURL); err == nil {
 			stateStore = opened
 			stateStore.RestoreProblem = problemService.RestoreAudit
+			stateStore.RestoreContest = domainService.RestoreContestAudit
 		} else {
 			return nil, fmt.Errorf("initialize PostgreSQL: %w", err)
 		}
@@ -498,15 +499,25 @@ func (s *Server) Router() http.Handler {
 			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
+			r.Get("/contests/{contestId}/acl", s.contestACL)
+			r.Get("/contests/{contestId}/acl/history", s.contestACLHistory)
+			r.Get("/contests/{contestId}/acl/history/{revisionId}", s.contestACLDetail)
+			r.Get("/contests/{contestId}/invitations", s.contestInvitations)
+			r.Get("/contests/{contestId}/invitations/{invitationId}/history", s.contestInvitationHistory)
+			r.Get("/contest-invitations/{invitationId}", s.contestInvitationPreview)
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests", s.createContest)
+				r.Post("/contests/{contestId}/acl", s.contestACLChange)
+				r.Post("/contests/{contestId}/invitations", s.contestInvitationWrite)
+				r.Patch("/contests/{contestId}/invitations/{invitationId}", s.contestInvitationWrite)
+				r.Post("/contests/{contestId}/invitations/{invitationId}/restore", s.contestInvitationRestore)
+				r.Post("/contest-invitations/{invitationId}/accept", s.contestInvitationAccept)
 				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
-				r.Post("/contests/{contestId}/expose", s.exposeContest)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Delete("/contests/{contestId}", s.deleteContest)

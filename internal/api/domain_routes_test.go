@@ -266,7 +266,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.domainService.Register(mustUUID(contenderID), contest.ID, ""); err != nil {
+	if err := s.domainService.Register(mustUUID(contenderID), contest.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,8 +277,8 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	record := httptest.NewRecorder()
 
 	s.Router().ServeHTTP(record, request)
-	// Non-open formats reject unregistered submissions with a 409 conflict.
-	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "not_registered") {
+	// View authorization permits a first submission and records attendance.
+	if record.Code != http.StatusAccepted {
 		t.Fatalf("unregistered submit: %d %s", record.Code, record.Body.String())
 	}
 
@@ -356,7 +356,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	if err := json.Unmarshal(record.Body.Bytes(), &board); err != nil {
 		t.Fatal(err)
 	}
-	if board.Data.Format != "fully_open" || len(board.Data.Entries) != 1 {
+	if board.Data.Format != "fully_open" || len(board.Data.Entries) != 2 {
 		t.Fatalf("unexpected board shape: %s", record.Body.String())
 	}
 	entry := board.Data.Entries[0]
@@ -394,7 +394,7 @@ func TestContestSubmissionCapRoute(t *testing.T) {
 	if _, err := s.domainService.JoinByUUID(mustUUID(userID), team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(mustUUID(userID), contest.ID, ""); err != nil {
+	if err := s.domainService.Register(mustUUID(userID), contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	submit := func() *httptest.ResponseRecorder {

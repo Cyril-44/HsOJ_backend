@@ -46,8 +46,13 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		return err
 	}
 	defer u.Tx.Rollback()
-	next := NewService(s.identities)
+	next := NewService(transactionIdentities{tx: u.Tx})
 	next.submissions = s.submissions
+	if source, ok := s.submissions.(interface {
+		WithTransaction(*sql.Tx) SubmissionSource
+	}); ok {
+		next.submissions = source.WithTransaction(u.Tx)
+	}
 	load := func(table, scope string, decode func(store.Row) error) error {
 		rows, err := u.Load(table, scope)
 		if err != nil {
@@ -193,12 +198,12 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 			if err != nil {
 				return err
 			}
-			value, err := store.DecodeRow[ParticipantRole](row)
+			value, err := store.DecodeRow[bool](row)
 			if err != nil {
 				return err
 			}
 			if next.participants[parent] == nil {
-				next.participants[parent] = map[uuid.UUID]ParticipantRole{}
+				next.participants[parent] = map[uuid.UUID]bool{}
 			}
 			next.participants[parent][id] = value
 			return nil
@@ -206,11 +211,17 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 			return err
 		}
 	}
+	if err := s.loadContestACL(u.Tx, next, actor); err != nil {
+		return err
+	}
 	if err := run(next); err != nil {
 		return err
 	}
 	if !write {
 		return nil
+	}
+	if err := next.saveContestACL(context.Background(), u.Tx); err != nil {
+		return err
 	}
 	return u.Save(next.databaseRows())
 }
@@ -261,4 +272,24 @@ func (s *Service) databaseRows() []store.Row {
 		}
 	}
 	return rows
+}
+
+// Account reads share the operation's connection; nested pool acquisition can
+// otherwise stall concurrent read transactions even without a writer.
+type transactionIdentities struct{ tx *sql.Tx }
+
+func (i transactionIdentities) IsAdmin(id uuid.UUID) bool {
+	var yes bool
+	err := i.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active AND role='admin')`, id).Scan(&yes)
+	return err == nil && yes
+}
+func (i transactionIdentities) IsActiveUser(id uuid.UUID) bool {
+	var yes bool
+	err := i.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active)`, id).Scan(&yes)
+	return err == nil && yes
+}
+func (i transactionIdentities) DisplayName(id uuid.UUID) string {
+	var name string
+	_ = i.tx.QueryRow(`SELECT display_name FROM auth.users WHERE id=$1`, id).Scan(&name)
+	return name
 }

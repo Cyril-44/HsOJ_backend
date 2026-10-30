@@ -31,7 +31,7 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 	slug := "captcha-" + uuid.NewString()[:8]
 	contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(owner, domain.ContestInput{DomainID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Participation: domain.ParticipationDomainMembers, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	contest, err := s.domainService.CreateContest(owner, domain.ContestInput{DomainID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +90,30 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 		n := runtime.Stack(stack, true)
 		t.Fatalf("concurrent submissions exhausted database pool\n%s", stack[:n])
 	}
+
+	// Concurrent permission and scoreboard reads must not acquire a second pool
+	// connection while each read transaction already holds one.
+	var reads sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		reads.Add(1)
+		go func() {
+			defer reads.Done()
+			if _, err := s.domainService.ContestAccess(owner, contest.ID, time.Now()); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.domainService.Scoreboard(owner, team.ID, contest.ID, time.Now()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	doneReads := make(chan struct{})
+	go func() { reads.Wait(); close(doneReads) }()
+	select {
+	case <-doneReads:
+	case <-time.After(8 * time.Second):
+		t.Fatal("parallel contest reads exhausted the pool")
+	}
+
 	for _, path := range []string{"/healthz", "/security/recaptcha-policy", "/auth/me"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set("Authorization", "Bearer "+token)

@@ -42,12 +42,10 @@ func TestContestListOwnerAndParticipantFilters(t *testing.T) {
 	newContest := func(name string, creator uuid.UUID) domain.Contest {
 		input := domain.ContestInput{
 			DomainID: domain.GlobalDomainID, Name: name, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-			Format: domain.FormatFullyOpen, Participation: domain.ParticipationOpen,
-			Visibility: domain.VisibilityDomain,
-			Problems:   []domain.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
+			Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
 		}
 		if name == "CF Mine" {
-			input.Visibility = domain.VisibilityGlobal
+			input.Grants = []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}
 		}
 		contest, err := s.domainService.CreateContest(creator, input)
 		if err != nil {
@@ -57,7 +55,7 @@ func TestContestListOwnerAndParticipantFilters(t *testing.T) {
 	}
 	mine := newContest("CF Mine", ownerID)
 	theirs := newContest("CF Theirs", peerID)
-	if err := s.domainService.Register(peerID, mine.ID, ""); err != nil {
+	if err := s.domainService.Register(peerID, mine.ID); err != nil {
 		t.Fatal(err)
 	}
 

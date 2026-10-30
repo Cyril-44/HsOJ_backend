@@ -228,16 +228,14 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	now := time.Now().UTC()
 	runningContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
 		DomainID: team.ID, Name: "Cfg Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Participation: domain.ParticipationDomainMembers,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
+		Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	futureContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
 		DomainID: team.ID, Name: "Cfg Future Cup", StartsAt: now.Add(time.Hour), EndsAt: now.Add(2 * time.Hour),
-		Format: domain.FormatFullyOpen, Participation: domain.ParticipationDomainMembers,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
+		Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +253,7 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	if record := doJSON(t, s, http.MethodGet, path, memberToken, ""); record.Code != http.StatusOK {
 		t.Fatalf("unregistered read: %d %s", record.Code, record.Body.String())
 	}
-	if err := s.domainService.Register(memberID, runningContest.ID, ""); err != nil {
+	if err := s.domainService.Register(memberID, runningContest.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -280,25 +278,25 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 		t.Fatalf("outsider read must be hidden: %d %s", record.Code, record.Body.String())
 	}
 
-	// Observers never qualify even though they are registered.
+	// A direct view denial overrides team membership and prior registration.
 	observerID, observerToken := fixUser(t, s, "cfg-observer@hsoj.local")
 	if _, err := s.domainService.JoinByUUID(observerID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(observerID, runningContest.ID, ""); err != nil {
+	if err := s.domainService.Register(observerID, runningContest.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.SetParticipantRole(ownerID, runningContest.ID, observerID, domain.ParticipantObserver); err != nil {
+	if _, err := s.domainService.BatchContestGrants(ownerID, runningContest.ID, domain.ContestACLChange{ExpectedRevision: 1, Subjects: []domain.ContestGrantSubject{{Kind: "user", ID: observerID}}, Permissions: []string{"view"}, Effect: "deny", Reason: "revoke access"}); err != nil {
 		t.Fatal(err)
 	}
-	if record := doJSON(t, s, http.MethodGet, path, observerToken, ""); record.Code != http.StatusConflict {
-		t.Fatalf("observer read must be rejected: %d %s", record.Code, record.Body.String())
+	if record := doJSON(t, s, http.MethodGet, path, observerToken, ""); record.Code != http.StatusNotFound {
+		t.Fatalf("denied read must be rejected: %d %s", record.Code, record.Body.String())
 	}
 
 	// Outside the window: contestants are blocked, the contest manager and a
 	// platform admin are not.
 	futurePath := "/contests/" + futureContest.ID.String() + "/problems/A"
-	if err := s.domainService.Register(memberID, futureContest.ID, ""); err != nil {
+	if err := s.domainService.Register(memberID, futureContest.ID); err != nil {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodGet, futurePath, memberToken, ""); record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "contest_not_running") {

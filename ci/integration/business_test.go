@@ -276,7 +276,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Register(member.ID, contest.ID, "register"); err != nil {
+	if err := second.Register(member.ID, contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.Withdraw(member.ID, contest.ID, "withdraw"); err != nil {

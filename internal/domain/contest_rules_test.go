@@ -92,7 +92,7 @@ func TestScoreboardAccessFollowsFormatAndManagement(t *testing.T) {
 			identities := f.service.identities.(*fakeIdentities)
 			admin := identities.add("platform-board-admin")
 			identities.admins[admin] = true
-			if err := f.service.SetParticipantRole(f.owner, f.contest.ID, f.userA, ParticipantManager); err != nil {
+			if _, err := f.service.BatchContestGrants(f.owner, f.contest.ID, ContestACLChange{ExpectedRevision: 1, Subjects: []ContestGrantSubject{{Kind: "user", ID: f.userA}}, Permissions: []string{"edit"}, Effect: "allow", Reason: "designate editor"}); err != nil {
 				t.Fatal(err)
 			}
 			f.feed.byContest[f.contest.ID] = []ContestSubmission{{UserID: f.userB, ProblemSlug: "alpha", CreatedAt: now.Add(-time.Minute), Status: "done", Verdict: "accepted", Score: 100}}

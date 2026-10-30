@@ -204,7 +204,7 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 		t.Fatal("ordinary submissions must not be copied as temporary data", err)
 	}
 	var oldSubmission, oldRevision string
-	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{DomainID: domain.GlobalDomainID, Name: "Rename links", Slug: "contest-" + uuid.NewString(), StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: domain.FormatFullyOpen, Visibility: domain.VisibilityGlobal, Participation: domain.ParticipationOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
+	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{DomainID: domain.GlobalDomainID, Name: "Rename links", Slug: "contest-" + uuid.NewString(), StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: domain.FormatFullyOpen, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: domain.GlobalDomainID, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
 	if err != nil {
 		t.Fatal(err)
 	}

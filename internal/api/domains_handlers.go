@@ -283,15 +283,15 @@ func (s *Server) contestRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.auditLog.Record(audit.SourceContest, "contest_withdraw", u.ID, "contest", contestID.String(), "withdraw from contest", input.Reason, nil)
-		httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: false})
+		httpx.Write(w, r, http.StatusOK, map[string]bool{"registered": false})
 		return
 	}
-	if err := s.domainService.Register(u.ID, contestID, ""); err != nil {
+	if err := s.domainService.Register(u.ID, contestID); err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
 	s.auditLog.Record(audit.SourceContest, "contest_register", u.ID, "contest", contestID.String(), "register for contest", input.Reason, nil)
-	httpx.Write(w, r, http.StatusOK, domain.RegisterRecord{Registered: true})
+	httpx.Write(w, r, http.StatusOK, map[string]bool{"registered": true})
 }
 
 func (s *Server) domainTeamMembers(w http.ResponseWriter, r *http.Request) {
@@ -549,14 +549,13 @@ func (s *Server) listContests(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
+		Grants                   []domain.ContestGrant   `json:"grants"`
 		DomainID                 string                  `json:"domainId"`
 		Name                     string                  `json:"name"`
 		Slug                     string                  `json:"slug"`
 		StartsAt                 time.Time               `json:"startsAt"`
 		EndsAt                   time.Time               `json:"endsAt"`
 		Format                   string                  `json:"format"`
-		Visibility               string                  `json:"visibility"`
-		Participation            string                  `json:"participation"`
 		FreezeMinutes            *int                    `json:"freezeMinutes"`
 		PenaltyMinutes           *int                    `json:"penaltyMinutes"`
 		PenaltyMode              string                  `json:"penaltyMode"`
@@ -578,11 +577,9 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := s.domainService.CreateContest(u.ID, domain.ContestInput{
-		DomainID: domainID, Name: input.Name, Slug: input.Slug,
+		DomainID: domainID, Name: input.Name, Slug: input.Slug, Grants: input.Grants,
 		StartsAt: input.StartsAt, EndsAt: input.EndsAt,
 		Format:         domain.ContestFormat(input.Format),
-		Visibility:     domain.ContestVisibility(input.Visibility),
-		Participation:  domain.ContestParticipation(input.Participation),
 		FreezeMinutes:  contestRuleDefault(input.Format, input.FreezeMinutes, 60),
 		PenaltyMinutes: contestRuleDefault(input.Format, input.PenaltyMinutes, 20),
 		PenaltyMode:    input.PenaltyMode, Description: input.Description,
@@ -635,18 +632,17 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Name                     *string                      `json:"name"`
-		StartsAt                 *time.Time                   `json:"startsAt"`
-		EndsAt                   *time.Time                   `json:"endsAt"`
-		FreezeMinutes            *int                         `json:"freezeMinutes"`
-		PenaltyMinutes           *int                         `json:"penaltyMinutes"`
-		MaxSubmissionsPerProblem *int                         `json:"maxSubmissionsPerProblem"`
-		Description              *string                      `json:"description"`
-		Format                   *domain.ContestFormat        `json:"format"`
-		Participation            *domain.ContestParticipation `json:"participation"`
-		PenaltyMode              *string                      `json:"penaltyMode"`
-		Problems                 *[]domain.ContestProblem     `json:"problems"`
-		Reason                   string                       `json:"reason"`
+		Name                     *string                  `json:"name"`
+		StartsAt                 *time.Time               `json:"startsAt"`
+		EndsAt                   *time.Time               `json:"endsAt"`
+		FreezeMinutes            *int                     `json:"freezeMinutes"`
+		PenaltyMinutes           *int                     `json:"penaltyMinutes"`
+		MaxSubmissionsPerProblem *int                     `json:"maxSubmissionsPerProblem"`
+		Description              *string                  `json:"description"`
+		Format                   *domain.ContestFormat    `json:"format"`
+		PenaltyMode              *string                  `json:"penaltyMode"`
+		Problems                 *[]domain.ContestProblem `json:"problems"`
+		Reason                   string                   `json:"reason"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest update", nil)
@@ -668,7 +664,7 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		Name: input.Name, StartsAt: input.StartsAt, EndsAt: input.EndsAt,
 		FreezeMinutes: input.FreezeMinutes, PenaltyMinutes: input.PenaltyMinutes,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem, Reason: input.Reason,
-		Description: input.Description, Format: input.Format, Participation: input.Participation,
+		Description: input.Description, Format: input.Format,
 		PenaltyMode: input.PenaltyMode, Problems: input.Problems,
 	})
 	if err != nil {
@@ -700,33 +696,6 @@ func (s *Server) deleteContest(w http.ResponseWriter, r *http.Request) {
 	s.auditLog.Record(audit.SourceContest, "contest_delete", u.ID, "contest", contestID.String(), "hide contest", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
-
-func (s *Server) exposeContest(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
-		return
-	}
-	var input struct {
-		Exposed bool   `json:"exposed"`
-		Reason  string `json:"reason"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid expose request", nil)
-		return
-	}
-	updated, err := s.domainService.ExposeContest(u.ID, contestID, input.Exposed, input.Reason)
-	if err != nil {
-		s.writeDomainError(w, r, err)
-		return
-	}
-	s.auditLog.Record(audit.SourceContest, "contest_expose", u.ID, "contest", contestID.String(), "change contest exposure", input.Reason, map[string]any{"after": updated})
-	httpx.Write(w, r, http.StatusOK, updated)
-}
-
-// ---------------------------------------------------------------------------
-// Blog global exposure (platform admins).
 
 func (s *Server) exposePost(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())

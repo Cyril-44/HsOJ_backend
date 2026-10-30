@@ -74,6 +74,7 @@ var Catalog = []Operation{
 	op("floor_write", "content", "discussion_publish", "POST,PATCH,DELETE", "/discussion-posts/.*", true),
 	op("team_join", "teams", "team_join", "POST", "/teams/join-by-uuid", true),
 	op("team_manage", "teams", "team_write", "POST,PATCH,DELETE", "/teams(/.*)?", true),
+	op("contest_invitation_accept", "teams", "contest_submission", "POST", "/contest-invitations/[^/]+/accept", true),
 	op("contest_manage", "teams", "contest_submission", "POST,PATCH,DELETE", "/contests(/.*)?", true),
 	op("permission_update", "admin", "domain_admin", "POST", "/domains/[^/]+/admin/users/batch-permissions", true),
 	op("domain_profile", "teams", "domain_admin", "PATCH", "/domains/[^/]+/profile", true),

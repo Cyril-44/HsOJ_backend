@@ -37,6 +37,10 @@ Editor bootstrap reads only the selected current snapshot. Histories, testcase g
 
 Editors can fork a selected whole revision into a private actor-owned draft with a required custom slug. Private data and judge files receive independent UUIDs through server-side object copies, staged under a private random namespace until the new problem, bindings and initial manifest commit together. Existing slugs, including retracted problems, cannot be reused. The first revision alone records the source slug and version; ACL, old history and submissions are excluded. Temporary submissions have a separate author/admin-only fork that exports editable data and judge configuration without contestant source, a problem record or fork history.
 
+## Contests
+
+Contests use immutable individual authors and independently versioned user/domain/role ACLs with deny precedence. Creation-domain context and attendance never grant implicit access. Root view grants implement sitewide access and can be withdrawn while retaining team collaboration. Password invitations permit logged-in users to participate without team membership; disabling/expiry immediately removes their derived access. Rules, ACLs and invitation settings preserve separate immutable histories. List authorization, filters, counts and paging run in SQL. See [domain authorization](domain-authorization.md) and [conversion/deployment](contest-access-deployment.md).
+
 ## Identity and settings
 
 Content routes require an effective logged-in account. Home, email login, registration, refresh and necessary initialization retain anonymous entry points. Profiles are public to authenticated users. Individuals are not domains; real root/team domains continue to manage memberships and non-problem business capabilities.

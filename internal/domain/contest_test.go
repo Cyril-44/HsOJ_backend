@@ -57,7 +57,7 @@ func newContestFixture(t *testing.T, format ContestFormat, startsAt, endsAt time
 		if _, err := service.JoinByUUID(user, team.ID, "", ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := service.Register(user, contest.ID, ""); err != nil {
+		if err := service.Register(user, contest.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -108,7 +108,7 @@ func TestContestSubmitGate(t *testing.T) {
 	})
 	outsider := f.service.identities.(*fakeIdentities).add("outsider")
 
-	if _, _, err := f.service.ResolveSubmitTarget(outsider, f.contest.ID, "A", 0, now); !errors.Is(err, ErrNotRegistered) {
+	if _, _, err := f.service.ResolveSubmitTarget(outsider, f.contest.ID, "A", 0, now); !errors.Is(err, ErrContestNotFound) {
 		t.Fatalf("unregistered submitter: %v", err)
 	}
 	if _, _, err := f.service.ResolveSubmitTarget(f.userA, f.contest.ID, "Z", 0, now); !errors.Is(err, ErrContestNotFound) {
@@ -302,7 +302,7 @@ func TestScoreboardDomainVisibilityGuards(t *testing.T) {
 	if _, err := f.service.JoinByUUID(banned, f.team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.Register(banned, f.contest.ID, ""); err != nil {
+	if err := f.service.Register(banned, f.contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.service.Blacklist(f.team.ID, f.owner, banned, "cheating"); err != nil {
