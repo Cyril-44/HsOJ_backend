@@ -395,7 +395,12 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	practiceBefore, _ := json.Marshal([]any{statsBefore, statesBefore})
+	entrant, _, err := accounts.Register(uuid.NewString()+"@example.com", "password1234", "contest entrant")
+	if err != nil {
+		t.Fatal(err)
+	}
 	contestRequest := request
+	contestRequest.Actor = entrant.ID
 	contestRequest.ContestID = contest.ID
 	contestRequest.DefaultOpen = true
 	contestRequest.IdempotencyKey = uuid.NewString()
@@ -410,7 +415,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err := open().ApplyProgress("600-1", progress); err != nil {
 		t.Fatal(err)
 	}
-	before, err := open().View(owner.ID, sealed.ID)
+	before, err := open().View(entrant.ID, sealed.ID)
 	if err != nil || before.CurrentRevision.CompilationStatus != "succeeded" {
 		t.Fatal("SQL compile checkpoint missing", err)
 	}
@@ -428,7 +433,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err := open().ApplyResult(terminal); err != nil {
 		t.Fatal(err)
 	}
-	after, err := open().View(owner.ID, sealed.ID)
+	after, err := open().View(entrant.ID, sealed.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,15 +453,19 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if len(feed) != 1 || feed[0].ID != sealed.ID || feed[0].TotalTimeMS != 123 || feed[0].Status != judge.SubmissionStatusDone || feed[0].Score != 10 {
 		t.Fatalf("scoped SQL scoreboard feed: %+v", feed)
 	}
-	page, total, err := open().ListPaged(owner.ID, judge.SubmissionQuery{ContestID: contest.ID, Page: 1, PageSize: 1})
+	page, total, err := open().ListPaged(entrant.ID, judge.SubmissionQuery{ContestID: contest.ID, Page: 1, PageSize: 1})
 	if err != nil || total != 1 || len(page) != 1 || page[0].ID != sealed.ID || page[0].CurrentRevision.CompilationStatus != "succeeded" {
 		t.Fatalf("scoped SQL contest page: %+v %d %v", page, total, err)
+	}
+	manager, err := open().View(owner.ID, sealed.ID)
+	if err != nil || manager.ResultVisibility != "full" || manager.CurrentRevision.TotalTimeMS != 123 {
+		t.Fatal("contest editor could not read full results", err)
 	}
 	end := time.Now().UTC().Add(-time.Second)
 	if _, err := domains.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{EndsAt: &end, Reason: "complete SQL fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	revealed, err := open().View(owner.ID, sealed.ID)
+	revealed, err := open().View(entrant.ID, sealed.ID)
 	if err != nil || revealed.ResultVisibility != "full" || revealed.CurrentRevision.TotalTimeMS != 123 || revealed.CurrentRevision.Score != 10 {
 		t.Fatal("SQL contest end did not reveal results", err)
 	}

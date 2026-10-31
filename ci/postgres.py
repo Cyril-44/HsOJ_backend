@@ -39,7 +39,7 @@ try:
     if result.returncode:
         raise SystemExit(result.returncode)
     result = subprocess.run(['go', 'test', '-race', './internal/api', '-run',
-                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI)$', '-count=1'],
+                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI|CSPSubmissionHistoryAccess)$', '-count=1'],
                             cwd=project, env=env)
     raise SystemExit(result.returncode)
 finally:

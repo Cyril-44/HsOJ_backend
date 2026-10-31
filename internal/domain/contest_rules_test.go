@@ -107,8 +107,8 @@ func TestScoreboardAccessFollowsFormatAndManagement(t *testing.T) {
 				}
 				if format == FormatCSP {
 					_, results, _ := f.service.ContestSubmissionAccess(actor, f.contest.ID, now)
-					if results {
-						t.Fatal("scoreboard access changed sealed submission details")
+					if !results {
+						t.Fatal("contest editors must see complete judgment results")
 					}
 				}
 			}

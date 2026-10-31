@@ -67,6 +67,7 @@ func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 		// its own artifact and is the only diagnostic allowed in contest views.
 		r.Message = ""
 		if !results {
+			compilationFailed := r.CompilationStatus == "failed"
 			wasRunning := r.Status != SubmissionStatusQueued
 			r.Status = SubmissionStatusQueued
 			r.CompilationStatus = "pending"
@@ -76,7 +77,7 @@ func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 			}
 			if r.CompilationFinishedAt != nil {
 				r.Status, r.CompilationStatus = SubmissionStatusDone, "succeeded"
-				if r.CompileOutput != nil {
+				if compilationFailed {
 					r.Status, r.CompilationStatus = SubmissionStatusFailed, "failed"
 				}
 			}

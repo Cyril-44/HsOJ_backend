@@ -2084,7 +2084,7 @@ paths:
   /contests/{contestId}/submissions:
     get:
       summary: List private submissions within a contest
-      description: Server-scoped contest filtering, search and pagination. Participants see their own records; contest managers see all records. CSP exposes compilation status only until the end, including to managers. Sources remain private and testcase files are never exposed.
+      description: Server-scoped contest filtering, search and pagination. Participants see their own records; contest managers see all records. CSP ordinary participants see their own source and compilation status only until the end; the author, active platform administrators and effective contest ACL editors can list and open every submission with full judging metrics. Sources remain private and testcase files are never exposed.
       tags: [Contests]
       parameters:
         - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -2161,7 +2161,7 @@ paths:
         always receive the live board for every format, including CSP/NOI.
         `data.freeze.bypassed=true` identifies a manager bypass during a freeze.
         Scoreboard availability is derived from the format; there is no independent hide switch.
-        CSP submission details remain compilation-only until the end even for managers.
+        CSP submission details remain compilation-only for ordinary entrants until the end; effective contest editors receive full judging results.
       security: [{bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/DomainId'
@@ -6145,7 +6145,7 @@ components:
     SubmissionRevision:
       type: object
       required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, createdAt]
-      description: CSP views (including managers) omit all judging metrics, verdicts, cases and progress until the contest ends. Status becomes done or failed immediately at the durable compilation checkpoint; updatedAt remains fixed and SSE suppresses identical sealed snapshots, hiding test execution duration. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
+      description: CSP ordinary-entrant views omit all judging metrics, verdicts, cases and progress until the contest ends. Contest authors, active platform administrators and effective ACL editors receive full judging results for every contestant. Status becomes done or failed immediately at the durable compilation checkpoint; updatedAt remains fixed and SSE suppresses identical sealed snapshots, hiding test execution duration. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
       oneOf:
         - required: [resultVisibility]
           properties:
@@ -6155,7 +6155,7 @@ components:
             resultVisibility: {enum: [full]}
       properties:
         resultVisibility: {type: string, enum: [full, compile_only]}
-        compilationFinishedAt: {type: string, format: date-time, description: Immutable compilation checkpoint for this evaluation run.}
+        compilationFinishedAt: {type: string, format: date-time, description: Immutable compilation checkpoint for this evaluation run; compilationStatus is authoritative independently of whether a log artifact is included.}
         compilationStatus: {type: string, enum: [pending, compiling, succeeded, failed]}
         id: {type: string, format: uuid}
         revisionNo: {type: integer, minimum: 1}

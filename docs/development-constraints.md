@@ -107,10 +107,10 @@ change.
     its linked problem. Never turn participation into an ordinary problem grant.
     Registered contestants use contest submission endpoints for linked problems;
     ordinary submission and IDE paths must not bypass competition rules.
-    CSP participant results expose only compilation information until the end,
-    including history, lists and live events. Compilation completion must be published before testcase execution; sealed status/timestamps and SSE must not disclose later judgment completion. Contest submissions are private and personal; clients cannot select a team or publish source. Every contest format hides all
+    CSP ordinary participants see only their own source and compilation information until the end,
+    including history, lists and live events. Contest authors, active platform administrators and effective ACL editors may read all contest submissions and full judging results. Compilation completion must be published before testcase execution; sealed status/timestamps and SSE must not disclose later judgment completion. Contest submissions are private and personal; clients cannot select a team or publish source. Every contest format hides all
     testcase file details and downloads, including stored artifact UUIDs.
-    Scoreboards follow format policy; active contest managers can always view the live scoreboard, including CSP/NOI and freezes. CSP submission details remain compilation-only until the end.
+    Scoreboards follow format policy; active contest managers can always view the live scoreboard, including CSP/NOI and freezes. CSP ordinary participant submission details remain compilation-only until the end.
     Managers can edit contest rules; invalid edits must be atomic and successful
     edits retain immutable history. Zero freeze/penalty values are meaningful.
     Real penalties lock only the failed problem from judging completion;
@@ -166,3 +166,5 @@ change.
     and idempotency replay and again in the account-creation transaction.
 
 20. Contests have immutable individual ownership and independent versioned view/edit ACLs, with the same deny precedence and domain-role recipients as problems. Domain context and registration never grant access implicitly. Root-domain grants implement sitewide visibility; no participation mode or expose endpoint is supported. Accepted password invitations grant view access only while their current revision is enabled and unexpired, never join a team, and never bypass a view denial. Content restore preserves current ACLs; ACL/invitation restore appends history. Passwords remain server-side hashes, absent from URLs, responses and audit details. Contest directory pagination and authorization execute in SQL.
+
+21. Submission directories never poll or automatically refresh on a timer. Only an unfinished submission detail may connect to live events; abort the connection at the terminal state, at the CSP participant compilation checkpoint, when selecting history, or when leaving the page. Completed/history views remain static. CSP compilation state appears inside the compilation panel, not a separate notice; code and every accessible past revision remain navigable. Back navigation uses the previous in-app page with a resource-aware direct-entry fallback.

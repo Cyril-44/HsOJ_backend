@@ -48,7 +48,7 @@ func (s *Service) ContestSubmissionAccess(actor, id uuid.UUID, now time.Time) (m
 	if err != nil || !ok {
 		return false, false, false
 	}
-	return access.Manage, c.Format != FormatCSP || !now.Before(c.EndsAt),
+	return access.Manage, access.Manage || c.Format != FormatCSP || !now.Before(c.EndsAt),
 		access.Sitewide && (!now.Before(c.EndsAt) || c.Format == FormatFullyOpen && c.ScoreboardVisibility == ScoreboardLive)
 }
 

@@ -159,7 +159,8 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 
 func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 	s := fixServer(t)
-	owner, token := fixUser(t, s, "sealed-stream@example.com")
+	owner, _ := fixUser(t, s, "sealed-stream@example.com")
+	_, token := fixUser(t, s, "sealed-stream-contestant@example.com")
 	tests := contestProblemFixture(t, s, owner.String(), "sealed-stream", false)
 	now := time.Now().UTC()
 	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
@@ -221,7 +222,7 @@ func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 	}
 	compiled := read()
 	if compiled.ResultVisibility != "compile_only" || compiled.CurrentRevision.CompilationStatus != "succeeded" {
-		t.Fatal("manager's own submission was not sealed immediately")
+		t.Fatal("participant's submission was not sealed immediately")
 	}
 	event.Phase = judge.ProgressCaseStarted
 	event.Case = &judge.CaseProgress{CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1}
