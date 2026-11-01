@@ -57,6 +57,10 @@ change.
    original object references. Output-only and traditional problems share the
    same comparison/SPJ configuration.
 
+   When a new publication requires additional output-only filenames, rejudges
+   keep the original upload and grade each missing file as WA. Never fabricate
+   an empty file or reject the entire batch; new uploads still require all names.
+
    Communication dual_source/shared_source use one interactor per testcase.
    A must exit before B starts, with separate contestant sandboxes and streams.
    shared_source compiles once; single_source runs once like ordinary interaction.

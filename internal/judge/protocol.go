@@ -107,6 +107,8 @@ type Source struct {
 }
 
 type Test struct {
+	// Empty for an output-only case whose required answer was never submitted.
+	// This is a wrong answer, distinct from submitting an empty file.
 	Submission        string `json:"submission,omitempty"`
 	RecordInteraction *bool  `json:"record_interaction,omitempty"`
 	CaseID            string `json:"case_id"`
@@ -353,8 +355,10 @@ func (j Job) Validate() error {
 	seenCases := make(map[string]struct{}, len(j.Tests))
 	for i, test := range j.Tests {
 		if j.ProblemType == "output_only" {
-			if err := validFileRef(table, &FileRef{FileID: test.Submission}, "source", "test submission"); err != nil {
-				return err
+			if test.Submission != "" {
+				if err := validFileRef(table, &FileRef{FileID: test.Submission}, "source", "test submission"); err != nil {
+					return err
+				}
 			}
 		} else if test.Submission != "" {
 			return errors.New("submission file references are only valid for output-only problems")

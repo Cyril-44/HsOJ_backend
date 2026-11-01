@@ -1407,10 +1407,9 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 				Group:             group.Ordinal, Scoring: scoring,
 			}
 			if job.ProblemType == "output_only" {
+				// A later publication may require files that this immutable
+				// submission never contained. The worker grades those cases WA.
 				remoteCase.Submission = submitted[submissionNames[testCase.ID.String()]]
-				if remoteCase.Submission == "" {
-					return Job{}, ErrInvalidSubmission
-				}
 			}
 			if deps := groupDependsOnOrdinals(group, testdata.Groups); len(deps) > 0 {
 				remoteCase.DependsOn = deps

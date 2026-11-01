@@ -140,4 +140,40 @@ func TestSQLOutputAnswersPersistAndRejudgeOriginalObjects(t *testing.T) {
 	if strings.Contains(string(serialized), "FULL_CONTENT_END") {
 		t.Fatal("preview exposed full content")
 	}
+	// A later dataset can add answer names absent from every old upload.
+	// Restarted services must still queue the whole batch and keep old files.
+	if _, err := publishDataset(problems, owner.ID, slug, datasetInput{TypeCode: "output_only", Reason: "add required answer", Groups: []problem.DraftGroup{{Name: "expanded", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{
+		{Type: "output_only", ExpectedOutput: problem.Asset{Text: "42"}},
+		{Type: "output_only", ExpectedOutput: problem.Asset{Text: "84"}, Config: map[string]any{"submissionFile": "custom.out"}},
+		{Type: "output_only", ExpectedOutput: problem.Asset{Text: "new answer"}, Config: map[string]any{"submissionFile": "new.out"}},
+	}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := accounts.SetRole(owner.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := open().RejudgeProblem(t.Context(), owner.ID, slug, "rejudge expanded answer set"); err != nil || count != 1 {
+		t.Fatalf("batch after dataset update: count=%d err=%v", count, err)
+	}
+	var batch judge.Job
+	if err := open().DispatchJobs(t.Context(), func(_ context.Context, jobs []judge.Job) error {
+		for _, job := range jobs {
+			if job.SubmissionID == created.ID.String() {
+				batch = job
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Tests) != 3 || batch.Tests[0].Submission != original.Tests[0].Submission || batch.Tests[1].Submission != original.Tests[1].Submission || batch.Tests[2].Submission != "" {
+		t.Fatalf("expanded job changed original files or fabricated an answer: %+v", batch.Tests)
+	}
+	if err := batch.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	afterBatch, err := open().View(owner.ID, created.ID)
+	if err != nil || len(afterBatch.Revisions) != 3 || len(afterBatch.Answers) != 2 || afterBatch.CurrentRevision.TestdataRevisionID == created.CurrentRevision.TestdataRevisionID {
+		t.Fatalf("expanded rejudge did not retain files/history: %+v %v", afterBatch, err)
+	}
 }

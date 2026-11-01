@@ -2,11 +2,13 @@ package judge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"hsoj/internal/problem"
 )
 
@@ -106,5 +108,55 @@ func TestOutputAnswersRetainFullFilesPermissionsAndRejudge(t *testing.T) {
 		if err := validateAnswers(invalid, data); !errors.Is(err, ErrInvalidSubmission) {
 			t.Fatalf("accepted invalid answers: %v", invalid)
 		}
+	}
+}
+
+func TestOutputAnswerRejudgeAfterAddingRequiredFiles(t *testing.T) {
+	s, owner, original, _ := scoredFixture(t, "output_only", []problem.DraftGroup{typedGroup("answers", 1, "sum", "output_only")})
+	identities := s.identities.(*testIdentities)
+	if err := identities.SetRole(owner, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.Create(context.Background(), SubmissionInput{Actor: owner, ProblemSlug: original.ProblemSlug, Answers: []AnswerInput{{Name: "answer1.out", Data: []byte("42\n")}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(s.items[original.ID].answers)
+	published, err := publishDataset(s.problems.(*problem.Service), owner, original.ProblemSlug, datasetInput{
+		Groups: []problem.DraftGroup{typedGroup("expanded answers", 3, "sum", "output_only")}, Reason: "add two testcases",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs []Job
+	updated, err := s.Rejudge(context.Background(), owner, original.ID, "new dataset", capturePublisher(&jobs))
+	if err != nil {
+		t.Fatalf("old answer set blocked rejudge: %v", err)
+	}
+	if len(jobs) != 1 || len(jobs[0].Tests) != 3 || jobs[0].Tests[0].Submission != original.Answers[0].FileID || jobs[0].Tests[1].Submission != "" || jobs[0].Tests[2].Submission != "" {
+		t.Fatalf("missing answers must stay missing, not become empty files: %+v", jobs)
+	}
+	if err := jobs[0].Validate(); err != nil {
+		t.Fatalf("missing answer job rejected: %v", err)
+	}
+	if updated.CurrentRevision.TestdataRevisionID != published.PublishedRevisionID || updated.Revisions[0].TestdataRevisionID != original.CurrentRevision.TestdataRevisionID {
+		t.Fatal("rejudge did not preserve the original evaluation snapshot")
+	}
+	queued := len(s.pendingJobs)
+	count, err := s.RejudgeProblem(context.Background(), owner, original.ProblemSlug, "batch new dataset")
+	if err != nil || count != 2 || len(s.pendingJobs) != queued+2 {
+		t.Fatalf("batch rejected old answer sets: count=%d err=%v", count, err)
+	}
+	for _, id := range []uuid.UUID{original.ID, second.ID} {
+		if s.items[id].currentRevision().TestdataRevisionID != published.PublishedRevisionID {
+			t.Fatal("batch did not pin latest published data")
+		}
+	}
+	after, _ := json.Marshal(s.items[original.ID].answers)
+	if string(before) != string(after) {
+		t.Fatal("rejudge changed the submitted files")
+	}
+	if _, err := s.Create(context.Background(), SubmissionInput{Actor: owner, ProblemSlug: original.ProblemSlug, Answers: []AnswerInput{{Name: "answer1.out"}}}, nil); !errors.Is(err, ErrInvalidSubmission) {
+		t.Fatal("new submission accepted an incomplete answer set")
 	}
 }

@@ -3436,7 +3436,7 @@ paths:
   /problems/{slug}/rejudge:
     post:
       summary: Administrator rejudges every submission of a problem
-      description: Includes personal, team and contest submissions. Pins the latest published problem and test data, retaining all previous runs. Revisions and outbox jobs commit atomically; any preparation failure queues nothing. Requires one submission-action v3 verification and an explicit reason. Draft edits are excluded.
+      description: Includes personal, team and contest submissions. Pins the latest published problem and test data, retaining all previous runs. Output-only submissions retain their original answer files; newly required filenames missing from an old submission produce wrong-answer testcase results instead of rejecting the batch. Revisions and outbox jobs commit atomically; any preparation failure queues nothing. Requires one submission-action v3 verification and an explicit reason. Draft edits are excluded.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: slug
@@ -3471,7 +3471,7 @@ paths:
   /submissions/{submissionId}/rejudge:
     post:
       summary: Rejudge with the latest published problem configuration and test data
-      description: Creates a new pinned revision using the original source/files and language. Earlier runs retain their original scoring snapshots.
+      description: Creates a new pinned revision using the original source/files and language. Earlier runs retain their original scoring snapshots. For output-only submissions, a filename required by the latest data but absent from the original upload produces a wrong-answer testcase result.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: submissionId
