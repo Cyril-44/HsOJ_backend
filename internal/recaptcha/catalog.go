@@ -61,6 +61,7 @@ var Catalog = []Operation{
 	op("temporary_files", "judge", "submission", "POST", "/submissions/temporary/files", true),
 	op("submission_create", "judge", "submission", "POST", "/submissions(/temporary)?", true),
 	op("submission_rejudge", "judge", "submission", "POST", "/(submissions|problems)/[^/]+/rejudge", true),
+	op("submission_sharing", "judge", "submission", "PATCH", "/submissions/[^/]+/sharing", true),
 	op("contest_submit", "judge", "contest_submission", "POST", "/contests/[^/]+/submit", true),
 	op("ide_run", "judge", "submission", "POST", "/problems/[^/]+/ide/run", false),
 	op("problem_translate", "problems", "problem_write", "POST", "/problems/[^/]+/translate", false),

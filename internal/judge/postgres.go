@@ -12,11 +12,12 @@ import (
 )
 
 type submissionRow struct {
-	Temporary     *TemporarySnapshot `json:"temporary,omitempty"`
-	Answers       []SubmittedAnswer  `json:"answers,omitempty"`
-	Submission    Submission         `json:"submission"`
-	Source        string             `json:"source"`
-	PartnerSource string             `json:"partnerSource"`
+	SharingHistory []SubmissionSharing `json:"sharingHistory"`
+	Temporary      *TemporarySnapshot  `json:"temporary,omitempty"`
+	Answers        []SubmittedAnswer   `json:"answers,omitempty"`
+	Submission     Submission          `json:"submission"`
+	Source         string              `json:"source"`
+	PartnerSource  string              `json:"partnerSource"`
 }
 type revisionRow struct {
 	Revision        SubmissionRevision `json:"revision"`
@@ -107,7 +108,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		if slug, ok := slugs[value.Submission.ProblemID]; ok {
 			value.Submission.ProblemSlug = slug
 		}
-		next.items[value.Submission.ID] = &StoredSubmission{Submission: value.Submission, temporary: value.Temporary, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
+		next.items[value.Submission.ID] = &StoredSubmission{sharingHistory: value.SharingHistory, Submission: value.Submission, temporary: value.Temporary, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
 		return nil
 	}); err != nil {
 		return err
@@ -184,7 +185,7 @@ func (s *Service) databaseRows() []store.Row {
 	rows := []store.Row{}
 	add := func(table, parent, id string, value any) { rows = append(rows, store.NewRow(table, parent, id, value)) }
 	for id, value := range s.items {
-		add("judge.submissions", "", id.String(), submissionRow{Temporary: value.temporary, Submission: value.Submission, Source: value.source, PartnerSource: value.partnerSource, Answers: value.answers})
+		add("judge.submissions", "", id.String(), submissionRow{SharingHistory: value.sharingHistory, Temporary: value.temporary, Submission: value.Submission, Source: value.source, PartnerSource: value.partnerSource, Answers: value.answers})
 		for _, revision := range value.revisions {
 			add("judge.revisions", id.String(), revision.ID.String(), revisionRow{revision, revision.ExpectedCaseIDs, revision.scoreMeta})
 		}

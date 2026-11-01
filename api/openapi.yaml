@@ -3165,19 +3165,18 @@ paths:
       summary: List submissions (own history, public plaza, or per problem/contest/team)
       description: |
         Filters. `scope=mine` (default, also when no parameters are given)
-        keeps today's behaviour — every submission visible to the caller.
+        returns the caller's own submissions. In a specific contest, managers
+        may inspect all contestants' submissions.
         `scope=team&teamId={uuid}` returns the team's complete in-team
         stream: team-subject submissions plus personal-subject submissions
         authored by team members (requires teamId; team members, team
         admins+ and platform admins only — others get 403; other teams'
         records never appear, including the caller's other teams).
-        `scope=public` returns the public plaza: practice submissions on
-        problems with a root-domain ACL viewing grant plus contest submissions whose
-        contest is globally visible with scoreboardVisibility=live AND
-        ownScoreVisible=true (fully_open qualifies; csp/noi hide scores,
-        frozen acm boards seal the feed). Problems without a sitewide ACL
-        viewing audience are excluded. Regular per-viewer access rules
-        (open-source policy, ownership, admin) still apply on top.
+        `scope=public` returns ordinary submissions explicitly shared by their
+        authors, limited to problems the caller currently has View permission for.
+        Source openness is independent of record visibility. Contest submissions
+        never appear in this scope. Team membership does not bypass a submission's
+        visibility or source policy.
         `problemSlug` scopes to one problem (problem submission history
         page); `contestId` to one contest; `teamId` alone to a team subject.
         Contest result projections apply to every list scope. CSP participant
@@ -3342,6 +3341,8 @@ paths:
         submission. Edit files through owned file downloads and temporary batch
         upload; submit the resulting files with a newly uploaded contestant source.
         Returned previews remain limited to 1 KiB per file.
+        Server-side object copies and bounded preview reads run with at most six
+        files concurrently; response order follows the pinned file manifest.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: submission, operation: temporary_fork, minScore: 0.50}
       parameters:
@@ -3364,6 +3365,69 @@ paths:
         "403": {description: Author/admin or submission permission required}
         "404": {description: Submission not found}
         "409": {description: Idempotency key reused for different content}
+  /submissions/{submissionId}/sharing:
+    parameters:
+      - name: submissionId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      summary: Author-only visibility history, newest first
+      description: Temporary and contest submissions have fixed private visibility and reject this endpoint.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Immutable visibility revisions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items: {type: array, items: {$ref: '#/components/schemas/SubmissionSharing'}}
+        "403": {description: Only the submission author may read its visibility history}
+        "404": {description: Submission not found}
+    patch:
+      summary: Publish, privatize or restore submission visibility independently of source access
+      description: |
+        Only the author may change ordinary submissions. Public records require
+        current problem View permission for readers; problem editors and platform
+        administrators retain result access. Source access separately requires
+        isPublic and isOpenSource, or author/platform-admin/contest-manager access.
+        Private records never expose code to a submission team. Open source while
+        private is invalid. Restore appends a revision and does not alter judging.
+        Send either both booleans or restoreId. A no-op creates no revision.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: submission, operation: submission_sharing, minScore: 0.50}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedVersion]
+              properties:
+                expectedVersion: {type: integer, minimum: 0}
+                isPublic: {type: boolean}
+                isOpenSource: {type: boolean}
+                restoreId: {type: string, format: uuid}
+                reason: {type: string, maxLength: 2048}
+      responses:
+        "200":
+          description: Current visibility revision
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {$ref: '#/components/schemas/SubmissionSharing'}
+        "400": {description: Invalid visibility configuration}
+        "403": {description: Only the author may change an ordinary submission}
+        "404": {description: Submission or restore revision not found}
+        "409": {description: sharing_conflict; reload visibility before retrying}
   /submissions/{submissionId}/result:
     get:
       security: [{bearerAuth: []}]
@@ -6108,8 +6172,8 @@ components:
         checkerOutput: {$ref: '#/components/schemas/SubmissionArtifact'}
     CodePermission:
       type: string
-      enum: [open, owner, team, admin, denied]
-      description: Why this viewer can or cannot read source; open records expose source to authenticated callers.
+      enum: [open, owner, admin, denied]
+      description: Why this viewer can or cannot read source; open requires independent source sharing and current problem View permission.
     SubmissionCaseResult:
       type: object
       required: [caseId, caseNo, status, verdict, score, timeMs, wallTimeMs, memoryKb, exitCode]
@@ -6166,7 +6230,7 @@ components:
         problemRevisionId: {type: string, format: uuid}
         testdataRevisionId: {type: string, format: uuid}
         sourceSha256: {type: string, minLength: 64, maxLength: 64}
-        isOpenSource: {type: boolean}
+        isOpenSource: {type: boolean, description: Source-sharing snapshot when this judgment was created; current access uses submission.sharing instead}
         requestedBy: {type: string, format: uuid}
         reason: {type: string, maxLength: 2048}
         status: {$ref: '#/components/schemas/SubmissionStatus'}
@@ -6269,6 +6333,18 @@ components:
         currentRevisionId: {type: string, format: uuid}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
+    SubmissionSharing:
+      type: object
+      required: [id, version, isPublic, isOpenSource, changedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        version: {type: integer, minimum: 0}
+        isPublic: {type: boolean, description: Visible only to current problem View recipients, independent of code access}
+        isOpenSource: {type: boolean, description: Source sharing; true requires isPublic}
+        changedBy: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        reason: {type: string}
+        restoredFrom: {type: string, format: uuid}
     SubmissionView:
       allOf:
         - $ref: '#/components/schemas/Submission'
@@ -6278,9 +6354,11 @@ components:
             resultVisibility: {type: string, enum: [full, compile_only]}
             caseFilesAvailable: {type: boolean, description: Always false for contest submissions.}
             canRejudge: {type: boolean, description: Contest submissions require contest management permission.}
+            canEditSharing: {type: boolean, description: Only the author of an ordinary submission can edit visibility}
+            sharing: {$ref: '#/components/schemas/SubmissionSharing'}
             source:
               type: string
-              description: Present only when open-source policy or an owner/team/admin exception permits reading it.
+              description: Present only for the author, platform admin, contest manager, or authorized problem viewer when public and open-source.
             answers:
               type: array
               description: Output-only submitted files; included in detail only under the same source visibility policy. Omitted from lists.
@@ -6365,7 +6443,7 @@ components:
       properties:
         metadata:
           type: string
-          description: JSON object with problemSlug (plain) or problemLabel (contest), optional teamId, openSource and reason. Omit language, source and partnerSource.
+          description: JSON object with problemSlug (plain) or problemLabel (contest), optional teamId, isPublic, openSource and reason. Omit language, source and partnerSource. Contest records are private and personal.
           example: '{"problemSlug":"output-task","openSource":false}'
         answers:
           type: array
@@ -6409,7 +6487,8 @@ components:
         openSource:
           type: boolean
           nullable: true
-          description: Overrides the account defaultCodeOpen preference.
+          description: Overrides defaultCodeOpen only when isPublic is true; private records never share source.
+        isPublic: {type: boolean, default: false, description: Make the record visible to users with current problem View permission; independent of source openness}
         reason: {type: string, maxLength: 2048}
     RevisionReason:
       type: object

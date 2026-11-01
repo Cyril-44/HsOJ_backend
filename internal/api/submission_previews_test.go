@@ -40,7 +40,7 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	publishTestdataFixture(t, s, owner, p.Slug, "traditional", []problem.DraftGroup{{Name: "all", ScoringType: "sum", Score: 100, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: input}, ExpectedOutput: problem.Asset{Text: answer}}}}})
 	var job judge.Job
 	open := true
-	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{Actor: owner, ProblemSlug: p.Slug, Language: "python/3", SourceText: "print(42)", OpenSource: &open, IdempotencyKey: "preview-fixture"}, func(_ context.Context, value judge.Job) error { job = value; return nil })
+	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{Actor: owner, ProblemSlug: p.Slug, Language: "python/3", SourceText: "print(42)", OpenSource: &open, Public: &open, IdempotencyKey: "preview-fixture"}, func(_ context.Context, value judge.Job) error { job = value; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

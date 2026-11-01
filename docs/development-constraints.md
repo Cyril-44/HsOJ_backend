@@ -172,3 +172,15 @@ change.
 20. Contests have immutable individual ownership and independent versioned view/edit ACLs, with the same deny precedence and domain-role recipients as problems. Domain context and registration never grant access implicitly. Root-domain grants implement sitewide visibility; no participation mode or expose endpoint is supported. Accepted password invitations grant view access only while their current revision is enabled and unexpired, never join a team, and never bypass a view denial. Content restore preserves current ACLs; ACL/invitation restore appends history. Passwords remain server-side hashes, absent from URLs, responses and audit details. Contest directory pagination and authorization execute in SQL.
 
 21. Submission directories never poll or automatically refresh on a timer. Only an unfinished submission detail may connect to live events; abort the connection at the terminal state, at the CSP participant compilation checkpoint, when selecting history, or when leaving the page. Completed/history views remain static. CSP compilation state appears inside the compilation panel, not a separate notice; code and every accessible past revision remain navigable. Back navigation uses the previous in-app page with a resource-aware direct-entry fallback.
+
+22. Ordinary submission visibility and source sharing are independent, author-controlled,
+    versioned settings. A public record is available only to current problem View
+    recipients; source additionally requires explicit source sharing. Authors and active
+    platform administrators retain source access; problem editors retain result access.
+    Team membership alone grants neither private records nor closed source. Contest
+    and temporary submissions remain private. Visibility updates/restores append history
+    with optimistic conflict checking, do not start judging and survive rejudges. Live
+    snapshots must not overwrite newer visibility settings. The historical judgment's
+    isOpenSource field records its initial setting and never controls current access.
+    Temporary forks use bounded parallel server-side copies and 1 KiB range previews,
+    preserving independent actor-owned UUIDs and manifest order.

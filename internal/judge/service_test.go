@@ -205,8 +205,8 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	}
 	identities.AddTeamMember(teamID, peer.ID)
 	peerView, err := service.View(peer.ID, created.ID)
-	if err != nil || peerView.Source == nil || peerView.CodePermission != "team" {
-		t.Fatalf("team member cannot access internal code: %#v %v", peerView, err)
+	if !errors.Is(err, ErrSubmissionForbidden) || peerView.SourceAvailable {
+		t.Fatalf("team membership exposed private code: %v", err)
 	}
 	if len(created.Revisions) != 1 || created.Revisions[0].CaseResults != nil {
 		t.Fatalf("unexpected initial revision: %#v", created.Revisions)
@@ -322,7 +322,7 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 	}
 	created, err := service.Create(context.Background(), SubmissionInput{
 		Actor: ownerID, ProblemSlug: "judge-task", Language: "python/3",
-		SourceText: "print(2)", DefaultOpen: true,
+		SourceText: "print(2)", DefaultOpen: true, Public: boolPointer(true),
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

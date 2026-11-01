@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
@@ -30,67 +31,63 @@ func (s *Server) forkTemporarySubmission(w http.ResponseWriter, r *http.Request)
 		s.writeJudgeError(w, r, err)
 		return
 	}
-	files := []temporaryUploadedFile{}
-	add := func(name string, asset problem.JudgeAsset) error {
-		var file storage.FileRecord
-		if asset.FileID != uuid.Nil {
-			original, err := s.storageService.PinnedRecord(r.Context(), asset.FileID.String())
-			if err != nil {
-				return err
-			}
-			if original.Category != storage.UserData || original.OwnerID != source.OwnerID {
-				return storage.ErrForbidden
-			}
-			file, err = s.storageService.ClonePinned(r.Context(), asset.FileID.String(), actor.ID, storage.UserData, "", name)
-			if err != nil {
-				return err
-			}
-		} else {
-			if !asset.NonEmpty() {
-				return nil
-			}
-			record, err := s.storageService.PutNamed(r.Context(), storage.UserData, actor.ID, "", name, asset.Text, "text/plain")
-			if err != nil {
-				return err
-			}
-			file = *record
+	type copyTask struct {
+		name  string
+		asset problem.JudgeAsset
+	}
+	tasks := []copyTask{}
+	add := func(name string, asset problem.JudgeAsset) {
+		if asset.NonEmpty() {
+			tasks = append(tasks, copyTask{name, asset})
 		}
-		preview, _, truncated, err := s.storageService.Preview(r.Context(), file.ID)
-		if err != nil {
-			return err
-		}
-		files = append(files, temporaryUploadedFile{Name: name, FileID: file.ID, Size: file.Size, Preview: preview, Truncated: truncated})
-		return nil
 	}
 	for _, item := range source.Snapshot.Cases {
-		if err = add(item.Name+".in", problem.JudgeAsset{FileID: item.InputFileID}); err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-		if item.AnswerFileID != uuid.Nil {
-			if err = add(item.Name+".out", problem.JudgeAsset{FileID: item.AnswerFileID}); err != nil {
-				s.writeStorageError(w, r, err)
-				return
-			}
-		}
+		add(item.Name+".in", problem.JudgeAsset{FileID: item.InputFileID})
+		add(item.Name+".out", problem.JudgeAsset{FileID: item.AnswerFileID})
 	}
 	if config.Checker != nil && config.Checker.Source != nil {
-		if err = add("checker.cpp", *config.Checker.Source); err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
+		add("checker.cpp", *config.Checker.Source)
 	}
 	if config.Interactor != nil {
-		if err = add("interactor.cpp", *config.Interactor); err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
+		add("interactor.cpp", *config.Interactor)
 	}
 	for _, header := range config.Headers {
-		if err = add(header.Name, header.Source); err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
+		add(header.Name, header.Source)
+	}
+	files := make([]temporaryUploadedFile, len(tasks))
+	group, ctx := errgroup.WithContext(r.Context())
+	group.SetLimit(6)
+	for i, task := range tasks {
+		group.Go(func() error {
+			name, asset := task.name, task.asset
+			var file storage.FileRecord
+			var err error
+			if asset.FileID != uuid.Nil {
+				file, err = s.storageService.CloneOwnedUserdata(ctx, asset.FileID.String(), source.OwnerID, actor.ID, name)
+				if err != nil {
+					return err
+				}
+			} else {
+				if !asset.NonEmpty() {
+					return nil
+				}
+				record, err := s.storageService.PutNamed(ctx, storage.UserData, actor.ID, "", name, asset.Text, "text/plain")
+				if err != nil {
+					return err
+				}
+				file = *record
+			}
+			preview, _, truncated, err := s.storageService.PreviewRecord(ctx, file)
+			if err != nil {
+				return err
+			}
+			files[i] = temporaryUploadedFile{Name: name, FileID: file.ID, Size: file.Size, Preview: preview, Truncated: truncated}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		s.writeStorageError(w, r, err)
+		return
 	}
 	httpx.Write(w, r, 200, map[string]any{"typeCode": source.Snapshot.Revision.TypeCode, "language": source.Language, "timeLimitMs": source.Snapshot.Revision.TimeLimitMS, "memoryLimitKb": source.Snapshot.Revision.MemoryLimitKB, "files": files})
 }

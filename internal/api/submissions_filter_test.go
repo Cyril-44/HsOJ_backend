@@ -73,7 +73,7 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	submit := func(slug string, contestID uuid.UUID, teamID uuid.UUID) {
 		if _, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
 			Actor: authorID, TeamID: teamID, ContestID: contestID, ProblemSlug: slug,
-			Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(contestID == uuid.Nil),
+			Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(contestID == uuid.Nil), Public: boolPtr(contestID == uuid.Nil),
 			IdempotencyKey: "sf-" + slug + uuid.NewString()[:8],
 		}, nil); err != nil {
 			t.Fatalf("submit %s: %v", slug, err)
@@ -279,7 +279,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	}
 	if _, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{
 		Actor: otherOwner, TeamID: otherTeam.ID, ProblemSlug: "sf-root-a",
-		Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(true),
+		Language: "python/3", SourceText: "print(1)", OpenSource: boolPtr(true), Public: boolPtr(true),
 		IdempotencyKey: "sf-other-" + uuid.NewString()[:8],
 	}, nil); err != nil {
 		t.Fatal(err)

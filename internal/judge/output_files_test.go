@@ -76,6 +76,7 @@ func TestOutputAnswersRetainFullFilesPermissionsAndRejudge(t *testing.T) {
 		t.Fatal("private answers leaked")
 	}
 	input.IdempotencyKey, input.OpenSource = "shared-answers", boolPointer(true)
+	input.Public = boolPointer(true)
 	public, err := s.Create(context.Background(), input, nil)
 	if err != nil {
 		t.Fatal(err)

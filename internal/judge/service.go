@@ -66,6 +66,7 @@ type SubmissionInput struct {
 	PartnerSourceText string
 	DefaultOpen       bool
 	OpenSource        *bool
+	Public            *bool
 	Reason            string
 	IdempotencyKey    string
 	ContestID         uuid.UUID
@@ -129,22 +130,24 @@ type CaseRecord struct {
 }
 
 type Submission struct {
-	Temporary         bool      `json:"temporary,omitempty"`
-	ID                uuid.UUID `json:"id"`
-	UserID            uuid.UUID `json:"userId"`
-	TeamID            uuid.UUID `json:"teamId,omitempty"`
-	ContestID         uuid.UUID `json:"contestId,omitempty"`
-	ProblemID         uuid.UUID `json:"problemId"`
-	ProblemSlug       string    `json:"problemSlug"`
-	ProblemTitle      string    `json:"problemTitle,omitempty"`
-	Language          string    `json:"language"`
-	CurrentRevisionID uuid.UUID `json:"currentRevisionId"`
-	CreatedAt         time.Time `json:"createdAt"`
-	UpdatedAt         time.Time `json:"updatedAt"`
+	Sharing           SubmissionSharing `json:"sharing"`
+	Temporary         bool              `json:"temporary,omitempty"`
+	ID                uuid.UUID         `json:"id"`
+	UserID            uuid.UUID         `json:"userId"`
+	TeamID            uuid.UUID         `json:"teamId,omitempty"`
+	ContestID         uuid.UUID         `json:"contestId,omitempty"`
+	ProblemID         uuid.UUID         `json:"problemId"`
+	ProblemSlug       string            `json:"problemSlug"`
+	ProblemTitle      string            `json:"problemTitle,omitempty"`
+	Language          string            `json:"language"`
+	CurrentRevisionID uuid.UUID         `json:"currentRevisionId"`
+	CreatedAt         time.Time         `json:"createdAt"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
 }
 
 type SubmissionView struct {
-	Answers []SubmittedAnswer `json:"answers,omitempty"`
+	CanEditSharing bool              `json:"canEditSharing"`
+	Answers        []SubmittedAnswer `json:"answers,omitempty"`
 	Submission
 	Source             *string              `json:"source,omitempty"`
 	SourceAvailable    bool                 `json:"sourceAvailable"`
@@ -157,7 +160,8 @@ type SubmissionView struct {
 }
 
 type StoredSubmission struct {
-	temporary *TemporarySnapshot
+	sharingHistory []SubmissionSharing
+	temporary      *TemporarySnapshot
 	Submission
 	source        string
 	partnerSource string
@@ -237,7 +241,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if s.problems == nil || s.identities == nil {
 		return SubmissionView{}, ErrJudgeUnavailable
 	}
-	if input.ContestID != uuid.Nil && (input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource) {
+	if input.ContestID != uuid.Nil && (input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource || input.Public != nil && *input.Public) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
 	if input.TeamID != uuid.Nil && !s.identities.IsTeamMember(input.TeamID, input.Actor) {
@@ -255,7 +259,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	var temporary *TemporarySnapshot
 	var err error
 	if input.Temporary != nil {
-		if input.TeamID != uuid.Nil || input.ContestID != uuid.Nil || input.ProblemSlug != "" || input.SourceText != "" || input.PartnerSourceText != "" || len(input.Answers) > 0 || input.OpenSource != nil && *input.OpenSource {
+		if input.TeamID != uuid.Nil || input.ContestID != uuid.Nil || input.ProblemSlug != "" || input.SourceText != "" || input.PartnerSourceText != "" || len(input.Answers) > 0 || input.OpenSource != nil && *input.OpenSource || input.Public != nil && *input.Public {
 			return SubmissionView{}, ErrInvalidSubmission
 		}
 		copyInput := *input.Temporary
@@ -327,6 +331,8 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if input.ContestID != uuid.Nil {
 		isOpen = false
 	}
+	isPublic := input.Public != nil && *input.Public
+	isOpen = isOpen && isPublic
 	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
 	if len(idempotencyKey) > 255 {
 		return SubmissionView{}, ErrInvalidSubmission
@@ -355,6 +361,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 
 	now := time.Now().UTC()
+	sharing := SubmissionSharing{ID: uuid.New(), Version: 1, IsPublic: isPublic, IsOpenSource: isOpen, ChangedBy: input.Actor, CreatedAt: now, Reason: strings.TrimSpace(input.Reason)}
 	id := uuid.New()
 	jobID := uuid.New()
 	sourceSum := sha256.Sum256([]byte(input.SourceText))
@@ -367,12 +374,13 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 	stored := &StoredSubmission{
 		Submission: Submission{
+			Sharing:   sharing,
 			Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
 			ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language,
 			CurrentRevisionID: revision.ID,
 			CreatedAt:         now, UpdatedAt: now,
 		},
-		temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText,
+		sharingHistory: []SubmissionSharing{sharing}, temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText,
 		revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
 	}
 	objects, storage, err := s.objectPipeline()
@@ -597,6 +605,15 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 // matchesQueryLocked applies the listing filters before the regular
 // per-viewer visibility check (which always runs in viewLocked).
 func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
+	if query.Scope == "mine" && stored.UserID != actor {
+		if query.ContestID == uuid.Nil {
+			return false
+		}
+		manage, _, _ := s.contestAccess(actor, query.ContestID)
+		if !manage {
+			return false
+		}
+	}
 	if stored.Temporary && (query.Scope == "public" || query.Scope == "team" || query.ProblemSlug != "" || query.ContestID != uuid.Nil) {
 		return false
 	}
@@ -650,13 +667,7 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	if stored.ContestID != uuid.Nil {
 		return false
 	}
-	// Practice submissions require both the caller's own access and a
-	// sitewide ACL viewing audience.
-	detail, err := s.problems.Problem(actor, stored.ProblemSlug)
-	if err != nil {
-		return false
-	}
-	return detail.AccessSummary != nil && detail.AccessSummary.Sitewide
+	return stored.Sharing.IsPublic && s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView)
 }
 
 // ProblemStats counts judged submissions per problem: submissionCount is
@@ -835,7 +846,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 			return SubmissionView{}, ErrSubmissionForbidden
 		}
 	}
-	if stored.ContestID == uuid.Nil && !s.canManageProblem(actor, stored.ProblemSlug) && !s.isSubmissionSubject(actor, stored) && !s.identities.IsAdmin(actor) {
+	if stored.ContestID == uuid.Nil && !s.canManageProblem(actor, stored.ProblemSlug) && actor != stored.UserID && !s.identities.IsAdmin(actor) {
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
@@ -1109,7 +1120,8 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 	}
 	canSeeCode := s.canSeeCode(actor, stored)
 	view := SubmissionView{
-		Submission: stored.Submission, SourceAvailable: canSeeCode,
+		CanEditSharing: actor == stored.UserID && !stored.Temporary && stored.ContestID == uuid.Nil,
+		Submission:     stored.Submission, SourceAvailable: canSeeCode,
 		CodePermission:   s.codePermission(actor, stored, canSeeCode),
 		CurrentRevision:  stored.currentRevision(),
 		Revisions:        append([]SubmissionRevision(nil), stored.revisions...),
@@ -1142,13 +1154,13 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 		manage, _, _ := s.contestAccess(actor, stored.ContestID)
 		return manage || actor == stored.UserID
 	}
-	if s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor) {
+	if actor == stored.UserID || s.identities.IsAdmin(actor) {
 		return true
 	}
-	if _, err := s.problems.Problem(actor, stored.ProblemSlug); err != nil {
+	if !s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView) {
 		return false
 	}
-	return stored.currentRevision().IsOpenSource || s.canManageProblem(actor, stored.ProblemSlug)
+	return stored.Sharing.IsPublic || s.canManageProblem(actor, stored.ProblemSlug)
 }
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
@@ -1156,14 +1168,7 @@ func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
 		manage, _, _ := s.contestAccess(actor, stored.ContestID)
 		return manage || actor == stored.UserID
 	}
-	return stored.currentRevision().IsOpenSource || s.isSubmissionSubject(actor, stored) || s.identities.IsAdmin(actor)
-}
-
-func (s *Service) isSubmissionSubject(actor uuid.UUID, stored *StoredSubmission) bool {
-	if actor == stored.UserID {
-		return true
-	}
-	return stored.TeamID != uuid.Nil && s.identities.IsTeamMember(stored.TeamID, actor)
+	return actor == stored.UserID || s.identities.IsAdmin(actor) || stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView)
 }
 
 func (s *Service) canManageProblem(actor uuid.UUID, slug string) bool {
@@ -1845,6 +1850,7 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte(input.PartnerSourceText))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(fmt.Sprintf("%t", isOpen)))
+	_, _ = sum.Write([]byte(fmt.Sprintf(":%t", input.Public != nil && *input.Public)))
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
@@ -1980,7 +1986,7 @@ func testCaseIDs(tests []Test) []string {
 }
 
 func (s *Service) codePermission(actor uuid.UUID, stored *StoredSubmission, canSee bool) string {
-	if stored.currentRevision().IsOpenSource {
+	if stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && canSee {
 		return "open"
 	}
 	if canSee {
@@ -1989,9 +1995,6 @@ func (s *Service) codePermission(actor uuid.UUID, stored *StoredSubmission, canS
 		}
 		if s.identities.IsAdmin(actor) {
 			return "admin"
-		}
-		if stored.TeamID != uuid.Nil {
-			return "team"
 		}
 		return "admin"
 	}

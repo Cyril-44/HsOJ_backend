@@ -256,7 +256,7 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
 		return
 	}
-	if input.TeamID != nil && *input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource {
+	if input.TeamID != nil && *input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource || input.Public != nil && *input.Public {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest submissions must be private personal submissions", nil)
 		return
 	}

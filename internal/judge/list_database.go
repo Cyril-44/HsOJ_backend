@@ -53,6 +53,16 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	args := []any{}
 	where := []string{"s.deleted_at IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	manageContest := false
+	if query.ContestID != uuid.Nil {
+		manageContest, _, _ = s.contestAccess(actor, query.ContestID)
+	}
+	if query.Scope == "mine" && (query.ContestID == uuid.Nil || !manageContest) {
+		where = append(where, "s.data->'submission'->>'userId'="+param(actor.String()))
+	}
+	if query.Scope == "public" {
+		where = append(where, "COALESCE((s.data->'submission'->'sharing'->>'isPublic')::boolean,false)")
+	}
 	if query.ProblemSlug != "" {
 		where = append(where, "s.data->'submission'->>'problemId'=(SELECT id::text FROM problem.problems WHERE slug="+param(strings.ToLower(strings.TrimSpace(query.ProblemSlug)))+")")
 	}

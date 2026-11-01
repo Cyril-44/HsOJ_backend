@@ -483,6 +483,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
 			r.Get("/submissions/{submissionId}/revisions", s.submissionRevisions)
+			r.Get("/submissions/{submissionId}/sharing", s.submissionSharing)
 			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/previews", s.submissionCasePreviews)
 			r.Get("/submissions/{submissionId}/events", s.submissionEvents)
 			r.Group(func(r chi.Router) {
@@ -490,6 +491,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requireRecaptcha("submission", true))
 				r.Post("/submissions", s.createSubmission)
 				r.Post("/submissions/{submissionId}/fork", s.forkTemporarySubmission)
+				r.Patch("/submissions/{submissionId}/sharing", s.submissionSharing)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
@@ -1641,7 +1643,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.judgeService.Create(r.Context(), judge.SubmissionInput{
 		Actor: u.ID, TeamID: teamID, ProblemSlug: input.ProblemSlug, Language: input.Language,
-		Answers: input.Answers, SourceText: input.Source, PartnerSourceText: input.PartnerSource, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource,
+		Answers: input.Answers, SourceText: input.Source, PartnerSourceText: input.PartnerSource, DefaultOpen: u.DefaultCodeOpen, OpenSource: input.OpenSource, Public: input.Public,
 		Reason:         input.Reason,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	}, publisher)
@@ -1763,6 +1765,8 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 		httpx.Fail(w, r, http.StatusBadRequest, "partner_source_mismatch", "dual-source communication requires both sources", nil)
 	case errors.Is(err, judge.ErrTestdataUnpublished):
 		httpx.Fail(w, r, http.StatusBadRequest, "testdata_unpublished", "problem has no published test data", nil)
+	case errors.Is(err, judge.ErrSharingConflict):
+		httpx.Fail(w, r, http.StatusConflict, "sharing_conflict", "submission sharing changed; reload before saving", nil)
 	case errors.Is(err, judge.ErrInvalidSubmission):
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission request", nil)
 	case errors.Is(err, judge.ErrSubmissionForbidden):

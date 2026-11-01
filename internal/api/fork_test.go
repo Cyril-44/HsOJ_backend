@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"hsoj/internal/judge"
@@ -83,6 +88,108 @@ func TestProblemForkCopiesFilesOnceAndRetainsSource(t *testing.T) {
 	files, err := s.storageService.ProblemFilesAt(context.Background(), fork.Slug, fork.CurrentRevision.FileManifestID)
 	if err != nil || len(files) != 1 || files[0].ID != id.String() {
 		t.Fatal("manifest/data UUIDs disagree", err)
+	}
+}
+
+func TestTemporaryForkCopiesFilesConcurrentlyWithBoundedPreviews(t *testing.T) {
+	var copying atomic.Bool
+	var active, peak, copies, previews atomic.Int32
+	started := make(chan struct{})
+	payload := strings.Repeat("x", 2048)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`)
+			return
+		}
+		if r.Method == "HEAD" {
+			return
+		}
+		if r.Method == "PUT" {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				copies.Add(1)
+				fmt.Fprint(w, `<CopyObjectResult><LastModified>2026-10-01T00:00:00.000Z</LastModified><ETag>"fixture"</ETag></CopyObjectResult>`)
+			} else {
+				io.Copy(io.Discard, r.Body)
+				w.Header().Set("ETag", `"fixture"`)
+			}
+			return
+		}
+		if r.Method != "GET" || r.Header.Get("Range") != "bytes=0-1027" {
+			t.Error("unexpected full-object read", r.Method, r.Header.Get("Range"))
+			w.WriteHeader(400)
+			return
+		}
+		if copying.Load() {
+			previews.Add(1)
+			n := active.Add(1)
+			defer active.Add(-1)
+			for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+			}
+			if n == 2 && peak.Load() == 2 {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+			}
+			select {
+			case <-started:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		http.ServeContent(w, r, "data", time.Unix(1, 0), strings.NewReader(payload))
+	}))
+	defer provider.Close()
+	s := fixServer(t)
+	owner, token := fixUser(t, s, "parallel-temporary-fork@example.test")
+	objects, err := storage.New(strings.TrimPrefix(provider.URL, "http://"), "fixture", "fixture", "fixture", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.storageService = objects
+	s.judgeService.SetObjectStore(objectStoreAdapter{service: objects})
+	files := []judge.TemporaryFile{}
+	for i := range 10 {
+		for _, ext := range []string{"in", "out"} {
+			name := fmt.Sprintf("case%02d.%s", i, ext)
+			file, err := objects.PutNamed(t.Context(), storage.UserData, owner, "", name, payload, "text/plain")
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, judge.TemporaryFile{Name: name, FileID: uuid.MustParse(file.ID)})
+		}
+	}
+	submitted, err := s.judgeService.Create(t.Context(), judge.SubmissionInput{Actor: owner, Language: "cpp/17", Temporary: &judge.TemporaryInput{TypeCode: "traditional", Source: "int main(){}", Files: files}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copying.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	request := httptest.NewRequestWithContext(ctx, "POST", "/submissions/"+submitted.ID.String()+"/fork", strings.NewReader(`{}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	s.Router().ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatal("parallel fork failed", response.Code, response.Body.String())
+	}
+	if peak.Load() < 2 || peak.Load() > 6 || copies.Load() != 20 || previews.Load() != 20 {
+		t.Fatal("serial/unbounded/redundant object work", peak.Load(), copies.Load(), previews.Load())
+	}
+	var result struct {
+		Data struct{ Files []temporaryUploadedFile }
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Data.Files) != 20 {
+		t.Fatal("missing copied files")
+	}
+	for i, file := range result.Data.Files {
+		if file.Name != files[i].Name || file.FileID == files[i].FileID.String() || len(file.Preview) != 1024 || !file.Truncated {
+			t.Fatal("file order, independent UUID or preview changed", i, file.Name)
+		}
 	}
 }
 

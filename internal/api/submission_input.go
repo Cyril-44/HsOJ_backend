@@ -20,6 +20,7 @@ type submissionRequest struct {
 	Source        string              `json:"source"`
 	PartnerSource string              `json:"partnerSource"`
 	OpenSource    *bool               `json:"openSource"`
+	Public        *bool               `json:"isPublic"`
 	Reason        string              `json:"reason"`
 	Answers       []judge.AnswerInput `json:"-"`
 }

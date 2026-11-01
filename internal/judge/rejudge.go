@@ -32,7 +32,7 @@ func (s *Service) prepareRejudge(ctx context.Context, actor uuid.UUID, stored *S
 	revision := SubmissionRevision{
 		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Trigger: "rejudge", JobID: uuid.New(),
 		ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: data.ID,
-		SourceSHA256: old.SourceSHA256, IsOpenSource: old.IsOpenSource,
+		SourceSHA256: old.SourceSHA256, IsOpenSource: stored.Sharing.IsOpenSource,
 		RequestedBy: actor, Reason: strings.TrimSpace(reason),
 		Status: SubmissionStatusQueued, Verdict: "queued", VerdictCode: "pending", CreatedAt: time.Now().UTC(),
 	}

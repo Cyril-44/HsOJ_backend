@@ -261,7 +261,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 		t.Fatalf("default open-source preference: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodPost, "/submissions", strings.NewReader(`{
-		"problemSlug":"submission-task","language":"python/3","source":"print(2)"
+		"problemSlug":"submission-task","language":"python/3","source":"print(2)","isPublic":true
 	}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record = httptest.NewRecorder()
@@ -287,7 +287,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request = httptest.NewRequest(http.MethodGet, "/submissions", nil)
+	request = httptest.NewRequest(http.MethodGet, "/submissions?scope=public", nil)
 	request.Header.Set("Authorization", "Bearer "+otherToken)
 	record = httptest.NewRecorder()
 
@@ -404,8 +404,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	record = httptest.NewRecorder()
 
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "team-secret()") ||
-		!strings.Contains(record.Body.String(), `"codePermission":"team"`) {
-		t.Fatalf("team member cannot read internal submission: %d %s", record.Code, record.Body.String())
+	if record.Code != http.StatusForbidden || strings.Contains(record.Body.String(), "team-secret()") {
+		t.Fatalf("team membership exposed a private submission: %d %s", record.Code, record.Body.String())
 	}
 }

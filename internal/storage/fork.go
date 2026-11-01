@@ -18,6 +18,23 @@ func (s *Service) ClonePinned(ctx context.Context, id string, owner uuid.UUID, c
 	if err != nil {
 		return FileRecord{}, err
 	}
+	return s.cloneRecord(ctx, source, owner, category, slug, name)
+}
+
+// CloneOwnedUserdata validates a pinned private source and copies it after one
+// registry lookup. The parent snapshot must already have been authorized.
+func (s *Service) CloneOwnedUserdata(ctx context.Context, id string, sourceOwner, owner uuid.UUID, name string) (FileRecord, error) {
+	source, err := s.PinnedRecord(ctx, id)
+	if err != nil {
+		return FileRecord{}, err
+	}
+	if source.Category != UserData || source.OwnerID != sourceOwner {
+		return FileRecord{}, ErrForbidden
+	}
+	return s.cloneRecord(ctx, source, owner, UserData, "", name)
+}
+
+func (s *Service) cloneRecord(ctx context.Context, source FileRecord, owner uuid.UUID, category Category, slug, name string) (FileRecord, error) {
 	if owner == uuid.Nil || category != UserData && category != TestData && category != ProblemFile || category != UserData && slug == "" || category == ProblemFile && !validProblemPath(name) {
 		return FileRecord{}, ErrInvalid
 	}
@@ -35,11 +52,12 @@ func (s *Service) ClonePinned(ctx context.Context, id string, owner uuid.UUID, c
 		record.Path = name
 	}
 	if s.client != nil {
-		_, err = s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: record.ObjectKey}, minio.CopySrcOptions{Bucket: s.bucket, Object: source.ObjectKey})
+		_, err := s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: record.ObjectKey}, minio.CopySrcOptions{Bucket: s.bucket, Object: source.ObjectKey})
 		if err != nil {
 			return FileRecord{}, err
 		}
 	}
+	var err error
 	if s.db != nil {
 		err = insertFile(ctx, s.db, record)
 	} else {

@@ -97,18 +97,16 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 // source, job payloads, evaluation histories or complete output artifacts.
 func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uuid.UUID, caseID string) (CaseFileContext, error) {
 	var header, rawCase, meta []byte
-	var open bool
 	err := s.db.QueryRowContext(ctx, `SELECT (s.data->'submission') || jsonb_build_object('problemSlug',COALESCE(p.slug,s.data->'submission'->>'problemSlug')),
- COALESCE((current.data->'revision'->>'isOpenSource')::bool,false), selected.value,
+ selected.value,
  (r.data->'scoreMeta'->'Cases'->$3)-'InputText'-'AnswerText' || jsonb_build_object(
  'InputText',left(COALESCE(r.data->'scoreMeta'->'Cases'->$3->>'InputText',''),1028),
  'AnswerText',left(COALESCE(r.data->'scoreMeta'->'Cases'->$3->>'AnswerText',''),1028))
  FROM judge.submissions s
  JOIN judge.revisions r ON r.parent_id=s.id AND r.id=$2 AND r.deleted_at IS NULL
- JOIN judge.revisions current ON current.parent_id=s.id AND current.id=s.data->'submission'->>'currentRevisionId' AND current.deleted_at IS NULL
  LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid
  LEFT JOIN LATERAL (SELECT value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.data->'revision'->'cases')='array' THEN r.data->'revision'->'cases' ELSE '[]'::jsonb END) WHERE value->>'caseId'=$3 LIMIT 1) selected ON true
- WHERE s.id=$1 AND s.deleted_at IS NULL`, id.String(), revision.String(), caseID).Scan(&header, &open, &rawCase, &meta)
+ WHERE s.id=$1 AND s.deleted_at IS NULL`, id.String(), revision.String(), caseID).Scan(&header, &rawCase, &meta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CaseFileContext{}, ErrSubmissionNotFound
 	}
@@ -121,7 +119,7 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 	}
 	next := NewService(s.problems, s.identities)
 	next.contestVisibility = s.contestVisibility
-	stored := &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{{ID: revision, IsOpenSource: open}}}
+	stored := &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{{ID: revision}}}
 	if submission.ContestID != uuid.Nil || !next.canViewSubmission(actor, stored) {
 		return CaseFileContext{}, ErrSubmissionForbidden
 	}
