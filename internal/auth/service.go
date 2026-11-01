@@ -491,6 +491,7 @@ type PublicUserSummary struct {
 	DisplayName string    `json:"displayName"`
 	Signature   string    `json:"signature,omitempty"`
 	Role        string    `json:"role,omitempty"`
+	IsActive    bool      `json:"isActive"`
 	CreatedAt   time.Time `json:"createdAt,omitempty"`
 }
 
@@ -615,7 +616,8 @@ func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
 		}
 		entries = append(entries, PublicUserSummary{
 			ID: x.user.ID, DisplayName: x.profile.DisplayName,
-			Signature: x.profile.Signature, Role: x.user.Role, CreatedAt: createdAt,
+			Signature: x.profile.Signature, Role: x.user.Role,
+			IsActive: x.user.IsActive, CreatedAt: createdAt,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].CreatedAt.After(entries[j].CreatedAt) })

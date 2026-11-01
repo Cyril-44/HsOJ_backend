@@ -89,14 +89,14 @@ func (s *Service) sqlPublicUsers(query, cursor string, limit int) PublicUserPage
 	if err := s.db.QueryRow(`SELECT count(*) FROM auth.users `+where, query).Scan(&p.Total); err != nil {
 		panic(err)
 	}
-	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,created_at FROM auth.users `+where+` ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`, query, limit, offset)
+	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,is_active,created_at FROM auth.users `+where+` ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`, query, limit, offset)
 	if err != nil {
 		panic(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var u PublicUserSummary
-		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.IsActive, &u.CreatedAt); err != nil {
 			panic(err)
 		}
 		p.Items = append(p.Items, u)

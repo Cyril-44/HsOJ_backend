@@ -136,6 +136,9 @@ func TestPublicUserDirectory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.auth.SetActive(firstID, false); err != nil {
+		t.Fatal(err)
+	}
 
 	// Login is required (anonymous surface is the homepage only).
 	anon := doJSON(t, s, http.MethodGet, "/users", "", "")
@@ -158,6 +161,7 @@ func TestPublicUserDirectory(t *testing.T) {
 				ID          string `json:"id"`
 				DisplayName string `json:"displayName"`
 				Signature   string `json:"signature"`
+				IsActive    *bool  `json:"isActive"`
 			} `json:"items"`
 			NextCursor *string `json:"nextCursor"`
 		} `json:"data"`
@@ -167,6 +171,20 @@ func TestPublicUserDirectory(t *testing.T) {
 	}
 	if len(page.Data.Items) < 2 || page.Data.Items[0].DisplayName != "Fixer" {
 		t.Fatalf("directory order: %#v", page.Data.Items)
+	}
+	foundSuspended := false
+	for _, item := range page.Data.Items {
+		if item.IsActive == nil {
+			t.Fatalf("account status missing from directory: %#v", item)
+		}
+		if item.ID == firstID.String() {
+			foundSuspended = !*item.IsActive
+		} else if !*item.IsActive {
+			t.Fatalf("active account marked suspended: %#v", item)
+		}
+	}
+	if !foundSuspended {
+		t.Fatalf("suspended account status missing from directory: %#v", page.Data.Items)
 	}
 
 	// q filter on signature.

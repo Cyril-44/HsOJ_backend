@@ -4807,13 +4807,14 @@ components:
         error: {nullable: true}
     PublicUserSummary:
       type: object
-      required: [id, displayName]
-      description: Minimal public directory entry; never includes an email address.
+      required: [id, displayName, isActive]
+      description: Minimal public directory entry; never includes an email address. Account status is exposed so suspended users can be identified in the directory.
       properties:
         id: {type: string, format: uuid}
         displayName: {type: string, maxLength: 128}
         signature: {type: string}
         role: {type: string, enum: [user, moderator, admin]}
+        isActive: {type: boolean, description: False when the account is suspended.}
         createdAt: {type: string, format: date-time}
     PublicUserList:
       type: object

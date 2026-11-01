@@ -129,7 +129,25 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if err := second.SetActive(u.ID, false); err != nil {
 		t.Fatal(err)
 	}
+	checkDirectoryStatus := func(wantActive bool) {
+		t.Helper()
+		page := first.PublicUsers("SQL owner", "", 100)
+		for _, item := range page.Items {
+			if item.ID == u.ID {
+				if item.IsActive != wantActive {
+					t.Fatalf("directory status=%v, want %v", item.IsActive, wantActive)
+				}
+				return
+			}
+		}
+		t.Fatal("account missing from filtered directory")
+	}
+	checkDirectoryStatus(false)
 	if _, _, err := first.Login(u.Email, "changed-password-123"); err == nil {
 		t.Fatal("suspended account logged in")
 	}
+	if err := second.SetActive(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	checkDirectoryStatus(true)
 }
