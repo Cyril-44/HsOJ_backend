@@ -13,7 +13,7 @@ BEGIN
  EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';
  FOR namespace IN
   SELECT nspname FROM pg_namespace WHERE nspname IN
-   ('auth','domain','problem','content','judge','translate','storage','audit')
+   ('auth','domain','problem','content','community','judge','translate','storage','audit')
  LOOP
   EXECUTE format('REVOKE ALL ON SCHEMA %I FROM hsoj_api', namespace);
   EXECUTE format('GRANT USAGE ON SCHEMA %I TO hsoj_api', namespace);
@@ -35,4 +35,5 @@ REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
  storage.problem_file_revisions,storage.problem_file_entries,
  domain.contest_acl_revisions,domain.contest_acl_entries,
  domain.contest_invitation_revisions,domain.contest_invitation_acceptances,
- domain.contest_invitation_attempts FROM hsoj_api;
+ domain.contest_invitation_attempts,content.paste_revisions,
+ domain.team_invitation_revisions,community.chat_messages FROM hsoj_api;

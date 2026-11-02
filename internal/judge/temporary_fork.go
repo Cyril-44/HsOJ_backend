@@ -31,9 +31,6 @@ func (s *Service) TemporaryFork(actor, id uuid.UUID) (TemporaryForkSnapshot, err
 		if err = json.Unmarshal(raw, &submission); err != nil {
 			return TemporaryForkSnapshot{}, err
 		}
-		if actor != submission.UserID && !s.identities.IsAdmin(actor) {
-			return TemporaryForkSnapshot{}, ErrSubmissionForbidden
-		}
 		if !submission.Temporary {
 			return TemporaryForkSnapshot{}, ErrInvalidSubmission
 		}
@@ -53,7 +50,9 @@ func (s *Service) TemporaryFork(actor, id uuid.UUID) (TemporaryForkSnapshot, err
 			return TemporaryForkSnapshot{}, err
 		}
 	}
-	if actor != submission.UserID && !s.identities.IsAdmin(actor) {
+	// The UUID is the capability for exporting temporary data/configuration.
+	// HTTP authentication is still required; source/results remain private.
+	if actor == uuid.Nil {
 		return TemporaryForkSnapshot{}, ErrSubmissionForbidden
 	}
 	if !submission.Temporary || snapshot == nil {

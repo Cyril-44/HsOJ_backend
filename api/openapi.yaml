@@ -3334,8 +3334,9 @@ paths:
     post:
       summary: Copy temporary test data and configuration for editing
       description: |
-        Only temporary submissions can be copied, by their author or a platform
-        administrator with submission permission. Copies pinned data and auxiliary
+        A logged-in holder of a temporary submission UUID with submission permission
+        may copy its configuration without permission to view the source submission.
+        Copies pinned data and auxiliary
         judge files to independent actor-owned userdata UUIDs. Contestant source,
         results and history are excluded. Creates neither a problem nor a new
         submission. Edit files through owned file downloads and temporary batch
@@ -4544,6 +4545,572 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ProblemACLRestoreRequest'
+  "/pastes":
+    "get":
+      "summary": "List one server page of public or owned Pastebins"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}},{"name":"scope","in":"query","schema":{"type":"string","enum":["public","mine"],"default":"public"}},{"name":"q","in":"query","schema":{"type":"string","maxLength":128}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/Paste"
+                      "total":
+                        "type": "integer"
+                      "page":
+                        "type": "integer"
+                      "pageSize":
+                        "type": "integer"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+    "post":
+      "summary": "Create a private or sitewide Markdown document"
+      "security": [{"bearerAuth":[]}]
+      "parameters": []
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "$ref": "#/components/schemas/PasteWrite"
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/Paste"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/pastes/{id}":
+    "get":
+      "summary": "Read the current Markdown; private documents are owner-only"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/Paste"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+    "patch":
+      "summary": "Owner-only versioned save; restoring Markdown preserves current visibility"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "$ref": "#/components/schemas/PasteWrite"
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/Paste"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/pastes/{id}/history":
+    "get":
+      "summary": "Page historical summaries under current document visibility"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/Paste"
+                      "total":
+                        "type": "integer"
+                      "page":
+                        "type": "integer"
+                      "pageSize":
+                        "type": "integer"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/pastes/{id}/history/{version}":
+    "get":
+      "summary": "Read an immutable historical Markdown version"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"version","in":"path","required":true,"schema":{"type":"integer","minimum":1}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/Paste"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/chat/conversations":
+    "get":
+      "summary": "List only this user's direct conversations"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/ChatConversation"
+                      "total":
+                        "type": "integer"
+                      "page":
+                        "type": "integer"
+                      "pageSize":
+                        "type": "integer"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/chat/conversations/with/{userId}":
+    "get":
+      "summary": "Find the current user's conversation with another user; null when none exists"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"userId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "allOf": [{"$ref":"#/components/schemas/ChatConversation"}]
+                    "nullable": true
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/chat/conversations/{id}/messages":
+    "get":
+      "summary": "Participant-only message history, newest first with sequence cursor"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"before","in":"query","schema":{"type":"integer","format":"int64","minimum":0,"default":0}},{"name":"q","in":"query","schema":{"type":"string","maxLength":128}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/ChatMessage"
+                      "nextBefore":
+                        "type": "integer"
+                        "format": "int64"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/chat/messages":
+    "post":
+      "summary": "Send Markdown to an active user; clientId makes retries idempotent"
+      "security": [{"bearerAuth":[]}]
+      "parameters": []
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "type": "object"
+              "required": ["recipientId","clientId","body"]
+              "properties":
+                "recipientId":
+                  "type": "string"
+                  "format": "uuid"
+                "clientId":
+                  "type": "string"
+                  "format": "uuid"
+                "body":
+                  "type": "string"
+                  "minLength": 1
+                  "maxLength": 65536
+                  "description": "Nonblank UTF-8 Markdown, at most 64 KiB in bytes"
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/ChatMessage"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/chat/events":
+    "get":
+      "summary": "Authenticated SSE invalidations via Redis; SQL owns history"
+      "security": [{"bearerAuth":[]}]
+      "description": "Subscribe only to this user's channel. Events chat.sync/chat.changed request SQL reconciliation; chat.ping is a heartbeat. Every connection is bounded to five minutes and reauthenticates on reconnect. Notifications may repeat; immutable sequence numbers deduplicate history. No query-string access tokens."
+      "responses":
+        "200":
+          "description": "Live notification stream"
+          "content":
+            "text/event-stream":
+              "schema":
+                "type": "string"
+        "401":
+          "description": "Authentication required"
+        "503":
+          "description": "Live transport unavailable; history and sending remain available"
+  "/teams/{teamId}/join-requests":
+    "get":
+      "summary": "Members may view applications; decisions require team administrator"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"teamId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}},{"name":"status","in":"query","schema":{"type":"string","enum":["pending","approved","rejected","blocked"],"default":"pending"}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/TeamJoinRequest"
+                      "total":
+                        "type": "integer"
+                      "page":
+                        "type": "integer"
+                      "pageSize":
+                        "type": "integer"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/teams/{teamId}/join-requests/{requestId}/decision":
+    "post":
+      "summary": "Approve, reject this application once, or permanently blacklist the applicant atomically"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"teamId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"requestId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "type": "object"
+              "required": ["decision"]
+              "properties":
+                "decision":
+                  "type": "string"
+                  "enum": ["approved","rejected","blocked"]
+                "reason":
+                  "type": "string"
+                  "maxLength": 2048
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "decided":
+                        "type": "boolean"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/teams/{teamId}/invitations":
+    "get":
+      "summary": "Administrator-only server page of invitation links"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"teamId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "items":
+                        "type": "array"
+                        "items":
+                          "$ref": "#/components/schemas/TeamInvitation"
+                      "total":
+                        "type": "integer"
+                      "page":
+                        "type": "integer"
+                      "pageSize":
+                        "type": "integer"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+    "post":
+      "summary": "Create a bounded team invitation, including for closed teams"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"teamId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "$ref": "#/components/schemas/TeamInvitationWrite"
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/TeamInvitation"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/teams/{teamId}/invitations/{invitationId}":
+    "patch":
+      "summary": "Versioned invitation update or revocation; previous revisions are retained"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"teamId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"invitationId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "requestBody":
+        "required": true
+        "content":
+          "application/json":
+            "schema":
+              "$ref": "#/components/schemas/TeamInvitationWrite"
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/TeamInvitation"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/team-invitations/{invitationId}":
+    "get":
+      "summary": "Preview only the team name and link validity for a logged-in holder"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"invitationId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "$ref": "#/components/schemas/TeamInvitation"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
+  "/team-invitations/{invitationId}/accept":
+    "post":
+      "summary": "Join through an enabled link; active account and permanent blacklist checks always apply"
+      "security": [{"bearerAuth":[]}]
+      "parameters": [{"name":"invitationId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]
+      "responses":
+        "200":
+          "description": "Success"
+          "content":
+            "application/json":
+              "schema":
+                "type": "object"
+                "properties":
+                  "data":
+                    "type": "object"
+                    "properties":
+                      "teamId":
+                        "type": "string"
+                        "format": "uuid"
+        "400":
+          "description": "Invalid input"
+        "401":
+          "description": "Authentication required"
+        "403":
+          "description": "Permission denied"
+        "404":
+          "description": "Resource not found"
+        "409":
+          "description": "version_conflict or reused message key with different content"
 components:
   parameters:
     DirectoryPage:
@@ -4558,7 +5125,7 @@ components:
     LogSources:
       name: sources
       in: query
-      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest). OR with selected actions; neither supplied means all.
+      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest, pastebin). OR with selected actions; neither supplied means all.
       schema: {type: string}
     LogActions:
       name: actions
@@ -4610,12 +5177,171 @@ components:
       name: X-Recaptcha-Token
       description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+    "Paste":
+      "type": "object"
+      "required": ["id","ownerId","version","body","isPublic","createdAt","updatedAt"]
+      "properties":
+        "id":
+          "type": "string"
+          "format": "uuid"
+        "ownerId":
+          "type": "string"
+          "format": "uuid"
+        "version":
+          "type": "integer"
+        "body":
+          "type": "string"
+          "description": "Full Markdown for detail; at most 120 characters for directory/history summaries"
+        "isPublic":
+          "type": "boolean"
+        "reason":
+          "type": "string"
+        "createdAt":
+          "type": "string"
+          "format": "date-time"
+        "updatedAt":
+          "type": "string"
+          "format": "date-time"
+    "PasteWrite":
+      "type": "object"
+      "required": ["expectedVersion"]
+      "description": "Create requires body; private by default. A restoreVersion restores Markdown only and preserves the current visibility. Unchanged saves do not append a revision."
+      "properties":
+        "expectedVersion":
+          "type": "integer"
+          "minimum": 0
+        "body":
+          "type": "string"
+          "maxLength": 1048576
+          "description": "Nonblank UTF-8 Markdown; at most 1 MiB in bytes"
+        "isPublic":
+          "type": "boolean"
+          "default": false
+        "restoreVersion":
+          "type": "integer"
+          "minimum": 1
+        "reason":
+          "type": "string"
+          "maxLength": 2048
+    "ChatConversation":
+      "type": "object"
+      "properties":
+        "id":
+          "type": "string"
+          "format": "uuid"
+        "peerId":
+          "type": "string"
+          "format": "uuid"
+        "peerName":
+          "type": "string"
+        "lastSequence":
+          "type": "integer"
+          "format": "int64"
+        "preview":
+          "type": "string"
+        "updatedAt":
+          "type": "string"
+          "format": "date-time"
+    "ChatMessage":
+      "type": "object"
+      "required": ["id","conversationId","sequence","senderId","clientId","body","createdAt"]
+      "properties":
+        "id":
+          "type": "string"
+          "format": "uuid"
+        "conversationId":
+          "type": "string"
+          "format": "uuid"
+        "sequence":
+          "type": "integer"
+          "format": "int64"
+        "senderId":
+          "type": "string"
+          "format": "uuid"
+        "clientId":
+          "type": "string"
+          "format": "uuid"
+        "body":
+          "type": "string"
+        "createdAt":
+          "type": "string"
+          "format": "date-time"
+    "TeamJoinRequest":
+      "type": "object"
+      "properties":
+        "id":
+          "type": "string"
+          "format": "uuid"
+        "domainId":
+          "type": "string"
+          "format": "uuid"
+        "userId":
+          "type": "string"
+          "format": "uuid"
+        "displayName":
+          "type": "string"
+        "status":
+          "type": "string"
+          "enum": ["pending","approved","rejected","blocked"]
+        "message":
+          "type": "string"
+        "decidedBy":
+          "type": "string"
+          "format": "uuid"
+        "decidedAt":
+          "type": "string"
+          "format": "date-time"
+        "createdAt":
+          "type": "string"
+          "format": "date-time"
+    "TeamInvitation":
+      "type": "object"
+      "properties":
+        "id":
+          "type": "string"
+          "format": "uuid"
+        "teamId":
+          "type": "string"
+          "format": "uuid"
+        "teamName":
+          "type": "string"
+        "version":
+          "type": "integer"
+        "enabled":
+          "type": "boolean"
+        "maxUses":
+          "type": "integer"
+        "uses":
+          "type": "integer"
+        "expiresAt":
+          "type": "string"
+          "format": "date-time"
+        "createdAt":
+          "type": "string"
+          "format": "date-time"
+    "TeamInvitationWrite":
+      "type": "object"
+      "required": ["enabled","maxUses","expiresAt"]
+      "properties":
+        "expectedVersion":
+          "type": "integer"
+          "minimum": 0
+        "enabled":
+          "type": "boolean"
+        "maxUses":
+          "type": "integer"
+          "minimum": 1
+          "maximum": 10000
+        "expiresAt":
+          "type": "string"
+          "format": "date-time"
+          "description": "At most 90 days in the future; must be future when enabled"
     AuditEvent:
       type: object
       required: [id, source, action, actorId, summary, occurredAt]
       properties:
         id: {type: string, format: uuid}
-        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest]}
+        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest, pastebin]}
         action: {type: string, description: Untranslated code name}
         actorId: {type: string, format: uuid}
         targetType: {type: string}

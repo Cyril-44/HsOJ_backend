@@ -23,12 +23,13 @@ const (
 )
 
 const (
-	SourceTeam    = "team"
-	SourceBlog    = "blog"
-	SourceContest = "contest"
+	SourceTeam     = "team"
+	SourceBlog     = "blog"
+	SourceContest  = "contest"
+	SourcePastebin = "pastebin"
 )
 
-var Sources = []string{SourceUser, SourcePermissions, SourceAdmin, SourceProblem, SourceTeam, SourceBlog, SourceContest}
+var Sources = []string{SourceUser, SourcePermissions, SourceAdmin, SourceProblem, SourceTeam, SourceBlog, SourceContest, SourcePastebin}
 
 // Event is one audit row; Summary carries a short human-readable zh line.
 type Event struct {

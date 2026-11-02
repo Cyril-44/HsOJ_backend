@@ -196,7 +196,7 @@ func TestTemporaryForkCopiesFilesConcurrentlyWithBoundedPreviews(t *testing.T) {
 func TestTemporaryForkCopiesOnlyDataAndConfig(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "temporary-fork-owner@example.com")
-	_, other := fixUser(t, s, "temporary-fork-other@example.com")
+	otherID, other := fixUser(t, s, "temporary-fork-other@example.com")
 	files := temporaryUpload(t, s, token, map[string]string{"main.py": "print(2)", "one.in": strings.Repeat("1", 2048), "one.out": "2", "checker.cpp": "int main(){}"}, "")
 	input := judge.TemporaryInput{TypeCode: "traditional", TimeLimitMS: 3000, MemoryLimitKB: 65536, Files: files}
 	for _, file := range files {
@@ -209,10 +209,13 @@ func TestTemporaryForkCopiesOnlyDataAndConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "/submissions/" + submitted.ID.String() + "/fork"
-	if response := doJSON(t, s, "POST", path, other, `{}`); response.Code != 403 {
-		t.Fatal("foreign temporary data copied", response.Code)
+	if response := doJSON(t, s, "GET", "/submissions/"+submitted.ID.String(), other, ""); response.Code != 403 {
+		t.Fatal("temporary result/source must remain private", response.Code)
 	}
-	response := doJSON(t, s, "POST", path, token, `{}`)
+	if response := doJSON(t, s, "POST", path, "", `{}`); response.Code != 401 {
+		t.Fatal("anonymous fork allowed", response.Code)
+	}
+	response := doJSON(t, s, "POST", path, other, `{}`)
 	if response.Code != 200 {
 		t.Fatal(response.Code, response.Body.String())
 	}
@@ -237,7 +240,7 @@ func TestTemporaryForkCopiesOnlyDataAndConfig(t *testing.T) {
 			}
 		}
 		record, _ := s.storageService.Record(copied.FileID)
-		if record.OwnerID != owner || record.Category != storage.UserData {
+		if record.OwnerID != otherID || record.Category != storage.UserData {
 			t.Fatal("fork file is not private")
 		}
 	}

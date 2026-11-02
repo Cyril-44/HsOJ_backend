@@ -184,3 +184,27 @@ change.
     isOpenSource field records its initial setting and never controls current access.
     Temporary forks use bounded parallel server-side copies and 1 KiB range previews,
     preserving independent actor-owned UUIDs and manifest order.
+
+23. A temporary submission UUID is a deliberate sharing capability for its pinned
+    testdata and judge configuration. Logged-in users with submission permission
+    may fork it without permission to view the original record. Never copy source,
+    judging results or artifacts; forked files become independently owned UUIDs.
+    Ordinary detail, source, history and file access remain private.
+
+24. Pastebin documents have immutable individual ownership and only private/public
+    visibility. All content and visibility changes append immutable revisions;
+    current visibility gates every historical version; former private revisions
+    remain owner-only even after publishing a later version. Restoring content preserves
+    current visibility and appends a revision. Saves require optimistic versions.
+    Team application decisions are transactional; rejecting once permits a new
+    application, permanent blacklisting blocks applications and invitation joins
+    until an administrator explicitly lifts it. Invitations are revocable,
+    versioned, expiring capabilities with bounded usage, never membership bypasses.
+
+25. Direct chat messages are immutable, participant-only Markdown records. PostgreSQL
+    stores message sequence and idempotency keys, and supplies paged/searchable offline
+    history. No message deletion or editing endpoint exists. A transactional outbox
+    publishes Redis notifications after commit; SSE is authenticated, user-scoped
+    and finite-lived. Reconnect reconciles SQL history; notifications may repeat.
+    Reuse existing Markdown sanitization and Redis transports rather than a second
+    identity system or in-memory message store.

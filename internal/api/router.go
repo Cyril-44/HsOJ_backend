@@ -27,6 +27,7 @@ import (
 	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
 	"hsoj/internal/recaptcha"
+	"hsoj/internal/social"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
 	"net"
@@ -49,6 +50,7 @@ type Server struct {
 	judgeService   *judge.Service
 	domainService  *domain.Service
 	contentService *content.Service
+	socialService  *social.Service
 	storageService *storage.Service
 	hub            *ws.Hub
 	translator     *translate.Translator
@@ -292,6 +294,13 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 		stateStore: stateStore,
 	}
+	if stateStore != nil {
+		service, err := social.New(stateStore.DB, client)
+		if err != nil {
+			return nil, fmt.Errorf("initialize community: %w", err)
+		}
+		server.socialService = service
+	}
 	return server, nil
 }
 func (s *Server) Router() http.Handler {
@@ -405,6 +414,30 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problem-banks", s.createProblemBank)
 			})
 			r.Get("/workspaces", s.workspaces)
+			r.Get("/pastes", s.pastes)
+			r.Get("/pastes/{id}", s.paste)
+			r.Get("/pastes/{id}/history", s.pasteHistory)
+			r.Get("/pastes/{id}/history/{version}", s.paste)
+			r.Get("/chat/conversations", s.chatConversations)
+			r.Get("/chat/conversations/with/{userId}", s.chatConversations)
+			r.Get("/chat/conversations/{id}/messages", s.chatMessages)
+			r.Get("/chat/events", s.chatEvents)
+			r.Get("/teams/{teamId}/join-requests", s.teamRequests)
+			r.Get("/teams/{teamId}/invitations", s.teamInvitations)
+			r.Get("/team-invitations/{invitationId}", s.teamInvitation)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency, s.requireRecaptcha("content_publish", true))
+				r.Post("/pastes", s.pastes)
+				r.Patch("/pastes/{id}", s.pastes)
+				r.Post("/chat/messages", s.chatMessages)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency, s.requireRecaptcha("team_write", true))
+				r.Post("/teams/{teamId}/join-requests/{requestId}/decision", s.teamRequests)
+				r.Post("/teams/{teamId}/invitations", s.teamInvitations)
+				r.Patch("/teams/{teamId}/invitations/{invitationId}", s.teamInvitations)
+				r.Post("/team-invitations/{invitationId}/accept", s.teamInvitation)
+			})
 			r.With(s.authorizeFileMetadata).Get("/files/{id}/download-url", s.downloadURL)
 			// Streaming multipart upload: same rules as POST /files but without
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
@@ -1782,6 +1815,9 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 }
 
 func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
+	if s.socialService != nil {
+		go s.socialService.Run(ctx)
+	}
 	go s.dispatchJudgeJobs(ctx)
 	for ctx.Err() == nil {
 		err := judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult, s.handleJudgeProgress)
