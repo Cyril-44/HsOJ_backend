@@ -58,6 +58,45 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	target, err := uuid.Parse(chi.URLParam(r, "userId"))
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid user id", nil)
+		return
+	}
+	if target == actor.ID {
+		httpx.Fail(w, r, 403, "forbidden", "use account settings to change your own password", nil)
+		return
+	}
+	var input struct {
+		Password string `json:"newPassword"`
+		Reason   string `json:"reason"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, 400, "invalid_input", "newPassword and a non-empty reason are required", nil)
+		return
+	}
+	err = s.auth.AdminSetPassword(actor.ID, target, input.Password, strings.TrimSpace(input.Reason))
+	if errors.Is(err, auth.ErrInvalidProfile) {
+		httpx.Fail(w, r, 400, "invalid_input", "password must be 12-72 bytes", map[string]any{"field": "newPassword", "reason": "length"})
+		return
+	}
+	if errors.Is(err, auth.ErrUnauthorized) {
+		httpx.Fail(w, r, 404, "not_found", "user not found", nil)
+		return
+	}
+	if err != nil {
+		slog.Error("admin password update failed", "target", target, "error", err)
+		httpx.Fail(w, r, 500, "internal_error", "password update failed", nil)
+		return
+	}
+	if s.stateStore == nil {
+		s.auditLog.Record(audit.SourceAdmin, "password_reset", actor.ID, "user", target.String(), "管理员修改用户密码", input.Reason, nil)
+	}
+	httpx.Write(w, r, 200, map[string]bool{"passwordChanged": true})
+}
+
 // adminLogs serves the site-wide audit log: one random-access page plus the
 // total, optionally filtered to a comma-separated source list.
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {

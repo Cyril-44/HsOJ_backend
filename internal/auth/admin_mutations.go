@@ -2,9 +2,42 @@ package auth
 
 import (
 	"database/sql"
-	"github.com/google/uuid"
 	"strings"
+
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 )
+
+// AdminSetPassword never records plaintext or password hashes in audit details.
+// Password history remains in the existing protected account row audit trail.
+func (s *Service) AdminSetPassword(actor, target uuid.UUID, password, reason string) error {
+	if !s.IsAdmin(actor) || actor == target {
+		return ErrUnauthorized
+	}
+	if validatePassword(password) != nil || strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+		return ErrInvalidProfile
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	if s.db != nil {
+		_, err = s.sqlMutateAccount(target, func(x *account, tx *sql.Tx) error {
+			x.hash = hash
+			return revokeUserSessions(tx, target)
+		}, accountChange{actor, "password_reset", reason})
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(target)
+	if x == nil {
+		return ErrUnauthorized
+	}
+	x.hash = hash
+	s.revokeRefreshLocked(target)
+	return nil
+}
 
 type accountChange struct {
 	Actor          uuid.UUID

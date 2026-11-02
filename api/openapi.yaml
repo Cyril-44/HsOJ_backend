@@ -745,6 +745,38 @@ paths:
               schema: {$ref: '#/components/schemas/AdminUserEnvelope'}
         "400": {description: Exactly one field required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Platform administrator required or self-modification, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/users/{userId}/password:
+    patch:
+      summary: Set another user's password as a platform administrator
+      description: Requires a reason and a new password of 12-72 UTF-8 bytes. Revokes the target's refresh sessions in the same transaction and appends a password_reset audit event without password material. Self changes use /auth/password. This endpoint does not store or replay the credential through idempotency records.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [newPassword, reason]
+              properties:
+                newPassword: {type: string, minLength: 12, maxLength: 72, writeOnly: true}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Password changed; previous refresh sessions revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {type: object, required: [passwordChanged], properties: {passwordChanged: {type: boolean}}}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        '400': {description: Invalid password or missing reason}
+        '403': {description: Platform administrator required or self change forbidden}
+        '404': {description: User not found}
   /drives/me:
     get:
       summary: The caller's personal cloud drive (auto-provisioned)
@@ -1424,7 +1456,13 @@ paths:
         schema: {type: string, format: uuid}
     get:
       summary: List team-domain members with their roles
+      description: Authorization, search, role filtering, stable name/UUID ordering, total and pagination run in the same database snapshot. Returns only one page and never exposes account email addresses.
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Literal case-insensitive substring of display name or user UUID}
+        - {name: role, in: query, schema: {type: string, enum: [member, admin, super_admin, owner]}}
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
       responses:
         "200":
           description: Members with roles
@@ -8038,8 +8076,11 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100, default: 50}
             items:
               type: array
               items:
@@ -8049,6 +8090,7 @@ components:
                   userId: {type: string, format: uuid}
                   role: {type: string, enum: [member, admin, super_admin, owner]}
                   displayName: {type: string}
+                  isActive: {type: boolean}
                   allowPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}}
                   denyPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}}
         meta: {$ref: '#/components/schemas/RequestMeta'}

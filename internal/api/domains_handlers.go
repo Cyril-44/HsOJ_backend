@@ -301,29 +301,13 @@ func (s *Server) domainTeamMembers(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team id", nil)
 		return
 	}
-	if !s.domainService.IsMember(teamID, u.ID) && !s.domainService.IsPlatformAdmin(u.ID) {
-		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "team membership is required", nil)
+	page, size := parsePageParams(r, 50, 100)
+	result, err := s.domainService.ListMembersPage(r.Context(), u.ID, teamID, r.URL.Query().Get("q"), domain.Role(r.URL.Query().Get("role")), page, size)
+	if err != nil {
+		s.writeDomainError(w, r, err)
 		return
 	}
-	type memberView struct {
-		AllowPermissions []string    `json:"allowPermissions"`
-		DenyPermissions  []string    `json:"denyPermissions"`
-		UserID           uuid.UUID   `json:"userId"`
-		Role             domain.Role `json:"role"`
-		JoinedAt         time.Time   `json:"-"`
-		Name             string      `json:"displayName,omitempty"`
-	}
-	items := make([]memberView, 0)
-	members := s.domainService.Members(teamID)
-	ids := make([]uuid.UUID, 0, len(members))
-	for id := range members {
-		ids = append(ids, id)
-	}
-	overrides := s.domainService.OverridesForUsers(teamID, ids)
-	for userID, role := range members {
-		items = append(items, memberView{UserID: userID, Role: role, Name: s.auth.DisplayName(userID), AllowPermissions: overrides[userID].AllowPermissions, DenyPermissions: overrides[userID].DenyPermissions})
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	httpx.Write(w, r, http.StatusOK, result)
 }
 
 // domainUsers 后台权限页的数据源：域内用户目录，支持 q 搜索（显示名/

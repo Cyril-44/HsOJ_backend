@@ -467,6 +467,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/users", s.adminListUsers)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)
+				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}/password", s.adminSetPassword)
 			})
 			// Site-wide audit log viewer: platform admin read, bearer-only.
 			r.Group(func(r chi.Router) {
