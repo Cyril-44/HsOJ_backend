@@ -308,6 +308,8 @@ func (s *Server) Router() http.Handler {
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
+	r.Get("/file-shares/{token}", s.fileSharePublic)
+	r.With(s.requireRecaptcha("file_download", true)).Post("/file-shares/{token}/download", s.fileShareDownload)
 	r.Get("/auth/capabilities", s.authCapabilities)
 	r.With(s.requireRegistrationOpen, s.withIdempotency, s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
 	r.Group(func(r chi.Router) {
@@ -393,6 +395,11 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
+				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
+				r.Post("/problems/{slug}/history/{revisionId}/files/restore", s.problemHistoryRestoreFiles)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
 				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
 				r.Post("/problems/{slug}/files/delete-batch", s.problemFileDeleteBatch)
@@ -453,15 +460,18 @@ func (s *Server) Router() http.Handler {
 
 			r.With(s.requireRecaptcha("file_download", true)).Post("/files/download-batch", s.downloadFileBatch)
 			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
-			// Cloud drive (MinIO-backed, per-user, versioned).
+			// Personal file manager. Every mutation commits one complete tree
+			// snapshot; multipart uploads stage bytes before their single commit.
 			r.Get("/drives/me", s.driveMe)
-			r.Get("/drives/me/nodes", s.driveNodes)
-			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/{nodeId}/versions/{versionNo}/restore", s.driveRestoreVersion)
-			r.Get("/drives/me/nodes/{nodeId}/versions", s.driveVersions)
-			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Delete("/drives/me/nodes/{nodeId}", s.driveDelete)
-			r.With(s.requireRecaptcha("file_write", true), s.withIdempotency).Post("/drives/me/nodes/delete-batch", s.driveDeleteBatch)
-			r.With(s.authorizeFileMetadata).Get("/drives/me/files/{fileId}/download-url", s.downloadURL)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/nodes", s.driveUploadRequest)
+			r.Get("/drives/me/entries", s.driveEntriesList)
+			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/entries", s.driveEntriesRequest)
+			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/operations", s.driveOperation)
+			r.Get("/drives/me/history", s.driveHistory)
+			r.Get("/drives/me/history/{operationId}", s.driveHistoryDetail)
+			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/history/{operationId}/restore", s.driveHistoryRestore)
+			r.Get("/drives/me/shares", s.driveSharesList)
+			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/shares", s.driveShareCreate)
+			r.With(s.requireRecaptcha("file_write", true)).Patch("/drives/me/shares/{shareId}", s.driveShareRevoke)
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)

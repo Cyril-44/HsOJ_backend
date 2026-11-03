@@ -28,6 +28,14 @@ cp --reflink=auto bin/api "$bundle/api.before"
 
 `--identity-archive` 是可选的旧用户备份目录。工具验证 `SHA256SUMS` 中的用户数据和列定义，并仅用唯一、完全匹配的邮箱关联重建前后的操作人 UUID；不导入旧密码、角色或会话，映射记录在报告中，原始审计证据保留原 UUID。找不到唯一身份或文件 UUID 元数据时仍停止。缺少原文件的字节内容不能用空文件替代；应先从可靠备份恢复并验证。
 
+此版本不会复制旧个人云盘节点、版本和历史。只要源库的 `storage.drive_nodes`、
+`storage.file_versions` 或 `storage.node_history` 任一表有记录，预检就会停止，
+并提示使用与旧源格式匹配的上一版整库转换工具准备数据库；不要绕过此检查或创建
+同名空旧表。对已经处于旧关系模型的在线数据库，请先在停写维护窗口应用
+[`db/migrations/file-manager.sql`](../db/migrations/file-manager.sql)，再按
+[`migrate-drive-tree.md`](migrate-drive-tree.md) 转换个人云盘。该一次性工具保留源表为证据，
+并在新快照全部写入后才允许运行新 API。
+
 ## 只转换指定题库
 
 维护命令支持 `--bank main`，只转换该题库的题目及完整内容历史。省略该参数仍预检全库。

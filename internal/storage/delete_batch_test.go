@@ -150,23 +150,4 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	if raw, err := s.Get(ctx, ids[0]); err != nil || raw != "immutable" {
 		t.Fatalf("restored bytes=%q: %v", raw, err)
 	}
-	var nodeIDs []string
-	for i := 0; i < 2; i++ {
-		n, err := s.Upload(ctx, owner, uuid.NewString()+".txt", "text/plain", "node history")
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodeIDs = append(nodeIDs, n.ID)
-	}
-	if err := s.DeleteNodes(ctx, owner, nodeIDs, "drive selection"); err != nil {
-		t.Fatal(err)
-	}
-	var nodeHistory, nodeAudit int
-	if err := st.DB.QueryRow(`SELECT (SELECT count(*) FROM storage.node_history WHERE node_id=ANY($1::uuid[])), (SELECT count(*) FROM audit.events WHERE target_id=$2 AND action='file_delete_batch')`, nodeIDs, owner.String()).Scan(&nodeHistory, &nodeAudit); err != nil || nodeHistory != 4 || nodeAudit != 1 {
-		t.Fatalf("drive history/audit=%d/%d: %v", nodeHistory, nodeAudit, err)
-	}
-	restored, err := s.RestoreVersion(ctx, owner, uuid.MustParse(nodeIDs[0]), 1)
-	if err != nil || restored.Version != 2 {
-		t.Fatalf("restore drive version: %+v %v", restored, err)
-	}
 }

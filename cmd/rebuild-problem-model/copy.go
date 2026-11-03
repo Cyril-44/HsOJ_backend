@@ -14,12 +14,12 @@ import (
 func copyCommonTables(ctx context.Context, src, dst pgx.Tx, model *legacyModel, result *report) error {
 	// Only history-recording INSERT triggers are paused, inside the destination
 	// transaction. All foreign keys and immutable-history guards remain enabled.
-	for _, item := range []struct{ table, trigger string }{{"auth.users", "record_account_history"}, {"storage.files", "record_file_history"}, {"storage.drive_nodes", "record_node_history"}} {
+	for _, item := range []struct{ table, trigger string }{{"auth.users", "record_account_history"}, {"storage.files", "record_file_history"}} {
 		if _, err := dst.Exec(ctx, `ALTER TABLE `+qualified(item.table).Sanitize()+` DISABLE TRIGGER `+pgx.Identifier{item.trigger}.Sanitize()); err != nil {
 			return err
 		}
 	}
-	order := []string{"auth.users", "auth.profile_revisions", "auth.login_settings", "auth.recaptcha_settings", "auth.sessions", "auth.captcha_verifications", "auth.account_history", "domain.domains", "domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.global_overrides", "domain.domain_overrides", "domain.contests", "domain.participants", "problem.banks", "problem.types", "problem.tags", "storage.files", "storage.drives", "storage.file_versions", "storage.drive_nodes", "storage.file_history", "storage.node_history", "storage.problem_file_revisions", "storage.problem_file_entries", "content.posts", "content.post_revisions", "content.comments", "content.comment_revisions", "content.discussions", "content.discussion_revisions", "content.floors", "content.floor_revisions", "content.operations", "judge.submissions", "judge.revisions", "judge.jobs", "judge.artifacts", "judge.idempotency", "judge.outbox", "judge.sample_results", "translate.tasks", "translate.config", "audit.events", "audit.row_history"}
+	order := []string{"auth.users", "auth.profile_revisions", "auth.login_settings", "auth.recaptcha_settings", "auth.sessions", "auth.captcha_verifications", "auth.account_history", "domain.domains", "domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.global_overrides", "domain.domain_overrides", "domain.contests", "domain.participants", "problem.banks", "problem.types", "problem.tags", "storage.files", "storage.drives", "storage.file_history", "storage.problem_file_revisions", "storage.problem_file_entries", "content.posts", "content.post_revisions", "content.comments", "content.comment_revisions", "content.discussions", "content.discussion_revisions", "content.floors", "content.floor_revisions", "content.operations", "judge.submissions", "judge.revisions", "judge.jobs", "judge.artifacts", "judge.idempotency", "judge.outbox", "judge.sample_results", "translate.tasks", "translate.config", "audit.events", "audit.row_history"}
 	for _, table := range order {
 		if _, ok := result.SourceTables[table]; !ok {
 			continue
@@ -31,15 +31,15 @@ func copyCommonTables(ctx context.Context, src, dst pgx.Tx, model *legacyModel, 
 	if err := recordMergedProfiles(ctx, dst, model); err != nil {
 		return err
 	}
-	for _, item := range []struct{ table, trigger string }{{"auth.users", "record_account_history"}, {"storage.files", "record_file_history"}, {"storage.drive_nodes", "record_node_history"}} {
+	for _, item := range []struct{ table, trigger string }{{"auth.users", "record_account_history"}, {"storage.files", "record_file_history"}} {
 		if _, err := dst.Exec(ctx, `ALTER TABLE `+qualified(item.table).Sanitize()+` ENABLE TRIGGER `+pgx.Identifier{item.trigger}.Sanitize()); err != nil {
 			return err
 		}
 	}
 	// Imported identities must continue after the largest retained history ID.
-	for _, table := range []string{"audit.row_history", "auth.account_history", "auth.captcha_verifications", "storage.file_history", "storage.node_history"} {
+	for _, table := range []string{"audit.row_history", "auth.account_history", "auth.captcha_verifications", "storage.file_history"} {
 		column := "id"
-		if table == "auth.account_history" || table == "storage.file_history" || table == "storage.node_history" {
+		if table == "auth.account_history" || table == "storage.file_history" {
 			column = "revision"
 		}
 		if _, err := dst.Exec(ctx, `SELECT setval(pg_get_serial_sequence($1,$2),GREATEST(COALESCE((SELECT max(`+pgx.Identifier{column}.Sanitize()+`) FROM `+qualified(table).Sanitize()+`),0),1),(SELECT count(*)>0 FROM `+qualified(table).Sanitize()+`))`, table, column); err != nil {

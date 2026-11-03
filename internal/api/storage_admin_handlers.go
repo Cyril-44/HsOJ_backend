@@ -4,7 +4,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -172,9 +171,8 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"id": targetID})
 }
 
-// ---------------------------------------------------------------------------
-// Cloud drive (personal file storage in MinIO with version history).
-
+// driveMe provisions the authenticated user's personal drive without exposing
+// the former node/version model.
 func (s *Server) driveMe(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	drive, err := s.storageService.EnsureUserDrive(r.Context(), u.ID, u.DisplayName)
@@ -185,127 +183,22 @@ func (s *Server) driveMe(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, drive)
 }
 
-func (s *Server) driveNodes(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	nodes, err := s.storageService.Nodes(u.ID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusInternalServerError, "storage_error", "drive unavailable", nil)
-		return
-	}
-	filtered := make([]storage.DriveNode, 0, len(nodes))
-	for _, node := range nodes {
-		if r.URL.Query().Get("showDeleted") == "true" || node.DeletedAt == nil {
-			filtered = append(filtered, node)
-		}
-	}
-	httpx.Write(w, r, http.StatusOK, resourcePage(r, filtered, 30))
-}
-
-func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Name          string  `json:"name"`
-		ContentType   string  `json:"contentType"`
-		Content       *string `json:"content"`
-		ContentBase64 *string `json:"contentBase64"`
-		URL           string  `json:"url,omitempty"`
-		NodeID        string  `json:"nodeId,omitempty"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid upload request", nil)
-		return
-	}
-	content := ""
-	if input.URL != "" {
-		// External-link import: pull from a vetted temp-file host (same
-		// allowlist, bounds and import_* error codes as /files/import) and
-		// store the bytes as a drive node / new node version.
-		if input.Content != nil || input.ContentBase64 != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "url is mutually exclusive with content/contentBase64", nil)
-			return
-		}
-		fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
-		if err != nil {
-			var imp *importError
-			if errors.As(err, &imp) {
-				httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
-				return
-			}
-			s.writeStorageError(w, r, err)
-			return
-		}
-		content = fetched.Content
-		if input.ContentType == "" {
-			input.ContentType = fetched.ContentType
-		}
-		if input.Name == "" {
-			input.Name = fetched.Name
-		}
-	} else {
-		var err error
-		content, err = fileContent(input.Content, input.ContentBase64)
-		if err != nil {
-			s.writeStorageError(w, r, err)
-			return
-		}
-	}
-	s.saveDriveUpload(w, r, input.Name, input.NodeID, input.ContentType, content)
-}
-
-func (s *Server) driveDelete(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Reason string `json:"reason"`
-	}
-	_ = decode(r, &input)
-	if len(input.Reason) > 2048 {
-		s.writeStorageError(w, r, storage.ErrInvalid)
-		return
-	}
-	s.deleteDriveSelection(w, r, []string{chi.URLParam(r, "nodeId")}, input.Reason)
-}
-
-func (s *Server) driveVersions(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	nodeID, err := uuid.Parse(chi.URLParam(r, "nodeId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid node id", nil)
-		return
-	}
-	versions, err := s.storageService.Versions(u.ID, nodeID)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": versions})
-}
-
-func (s *Server) driveRestoreVersion(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	nodeID, err := uuid.Parse(chi.URLParam(r, "nodeId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid node id", nil)
-		return
-	}
-	versionNo, err := strconv.Atoi(chi.URLParam(r, "versionNo"))
-	if err != nil || versionNo < 1 {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid version number", nil)
-		return
-	}
-	var input struct {
-		Reason string `json:"reason"`
-	}
-	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "reason is required", nil)
-		return
-	}
-	node, err := s.storageService.RestoreVersion(r.Context(), u.ID, nodeID, versionNo)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, http.StatusOK, node)
-}
-
 func (s *Server) writeStorageError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, storage.ErrDriveRevisionConflict):
+		httpx.Fail(w, r, http.StatusConflict, "drive_revision_conflict", "the drive changed; refresh and retry", nil)
+	case errors.Is(err, storage.ErrDriveOperationConflict):
+		httpx.Fail(w, r, http.StatusConflict, "operation_id_conflict", "operationId was already used for a different operation", nil)
+	case errors.Is(err, storage.ErrTreeCollision):
+		httpx.Fail(w, r, http.StatusConflict, "path_exists", "the destination already contains an entry with this name", nil)
+	case errors.Is(err, storage.ErrTreeCycle):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_destination", "a directory cannot be copied or moved into itself", nil)
+	case errors.Is(err, storage.ErrShareLimit):
+		httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "share exceeds the download limit", nil)
+	}
+	if errors.Is(err, storage.ErrDriveRevisionConflict) || errors.Is(err, storage.ErrDriveOperationConflict) || errors.Is(err, storage.ErrTreeCollision) || errors.Is(err, storage.ErrTreeCycle) || errors.Is(err, storage.ErrShareLimit) {
+		return
+	}
 	switch err {
 	case storage.ErrEditorRevisionConflict:
 		httpx.Fail(w, r, 409, "revision_conflict", "problem revision changed; preserve local edits and reload before retrying", nil)

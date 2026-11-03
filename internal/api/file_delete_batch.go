@@ -14,26 +14,22 @@ import (
 
 var errFileSelectionInUse = errors.New("file selection is referenced")
 
-func deleteSelectionInput(r *http.Request, field string) ([]string, string, error) {
+func deleteSelectionInput(r *http.Request) ([]string, string, error) {
 	var input struct {
 		FileIDs []string `json:"fileIds"`
-		NodeIDs []string `json:"nodeIds"`
 		Reason  string   `json:"reason"`
 	}
 	if err := decode(r, &input); err != nil {
 		return nil, "", storage.ErrInvalid
 	}
 	ids := input.FileIDs
-	if field == "nodeIds" {
-		ids = input.NodeIDs
-	}
 	ids, err := storage.NormalizeDeleteIDs(ids)
 	reason := strings.TrimSpace(input.Reason)
 	if len(reason) > 2048 {
 		return nil, "", storage.ErrInvalid
 	}
 	if reason == "" {
-		reason = "删除文件（软删，保留历史）"
+		reason = "删除题目文件"
 	}
 	return ids, reason, err
 }
@@ -43,7 +39,7 @@ func (s *Server) problemFileDeleteBatch(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	ids, reason, err := deleteSelectionInput(r, "fileIds")
+	ids, reason, err := deleteSelectionInput(r)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
@@ -95,24 +91,4 @@ func (s *Server) deleteProblemFileSelection(w http.ResponseWriter, r *http.Reque
 		s.auditLog.Record("problem", "file_delete", actor.ID, "problem", slug, "hide file selection", reason, map[string]any{"fileIds": ids})
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true, "fileIds": ids, "count": len(ids)})
-}
-
-func (s *Server) driveDeleteBatch(w http.ResponseWriter, r *http.Request) {
-	ids, reason, err := deleteSelectionInput(r, "nodeIds")
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	s.deleteDriveSelection(w, r, ids, reason)
-}
-func (s *Server) deleteDriveSelection(w http.ResponseWriter, r *http.Request, ids []string, reason string) {
-	actor, _ := s.auth.ContextUser(r.Context())
-	if err := s.storageService.DeleteNodes(r.Context(), actor.ID, ids, reason); err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	if s.stateStore == nil {
-		s.auditLog.Record("user", "file_delete_batch", actor.ID, "drive", actor.ID.String(), "hide drive selection", reason, map[string]any{"nodeIds": ids})
-	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true, "nodeIds": ids, "count": len(ids)})
 }

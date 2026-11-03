@@ -99,6 +99,10 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer src.Rollback(ctx)
+	if err := rejectLegacyDriveData(ctx, src); err != nil {
+		result.Blockers = append(result.Blockers, err.Error())
+		return err
+	}
 	model, err := readLegacy(ctx, src, result, *identityArchive, *bank)
 	if err != nil {
 		result.Blockers = append(result.Blockers, err.Error())
@@ -141,3 +145,23 @@ func run(ctx context.Context, args []string) error {
 }
 
 func qualified(name string) pgx.Identifier { return pgx.Identifier(strings.Split(name, ".")) }
+
+func rejectLegacyDriveData(ctx context.Context, source pgx.Tx) error {
+	for _, table := range []string{"storage.drive_nodes", "storage.file_versions", "storage.node_history"} {
+		var exists bool
+		if err := source.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
+			return fmt.Errorf("inspect legacy personal drive table %s: %w", table, err)
+		}
+		if !exists {
+			continue
+		}
+		var count int64
+		if err := source.QueryRow(ctx, `SELECT count(*) FROM `+qualified(table).Sanitize()).Scan(&count); err != nil {
+			return fmt.Errorf("inspect legacy personal drive table %s: %w", table, err)
+		}
+		if count > 0 {
+			return fmt.Errorf("source contains %d rows in %s; this model-rebuild release cannot copy legacy personal-drive history. Use the matching prior model-rebuild release to prepare the database, then run cmd/migrate-drive-tree after applying db/migrations/file-manager.sql", count, table)
+		}
+	}
+	return nil
+}

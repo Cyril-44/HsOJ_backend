@@ -32,20 +32,38 @@ change.
    configurations.
 7. Any new development constraints must be continuously documented and updated in
    [`docs/development-constraints.md`](./development-constraints.md).
-8. While the database is pre-release, change `db/schema.sql`
-   directly and recreate the development database. Do not
-   reintroduce migration bridges before the first production-compatible schema
-   snapshot is frozen.
+8. During pre-release development, update `db/schema.sql` as the canonical
+   fresh-install schema; incompatible database and API changes are allowed, and
+   disposable development databases may be rebuilt. Keep Web/API/Judger
+   contracts coherent and do not add runtime compatibility readers or caches
+   for old formats.
 
-   During the current pre-release stage, database and API formats may change
-   directly, including incompatible changes and broad refactors. Keep the current
-   frontend/backend/judger contracts coherent; do not add compatibility layers
-   solely for old database or API formats. Development databases may be rebuilt.
+   A deployment that must retain existing business data uses a reviewed,
+   one-shot offline conversion instead of rebuilding that database. Problem
+   file history is a whole-problem snapshot per operation; multipart chunks
+   share an operation UUID. Runtime reads only the canonical snapshot tables.
+   Legacy file-history conversion belongs exclusively to the offline update
+   command; never add runtime format detection or fallback reads.
 
-   Problem file history is a whole-problem snapshot per operation; multipart
-   chunks share an operation UUID. Runtime code reads only the new snapshot
-   tables. Legacy file-history conversion belongs exclusively to the offline
-   update command; never add runtime format detection or fallback reads.
+   Personal drives use owner-filtered SQL tree snapshots and append-only
+   operation history. Restore selects entries from a before/after snapshot and
+   merges them into the latest tree, preserving unrelated current entries;
+   collisions require explicit replacement. Per-file version tables, recycle
+   views, runtime legacy readers and business-state caches are not part of the
+   model. Existing personal-drive rows stay unavailable until the reviewed
+   offline converter writes a complete baseline snapshot and sets
+   `tree_format_version=1`. Apply `db/migrations/file-manager.sql` as the
+   database owner with the API stopped, run the converter's dry-run preflight,
+   then apply the explicit conversion and API grants before starting the new
+   binary. The converter preserves source history as immutable evidence and
+   does not alter problem testcase file manifests.
+
+   Personal-drive direct uploads support at most 500 files and 200 MiB total
+   file content. Multipart is the large-upload transport; JSON request bodies
+   remain capped at 2 MiB. Archive extraction
+   limits decompression to 5,000 entries, 200 MiB per file and 1 GiB total.
+   Password-protected shares accept 8–72 UTF-8 bytes. Share passwords never
+   appear in responses, URLs, logs, audit details or idempotency records.
 9. Judge jobs use the versioned Redis/MinIO adapter. File UUIDs, checksums,
    byte sizes and path/escape checks are mandatory. Workers hold their own
    storage credentials; jobs never carry secrets. Submission and outbox rows

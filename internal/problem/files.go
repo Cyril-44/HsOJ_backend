@@ -42,13 +42,16 @@ func (s *Service) EditableFileReferencesInTx(actor uuid.UUID, slug string, ids [
 
 // Called inside storage's existing transaction after its immutable manifest
 // has been inserted. Content publication is deliberately a separate action.
-func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid.UUID, slug string, manifest, operation uuid.UUID, action, reason string) (int, error) {
+func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid.UUID, slug string, manifest, operation uuid.UUID, action, reason string, expectedRevision int) (int, bool, error) {
 	if tx == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		p := s.problemBySlugLocked(slug)
 		if p == nil || !s.canLocked(actor, p, PermissionEdit) {
-			return 0, ErrNotFound
+			return 0, false, ErrNotFound
+		}
+		if expectedRevision > 0 && p.Current().RevisionNo != expectedRevision {
+			return 0, true, nil
 		}
 		r := cloneRevision(p.Current())
 		r.ID = uuid.New()
@@ -62,20 +65,23 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 		r.CreatedAt = time.Now().UTC()
 		r.Reason = reason
 		if _, err := s.commitRevisionLocked(actor, p, r); err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return r.RevisionNo, nil
+		return r.RevisionNo, false, nil
 	}
 	if !s.CanInTransaction(tx, actor, slug, PermissionEdit) {
-		return 0, ErrNotFound
+		return 0, false, ErrNotFound
 	}
 	var problemID, head uuid.UUID
 	if err := tx.QueryRowContext(ctx, `SELECT id,current_revision_id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&problemID, &head); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	r, cid, err := scanRevision(tx.QueryRowContext(ctx, revisionSelect+` WHERE r.id=$1 AND r.problem_id=$2`, head, problemID))
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	if expectedRevision > 0 && r.RevisionNo != expectedRevision {
+		return 0, true, nil
 	}
 	r.ID = uuid.New()
 	r.RevisionNo++
@@ -88,17 +94,17 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 	r.PublishedAt = nil
 	r.Reason = reason
 	if _, err := tx.ExecContext(ctx, `INSERT INTO problem.revisions(id,problem_id,revision_no,content_id,testdata_id,file_manifest_id,action,operation_id,state,created_by,reason,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'draft',$9,$10,$11)`, r.ID, problemID, r.RevisionNo, cid, nullableID(r.TestdataID), manifest, r.Action, operation, actor, reason, r.CreatedAt); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE problem.problems SET current_revision_id=$2,updated_at=$3 WHERE id=$1`, problemID, r.ID, r.CreatedAt); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	before, _ := json.Marshal(map[string]any{"currentRevisionId": head})
 	after, _ := json.Marshal(map[string]any{"currentRevisionId": r.ID})
 	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,'problem.problems','',$2,$3,$4,$5,$6,$7)`, operation, problemID.String(), before, after, actor, r.Action, reason); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return r.RevisionNo, nil
+	return r.RevisionNo, false, nil
 }
 
 func (s *Service) CurrentFileManifest(slug string) uuid.UUID {

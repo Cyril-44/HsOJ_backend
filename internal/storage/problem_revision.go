@@ -6,7 +6,7 @@ import (
 	"github.com/google/uuid"
 )
 
-type ProblemFileRevisionHook func(context.Context, *sql.Tx, uuid.UUID, string, uuid.UUID, uuid.UUID, string, string) (int, error)
+type ProblemFileRevisionHook func(context.Context, *sql.Tx, uuid.UUID, string, uuid.UUID, uuid.UUID, string, string, int) (int, bool, error)
 type ProblemWriteReceipt struct {
 	ExpectedRevision int
 	Version          int

@@ -66,13 +66,24 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	if _, err := s.AuthorizeDownload(owner, files[0].ID); err != ErrForbidden {
 		t.Fatal("testdata must not be downloadable through the generic route")
 	}
-	node, err := s.Upload(ctx, owner, "history.txt", "text/plain", "v1")
+	drive, err := s.EnsureUserDrive(ctx, owner, "Storage")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.NewVersion(ctx, owner, node.ID, "text/plain", "v2"); err != nil {
+	file, err := s.PrepareUserData(ctx, owner, "history.txt", "v1", "text/plain")
+	if err != nil {
 		t.Fatal(err)
 	}
+	entry := TreeEntry{ID: file.ID, Path: "history.txt", Name: "history.txt", Kind: TreeFile, FileID: file.ID, Size: file.Size, CreatedAt: file.CreatedAt, ContentType: file.ContentType, Checksum: file.Checksum}
+	uploadID := uuid.New()
+	upload, err := s.ApplyDriveOperation(ctx, owner, "Storage", drive.RevisionNo, uploadID, "upload", "initial fixture", TreeOperation{Action: "upload", Additions: []TreeEntry{entry}}, []FileRecord{*file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(upload.Items) != 1 || upload.Items[0].Kind != TreeFile {
+		t.Fatalf("upload should return the canonical tree entry: %+v", upload)
+	}
+	entryID := upload.Items[0].ID
 	restarted := open()
 	for _, file := range files {
 		record, err := restarted.AuthorizeDownload(owner, file.ID)
@@ -90,19 +101,45 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 			t.Fatalf("content lost: %q %v", raw, err)
 		}
 	}
-	nodes, err := restarted.Nodes(owner)
-	if err != nil || len(nodes) != 1 || nodes[0].Version != 2 {
-		t.Fatalf("drive lost: %+v %v", nodes, err)
+	page, err := restarted.ListDriveEntries(ctx, owner, "Storage", "", "", 1, 50)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != entryID || page.Items[0].FileID != file.ID || page.Revision != 1 {
+		t.Fatalf("drive snapshot lost across restart: %+v %v", page, err)
 	}
-	restored, err := restarted.RestoreVersion(ctx, owner, uuid.MustParse(node.ID), 1)
-	if err != nil {
+	rename, err := restarted.ApplyDriveOperation(ctx, owner, "Storage", 1, uuid.New(), "rename", "rename fixture", TreeOperation{Action: "rename", EntryIDs: []string{entryID}, Name: "renamed.txt"}, nil)
+	if err != nil || rename.Revision != 2 {
+		t.Fatalf("rename: %+v %v", rename, err)
+	}
+	history, err := restarted.DriveHistory(ctx, owner, "Storage", 1, 10)
+	if err != nil || history.Total != 2 || len(history.Items) != 2 {
+		t.Fatalf("whole-drive history: %+v %v", history, err)
+	}
+	restored, err := open().RestoreDriveEntries(ctx, owner, "Storage", 2, uuid.New(), history.Items[0].ID, "before", []string{entryID}, "", false, "restore previous path")
+	if err != nil || restored.Revision != 3 {
 		t.Fatal(err)
 	}
-	if restored.Version != 3 {
-		t.Fatal("restore rewrote history")
+	page, err = open().ListDriveEntries(ctx, owner, "Storage", "", "", 1, 50)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Path != "history.txt" || page.Items[0].ID != entryID {
+		t.Fatalf("selected history restore: %+v %v", page, err)
 	}
-	if raw, err := restarted.Get(ctx, restored.FileID); err != nil || raw != "v1" {
+	if raw, err := restarted.Get(ctx, file.ID); err != nil || raw != "v1" {
 		t.Fatalf("restore bytes: %q %v", raw, err)
+	}
+	if _, err := open().ApplyDriveOperation(ctx, owner, "Storage", 3, uuid.New(), "delete", "delete fixture", TreeOperation{Action: "delete", EntryIDs: []string{entryID}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := open().ListDriveEntries(ctx, owner, "Storage", "", "", 1, 50); err != nil || page.Total != 0 {
+		t.Fatalf("drive delete state: %+v %v", page, err)
+	}
+	history, err = open().DriveHistory(ctx, owner, "Storage", 1, 10)
+	if err != nil || history.Total != 4 || len(history.Items) != 4 {
+		t.Fatalf("delete should append one operation: %+v %v", history, err)
+	}
+	deleteID := history.Items[0].ID
+	if _, err := open().RestoreDriveEntries(ctx, owner, "Storage", 4, uuid.New(), deleteID, "before", []string{entryID}, "", false, "restore after delete"); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := open().ListDriveEntries(ctx, owner, "Storage", "", "", 1, 50); err != nil || page.Total != 1 || page.Items[0].FileID != file.ID {
+		t.Fatalf("delete snapshot restore: %+v %v", page, err)
 	}
 	again := open()
 	if _, err := again.AuthorizeDownload(uuid.New(), files[2].ID); err != ErrForbidden {
@@ -111,18 +148,8 @@ func TestLiveStorageCategoriesAndRestart(t *testing.T) {
 	if _, err := again.AuthorizeDownload(uuid.Nil, files[1].ID); err != ErrForbidden {
 		t.Fatal("anonymous asset access")
 	}
-	if err := again.Delete(ctx, owner, uuid.MustParse(node.ID)); err != nil {
-		t.Fatal(err)
-	}
-	nodes, err = open().Nodes(owner)
-	if err != nil || len(nodes) != 1 || nodes[0].DeletedAt == nil {
-		t.Fatalf("node delete lost: %+v %v", nodes, err)
-	}
-	if raw, err := open().Get(ctx, restored.FileID); err != nil || raw != "v1" {
-		t.Fatalf("delete destroyed historical content: %q %v", raw, err)
-	}
-	if _, err := open().RestoreVersion(ctx, owner, uuid.MustParse(node.ID), 2); err != nil {
-		t.Fatalf("restore after delete: %v", err)
+	if raw, err := open().Get(ctx, file.ID); err != nil || raw != "v1" {
+		t.Fatalf("delete/restoration lost immutable content: %q %v", raw, err)
 	}
 	if _, err := st.DB.ExecContext(ctx, `DELETE FROM storage.files WHERE id=$1`, files[0].ID); err == nil {
 		t.Fatal("physical file deletion allowed")

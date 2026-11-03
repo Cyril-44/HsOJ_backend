@@ -29,10 +29,16 @@ flowchart LR
 | `content` | 博客、评论、讨论、楼层、版本及操作记录 | `content.*` |
 | `judge` | 提交、重测版本、结果、评分快照、幂等记录和可靠发送 | `judge.*`；待发送任务为 `outbox` 行 |
 | `translate` | 翻译配置、队列、运行租约和结果历史 | `translate.config`、`translate.tasks` |
-| `storage` | UUID 文件登记、虚拟文件名、网盘节点与版本 | `storage.files`、`file_versions`、`drive_nodes`、文件/节点历史 |
+| `storage` | UUID 文件登记、题目文件快照、个人网盘目录与整盘操作历史 | `storage.files`、`problem_file_revisions`、`problem_file_entries`、`drives`、`drive_operations`、`drive_operation_entries` |
 | `audit` | 按类别查看日志、事务变更历史和冲突检查回滚 | `audit.events`、`audit.row_history` |
 
 复杂正文和配置使用类型明确的 JSONB 值，实体、关系和版本各占自己的行。不存在整服务状态文档、启动时恢复业务缓存或后台 checkpoint。业务操作读取所需行，用本次调用的临时对象完成校验，再将变化与历史一并提交；这些临时对象不跨请求保存。测试 fixture 可独立验证纯业务规则，不构成生产存储路径。
+
+个人网盘在 PostgreSQL 保存稳定目录/文件条目身份、整盘当前快照头和不可变操作前后快照；
+对象内容按 UUID 不可变保存，复制条目可以引用同一对象。删除只移除当前目录引用，历史仍
+可选择性恢复。恢复只合并选中的文件或目录到最新快照，保留无关的新内容，名称冲突必须
+显式选择覆盖。分享固定创建时选中的对象集合，撤销/重新启用追加分享修订；匿名下载每次
+检查密码、过期和撤销状态。
 
 ```mermaid
 sequenceDiagram
@@ -89,23 +95,26 @@ sequenceDiagram
 
 批量下载使用 `POST /files/download-batch`，最多 500 个 ZIP 条目、总内容 200 MiB。前端发送选中文件 ID 或尚未保存的文本，一次验证码、一次下载请求。后端先验证全部文件权限、文件名和体积，再完成 ZIP，成功后才发送响应；任一条目失败都不会返回部分压缩包。
 
-## 文件与版本
+## 文件对象与网盘历史
 
-MinIO 桶内键严格为文件 UUID，等于文件登记 ID；分类、题目、虚拟路径、删除状态和版本均留在数据库。API 与 judger 都验证这一约定。没有 category 目录，也没有 `v1` 等版本目录。
+MinIO 桶内键严格为文件 UUID，等于文件登记 ID；分类、题目和文件名留在 PostgreSQL。API 与 judger 都验证这一约定。没有 category 目录，也没有 `v1` 等版本目录。文件对象不可覆盖或物理删除；题目文件由完整题目草稿/发布版本管理，个人网盘历史保存树快照。
 
-文件字节不覆盖、不物理删除。题目文件隐藏后仍能查看和恢复；重命名历史可以恢复旧路径。网盘恢复旧版本会追加一个版本。历史测试数据引用仍指向原有 UUID，不会被新上传影响。下载经过 API 权限检查，不暴露 MinIO 凭证或预签名地址。
+个人网盘每个文件和目录有稳定的树条目身份。一个上传批次或目录操作在单个事务里追加一次操作记录与完整的操作后快照；空目录也作为条目保留。删除只从当前树移除引用，旧快照和不可变对象仍在。恢复操作从某次操作的 `before` 或 `after` 快照中选择文件/目录，并合并进最新树；不会抹去无关的新内容，目标路径冲突需要显式选择替换。复制会生成新的树条目身份，并在同一所有者的网盘内复用不可变对象。
+
+题目测试数据仍使用题目工作区的完整草稿/发布模型。题目文件树操作写入对应草稿，保留 case 引用保护；发布仍由原子整题发布流程完成。历史测试数据引用继续指向原 UUID，不会被新上传影响。下载经过 API 权限检查，不暴露 MinIO 凭证或预签名地址。
 
 ```mermaid
 flowchart TB
-    Head[当前题目文件路径 / 网盘节点] --> Versions[数据库版本与元数据历史]
-    Versions --> F1[文件 UUID A]
-    Versions --> F2[文件 UUID B]
+    Head[当前个人网盘树] --> Operation[不可变操作记录]
+    Operation --> Snapshot[完整目录快照]
+    Snapshot --> F1[文件 UUID A]
+    Snapshot --> F2[文件 UUID B]
     F1 --> O1[MinIO 对象 A]
     F2 --> O2[MinIO 对象 B]
-    Hide[隐藏] --> Head
-    Restore[恢复旧版本 / 旧路径] --> NewHistory[追加恢复记录]
+    Delete[从当前树删除] --> Operation
+    Restore[选择历史条目恢复] --> NewHistory[追加新的完整快照]
     NewHistory --> Head
-    Audit[不可改写的操作历史] --- Versions
+    Problem[题目测试数据] --> ProblemRevision[整题草稿 / 发布修订]
 ```
 
 ## 历史和回滚

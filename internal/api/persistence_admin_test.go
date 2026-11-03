@@ -96,90 +96,74 @@ func TestCloudDriveLifecycle(t *testing.T) {
 		t.Fatalf("drive provision: %d %s", record.Code, record.Body.String())
 	}
 
-	// Upload v1, then a new version of the same node.
-	record = doJSON(t, s, http.MethodPost, "/drives/me/nodes", token,
-		`{"name":"notes.md","contentType":"text/markdown","content":"# v1"}`)
+	// A file batch creates one whole-drive operation.
+	record = doJSON(t, s, http.MethodPost, "/drives/me/entries", token,
+		`{"expectedRevision":0,"files":[{"name":"notes.md","contentType":"text/markdown","content":"# v1"}]}`)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", record.Code, record.Body.String())
 	}
-	var node struct {
+	var uploaded struct {
 		Data struct {
-			ID      string `json:"id"`
-			FileID  string `json:"fileId"`
-			Version int    `json:"version"`
+			Revision int64 `json:"revision"`
+			Items    []struct {
+				ID     string `json:"id"`
+				FileID string `json:"fileId"`
+			} `json:"items"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal([]byte(record.Body.String()), &node); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(record.Body.Bytes(), &uploaded); err != nil || uploaded.Data.Revision != 1 || len(uploaded.Data.Items) != 1 {
+		t.Fatalf("upload result: %s (%v)", record.Body.String(), err)
 	}
-	if node.Data.Version != 1 {
-		t.Fatalf("first version: %+v", node.Data)
-	}
-	record = doJSON(t, s, http.MethodPost, "/drives/me/nodes", token,
-		`{"nodeId":"`+node.Data.ID+`","contentType":"text/markdown","content":"# v2"}`)
-	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"version":2`) {
-		t.Fatalf("new version: %d %s", record.Code, record.Body.String())
-	}
-
-	// Version history and restore-as-new-version.
-	record = doJSON(t, s, http.MethodGet, "/drives/me/nodes/"+node.Data.ID+"/versions", token, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"versionNo":2`) {
-		t.Fatalf("versions: %d %s", record.Code, record.Body.String())
-	}
-	var restored struct {
-		Data struct {
-			FileID  string `json:"fileId"`
-			Version int    `json:"version"`
-		} `json:"data"`
-	}
-	record = doJSON(t, s, http.MethodPost, "/drives/me/nodes/"+node.Data.ID+"/versions/1/restore", token,
-		`{"reason":"回滚内容"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"version":3`) {
-		t.Fatalf("restore: %d %s", record.Code, record.Body.String())
-	}
-	if err := json.Unmarshal([]byte(record.Body.Bytes()), &restored); err != nil || restored.Data.FileID == "" {
-		t.Fatalf("restore response: %s (%v)", record.Body.String(), err)
-	}
-	// The download pointer contains no bytes or bearer capability.
-	record = doJSON(t, s, http.MethodGet, "/drives/me/files/"+restored.Data.FileID+"/download-url", token, "")
+	entryID, fileID := uploaded.Data.Items[0].ID, uploaded.Data.Items[0].FileID
+	record = doJSON(t, s, http.MethodGet, "/files/"+fileID+"/download-url", token, "")
 	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), "preview") {
 		t.Fatalf("download pointer: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/files/"+restored.Data.FileID+"/raw", token, "")
+
+	// Delete is a new snapshot with no recycle-bin state. Restore one selected
+	// file from the deletion's before snapshot, preserving its immutable bytes.
+	record = doJSON(t, s, http.MethodPost, "/drives/me/operations", token,
+		`{"expectedRevision":1,"action":"delete","entryIds":["`+entryID+`"],"reason":"remove file"}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", record.Code, record.Body.String())
+	}
+	var deleted struct {
+		Data struct {
+			Revision int64 `json:"revision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &deleted); err != nil || deleted.Data.Revision != 2 {
+		t.Fatalf("delete response: %s (%v)", record.Body.String(), err)
+	}
+	record = doJSON(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"total":0`) {
+		t.Fatalf("deleted file should not be listed: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/drives/me/history?pageSize=10", token, "")
+	var history struct {
+		Data struct {
+			Items []struct {
+				ID string `json:"id"`
+			} `json:"items"`
+			Total int `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &history); err != nil || record.Code != http.StatusOK || history.Data.Total != 2 || len(history.Data.Items) != 2 {
+		t.Fatalf("history: %d %s (%v)", record.Code, record.Body.String(), err)
+	}
+	deleteOperation := history.Data.Items[0].ID
+	record = doJSON(t, s, http.MethodPost, "/drives/me/history/"+deleteOperation+"/restore", token,
+		`{"expectedRevision":2,"source":"before","entryIds":["`+entryID+`"],"reason":"restore selected file"}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revision":3`) {
+		t.Fatalf("selected history restore: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/files/"+fileID+"/raw", token, "")
 	if record.Code != http.StatusOK || record.Body.String() != "# v1" {
 		t.Fatalf("restored bytes: %d %s", record.Code, record.Body.String())
 	}
 
-	// Soft delete keeps history; the node disappears from the active list.
-	record = doJSON(t, s, http.MethodDelete, "/drives/me/nodes/"+node.Data.ID, token, `{"reason":"清理"}`)
-	if record.Code != http.StatusOK {
-		t.Fatalf("delete: %d %s", record.Code, record.Body.String())
-	}
-	record = doJSON(t, s, http.MethodGet, "/drives/me/nodes?showDeleted=true", token, "")
-	var listing struct {
-		Data struct {
-			Items []struct {
-				ID        string  `json:"id"`
-				DeletedAt *string `json:"deletedAt"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal([]byte(record.Body.Bytes()), &listing); err != nil {
-		t.Fatal(err)
-	}
-	found, deleted := false, false
-	for _, item := range listing.Data.Items {
-		if item.ID == node.Data.ID {
-			found = true
-			deleted = item.DeletedAt != nil
-		}
-	}
-	if !found || !deleted {
-		t.Fatalf("soft delete must keep history: found=%v deleted=%v", found, deleted)
-	}
-
 	// Other users' drives are isolated.
-	record = doJSON(t, s, http.MethodGet, "/drives/me/nodes", otherToken, "")
+	record = doJSON(t, s, http.MethodGet, "/drives/me/entries", otherToken, "")
 	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), "notes.md") {
 		t.Fatalf("drive isolation: %d %s", record.Code, record.Body.String())
 	}

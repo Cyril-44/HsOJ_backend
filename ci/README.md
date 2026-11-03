@@ -43,8 +43,20 @@ PDF 引用、翻译失败不覆盖已有题面，以及任务和题目历史；�
 文件测试默认使用 S3 HTTP fixture。设置 `LIVE_MINIO_ENDPOINT`、
 `LIVE_MINIO_ACCESS`、`LIVE_MINIO_SECRET` 后使用真实 MinIO，测试桶独立创建。
 
-批量删除回归检查整批仅一次验证码验证、权限与引用冲突时全部保留、
-审计写入失败时事务整体回滚、文件/节点历史和恢复，以及连接数受限时并发删除可完成。
+文件删除与个人网盘回归分别检查：批量删除只验证一次验证码、权限与引用冲突时
+整批保留、审计写入失败时事务整体回滚；网盘覆盖目录/文件操作、并发修订冲突、
+整盘历史恢复、幂等键冲突和所有者隔离。
+
+个人网盘 SQL 回归 `TestSQLDrive*` 与 `TestLiveStorageCategoriesAndRestart` 使用
+`LIVE_DATABASE_URL` 指向隔离 PostgreSQL；文件测试另可设置 `LIVE_MINIO_ENDPOINT`、
+`LIVE_MINIO_ACCESS`、`LIVE_MINIO_SECRET` 使用独立测试桶。目录列表、计数、搜索和
+分页在 SQL 执行；受限 API 角色测试覆盖原子批操作、重启后历史、对象引用、分享
+撤销/重新启用、密码限速和匿名下载。不要用线上数据库或对象桶运行这些测试。
+
+网盘 JSON 上传受 2 MiB 请求体限制；大批次使用
+multipart，文件内容累计上限 200 MiB。解压展开期间限制 5,000 个条目、单文件
+200 MiB 和总解压 1 GiB，完整验证后才提交一次目录快照。公开分享下载也需
+`file_download` CAPTCHA，不要求登录。
 
 整题文件历史覆盖上传分块合并、目录批量移动、完整快照恢复、过期版本冲突、
 历史对象继续可读、跨题目权限与并发追加。`cmd/rebuild-problem-model` 在临时数据库中验证

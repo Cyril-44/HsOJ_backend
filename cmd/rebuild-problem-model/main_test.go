@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,5 +236,75 @@ func TestOfflineRebuildUsesEmptyIsolatedDestination(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(directory, "applied.json"))
 	if err != nil || json.Unmarshal(raw, &reportData) != nil || !reportData.Applied || reportData.Bank != "main" || reportData.SkippedProblems != 1 {
 		t.Fatal("missing conversion receipt")
+	}
+}
+
+func TestOfflineRebuildBlocksLegacyPersonalDriveRows(t *testing.T) {
+	adminURL := os.Getenv("CI_POSTGRES_URL")
+	if adminURL == "" {
+		t.Skip("requires CI_POSTGRES_URL with isolated database creation privileges")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal("isolated PostgreSQL unavailable")
+	}
+	defer admin.Close(ctx)
+	makeDB := func() string {
+		t.Helper()
+		name := "hsoj_drive_rebuild_" + uuid.NewString()[:8]
+		if _, err := admin.Exec(ctx, `CREATE DATABASE `+pgx.Identifier{name}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = admin.Exec(context.Background(), `DROP DATABASE `+pgx.Identifier{name}.Sanitize()+` WITH (FORCE)`)
+		})
+		cfg, err := url.Parse(adminURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Path = "/" + name
+		return cfg.String()
+	}
+	sourceURL, targetURL := makeDB(), makeDB()
+	source, err := pgx.Connect(ctx, sourceURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close(ctx)
+	legacyDDL, err := os.ReadFile(filepath.Join("testdata", "source-schema.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Exec(ctx, string(legacyDDL)); err != nil {
+		t.Fatal(err)
+	}
+	owner, driveID, fileID := uuid.New(), uuid.New(), uuid.New()
+	if _, err := source.Exec(ctx, `INSERT INTO auth.users(id,email,password_hash) VALUES($1,$2,'hash')`, owner, owner.String()+"@fixture.test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Exec(ctx, `INSERT INTO storage.drives(id,name,bucket,owner_id) VALUES($1,'drive','hsoj-files',$2)`, driveID, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Exec(ctx, `INSERT INTO storage.files(id,category,owner_id,object_key) VALUES($1,'userdata',$2,$3)`, fileID, owner, fileID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Exec(ctx, `INSERT INTO storage.drive_nodes(id,drive_id,file_id,name) VALUES($1,$2,$1,'legacy.txt')`, fileID, driveID); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOURCE_DATABASE_URL", sourceURL)
+	t.Setenv("TARGET_DATABASE_URL", targetURL)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	if err := run(ctx, []string{"--report", reportPath}); err == nil || !strings.Contains(err.Error(), "migrate-drive-tree") {
+		t.Fatalf("legacy drive data was not blocked with guidance: %v", err)
+	}
+	var tables int
+	target, err := pgx.Connect(ctx, targetURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close(ctx)
+	if err := target.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_type='BASE TABLE'`).Scan(&tables); err != nil || tables != 0 {
+		t.Fatal("blocked rebuild wrote target schema", err)
 	}
 }

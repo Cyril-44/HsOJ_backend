@@ -416,7 +416,7 @@ func validateDestination(ctx context.Context, dst pgx.Tx, model *legacyModel, re
 	if count != len(model.Problems) {
 		return fmt.Errorf("problem count differs")
 	}
-	for _, table := range []string{"auth.users", "auth.sessions", "judge.submissions", "judge.revisions", "storage.files", "storage.file_versions", "storage.problem_file_entries", "audit.events", "audit.row_history"} {
+	for _, table := range []string{"auth.users", "auth.sessions", "judge.submissions", "judge.revisions", "storage.files", "storage.problem_file_entries", "audit.events", "audit.row_history"} {
 		if expected, ok := result.SourceTables[table]; ok {
 			var actual int64
 			if err := dst.QueryRow(ctx, `SELECT count(*) FROM `+qualified(table).Sanitize()).Scan(&actual); err != nil {

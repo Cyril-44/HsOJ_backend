@@ -105,6 +105,43 @@ func buildZip(t *testing.T, entries map[string]string) []byte {
 	return buffer.Bytes()
 }
 
+func buildZipWithEmptyDir(t *testing.T, directory string) []byte {
+	t.Helper()
+	buffer := &bytes.Buffer{}
+	writer := zip.NewWriter(buffer)
+	if _, err := writer.Create(strings.TrimSuffix(directory, "/") + "/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
+
+func buildTarWithLateCorruptHeader(t *testing.T) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := tar.NewWriter(&buffer)
+	content := "valid first member"
+	if err := writer.WriteHeader(&tar.Header{Name: "first.txt", Mode: 0o644, Size: int64(len(content))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(writer, content); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buffer.Bytes()
+	if len(raw) < 1024 {
+		t.Fatal("tar writer emitted an unexpectedly short archive")
+	}
+	raw = append([]byte(nil), raw[:len(raw)-1024]...)
+	badHeader := bytes.Repeat([]byte{'x'}, 512)
+	raw = append(raw, badHeader...)
+	return raw
+}
+
 func buildTarXZ(t *testing.T, entries map[string]string) []byte {
 	t.Helper()
 	var raw bytes.Buffer
@@ -237,6 +274,53 @@ func TestProblemFileExtract(t *testing.T) {
 	badID := uploadProblemFile(t, s, "extract-probe", "plain.txt", ownerToken, "not an archive")
 	if record := extractFile(t, s, "extract-probe", badID, ownerToken); record.Code != http.StatusBadRequest {
 		t.Fatalf("plain extract should 400: %d %s", record.Code, record.Body.String())
+	}
+}
+
+func TestProblemFileExtractPreservesEmptyDirectoriesAndRejectsLateCorruptionAtomically(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "extract-empty-owner@hsoj.local")
+	mustCreateProblem(t, s, ownerID, "extract-empty", uuid.Nil, true, false)
+
+	emptyID := uploadProblemFile(t, s, "extract-empty", "empty.zip", ownerToken, string(buildZipWithEmptyDir(t, "nested")))
+	response := extractFile(t, s, "extract-empty", emptyID, ownerToken)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("empty directory extraction: %d %s", response.Code, response.Body.String())
+	}
+	foundNestedMarker := false
+	for _, file := range s.storageService.ProblemFiles("extract-empty") {
+		if file.Path == "empty/nested/.keep" {
+			foundNestedMarker = true
+		}
+	}
+	if !foundNestedMarker {
+		t.Fatalf("empty directory was not persisted in the problem manifest: %+v", s.storageService.ProblemFiles("extract-empty"))
+	}
+
+	beforeFiles := s.storageService.ProblemFiles("extract-empty")
+	beforeHistory, err := s.problemService.History(ownerID, "extract-empty", "files", 1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateID := uploadProblemFile(t, s, "extract-empty", "late.tar", ownerToken, string(buildTarWithLateCorruptHeader(t)))
+	filesWithArchive := s.storageService.ProblemFiles("extract-empty")
+	historyWithArchive, err := s.problemService.History(ownerID, "extract-empty", "files", 1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response = extractFile(t, s, "extract-empty", lateID, ownerToken)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("late tar corruption: %d %s", response.Code, response.Body.String())
+	}
+	if after := s.storageService.ProblemFiles("extract-empty"); len(after) != len(filesWithArchive) {
+		t.Fatalf("late archive corruption committed a prefix: before=%d after=%d", len(filesWithArchive), len(after))
+	}
+	afterHistory, err := s.problemService.History(ownerID, "extract-empty", "files", 1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterHistory.Total != historyWithArchive.Total || historyWithArchive.Total <= beforeHistory.Total || len(beforeFiles) >= len(filesWithArchive) {
+		t.Fatalf("late archive corruption appended history: before=%+v withArchive=%+v after=%+v", beforeHistory, historyWithArchive, afterHistory)
 	}
 }
 

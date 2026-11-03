@@ -53,11 +53,6 @@ func (s *Server) fileDownloadGate(next http.Handler, verify bool) http.Handler {
 			s.writeStorageError(w, r, err)
 			return
 		}
-		// The personal-drive alias must not provide a second path to other categories.
-		if chi.URLParam(r, "fileId") != "" && record.Category != storage.UserData {
-			s.writeStorageError(w, r, storage.ErrForbidden)
-			return
-		}
 		if record.Category == storage.TestData {
 			if _, err := s.problemService.Problem(actor.ID, record.ProblemSlug); err != nil {
 				s.writeStorageError(w, r, storage.ErrForbidden)

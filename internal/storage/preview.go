@@ -38,6 +38,16 @@ func (s *Service) Preview(ctx context.Context, id string) (string, int64, bool, 
 	return s.PreviewRecord(ctx, record)
 }
 
+// GetPinned reads immutable bytes referenced by a drive/share history snapshot.
+// Its caller must first authorize the snapshot or capability that pins the UUID.
+func (s *Service) GetPinned(ctx context.Context, id string) (string, error) {
+	record, err := s.PinnedRecord(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return s.readObject(ctx, record)
+}
+
 // PreviewRecord reads an already resolved and authorized immutable file record.
 func (s *Service) PreviewRecord(ctx context.Context, record FileRecord) (string, int64, bool, error) {
 	limit := min(record.Size, int64(PreviewBytes+utf8.UTFMax))

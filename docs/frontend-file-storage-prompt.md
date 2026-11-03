@@ -1,67 +1,58 @@
-# 前端文件模块更新提示词
+# 前端文件模块接口说明
 
-请根据当前后端的 `api/openapi.yaml` 更新文件上传、题面资源渲染、网盘下载、测试数据管理和评测产物下载。保留现有 UI 风格，并完成以下接口迁移。
+实现文件上传、题面资源渲染、个人网盘、题目测试数据和评测产物下载时，以 `api/openapi.yaml` 为最终 HTTP 契约。
 
 ## 分类与上传
 
-文件 ID 为后端生成的 UUID，MinIO 对象路径不作为浏览器下载地址：
+文件 ID 由后端生成。MinIO 对象键等于 UUID，浏览器只调用 API，不访问 MinIO。
 
-| 分类 | 对象路径 | 上传入口 | 上传 CAPTCHA |
-| --- | --- | --- | --- |
-| 测试数据 | `<uuid>` | `POST /files`，`category: "testdata"`，必须带 `problemSlug`，需要题目管理权限 | v3 `file_write` |
-| 题面图片、附件 | `<uuid>` | `POST /files`，`category: "assets"` | 不需要 |
-| 用户文件 | `<uuid>` | `POST /drives/me/nodes`；带 `nodeId` 时创建新版本 | v3 `file_write` |
+| 内容 | 上传接口 | 权限与 CAPTCHA |
+| --- | --- | --- |
+| 题面图片、附件（`assets`） | `POST /files`；JSON 只接受 `content` 或 `contentBase64` 之一 | 登录；免 CAPTCHA |
+| 题目测试数据 | `POST /problems/{slug}/files`，或专用 multipart `/files/upload` | 题目编辑权限；v3 `problem_write` 或 `file_write` |
+| 个人文件 | `POST /drives/me/entries` | 登录；v3 `file_write` |
 
-所有上传都必须带 `Authorization: Bearer <accessToken>`。`content`（文本）与 `contentBase64`（二进制，标准 base64，不含 data URL 前缀）必须且只能提供一个；可以指定 `contentType`。网盘新文件还需要 `name`。不要传入 ownerId、对象路径或自行选择文件 UUID。使用 `Idempotency-Key` 重试写请求时保持相同请求体；目前带该请求头的 JSON 总体积上限为 2 MiB，base64 的体积也计算在内。暂不支持分片上传。
+测试数据仍属于题目的完整草稿/发布模型。编辑 case 时可用现有文本字段，服务端会将内容存为同题目文件；发布仍通过原有整题发布操作完成。
 
-`POST /files` 返回标准 JSON envelope，文件信息在 `data` 中：`id/category/ownerId/problemSlug/objectKey/contentType/checksum/size/createdAt`。网盘接口继续返回 `DriveNode`，使用它的 `fileId` 下载，`id` 用于节点和版本操作。
-
-测试点编辑仍可提交 `input: {text: "..."}` / `expectedOutput: {text: "..."}`，后端会转存为测试数据对象，响应只返回 `{fileId}`。也可提交已经上传的 `{fileId}`，但必须是同一题目的 testdata，不能同时传 text 和 fileId。新内容对应新 UUID，不覆盖旧版本。
-
-## 下载、图片与附件
-
-所有文件，包括 assets，都要求已登录。浏览器不要直接访问 MinIO，不要在 URL 查询参数中携带 accessToken 或 CAPTCHA token。
-
-可以直接调用 `GET /files/{id}/raw` 下载，或者先调用 `GET /files/{id}/download-url` 获取路径。后者返回：
+个人网盘上传必须带 `expectedRevision`。JSON 请求格式：
 
 ```json
 {
-  "data": {
-    "fileId": "<uuid>",
-    "category": "userdata",
-    "url": "/files/<uuid>/raw",
-    "expiresIn": 0
-  }
+  "expectedRevision": 4,
+  "directory": "",
+  "files": [{"name": "资料/说明.txt", "content": "文本", "contentType": "text/plain"}],
+  "urls": [{"url": "https://approved-temp-host.example/file", "name": "资料/附件.pdf"}]
 }
 ```
 
-`expiresIn: 0` 表示稳定的后端路径，不是免鉴权的签名 URL。返回中不再有 `preview` 或 MinIO 地址。`GET /drives/me/files/{fileId}/download-url` 保留为 userdata 专用兼容入口，响应格式相同。
+`files` 和 `urls` 可单独或同时提供。直接文件的 `name` 是相对路径；`content` 和 `contentBase64` 必须且只能提供一个。链接导入沿用临时文件主机 allowlist。每批最多 500 个文件、累计 200 MiB。JSON 请求体上限为 2 MiB；大文件批次改用 multipart，文件内容总量仍限 200 MiB，multipart 封装额外允许最多 4 MiB。
 
-权限规则：
+文件夹拖放使用 multipart：发送 `expectedRevision`，然后对每个文件按顺序发送一个 `relativePath` 文本字段和紧随其后的 `files` 文件字段。`relativePath` 可包含文件夹路径，`files` 的文件名应等于该路径的 basename。整批在一个快照事务中提交。
 
-- `userdata`：当前用户必须是所属用户；管理员、队友以及公开提交的查看者也不能代替所属用户下载。历史版本沿用原用户归属。
-- `testdata`：下载策略必须显式开启，并且当前用户能查看关联题目。默认禁止下载，上传者也不例外。不能通过题目是否公开自行推断可下载。
-- `assets`：登录即可下载，免 CAPTCHA。
+JSON 请求体通用限制为 2 MiB，base64 文本也计入。带 `Idempotency-Key` 时，限制内的请求还可获得响应重放；超大内容使用 multipart，不要扩大共享幂等缓存。所有写请求在冲突后应刷新当前 revision，再由用户明确重试。
 
-userdata 和 testdata 的 **download-url 与 raw 两个请求都需要 v3 action `file_download`**，头为 `X-Recaptcha-Token`。若分两步请求，必须分别生成新 token，不能复用；直接请求 raw 可减少一次验证。上传、网盘删除和版本恢复使用 `file_write`。
+## 个人网盘目录操作和历史
 
-使用 `fetch` 携带 Authorization 和所需 CAPTCHA 头，成功后读取 Blob，再使用 `URL.createObjectURL` 显示图片或触发下载；下载文件名使用网盘节点 name 或前端已有附件名。不能直接将需要 Bearer 的 `/raw` 放进 `<img src>` 或新窗口链接。图片 Blob URL 在组件卸载、资源替换和退出登录时调用 `URL.revokeObjectURL`。不要把下载内容放进跨用户持久缓存；退出登录时清空内存资源。
+- `GET /drives/me` 返回当前 revision。
+- `GET /drives/me/entries?path=&q=&page=1&pageSize=50` 返回当前目录的直接子项。目录有稳定 ID，空目录会保留。
+- `POST /drives/me/operations` 批量执行 `mkdir`、`rename`、`move`、`copy`、`delete` 或 `extract`。请求必须包含 `expectedRevision`；覆盖路径必须显式传 `replace: true`。复制文件夹和压缩包解压由服务端递归执行。解压限制为最多 5,000 个条目、单文件 200 MiB、总解压 1 GiB；完整通过校验后才提交一次历史操作，空目录会保留。
+- 剪切先更新当前会话的剪贴板；粘贴时才发送 `move` 请求，成功后清除剪贴板。复制/剪切粘贴作为单个原子操作提交，失败时保留原文件和剪贴板。
+- `GET /drives/me/history` 分页浏览不可变整盘操作历史；`GET /drives/me/history/{operationId}?source=before|after` 浏览一次操作前后的快照。
+- `POST /drives/me/history/{operationId}/restore` 以 `entryIds` 选择历史文件/文件夹并合并到最新状态。删除恢复要选 `source: "before"`；未冲突的当前内容会保留。碰撞需要显式覆盖。
+- 不提供个人文件的逐文件版本页或回收站。删除会从当前树中移除条目，历史仍可选择性恢复。
 
-仅安全的光栅图片可内联渲染；SVG/HTML 等主动内容按附件处理，不插入页面 DOM。
+多选使用 `POST /files/download-batch`，提交 `driveEntryIds`。文件夹由后端按当前所有者树递归展开并保留空目录；压缩包最多 5,000 个归档条目、500 个文件、总文件内容 200 MiB。整个请求只用一次 `file_download` CAPTCHA。其他来源可在 `entries` 中传 `{ "name": "空目录", "directory": true }`。
 
-## 测试数据下载策略
+## 文件分享
 
-在具备题目管理权限的界面增加“允许下载”开关和历史记录：
+`POST /drives/me/shares` 接受 `entryIds`、可选 `password` 和 `expiresAt`，把选定文件/文件夹当时包含的不可变对象固定到分享。密码必须为 8–72 UTF-8 字节；创建请求体上限 64 KiB，状态修改上限 4 KiB，匿名下载请求体上限 1 KiB。所有者通过 `GET /drives/me/shares` 分页管理分享，`PATCH /drives/me/shares/{shareId}` 用 `{ "revoked": true|false }` 撤销或重新启用。重新启用不会延长有效期，已过期的链接仍不可下载。
 
-- `GET /files/{id}/download-policy`：使用 v3 action `file_read`；返回 `data: {fileId, allowed, revisions}`，revisions 按从旧到新排序。无历史时 allowed=false。
-- `PATCH /files/{id}/download-policy`：使用 v3 action `file_write`，请求 `{allowed: true或false, reason: "非空原因"}`；reason 最多 2048 字符，返回新策略版本。
-- 每个版本包含 `revisionNo/allowed/changedBy/reason/createdAt`。恢复旧设置时，用该版本的 allowed 值发起新的 PATCH 并填写恢复原因；不要修改旧历史。
-- 禁止下载不会阻止后端评测机读取测试数据。撤回后，新的下载请求立即重新检查权限。
+分享 URL 使用同源 `/file-shares/{capability}` 路径，不能带密码、MinIO 地址或令牌查询参数。未登录访问者先 `GET /file-shares/{capability}` 读取不泄露文件名的元数据，再 `POST /file-shares/{capability}/download` 发送可选密码下载。下载每次检查过期、撤销和密码；密码只放在 POST body。分享下载需要 v3 `file_download` CAPTCHA，不需要账户。
 
-评测结果中的 input/answer 不再提供正文 preview，只保留文件引用、大小和 truncated。界面显示“下载测试数据”操作，不要把缺失 preview 当作空文件或请求失败；文件是否能下载以后端响应为准。输出和日志的完整文件属于 userdata，按所属用户规则处理。
+## 下载与安全
 
-## 错误与验收
+个人 userdata 的 `GET /files/{id}/raw` 和 `GET /files/{id}/download-url` 始终要求所属用户认证。管理员、队友或公开提交查看者不能代替所有者下载。下载 URL 是 API 路径，不是免鉴权签名 URL。`assets` 登录即可下载且免 CAPTCHA；题目测试数据沿用题目权限和专用预览接口。
 
-处理 `401` 登录失效、`403` 权限或 CAPTCHA 失败、`404` 文件不存在或已删除、`503` CAPTCHA 服务不可用。不要遇到错误后尝试直连 MinIO或匿名下载。只有 CAPTCHA 类错误才重新验证；权限不足不应循环弹验证。
+使用 `fetch` 携带 `Authorization` 与所需 CAPTCHA 头，读取 Blob 后再用 `URL.createObjectURL` 显示或下载。不能把需要 Bearer 的 `/raw` 直接放入 `<img src>` 或新窗口。安全光栅图片可以内联显示；SVG、HTML 等主动内容按附件处理。资源替换、组件卸载和登出时调用 `URL.revokeObjectURL` 并清除内存中的用户文件。
 
-验收至少覆盖：未登录无法访问任意分类；已登录可加载 assets 且不触发 CAPTCHA；userdata 跨用户下载失败；testdata 默认拒绝、开启后可下载、撤回后拒绝；历史 userdata 版本下载；二进制图片上传与显示；下载请求使用正确 action 与独立 token；退出登录清理已加载资源。
+区分 `401` 登录失效、`403` 权限或 CAPTCHA 失败、`404` 文件/分享不可用、`409 drive_revision_conflict` 当前树已变化、`409 path_exists` 目标冲突、`413 request_too_large` 请求超限和 `429 rate_limited` 分享密码尝试受限。只有 CAPTCHA 错误需要重新验证；权限错误不要循环弹验证。

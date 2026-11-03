@@ -71,23 +71,30 @@ func TestLiveDriveUpload(t *testing.T) {
 	s := New(cfg)
 	sinkBootstrapAdmin(t, s)
 	_, token := fixUser(t, s, "live-drive-"+time.Now().Format("150405")+"@hsoj.local")
-	record := doJSON(t, s, http.MethodPost, "/drives/me/nodes", token,
-		`{"name":"live.md","contentType":"text/markdown","content":"# stored in MinIO"}`)
+	record := doJSON(t, s, http.MethodPost, "/drives/me/entries", token,
+		`{"expectedRevision":0,"files":[{"name":"live.md","contentType":"text/markdown","content":"# stored in MinIO"}]}`)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("drive upload: %d %s", record.Code, record.Body.String())
 	}
 	var node struct {
 		Data struct {
-			ID     string `json:"id"`
-			FileID string `json:"fileId"`
+			Revision int64 `json:"revision"`
+			Items    []struct {
+				ID     string `json:"id"`
+				FileID string `json:"fileId"`
+			} `json:"items"`
 		} `json:"data"`
 	}
 	if err := jsonUnmarshalHelper(record.Body.String(), &node); err != nil {
 		t.Fatal(err)
 	}
-	// MinIO objects are served only through the authenticated backend.
-	record = doJSON(t, s, http.MethodGet, "/drives/me/files/"+node.Data.FileID+"/download-url", token, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+node.Data.FileID+"/raw") {
+	if node.Data.Revision != 1 || len(node.Data.Items) != 1 {
+		t.Fatalf("drive upload result: %s", record.Body.String())
+	}
+	fileID := node.Data.Items[0].FileID
+	// MinIO objects are served only through the authenticated generic file API.
+	record = doJSON(t, s, http.MethodGet, "/files/"+fileID+"/download-url", token, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+fileID+"/raw") {
 		t.Fatalf("authenticated backend URL expected: %d %s", record.Code, record.Body.String())
 	}
 	// Prove this is durable object storage: a new API instance must fetch bytes.
@@ -95,11 +102,11 @@ func TestLiveDriveUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record = doJSON(t, restarted, http.MethodGet, "/files/"+node.Data.FileID+"/raw", token, "")
+	record = doJSON(t, restarted, http.MethodGet, "/files/"+fileID+"/raw", token, "")
 	if record.Code != http.StatusOK || record.Body.String() != "# stored in MinIO" {
 		t.Fatalf("MinIO bytes after API restart: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, restarted, http.MethodGet, "/files/"+node.Data.FileID+"/raw", "", "")
+	record = doJSON(t, restarted, http.MethodGet, "/files/"+fileID+"/raw", "", "")
 	if record.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous raw download: %d", record.Code)
 	}

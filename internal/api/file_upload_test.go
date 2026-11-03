@@ -86,35 +86,33 @@ func TestDriveUploadFromExternalLink(t *testing.T) {
 
 	// Import by link: bytes land in the caller's drive as a new node, with
 	// the sniffed content type and the provider filename as fallback name.
-	r := httptest.NewRequest("POST", "/drives/me/nodes", strings.NewReader(`{"url":"https://0x0.st/drive.txt"}`))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("X-Recaptcha-Token", "file_write")
-	rec := httptest.NewRecorder()
-
-	withTestEditorVersion(s, r)
-	s.Router().ServeHTTP(rec, r)
+	driveImport := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/drives/me/entries", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Recaptcha-Token", "file_write")
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, r)
+		return rec
+	}
+	rec := driveImport(`{"expectedRevision":0,"urls":[{"url":"https://0x0.st/drive.txt"}]}`)
 	if rec.Code != 201 {
 		t.Fatalf("drive import: %d — %s", rec.Code, rec.Body.String())
 	}
-	node := importEnvelope(t, rec)
-	if node["name"] != "drive.txt" {
-		t.Fatalf("name from provider disposition: %v", node["name"])
+	data := driveEnvelopeData(t, rec)
+	items := data["items"].([]any)
+	entry := items[0].(map[string]any)
+	if entry["name"] != "drive.txt" {
+		t.Fatalf("name from provider disposition: %v", entry["name"])
 	}
-	if node["size"] != float64(len("drive-bytes")) {
-		t.Fatalf("size mismatch: %v", node["size"])
+	if entry["size"] != float64(len("drive-bytes")) {
+		t.Fatalf("size mismatch: %v", entry["size"])
 	}
 
 	// Provider 404 surfaces as import_not_found verbatim.
 	stub.responses["https://0x0.st/gone"] = stubResponse{status: 404}
-	r = httptest.NewRequest("POST", "/drives/me/nodes", strings.NewReader(`{"name":"g.txt","url":"https://0x0.st/gone"}`))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("X-Recaptcha-Token", "file_write")
-	rec = httptest.NewRecorder()
-
-	withTestEditorVersion(s, r)
-	s.Router().ServeHTTP(rec, r)
+	rec = driveImport(`{"expectedRevision":1,"urls":[{"name":"g.txt","url":"https://0x0.st/gone"}]}`)
 	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "import_not_found") {
 		t.Fatalf("provider failure mapping: %d — %s", rec.Code, rec.Body.String())
 	}

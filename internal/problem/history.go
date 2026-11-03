@@ -297,12 +297,15 @@ func (s *Service) FileHistoryReferences(actor uuid.UUID, slug string, id uuid.UU
 	}
 	if s.db != nil {
 		r := Revision{ID: id}
-		err := s.db.QueryRow(`SELECT r.problem_id,r.revision_no,COALESCE(r.file_manifest_id,'`+zeroID+`'),r.operation_id FROM problem.revisions r JOIN problem.problems p ON p.id=r.problem_id WHERE p.slug=$1 AND r.id=$2`, slug, id).Scan(&r.ProblemID, &r.RevisionNo, &r.FileManifestID, &r.OperationID)
+		err := s.db.QueryRow(`SELECT r.problem_id,r.revision_no,COALESCE(r.file_manifest_id,'`+zeroID+`'),r.operation_id,r.action FROM problem.revisions r JOIN problem.problems p ON p.id=r.problem_id WHERE p.slug=$1 AND r.id=$2`, slug, id).Scan(&r.ProblemID, &r.RevisionNo, &r.FileManifestID, &r.OperationID, &r.Action)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				err = ErrNotFound
 			}
 			return r, uuid.Nil, err
+		}
+		if !strings.HasPrefix(r.Action, "files_") {
+			return Revision{}, uuid.Nil, ErrNotFound
 		}
 		var prior uuid.UUID
 		err = s.db.QueryRow(`SELECT COALESCE((SELECT file_manifest_id FROM problem.revisions WHERE problem_id=$1 AND revision_no<(SELECT min(revision_no) FROM problem.revisions WHERE problem_id=$1 AND operation_id=$2) ORDER BY revision_no DESC LIMIT 1),'`+zeroID+`')`, r.ProblemID, r.OperationID).Scan(&prior)
@@ -320,6 +323,9 @@ func (s *Service) FileHistoryReferences(actor uuid.UUID, slug string, id uuid.UU
 	}
 	if r.ID == uuid.Nil {
 		return r, uuid.Nil, ErrNotFound
+	}
+	if !strings.HasPrefix(r.Action, "files_") {
+		return Revision{}, uuid.Nil, ErrNotFound
 	}
 	first := r.RevisionNo
 	for _, v := range p.revisions {

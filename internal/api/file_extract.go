@@ -5,11 +5,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/bodgit/sevenzip"
@@ -53,58 +55,115 @@ func (s *Server) problemFileExtract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries, err := iterateArchive(record.Name, []byte(content))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "unsupported_format", err.Error(), nil)
+	dest := destinationDir(record.Name)
+	if !storage.ValidTreeEntryPath(dest) {
+		s.writeStorageError(w, r, storage.ErrInvalid)
 		return
 	}
-	dest := destinationDir(record.Name)
-	created := make([]storage.FileRecord, 0, len(entries))
-	skippedDirs, total := 0, int64(0)
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		if len(created)+skippedDirs >= extractMaxEntries {
-			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive has too many entries", map[string]any{"limit": extractMaxEntries})
-			return
+	created := make([]storage.FileRecord, 0)
+	directories := map[string]bool{dest: true}
+	filePaths := make(map[string]bool)
+	seen := make(map[string]bool)
+	skipped := 0
+	budget := &archiveWalkBudget{}
+	walkSkipped, walkErr := walkArchiveWithBudget(record.Name, []byte(content), true, budget, func(entry archiveEntry) error {
+		relative := entry.name
+		if entry.directory {
+			relative = strings.TrimSuffix(relative, "/")
 		}
-		target, err := SanitizeRelPath(dest + "/" + entry.name)
-		if err != nil {
-			// 单条非法（穿越/空段）跳过，不连坐整个档。
-			skippedDirs++
-			continue
+		if relative == "" || strings.ContainsAny(relative, "\\\x00\r\n") {
+			skipped++
+			return nil
+		}
+		// Use the shared importer normalization, followed by the stricter tree
+		// validator. No entry is published until the complete archive validates.
+		target, pathErr := SanitizeRelPath(dest + "/" + relative)
+		if pathErr != nil || !storage.ValidTreeEntryPath(target) {
+			skipped++
+			return nil
 		}
 		if seen[target] {
-			skippedDirs++
-			continue
+			skipped++
+			return nil
 		}
 		seen[target] = true
-		if int64(len(entry.content)) > importMaxBytes {
-			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive entry exceeds the 200 MiB limit", map[string]any{"entry": entry.name, "size": int64(len(entry.content))})
-			return
+		if entry.directory {
+			directories[target] = true
+			return nil
 		}
-		total += int64(len(entry.content))
-		if total > extractMaxTotal {
-			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive extracts past the 1 GiB total limit", nil)
-			return
-		}
+		filePaths[target] = true
 		contentType := mime.TypeByExtension(strings.ToLower(path.Ext(target)))
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
-		stored, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, target, string(entry.content), strings.Split(contentType, ";")[0])
+		stored, prepareErr := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, target, string(entry.content), strings.Split(contentType, ";")[0])
+		if prepareErr != nil {
+			return prepareErr
+		}
+		created = append(created, *stored)
+		return nil
+	})
+	skipped += walkSkipped
+	if walkErr != nil {
+		if errors.Is(walkErr, errArchiveLimit) {
+			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive exceeds extraction limits", nil)
+		} else if errors.Is(walkErr, errUnsupportedArchive) {
+			httpx.Fail(w, r, http.StatusBadRequest, "unsupported_format", walkErr.Error(), nil)
+		} else {
+			s.writeStorageError(w, r, walkErr)
+		}
+		return
+	}
+	// Existing problem-file manifests represent explicit empty folders with
+	// hidden .keep records. Add those markers after the streamed walk so normal
+	// folders stay implicit and empty folders survive a fresh manifest.
+	dirs := make([]string, 0, len(directories))
+	for directory := range directories {
+		dirs = append(dirs, directory)
+	}
+	sort.Strings(dirs)
+	for _, directory := range dirs {
+		hasFile := false
+		for filePath := range filePaths {
+			if strings.HasPrefix(filePath, directory+"/") {
+				hasFile = true
+				break
+			}
+		}
+		markerPath := path.Join(directory, ".keep")
+		if hasFile || filePaths[markerPath] {
+			continue
+		}
+		if len(created) >= extractMaxEntries {
+			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive has too many entries", map[string]any{"limit": extractMaxEntries})
+			return
+		}
+		marker, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, markerPath, "", "text/plain")
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
 		}
-		created = append(created, *stored)
+		created = append(created, *marker)
 	}
-	if len(created) > 0 {
-		if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "extract", "解压题目文件", created, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
-			s.writeStorageError(w, r, err)
-			return
+	if len(created) > extractMaxEntries {
+		httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "archive has too many entries", map[string]any{"limit": extractMaxEntries})
+		return
+	}
+	// File paths cannot be ancestors of each other. Reject the entire archive;
+	// CommitProblemFiles runs only after every member and path is validated.
+	for filePath := range filePaths {
+		for parent := path.Dir(filePath); parent != "."; parent = path.Dir(parent) {
+			if filePaths[parent] {
+				s.writeStorageError(w, r, storage.ErrInvalid)
+				return
+			}
 		}
 	}
-	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": created, "skipped": skippedDirs})
+	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "extract", "解压题目文件", created, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"items": created, "skipped": skipped})
 }
 
 // destinationDir 档案解压目标：所在目录 + 档名去掉全部档后缀。
@@ -123,26 +182,71 @@ func destinationDir(archivePath string) string {
 	if base == "" {
 		base = "extracted"
 	}
-	return strings.TrimSuffix(dir, "/") + "/" + base
+	parent := strings.TrimSuffix(dir, "/")
+	if parent == "" {
+		return base
+	}
+	return path.Join(parent, base)
 }
 
 type archiveEntry struct {
-	name    string
-	content []byte
+	name      string
+	content   []byte
+	directory bool
 }
 
-// iterateArchive 以「扩展名优先、魔数兜底」识别格式，顺序产出全部常规
-// 文件条目（目录条目跳过；内容读入内存，单条目上限在调用侧校验）。
-func iterateArchive(name string, content []byte) ([]archiveEntry, error) {
+var errArchiveLimit = fmt.Errorf("archive extraction limit exceeded")
+var errUnsupportedArchive = errors.New("unsupported or malformed archive")
+
+// walkArchive counts all archive members and enforces both per-file and
+// aggregate decompressed byte caps while the reader is producing bytes. A
+// visitor can stage immutable objects as each file arrives; callers must only
+// publish their tree after this function returns successfully.
+func walkArchive(name string, content []byte, includeDirectories bool, visit func(archiveEntry) error) (int, error) {
+	return walkArchiveWithBudget(name, content, includeDirectories, &archiveWalkBudget{}, visit)
+}
+
+type archiveWalkBudget struct {
+	members  int
+	expanded int64
+}
+
+func walkArchiveWithBudget(name string, content []byte, includeDirectories bool, budget *archiveWalkBudget, visit func(archiveEntry) error) (int, error) {
 	lower := strings.ToLower(name)
-	var entries []archiveEntry
-	add := func(entryName string, reader io.Reader) error {
-		capped := io.LimitReader(reader, importMaxBytes+1)
-		data, err := io.ReadAll(capped)
-		if err != nil {
-			return err
+	skipped := 0
+	visitMember := func(entry archiveEntry, reader io.Reader) error {
+		budget.members++
+		if budget.members > extractMaxEntries {
+			return errArchiveLimit
 		}
-		entries = append(entries, archiveEntry{name: entryName, content: data})
+		if entry.directory {
+			if includeDirectories {
+				return visit(entry)
+			}
+			return nil
+		}
+		remaining := extractMaxTotal - budget.expanded
+		if remaining < 0 {
+			return errArchiveLimit
+		}
+		limit := min(int64(importMaxBytes), remaining)
+		data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+		if err != nil {
+			return fmt.Errorf("%w: cannot read archive entry: %v", errUnsupportedArchive, err)
+		}
+		if int64(len(data)) > limit {
+			return errArchiveLimit
+		}
+		budget.expanded += int64(len(data))
+		entry.content = data
+		return visit(entry)
+	}
+	visitSkipped := func() error {
+		budget.members++
+		if budget.members > extractMaxEntries {
+			return errArchiveLimit
+		}
+		skipped++
 		return nil
 	}
 
@@ -150,45 +254,63 @@ func iterateArchive(name string, content []byte) ([]archiveEntry, error) {
 	case strings.HasSuffix(lower, ".zip") || bytes.HasPrefix(content, []byte("PK\x03\x04")):
 		reader, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
 		if err != nil {
-			return nil, fmt.Errorf("bad zip archive: %w", err)
+			return skipped, fmt.Errorf("%w: bad zip archive: %v", errUnsupportedArchive, err)
 		}
 		for _, f := range reader.File {
 			if f.FileInfo().IsDir() {
+				if err := visitMember(archiveEntry{name: f.Name, directory: true}, nil); err != nil {
+					return skipped, err
+				}
+				continue
+			}
+			if !f.Mode().IsRegular() {
+				if err := visitSkipped(); err != nil {
+					return skipped, err
+				}
 				continue
 			}
 			rc, err := f.Open()
 			if err != nil {
-				return nil, err
+				return skipped, fmt.Errorf("%w: bad zip member: %v", errUnsupportedArchive, err)
 			}
-			err = add(f.Name, rc)
-			rc.Close()
+			err = visitMember(archiveEntry{name: f.Name}, rc)
+			closeErr := rc.Close()
 			if err != nil {
-				return nil, err
+				return skipped, err
+			}
+			if closeErr != nil {
+				return skipped, fmt.Errorf("%w: bad zip member: %v", errUnsupportedArchive, closeErr)
 			}
 		}
 	case strings.HasSuffix(lower, ".7z") || bytes.HasPrefix(content, []byte("7z\xbc\xaf\x27\x1c")):
 		reader, err := sevenzip.NewReader(bytes.NewReader(content), int64(len(content)))
 		if err != nil {
-			return nil, fmt.Errorf("bad 7z archive: %w", err)
+			return skipped, fmt.Errorf("%w: bad 7z archive: %v", errUnsupportedArchive, err)
 		}
 		for _, f := range reader.File {
 			if f.FileInfo().IsDir() {
+				if err := visitMember(archiveEntry{name: f.Name, directory: true}, nil); err != nil {
+					return skipped, err
+				}
 				continue
 			}
 			rc, err := f.Open()
 			if err != nil {
-				return nil, err
+				return skipped, fmt.Errorf("%w: bad 7z member: %v", errUnsupportedArchive, err)
 			}
-			err = add(f.Name, rc)
-			rc.Close()
+			err = visitMember(archiveEntry{name: f.Name}, rc)
+			closeErr := rc.Close()
 			if err != nil {
-				return nil, err
+				return skipped, err
+			}
+			if closeErr != nil {
+				return skipped, fmt.Errorf("%w: bad 7z member: %v", errUnsupportedArchive, closeErr)
 			}
 		}
 	case strings.HasSuffix(lower, ".rar") || bytes.HasPrefix(content, []byte("Rar!\x1a")):
 		reader, err := rardecode.NewReader(bytes.NewReader(content))
 		if err != nil {
-			return nil, fmt.Errorf("bad rar archive: %w", err)
+			return skipped, fmt.Errorf("%w: bad rar archive: %v", errUnsupportedArchive, err)
 		}
 		for {
 			header, err := reader.Next()
@@ -196,13 +318,16 @@ func iterateArchive(name string, content []byte) ([]archiveEntry, error) {
 				break
 			}
 			if err != nil {
-				return nil, fmt.Errorf("bad rar archive: %w", err)
+				return skipped, fmt.Errorf("%w: bad rar archive: %v", errUnsupportedArchive, err)
 			}
 			if header.IsDir {
+				if err := visitMember(archiveEntry{name: header.Name, directory: true}, nil); err != nil {
+					return skipped, err
+				}
 				continue
 			}
-			if err := add(header.Name, reader); err != nil {
-				return nil, err
+			if err := visitMember(archiveEntry{name: header.Name}, reader); err != nil {
+				return skipped, err
 			}
 		}
 	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"),
@@ -210,39 +335,88 @@ func iterateArchive(name string, content []byte) ([]archiveEntry, error) {
 		strings.HasSuffix(lower, ".tar"),
 		len(content) >= 262 && bytes.HasPrefix(content[257:], []byte("ustar")):
 		var stream io.Reader = bytes.NewReader(content)
+		var gz *gzip.Reader
+		var err error
 		switch {
 		case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"):
-			gz, err := gzip.NewReader(stream)
+			gz, err = gzip.NewReader(stream)
 			if err != nil {
-				return nil, fmt.Errorf("bad gzip stream: %w", err)
+				return skipped, fmt.Errorf("%w: bad gzip stream: %v", errUnsupportedArchive, err)
 			}
-			defer gz.Close()
 			stream = gz
 		case strings.HasSuffix(lower, ".tar.xz"), strings.HasSuffix(lower, ".txz"):
 			xr, err := xz.NewReader(stream)
 			if err != nil {
-				return nil, fmt.Errorf("bad xz stream: %w", err)
+				return skipped, fmt.Errorf("%w: bad xz stream: %v", errUnsupportedArchive, err)
 			}
 			stream = xr
 		}
-		tr := tar.NewReader(stream)
+		// tar.Reader internally consumes PAX metadata as well as file bytes.
+		// Cap its decompressed input too, so a metadata bomb cannot bypass the
+		// entry payload budget while Next parses headers.
+		sourceBudget := &archiveBudgetReader{reader: stream, limit: extractMaxTotal + (32 << 20)}
+		tr := tar.NewReader(sourceBudget)
 		for {
 			header, err := tr.Next()
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
-				return nil, fmt.Errorf("bad tar archive: %w", err)
+				if errors.Is(err, errArchiveLimit) {
+					return skipped, errArchiveLimit
+				}
+				return skipped, fmt.Errorf("%w: bad tar archive: %v", errUnsupportedArchive, err)
 			}
-			if header.Typeflag != tar.TypeReg {
-				continue
+			switch header.Typeflag {
+			case tar.TypeDir:
+				if err := visitMember(archiveEntry{name: header.Name, directory: true}, nil); err != nil {
+					return skipped, err
+				}
+			case tar.TypeReg, tar.TypeRegA:
+				if err := visitMember(archiveEntry{name: header.Name}, tr); err != nil {
+					return skipped, err
+				}
+			default:
+				if err := visitSkipped(); err != nil {
+					return skipped, err
+				}
 			}
-			if err := add(header.Name, tr); err != nil {
-				return nil, err
+		}
+		if sourceBudget.exceeded {
+			return skipped, errArchiveLimit
+		}
+		if gz != nil {
+			if err := gz.Close(); err != nil {
+				return skipped, err
 			}
 		}
 	default:
-		return nil, fmt.Errorf("unsupported archive format (supported: zip, tar, tar.gz, tgz, tar.xz, 7z, rar)")
+		return skipped, fmt.Errorf("%w: supported formats are zip, tar, tar.gz, tgz, tar.xz, 7z, rar", errUnsupportedArchive)
 	}
-	return entries, nil
+	return skipped, nil
+}
+
+type archiveBudgetReader struct {
+	reader   io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (r *archiveBudgetReader) Read(p []byte) (int, error) {
+	remaining := r.limit - r.read
+	if remaining < 0 {
+		r.exceeded = true
+		return 0, errArchiveLimit
+	}
+	if int64(len(p)) > remaining+1 {
+		p = p[:remaining+1]
+	}
+	n, err := r.reader.Read(p)
+	r.read += int64(n)
+	if r.read > r.limit {
+		r.exceeded = true
+		return n, errArchiveLimit
+	}
+	return n, err
 }

@@ -172,39 +172,60 @@ func TestDeleteBatchCaptchaCannotBeSkipped(t *testing.T) {
 func TestDriveDeleteBatchOneVerificationAndOwnerBoundary(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
 	owner, _ := s.auth.ParseAccess(token)
-	ids := []string{}
 	for i := 0; i < 20; i++ {
-		n, err := s.storageService.Upload(context.Background(), owner, fmt.Sprintf("%d.txt", i), "text/plain", "history")
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, n.ID)
+		createDriveFileForTest(t, s, owner, fmt.Sprintf("%d.txt", i), "history")
 	}
 	outsider, _ := fixUser(t, s, "other-drive@delete.local")
-	foreign, err := s.storageService.Upload(context.Background(), outsider, "private.txt", "text/plain", "private")
+	foreign := createDriveFileForTest(t, s, outsider, "private.txt", "private")
+	listed := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	if listed.Code != http.StatusOK {
+		t.Fatal(listed.Code, listed.Body.String())
+	}
+	items := driveEnvelopeData(t, listed)["items"].([]any)
+	ids := make([]string, 0, len(items))
+	for _, raw := range items {
+		ids = append(ids, raw.(map[string]any)["id"].(string))
+	}
+	ids = append(ids, foreign.ID)
+	postOperation := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/drives/me/operations", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Recaptcha-Token", "file_write")
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, r)
+		return w
+	}
+	staleSelection := append([]string(nil), ids...)
+	raw, err := json.Marshal(map[string]any{"expectedRevision": 20, "action": "delete", "entryIds": staleSelection, "reason": "batch fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := requestDeleteBatch(t, s, "/drives/me/nodes/delete-batch", token, "file_write", append(append([]string{}, ids...), foreign.ID))
+	w := postOperation(string(raw))
 	if w.Code != 404 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	nodes, err := s.storageService.Nodes(owner)
+	listed = requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	if !strings.Contains(listed.Body.String(), `"total":20`) {
+		t.Fatalf("foreign selection partially deleted own files: %s", listed.Body.String())
+	}
+	before := calls.Load()
+	ids = ids[:len(ids)-1]
+	raw, err = json.Marshal(map[string]any{"expectedRevision": 20, "action": "delete", "entryIds": ids, "reason": "batch fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range nodes {
-		if n.DeletedAt != nil {
-			t.Fatal("foreign selection partially deleted own files")
-		}
-	}
-	before := calls.Load()
-	w = requestDeleteBatch(t, s, "/drives/me/nodes/delete-batch", token, "file_write", ids)
-	if w.Code != 200 || calls.Load()-before != 1 {
+	w = postOperation(string(raw))
+	if w.Code != http.StatusOK || calls.Load()-before != 1 {
 		t.Fatalf("batch: %d %s", w.Code, w.Body.String())
 	}
-	restored, err := s.storageService.RestoreVersion(context.Background(), owner, uuid.MustParse(ids[0]), 1)
-	if err != nil || restored.Version != 2 {
-		t.Fatalf("history restore: %+v %v", restored, err)
+	listed = requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	if !strings.Contains(listed.Body.String(), `"total":0`) {
+		t.Fatalf("batch delete did not remove all selected entries: %s", listed.Body.String())
+	}
+	history := requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "")
+	if !strings.Contains(history.Body.String(), `"total":21`) || !strings.Contains(history.Body.String(), `"action":"delete"`) {
+		t.Fatalf("batch must append one whole-drive history operation: %s", history.Body.String())
 	}
 }

@@ -23,6 +23,12 @@
 | `internal_error` | 500 | 服务端内部错误 | — |
 | `storage_error` | 5xx | 文件存储后端故障 | — |
 
+个人网盘树操作使用 `drive_revision_conflict` (409) 表示 `expectedRevision` 已过期，
+`operation_id_conflict` (409) 表示同一 operationId 被用于不同请求，`path_exists` (409)
+表示目标名称冲突（仅显式 `replace: true` 可覆盖），`invalid_destination` (400)
+表示目录循环或无效目标。恢复请求的 `source` 选择操作前或操作后的快照；恢复会把
+所选文件/目录合并到当前树，保留无关当前内容，冲突仍需显式覆盖。
+
 ## 认证/会话
 
 | code | HTTP | 场景 |
@@ -100,3 +106,8 @@ pixeldrain 的 /u/{id}、/l/{id} 分享页链接会被自动解析为直链，�
 | `contest_submission_locked` | 429 | 真罚时暂时禁止再次提交本题，`details.until` 为结束时间；其他题目不受影响 |
 
 Contest invitations return `invitation_unavailable` (404) when disabled, expired or missing, `invitation_password_invalid` (403) for an incorrect password, and `rate_limited` (429) after ten failed checks per user/invitation in five minutes. Invitation and ACL writes use `revision_conflict` (409) for stale expected revisions; `forbidden` (403) protects permission administration.
+
+个人文件分享使用 `not_found` (404) 隐藏撤销、过期和不存在的能力链接，
+`invalid_share_password` (403) 表示密码不匹配，`rate_limited` (429) 表示分享密码
+尝试受限。网盘分享密码为 8–72 UTF-8 字节；重新启用不会延长有效期。未设密码的
+链接下载也要求 `file_download` CAPTCHA，但允许匿名访问。单文件下载和 ZIP 下载都只提供有界内容。

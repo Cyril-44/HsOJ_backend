@@ -115,7 +115,24 @@ func (s *Server) problemHistoryFiles(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	files, err := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), revision.FileManifestID)
+	source := r.URL.Query().Get("source")
+	if source == "" {
+		source = "after"
+	}
+	if source != "before" && source != "after" {
+		s.writeStorageError(w, r, storage.ErrInvalid)
+		return
+	}
+	manifest := revision.FileManifestID
+	if source == "before" {
+		manifest = prior
+	}
+	files, err := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), manifest)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	after, err := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), revision.FileManifestID)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
@@ -125,5 +142,5 @@ func (s *Server) problemHistoryFiles(w http.ResponseWriter, r *http.Request) {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, 200, map[string]any{"items": files, "changes": storage.ProblemFileChanges(before, files), "revision": revision.RevisionNo})
+	httpx.Write(w, r, 200, map[string]any{"items": files, "changes": storage.ProblemFileChanges(before, after), "revision": revision.RevisionNo, "source": source})
 }

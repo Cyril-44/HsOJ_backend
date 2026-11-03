@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,10 +36,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := s.storageService.Upload(context.Background(), owner, "private.txt", "text/plain", "private")
-	if err != nil {
-		t.Fatal(err)
-	}
+	node := createDriveFileForTest(t, s, owner, "private.txt", "private")
 	router := s.Router()
 	request := func(method, path, token, captcha, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -86,15 +82,12 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	if w := request("POST", "/files", ownerToken, "", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 201 {
 		t.Fatalf("asset upload captcha exemption: %d %s", w.Code, w.Body.String())
 	}
-	for _, upload := range []struct{ path, body string }{
-		{"/drives/me/nodes", `{"name":"binary.bin","contentBase64":"AAECA/8="}`},
-	} {
-		if w := request("POST", upload.path, ownerToken, "", upload.body); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
-			t.Fatalf("upload captcha required: %d %s", w.Code, w.Body.String())
-		}
-		if w := request("POST", upload.path, ownerToken, "file_write", upload.body); w.Code != 201 {
-			t.Fatalf("upload captcha action: %d %s", w.Code, w.Body.String())
-		}
+	uploadBody := `{"expectedRevision":1,"files":[{"name":"binary.bin","contentBase64":"AAECA/8="}]}`
+	if w := request("POST", "/drives/me/entries", ownerToken, "", uploadBody); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+		t.Fatalf("upload captcha required: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/drives/me/entries", ownerToken, "file_write", uploadBody); w.Code != 201 {
+		t.Fatalf("upload captcha action: %d %s", w.Code, w.Body.String())
 	}
 
 	// Testdata downloads default-allow problem managers (owner, grants,
@@ -110,9 +103,10 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	if w := request("GET", path+"/raw", adminToken, "file_download", ""); w.Code != 200 {
 		t.Fatalf("platform admin default download: %d", w.Code)
 	}
-	// Assets cannot be relabelled as userdata through the drive alias.
-	if w := request("GET", "/drives/me/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != 403 {
-		t.Fatalf("drive category bypass: %d", w.Code)
+	// The old drive-specific download alias was removed; generic downloads
+	// continue to derive authorization from the file registry category.
+	if w := request("GET", "/drives/me/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("legacy drive download alias should be gone: %d", w.Code)
 	}
 	// Testdata of a private problem stays closed to non-managers.
 	private := contestProblemFixture(t, s, owner.String(), "private-file-task", false)
@@ -169,16 +163,5 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 		if w := doJSON(t, s, "POST", "/files", token, body); w.Code != 400 {
 			t.Fatalf("bad upload accepted: %s (%d)", body, w.Code)
 		}
-	}
-	// Historical versions remain tied to their actual owner.
-	node, err := s.storageService.Upload(context.Background(), owner, "file", "text/plain", "old")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = s.storageService.NewVersion(context.Background(), owner, node.ID, "text/plain", "new"); err != nil {
-		t.Fatal(err)
-	}
-	if w := doJSON(t, s, "GET", fmt.Sprintf("/files/%s/raw", node.FileID), token, ""); w.Code != 200 || w.Body.String() != "old" {
-		t.Fatalf("historical download: %d %s", w.Code, w.Body.String())
 	}
 }

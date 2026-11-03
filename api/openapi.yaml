@@ -142,14 +142,19 @@ paths:
     post:
       summary: Download one permission-checked ZIP for the selected entries
       description: |
-        One V3 file_download token for the entire request. Accepts 1–500 entries
-        and at most 200 MiB of total uncompressed content. Exactly one of fileId
-        or text is required per entry. Filenames are safe relative paths and
-        must be unique. Authorizes every file before serving any archive bytes.
+        One V3 file_download token for the entire request. Accepts up to 5,000 archive
+        entries, 500 files and 200 MiB of total uncompressed file content. Exactly one of
+        fileId, text or `directory: true` is required per manual entry. Filenames are safe
+        relative paths and must be unique. Authorizes every file before serving any archive bytes.
         Testdata/problem_file entries require problem view and management;
         userdata requires exact ownership; assets require login.
+        Personal-drive selections may instead provide driveEntryIds; directories are expanded
+        server-side and explicit empty folders are preserved. Archive output is limited to 5,000
+        entries, 500 files and 200 MiB total file content. Exact owner authorization applies.
+        Manual entries may include `{name, directory: true}` to add a directory without file content.
         No idempotency response cache is used for archive bytes.
       security: [{bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50}
       parameters:
         - {name: X-Recaptcha-Token, in: header, required: false, schema: {type: string}}
       requestBody:
@@ -158,7 +163,9 @@ paths:
           application/json:
             schema:
               type: object
-              required: [entries]
+              oneOf:
+                - required: [entries]
+                - required: [driveEntryIds]
               properties:
                 entries:
                   type: array
@@ -167,15 +174,26 @@ paths:
                   items:
                     type: object
                     required: [name]
+                    oneOf:
+                      - required: [fileId]
+                      - required: [text]
+                      - required: [directory]
+                    additionalProperties: false
                     properties:
                       name: {type: string, description: Safe relative ZIP filename}
                       fileId: {type: string, format: uuid}
                       text: {type: string, description: Unsaved inline testcase text, including empty content}
+                      directory: {type: boolean, enum: [true], description: Create this empty or containing directory in the archive; mutually exclusive with fileId/text}
+                driveEntryIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: {type: string, description: Owner-selected personal drive entry UUID; directories expand recursively}
       responses:
         "200": {description: Complete ZIP archive, content: {application/zip: {schema: {type: string, format: binary}}}}
         "400": {description: Invalid or duplicate entry name/content}
         "403": {description: Permission or CAPTCHA denied}
-        "413": {description: Entry count or total content exceeds limit}
+        "413": {description: More than 5,000 archive entries, 500 files or 200 MiB total file content}
   /admin/operations:
     get:
       summary: List reversible business transactions (platform administrators)
@@ -787,153 +805,225 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DriveEnvelope'}
-  /drives/me/nodes:
+  /drives/me/entries:
     get:
-      summary: List drive files (soft-deleted ones carry deletedAt for history)
+      summary: List direct children in the caller's personal drive
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: path, in: query, schema: {type: string, default: ''}, description: Canonical relative directory path; empty is root.}
+        - {name: q, in: query, schema: {type: string, maxLength: 512}}
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
+      responses:
+        '200': {description: Direct child page and current drive revision, content: {application/json: {schema: {$ref: '#/components/schemas/DriveEntriesPageEnvelope'}}}}
+        '404': {description: Directory does not exist}
+    post:
+      summary: Stage and atomically upload multiple personal drive files
+      description: |
+        One operation and one whole-drive snapshot. JSON requests are limited to a 2 MiB body,
+        whether or not an Idempotency-Key is supplied. Multipart requests use repeated `relativePath`
+        text fields immediately before the matching `files` part; the path is canonical and may
+        include folders. Each request is limited to 500 files and 200 MiB total file content;
+        multipart framing may add up to 4 MiB. JSON supports
+        UTF-8 content, base64 content or vetted temporary-host URLs. Objects are staged first;
+        no file registry row or tree prefix is published if any validation/commit fails.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DriveEntriesUploadRequest'}
+          multipart/form-data:
+            schema:
+              type: object
+              required: [expectedRevision, files]
+              properties:
+                expectedRevision: {type: integer, format: int64, minimum: 0}
+                directory: {type: string, default: ''}
+                operationId: {type: string, format: uuid}
+                relativePath: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
+                files: {type: array, minItems: 1, maxItems: 500, items: {type: string, format: binary}}
+      responses:
+        '201': {description: One committed upload operation, content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}}
+        '400': {description: Invalid path or metadata; nothing published}
+        '409': {description: drive_revision_conflict, path_exists, or operation_id_conflict}
+        '413': {description: Request or aggregate file bytes exceed the limit}
+  /drives/me/operations:
+    post:
+      summary: Apply one atomic personal drive tree operation
+      description: Creates, renames, moves, copies or deletes a selection; extraction validates the full archive before committing one operation and is limited to 5,000 entries, 200 MiB per file and 1 GiB total expanded bytes. Explicit empty folders are preserved. `replace` must be explicit to replace destination collisions. A directory cannot be copied or moved into itself or a descendant.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DriveOperationRequest'}
+      responses:
+        '200': {description: Operation committed (no-op operations do not add history), content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}}
+        '400': {description: Invalid selection or invalid_destination}
+        '409': {description: drive_revision_conflict, path_exists, or operation_id_conflict}
+  /drives/me/history:
+    get:
+      summary: Page immutable whole-drive operation history
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/DirectoryPage'}
         - {$ref: '#/components/parameters/DirectoryPageSize'}
-        - {name: showDeleted, in: query, schema: {type: boolean, default: false}, description: Include soft-deleted nodes; immutable file histories remain retained.}
       responses:
-        "200":
-          description: Drive nodes
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/DriveNodeListEnvelope'}
-    post:
-      summary: Upload a file (or a new version when nodeId is given)
-      description: |
-        Supports multipart/form-data with exactly one file (up to 200 MiB),
-        or UTF-8 text / base64 binary in JSON (up to 2 MiB of JSON).
-        Multipart name and nodeId fields must precede file; name defaults to
-        the uploaded filename. Multipart requests do not use JSON idempotency
-        replay and must not be automatically retried after ambiguous failures.
-        Bytes land at a plain UUID key in the configured MinIO bucket; ownership and
-        immutable versions are persisted.  Alternatively pass url: an https
-        direct link on a vetted temp-file host — the server pulls it (same
-        allowlist, 200 MiB bound and import_* error codes as /files/import)
-        and stores the fetched bytes as the node/version.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/DriveUploadRequest'}
-          multipart/form-data:
-            schema:
-              type: object
-              required: [file]
-              additionalProperties: false
-              properties:
-                name: {type: string, maxLength: 255, description: Optional; defaults to the filename. Ignored for an existing node.}
-                nodeId: {type: string, format: uuid, description: Append a new version to a node owned by the caller.}
-                file: {type: string, format: binary}
-      responses:
-        "201":
-          description: Created node or version
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/DriveNodeEnvelope'}
-        "400": {description: Invalid metadata or malformed multipart request; no version is appended.}
-        "403": {description: CAPTCHA failed or the caller does not own the target node.}
-        "413": {description: Uploaded file or request exceeds its size limit.}
-  /drives/me/nodes/delete-batch:
-    post:
-      summary: Atomically hide selected personal-drive nodes
-      description: |
-        One V3 file_write verification for 1 to 10000 input node UUIDs.
-        Duplicates are ignored. Every node must belong to the caller;
-        unknown or foreign nodes reject the entire batch. Already hidden nodes
-        are accepted without adding another history entry. Node history and all
-        immutable file versions remain available for existing version restoration.
-        A successful mutation and its batch audit event commit together.
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [nodeIds]
-              properties:
-                nodeIds: {type: array, minItems: 1, maxItems: 10000, items: {type: string, format: uuid}}
-                reason: {type: string, maxLength: 2048}
-      responses:
-        "200": {description: Standard data envelope with deleted=true, nodeIds and count}
-        "400": {description: Invalid selection or reason; nothing deleted}
-        "401": {description: Authentication required}
-        "403": {description: CAPTCHA required}
-        "404": {description: Unknown node or node not owned by caller; nothing deleted}
-  /drives/me/nodes/{nodeId}:
-    delete:
-      summary: Soft-delete a drive file (history is kept)
-      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
-      parameters:
-        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
-      requestBody:
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/RevisionReason'}
-      responses:
-        "200": {description: Deleted}
-  /drives/me/nodes/{nodeId}/versions:
+        '200': {description: Whole-drive operation page, content: {application/json: {schema: {$ref: '#/components/schemas/DriveHistoryPageEnvelope'}}}}
+  /drives/me/history/{operationId}:
     get:
-      summary: Immutable version history of a drive file
+      summary: Browse one operation's before or after tree snapshot
       security: [{bearerAuth: []}]
       parameters:
-        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: source, in: query, schema: {type: string, enum: [before, after], default: after}}
+        - {name: path, in: query, schema: {type: string, default: ''}}
+        - {name: q, in: query, schema: {type: string, maxLength: 512}}
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
       responses:
-        "200":
-          description: Versions
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/DriveVersionListEnvelope'}
-  /drives/me/nodes/{nodeId}/versions/{versionNo}/restore:
+        '200': {description: Historical snapshot page and filtered changes, content: {application/json: {schema: {$ref: '#/components/schemas/DriveHistoryDetailEnvelope'}}}}
+        '404': {description: Operation or directory is unavailable}
+  /drives/me/history/{operationId}/restore:
     post:
-      summary: Roll the file forward to a historical version (new version, history untouched)
+      summary: Restore selected historical files or folders into the latest drive
+      description: The source selects the operation's before/after snapshot. Restore is a new immutable operation; unrelated current entries remain. Name collisions require explicit replace.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
-        - {name: nodeId, in: path, required: true, schema: {type: string, format: uuid}}
-        - {name: versionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/PrivilegedReason'}
+            schema: {$ref: '#/components/schemas/DriveRestoreRequest'}
       responses:
-        "200":
-          description: New restored version
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/DriveNodeEnvelope'}
-  /drives/me/files/{fileId}/download-url:
+        '200': {description: Restore operation committed, content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}}
+        '400': {description: Invalid selection}
+        '409': {description: drive_revision_conflict, path_exists, or operation_id_conflict}
+  /drives/me/shares:
     get:
-      summary: Authenticated download pointer for the caller's userdata file
-      description: |
-        Compatibility alias of /files/{id}/download-url, restricted to userdata.
-        Historical file versions retain their original owner. Returns no MinIO URL
-        or preview; fetch the returned raw URL with bearer auth and a fresh v3 token.
-        This metadata lookup requires no CAPTCHA; verification happens when fetching bytes.
+      summary: Page all owner-managed personal file shares
+      description: Includes revoked and expired links even when their pinned source entries are no longer in the current drive.
       security: [{bearerAuth: []}]
       parameters:
-        - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: q, in: query, schema: {type: string, maxLength: 512}}
+        - {name: entryId, in: query, schema: {type: string}}
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
       responses:
-        "200":
-          description: Authenticated backend download pointer
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/FileDownloadEnvelope'}
-        "401": {description: Login required}
-        "403": {description: File not owned by caller or not userdata}
-        "404": {description: File missing or deleted}
+        '200': {description: Owner share page, content: {application/json: {schema: {$ref: '#/components/schemas/DriveSharesPageEnvelope'}}}}
+    post:
+      summary: Create a capability link pinned to selected personal drive contents
+      description: Passwords are 8–72 UTF-8 bytes and are never stored or replayed in idempotency records, audit detail, or URLs. The request body is limited to 64 KiB; selected contents are limited to 500 files and 200 MiB. The returned URL is same-origin relative. Folder contents remain pinned until revocation or expiry.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DriveShareCreateRequest'}
+      responses:
+        '201': {description: New share, content: {application/json: {schema: {$ref: '#/components/schemas/DriveShareEnvelope'}}}}
+        '400': {description: Invalid selection, password or expiry}
+        '413': {description: Request body exceeds 64 KiB or pinned contents exceed the share limit}
+  /drives/me/shares/{shareId}:
+    patch:
+      summary: Revoke or re-enable an owner-managed share
+      description: The 4 KiB request body appends an immutable share revision. Setting revoked=false re-enables a revoked link, but does not extend expiry; an expired link remains unavailable.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      parameters: [{name: shareId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revoked]
+              additionalProperties: false
+              properties:
+                revoked: {type: boolean, description: True disables the link; false re-enables it unless expired.}
+                reason: {type: string, maxLength: 2048}
+      responses:
+        '200': {description: Share state appended to immutable owner history}
+        '413': {description: Request body exceeds 4 KiB}
+        '404': {description: Share not owned by caller}
+  /file-shares/{token}:
+    get:
+      summary: Read safe metadata for a public capability link
+      description: Never returns protected filenames or file paths. Expired, revoked and unknown tokens all return the same 404 response.
+      security: []
+      parameters: [{name: token, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses:
+        '200': {description: Capability metadata, content: {application/json: {schema: {$ref: '#/components/schemas/DriveSharePublicEnvelope'}}}}
+        '404': {description: Share unavailable}
+  /file-shares/{token}/download:
+    post:
+      summary: Download files pinned by a public capability link
+      description: Anonymous bearer-free capability endpoint. The 1 KiB request body contains the optional password. Password verification and current revocation/expiry are checked on every request; up to 500 pinned files and 200 MiB stream as one attachment or a bounded ZIP.
+      security: [{recaptchaToken: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50}
+      parameters: [{name: token, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                password: {type: string, maxLength: 72, writeOnly: true}
+      responses:
+        '200': {description: One attachment or a ZIP archive, content: {application/octet-stream: {schema: {type: string, format: binary}}, application/zip: {schema: {type: string, format: binary}}}}
+        '403': {description: Password is incorrect}
+        '404': {description: Share unavailable}
+        '429': {description: Password attempts are rate limited}
+        '413': {description: Request body exceeds 1 KiB}
+  /problems/{slug}/files/operations:
+    post:
+      summary: Apply an atomic tree operation to a problem testdata drive
+      description: Reuses the current draft editor revision and problem-file reference guard. Does not publish the problem.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: true, schema: {type: string}}
+        - {name: X-HsOJ-Revision, in: header, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemFileTreeOperationRequest'}
+      responses:
+        '200': {description: Updated draft file tree; complete-problem publish is separate}
+        '409': {description: Draft revision, reference guard, collision or invalid destination conflict}
+  /problems/{slug}/history/{revisionId}/files/restore:
+    post:
+      summary: Restore selected files from a problem testdata history revision into the draft
+      description: Uses the existing editor version guard and appends a draft file snapshot; never publishes the problem or changes case references.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: problem_write, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: If-Match, in: header, required: true, schema: {type: string}}
+        - {name: X-HsOJ-Revision, in: header, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemFileRestoreRequest'}
+      responses:
+        '200': {description: Updated draft file tree; complete-problem publish is separate}
+        '409': {description: Draft revision, reference guard, collision or invalid destination conflict}
   /posts/{slug}/operations:
     get:
       summary: Immutable operation audit trail of one blog
@@ -3024,7 +3114,7 @@ paths:
         Object keys are plain UUIDs. Assets are exempt from CAPTCHA.
         Upload testdata through /files/upload with problem edit permission and
         reCAPTCHA v3 action file_write. Provide exactly one of content (UTF-8) or
-        contentBase64 (binary). Use /drives/me/nodes for personal userdata files.
+        contentBase64 (binary). Use /drives/me/entries for personal userdata files.
         Testdata file downloads require problem edit permission.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
@@ -8398,12 +8488,13 @@ components:
         reason: {type: string, minLength: 1, maxLength: 2048}
     Drive:
       type: object
-      required: [id, ownerId, name]
+      required: [id, ownerId, name, createdAt, revision]
       properties:
         id: {type: string, format: uuid}
         ownerId: {type: string, format: uuid}
         name: {type: string}
         createdAt: {type: string, format: date-time}
+        revision: {type: integer, format: int64, minimum: 0}
     DriveEnvelope:
       type: object
       required: [data, meta]
@@ -8411,77 +8502,242 @@ components:
         data: {$ref: '#/components/schemas/Drive'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
-    DriveNode:
+    DriveEntry:
       type: object
-      required: [id, driveId, name, fileId, version, size]
+      required: [id, path, name, kind, size, createdAt]
       properties:
-        id: {type: string, format: uuid}
-        driveId: {type: string, format: uuid}
+        id: {type: string, description: Stable tree-entry identity}
+        path: {type: string, description: Canonical path relative to drive root}
         name: {type: string}
-        fileId: {type: string, format: uuid, description: MinIO object uuid (database stores only this id)}
-        version: {type: integer}
-        size: {type: integer, format: int64}
-        deletedAt: {type: string, format: date-time, nullable: true}
-        updatedAt: {type: string, format: date-time}
-    DriveNodeEnvelope:
+        kind: {type: string, enum: [file, directory]}
+        fileId: {type: string, format: uuid, description: Immutable userdata file registry/object UUID; omitted for directories}
+        size: {type: integer, format: int64, minimum: 0}
+        createdAt: {type: string, format: date-time}
+        contentType: {type: string}
+        checksum: {type: string}
+    DriveTreeChange:
       type: object
-      required: [data, meta]
+      required: [kind]
       properties:
-        data: {$ref: '#/components/schemas/DriveNode'}
-        meta: {$ref: '#/components/schemas/RequestMeta'}
-        error: {nullable: true}
-    DriveNodeListEnvelope:
+        kind: {type: string, enum: [add, remove, change]}
+        before: {$ref: '#/components/schemas/DriveEntry'}
+        after: {$ref: '#/components/schemas/DriveEntry'}
+    DriveEntriesPageEnvelope:
       type: object
       required: [data, meta]
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, directory, revision, total, page, pageSize]
           properties:
+            items: {type: array, items: {$ref: '#/components/schemas/DriveEntry'}}
+            directory: {type: string}
+            revision: {type: integer, format: int64, minimum: 0}
+            total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
             pageSize: {type: integer, minimum: 1, maximum: 100}
-            total: {type: integer, minimum: 0}
-            items:
-              type: array
-              items: {$ref: '#/components/schemas/DriveNode'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
-    DriveUploadRequest:
-      type: object
-      oneOf:
-        - required: [content]
-        - required: [contentBase64]
-        - required: [url]
-      additionalProperties: false
-      properties:
-        name: {type: string, maxLength: 255, description: Required for a new text/binary node. Link imports default to the provider filename; existing node names remain unchanged.}
-        contentType: {type: string, default: application/octet-stream}
-        content: {type: string, description: UTF-8 text content stored in MinIO}
-        contentBase64: {type: string, format: byte, description: Binary content; mutually exclusive with content.}
-        url: {type: string, format: uri, description: External-link import — an https direct link on a vetted temp-file host (same allowlist/bounds/import_* errors as /files/import); mutually exclusive with content/contentBase64. The server pulls the bytes and stores them as the new node/version.}
-        nodeId: {type: string, format: uuid, description: Given, uploads a new version of that node instead}
-    DriveVersion:
-      type: object
-      required: [versionNo, fileId, size, createdAt]
-      properties:
-        versionNo: {type: integer}
-        fileId: {type: string, format: uuid}
-        size: {type: integer, format: int64}
-        checksum: {type: string}
-        createdAt: {type: string, format: date-time}
-    DriveVersionListEnvelope:
+    DriveMutationEnvelope:
       type: object
       required: [data, meta]
       properties:
         data:
           type: object
-          required: [items]
+          required: [revision]
           properties:
-            items:
-              type: array
-              items: {$ref: '#/components/schemas/DriveVersion'}
+            revision: {type: integer, format: int64, minimum: 0}
+            items: {type: array, items: {$ref: '#/components/schemas/DriveEntry'}}
+            skipped: {type: integer, minimum: 0, description: Unsupported archive entries skipped by extraction}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    DriveEntriesUploadRequest:
+      type: object
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        directory: {type: string, default: '', description: Existing destination directory; empty is root}
+        operationId: {type: string, format: uuid, description: Optional retry identity. Reuse only for an identical normalized request.}
+        files:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            required: [name]
+            oneOf:
+              - required: [content]
+              - required: [contentBase64]
+            properties:
+              name: {type: string, minLength: 1, maxLength: 4096, description: Canonical relative path; folders may be included}
+              content: {type: string, description: UTF-8 content}
+              contentBase64: {type: string, format: byte, description: Standard base64 bytes}
+              contentType: {type: string}
+        urls:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: object
+            required: [url]
+            properties:
+              url: {type: string, format: uri, description: Vetted temporary-file host URL}
+              name: {type: string, maxLength: 4096, description: Optional canonical relative path override}
+      description: Supply files, urls or both; total combined file content is limited to 200 MiB.
+    DriveOperationRequest:
+      type: object
+      required: [expectedRevision, action]
+      additionalProperties: false
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        action: {type: string, enum: [mkdir, rename, move, copy, delete, extract]}
+        entryIds: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
+        destinationPath: {type: string, description: Existing destination directory; empty is root}
+        name: {type: string, maxLength: 255, description: Required for mkdir and rename}
+        reason: {type: string, maxLength: 2048}
+        replace: {type: boolean, default: false}
+        operationId: {type: string, format: uuid}
+    DriveHistoryItem:
+      type: object
+      required: [id, revision, action, actorId, reason, createdAt, changeCount, fileCount]
+      properties:
+        id: {type: string, format: uuid}
+        revision: {type: integer, format: int64, minimum: 1}
+        action: {type: string, enum: [upload, mkdir, rename, move, copy, delete, extract, restore]}
+        actorId: {type: string, format: uuid}
+        actorName: {type: string}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+        changeCount: {type: integer, minimum: 0}
+        fileCount: {type: integer, minimum: 0}
+        restoredFrom: {type: string, format: uuid}
+    DriveHistoryPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/DriveHistoryItem'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveHistoryDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, changes, directory, revision, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/DriveEntry'}}
+            changes: {type: array, items: {$ref: '#/components/schemas/DriveTreeChange'}}
+            directory: {type: string}
+            revision: {type: integer, format: int64, minimum: 0}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveRestoreRequest:
+      type: object
+      required: [expectedRevision, entryIds]
+      additionalProperties: false
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        entryIds: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
+        source: {type: string, enum: [before, after], default: after}
+        destinationPath: {type: string, description: Optional destination; empty is root}
+        replace: {type: boolean, default: false}
+        reason: {type: string, maxLength: 2048}
+        operationId: {type: string, format: uuid}
+    DriveShareEntry:
+      type: object
+      required: [entryId, path, name, kind, fileCount]
+      properties:
+        entryId: {type: string}
+        path: {type: string}
+        name: {type: string}
+        kind: {type: string, enum: [file, directory]}
+        fileCount: {type: integer, minimum: 0}
+    DriveShare:
+      type: object
+      required: [id, url, passwordRequired, revoked, createdAt, entries]
+      properties:
+        id: {type: string, format: uuid, description: Owner's share record ID}
+        url: {type: string, description: Same-origin relative capability URL; contains no password}
+        passwordRequired: {type: boolean}
+        expiresAt: {type: string, format: date-time, nullable: true}
+        revoked: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        entries: {type: array, items: {$ref: '#/components/schemas/DriveShareEntry'}}
+    DriveSharesPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/DriveShare'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveShareCreateRequest:
+      type: object
+      required: [entryIds]
+      additionalProperties: false
+      properties:
+        entryIds: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
+        password: {type: string, minLength: 8, maxLength: 72, writeOnly: true, description: Optional bcrypt protected capability password}
+        expiresAt: {type: string, format: date-time}
+    DriveShareEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/DriveShare'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveSharePublicEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [id, passwordRequired, fileCount]
+          properties:
+            id: {type: string, format: uuid}
+            passwordRequired: {type: boolean}
+            expiresAt: {type: string, format: date-time, nullable: true}
+            fileCount: {type: integer, minimum: 1, maximum: 500}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemFileTreeOperationRequest:
+      type: object
+      required: [action]
+      additionalProperties: false
+      properties:
+        action: {type: string, enum: [mkdir, rename, move, copy, delete]}
+        entryIds: {type: array, minItems: 1, maxItems: 500, items: {type: string, description: File UUID or stable adapter directory ID}}
+        destinationPath: {type: string}
+        name: {type: string, maxLength: 255}
+        replace: {type: boolean, default: false}
+        operationId: {type: string, format: uuid}
+        reason: {type: string, maxLength: 2048}
+    ProblemFileRestoreRequest:
+      type: object
+      required: [paths]
+      additionalProperties: false
+      properties:
+        paths: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
+        source: {type: string, enum: [before, after], default: after}
+        replace: {type: boolean, default: false}
+        reason: {type: string, maxLength: 2048}
 
     ContentOperation:
       type: object

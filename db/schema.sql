@@ -102,8 +102,14 @@ CREATE OR REPLACE TRIGGER immutable_accounts BEFORE DELETE ON auth.users
 CREATE TABLE IF NOT EXISTS storage.drives (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL, bucket text NOT NULL,
  owner_id uuid NOT NULL UNIQUE REFERENCES auth.users(id) ON DELETE RESTRICT,
+ revision_no bigint NOT NULL DEFAULT 0 CHECK(revision_no >= 0),
+ tree_format_version smallint NOT NULL DEFAULT 1 CHECK(tree_format_version IN (0,1)),
  created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS revision_no bigint NOT NULL DEFAULT 0;
+-- Existing rows are explicitly unconverted until the offline maintenance
+-- command writes a complete snapshot and flips this marker in the same tx.
+ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS tree_format_version smallint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS storage.files (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
  category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file')),
@@ -115,18 +121,31 @@ CREATE TABLE IF NOT EXISTS storage.files (
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
  deleted_at timestamptz
 );
-CREATE TABLE IF NOT EXISTS storage.file_versions (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
- registry_file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
- version_no integer NOT NULL CHECK (version_no > 0), object_key text NOT NULL, checksum text,
- size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0), created_by uuid REFERENCES auth.users(id) ON DELETE RESTRICT,
- created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (file_id, version_no)
+-- Personal drives point at immutable complete tree snapshots. A revision row
+-- captures one user operation and every entry afterward; removed paths remain
+-- in earlier snapshots and the referenced userdata objects stay untouched.
+CREATE TABLE IF NOT EXISTS storage.drive_operations (
+ id uuid PRIMARY KEY, drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE RESTRICT,
+ revision_no bigint NOT NULL CHECK(revision_no > 0), action text NOT NULL CHECK(action IN ('upload','mkdir','rename','move','copy','delete','extract','restore')),
+ actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ reason text NOT NULL DEFAULT '', restored_from uuid REFERENCES storage.drive_operations(id) ON DELETE RESTRICT,
+ request_hash text NOT NULL CHECK(length(request_hash)=64),
+ change_count integer NOT NULL CHECK(change_count >= 0), file_count integer NOT NULL CHECK(file_count >= 0),
+ changes jsonb NOT NULL CHECK(jsonb_typeof(changes)='array'),
+ created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(drive_id,revision_no)
 );
-CREATE TABLE IF NOT EXISTS storage.drive_nodes (
- id uuid PRIMARY KEY DEFAULT gen_random_uuid(), drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE RESTRICT,
- file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
- name text NOT NULL, deleted_at timestamptz, updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE (drive_id, name), UNIQUE (drive_id, file_id)
+CREATE INDEX IF NOT EXISTS drive_operations_head ON storage.drive_operations(drive_id,revision_no DESC);
+CREATE TABLE IF NOT EXISTS storage.drive_operation_entries (
+ operation_id uuid NOT NULL REFERENCES storage.drive_operations(id) ON DELETE RESTRICT,
+ entry_id text NOT NULL, path text NOT NULL, name text NOT NULL,
+ kind text NOT NULL CHECK(kind IN ('file','directory')),
+ file_id uuid REFERENCES storage.files(id) ON DELETE RESTRICT,
+ size_bytes bigint NOT NULL DEFAULT 0 CHECK(size_bytes >= 0), content_type text NOT NULL DEFAULT '', checksum text NOT NULL DEFAULT '',
+ created_at timestamptz NOT NULL, implicit boolean NOT NULL DEFAULT false,
+ PRIMARY KEY(operation_id,path), UNIQUE(operation_id,entry_id),
+ CHECK((kind='file' AND file_id IS NOT NULL) OR (kind='directory' AND file_id IS NULL AND size_bytes=0))
 );
+CREATE INDEX IF NOT EXISTS drive_operation_entry_directory ON storage.drive_operation_entries(operation_id,path text_pattern_ops);
 CREATE INDEX IF NOT EXISTS idx_files_problem_slug ON storage.files(problem_slug) WHERE category = 'problem_file';
 CREATE INDEX IF NOT EXISTS idx_drives_owner ON storage.drives(owner_id);
 
@@ -145,20 +164,21 @@ CREATE OR REPLACE TRIGGER immutable_file_history BEFORE UPDATE OR DELETE ON stor
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_file_objects BEFORE DELETE ON storage.files
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER immutable_file_versions BEFORE UPDATE OR DELETE ON storage.file_versions
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 -- A problem's file space is versioned as a whole. Every request commits one
 -- immutable snapshot; chunks of one upload share an operation_id in the log.
 CREATE TABLE IF NOT EXISTS storage.problem_file_revisions (
  id uuid PRIMARY KEY, problem_slug text NOT NULL,
  revision_no bigint NOT NULL CHECK(revision_no > 0), operation_id uuid NOT NULL,
- action text NOT NULL CHECK(action IN ('upload','import','extract','move','delete','restore','baseline')),
+ action text NOT NULL CHECK(action IN ('upload','import','extract','move','delete','restore','baseline','mkdir','rename','copy')),
  actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  reason text NOT NULL DEFAULT '', restored_from uuid,
  file_count integer NOT NULL CHECK(file_count >= 0), changes jsonb NOT NULL CHECK(jsonb_typeof(changes)='array'),
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(problem_slug,revision_no)
 );
+ALTER TABLE storage.problem_file_revisions DROP CONSTRAINT IF EXISTS problem_file_revisions_action_check;
+ALTER TABLE storage.problem_file_revisions ADD CONSTRAINT problem_file_revisions_action_check
+ CHECK(action IN ('upload','import','extract','move','delete','restore','baseline','mkdir','rename','copy'));
 CREATE INDEX IF NOT EXISTS problem_file_operation ON storage.problem_file_revisions(problem_slug,operation_id,revision_no DESC);
 CREATE TABLE IF NOT EXISTS storage.problem_file_entries (
  revision_id uuid NOT NULL REFERENCES storage.problem_file_revisions(id) ON DELETE RESTRICT,
@@ -179,16 +199,55 @@ CREATE OR REPLACE FUNCTION auth.record_account_history() RETURNS trigger LANGUAG
 BEGIN INSERT INTO auth.account_history(user_id,data) VALUES(NEW.id,to_jsonb(NEW)); RETURN NEW; END $$;
 CREATE OR REPLACE TRIGGER record_account_history AFTER INSERT OR UPDATE ON auth.users FOR EACH ROW EXECUTE FUNCTION auth.record_account_history();
 CREATE OR REPLACE TRIGGER immutable_account_history BEFORE UPDATE OR DELETE ON auth.account_history FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE TABLE IF NOT EXISTS storage.node_history (
- revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,node_id uuid NOT NULL REFERENCES storage.drive_nodes(id) ON DELETE RESTRICT,
- data jsonb NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE OR REPLACE FUNCTION storage.record_node_history() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN INSERT INTO storage.node_history(node_id,data) VALUES(NEW.id,to_jsonb(NEW));RETURN NEW;END $$;
-CREATE OR REPLACE TRIGGER record_node_history AFTER INSERT OR UPDATE ON storage.drive_nodes FOR EACH ROW EXECUTE FUNCTION storage.record_node_history();
-CREATE OR REPLACE TRIGGER immutable_node_history BEFORE UPDATE OR DELETE ON storage.node_history FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER immutable_nodes BEFORE DELETE ON storage.drive_nodes FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_drives BEFORE DELETE ON storage.drives FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_drive_operations BEFORE UPDATE OR DELETE ON storage.drive_operations
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_drive_operation_entries BEFORE UPDATE OR DELETE ON storage.drive_operation_entries
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+-- A share pins a selected file/folder expansion to immutable object UUIDs.
+-- The share UUID itself is the high-entropy capability; passwords are stored
+-- only as bcrypt hashes inside immutable revisions.
+CREATE TABLE IF NOT EXISTS storage.drive_shares (
+ id uuid PRIMARY KEY, capability_id uuid NOT NULL UNIQUE,
+ drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE RESTRICT,
+ head_revision_no integer NOT NULL CHECK(head_revision_no > 0), created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS drive_shares_drive ON storage.drive_shares(drive_id,created_at DESC,id);
+CREATE TABLE IF NOT EXISTS storage.drive_share_revisions (
+ id uuid PRIMARY KEY, share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
+ revision_no integer NOT NULL CHECK(revision_no > 0), actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ password_hash text NOT NULL DEFAULT '', expires_at timestamptz, revoked_at timestamptz,
+ reason text NOT NULL DEFAULT '',
+ created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(share_id,revision_no)
+);
+CREATE INDEX IF NOT EXISTS drive_share_revisions_head ON storage.drive_share_revisions(share_id,revision_no DESC);
+CREATE TABLE IF NOT EXISTS storage.drive_share_revision_entries (
+ revision_id uuid NOT NULL REFERENCES storage.drive_share_revisions(id) ON DELETE RESTRICT,
+ ordinal integer NOT NULL CHECK(ordinal > 0), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
+ archive_path text NOT NULL, name text NOT NULL, size_bytes bigint NOT NULL CHECK(size_bytes >= 0),
+ content_type text NOT NULL, checksum text NOT NULL,
+ PRIMARY KEY(revision_id,ordinal), UNIQUE(revision_id,archive_path)
+);
+CREATE TABLE IF NOT EXISTS storage.drive_share_revision_selections (
+ revision_id uuid NOT NULL REFERENCES storage.drive_share_revisions(id) ON DELETE RESTRICT,
+ ordinal integer NOT NULL CHECK(ordinal > 0), entry_id text NOT NULL, path text NOT NULL,
+ name text NOT NULL, kind text NOT NULL CHECK(kind IN ('file','directory')),
+ file_count integer NOT NULL CHECK(file_count > 0),
+ PRIMARY KEY(revision_id,ordinal), UNIQUE(revision_id,entry_id)
+);
+CREATE TABLE IF NOT EXISTS storage.drive_share_rate_limits (
+ share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
+ client_key text NOT NULL, window_started_at timestamptz NOT NULL,
+ failed_attempts integer NOT NULL CHECK(failed_attempts >= 0),
+ PRIMARY KEY(share_id,client_key)
+);
+CREATE OR REPLACE TRIGGER immutable_drive_share_revisions BEFORE UPDATE OR DELETE ON storage.drive_share_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_drive_share_revision_entries BEFORE UPDATE OR DELETE ON storage.drive_share_revision_entries
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_drive_share_revision_selections BEFORE UPDATE OR DELETE ON storage.drive_share_revision_selections
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_captcha_history BEFORE UPDATE OR DELETE ON auth.captcha_verifications FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 

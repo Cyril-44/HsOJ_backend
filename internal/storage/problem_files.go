@@ -278,7 +278,14 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	if tx == nil {
 		manifest := uuid.New()
 		if s.problemRevisionHook != nil {
-			version, err := s.problemRevisionHook(ctx, nil, actor, slug, manifest, operation, action, reason)
+			expected := 0
+			if receipt := problemReceipt(ctx); receipt != nil {
+				expected = receipt.ExpectedRevision
+			}
+			version, conflict, err := s.problemRevisionHook(ctx, nil, actor, slug, manifest, operation, action, reason, expected)
+			if conflict {
+				return ErrEditorRevisionConflict
+			}
 			if err != nil {
 				return err
 			}
@@ -324,7 +331,15 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	}
 	version := 0
 	if s.problemRevisionHook != nil {
-		version, err = s.problemRevisionHook(ctx, tx, actor, slug, revisionID, operation, action, reason)
+		expected := 0
+		if receipt := problemReceipt(ctx); receipt != nil {
+			expected = receipt.ExpectedRevision
+		}
+		var conflict bool
+		version, conflict, err = s.problemRevisionHook(ctx, tx, actor, slug, revisionID, operation, action, reason, expected)
+		if conflict {
+			return ErrEditorRevisionConflict
+		}
 		if err != nil {
 			return err
 		}

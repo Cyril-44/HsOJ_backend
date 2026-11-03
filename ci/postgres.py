@@ -34,7 +34,8 @@ try:
     result = subprocess.run(['go', 'test', '-race', '-p', '1', './ci/integration',
                              './internal/storage', './internal/problem',
                              './cmd/rebuild-problem-model', './cmd/rename-problem',
-                             './cmd/update-read-indexes', './cmd/migrate-contest-access', '-count=1'],
+                             './cmd/update-read-indexes', './cmd/migrate-contest-access',
+                             './cmd/migrate-drive-tree', '-count=1'],
                             cwd=project, env=env)
     if result.returncode:
         raise SystemExit(result.returncode)

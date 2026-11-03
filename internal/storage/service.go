@@ -1,6 +1,6 @@
 // Package storage owns binary content: objects live in MinIO (bucket
-// hsoj-files) and the database keeps only the file uuid registry plus the
-// cloud-drive tree with immutable per-file version history.  When MinIO or
+// hsoj-files) and PostgreSQL stores immutable file references and whole-tree
+// operation snapshots. When MinIO or
 // the database are unavailable the service degrades to an in-memory
 // registry so development and tests keep working; production attaches both.
 package storage
@@ -34,9 +34,12 @@ const (
 )
 
 var (
-	ErrNotFound  = errors.New("file not found")
-	ErrForbidden = errors.New("permission denied")
-	ErrInvalid   = errors.New("invalid storage request")
+	ErrNotFound         = errors.New("file not found")
+	ErrForbidden        = errors.New("permission denied")
+	ErrInvalid          = errors.New("invalid storage request")
+	ErrSharePassword    = errors.New("share password is incorrect")
+	ErrShareRateLimited = errors.New("share password attempts are rate limited")
+	ErrShareLimit       = errors.New("share exceeds the download size limit")
 )
 
 // FileRecord is the registry entry for one stored object version.
@@ -62,31 +65,11 @@ type FileRecord struct {
 
 // Drive is a user's personal cloud drive.
 type Drive struct {
-	ID        string    `json:"id"`
-	OwnerID   string    `json:"ownerId"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"createdAt"`
-}
-
-// DriveNode is one file entry inside a drive (versions carry history).
-type DriveNode struct {
-	ID        string     `json:"id"`
-	DriveID   string     `json:"driveId"`
-	Name      string     `json:"name"`
-	FileID    string     `json:"fileId"`
-	Version   int        `json:"version"`
-	Size      int64      `json:"size"`
-	DeletedAt *time.Time `json:"deletedAt,omitempty"`
-	UpdatedAt time.Time  `json:"updatedAt"`
-}
-
-// Version is one immutable version of a drive file.
-type Version struct {
-	VersionNo int       `json:"versionNo"`
-	FileID    string    `json:"fileId"`
-	Size      int64     `json:"size"`
-	Checksum  string    `json:"checksum"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID         string    `json:"id"`
+	OwnerID    string    `json:"ownerId"`
+	Name       string    `json:"name"`
+	CreatedAt  time.Time `json:"createdAt"`
+	RevisionNo int64     `json:"revision"`
 }
 
 type Service struct {
@@ -102,10 +85,10 @@ type Service struct {
 
 	files          map[string]*FileRecord
 	drives         map[string]*Drive
-	nodes          map[string]*DriveNode            // nodeID -> node
-	byDrive        map[string][]string              // driveID -> nodeIDs (insertion order)
 	ownerDrives    map[string]string                // ownerID -> driveID
-	versions       map[string][]Version             // fileID -> versions
+	driveSnapshots map[string]map[int64][]TreeEntry // driveID -> revision -> snapshot (isolated fixtures only)
+	driveHistory   map[string][]DriveHistoryItem    // driveID -> operations (isolated fixtures only)
+	driveShares    map[string]*driveShareState
 	problemHistory map[string][]problemFileSnapshot // isolated fixtures only
 }
 
@@ -118,8 +101,9 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 	s := &Service{
 		bucket: bucket, db: db,
 		files: map[string]*FileRecord{}, drives: map[string]*Drive{},
-		nodes: map[string]*DriveNode{}, byDrive: map[string][]string{},
-		ownerDrives: map[string]string{}, versions: map[string][]Version{},
+		ownerDrives:    map[string]string{},
+		driveSnapshots: map[string]map[int64][]TreeEntry{}, driveHistory: map[string][]DriveHistoryItem{},
+		driveShares:     map[string]*driveShareState{},
 		problemHistory:  map[string][]problemFileSnapshot{},
 		durableFallback: db == nil,
 	}
@@ -154,8 +138,60 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM storage.problem_file_revisions)`).Scan(&ready); err != nil {
 			return nil, fmt.Errorf("initialize problem file revisions: %w", err)
 		}
+		if err := validateDriveSchema(db); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
+}
+
+// validateDriveSchema is structural/read-only startup validation. The only
+// data check is the new conversion marker; the runtime never reads legacy
+// drive_nodes/file_versions/node_history formats.
+func validateDriveSchema(db *sql.DB) error {
+	queries := []string{
+		`SELECT id,owner_id,revision_no,tree_format_version FROM storage.drives LIMIT 0`,
+		`SELECT id,drive_id,revision_no,action,actor_id,request_hash,changes FROM storage.drive_operations LIMIT 0`,
+		`SELECT operation_id,entry_id,path,name,kind,file_id,size_bytes,created_at,content_type,checksum,implicit FROM storage.drive_operation_entries LIMIT 0`,
+		`SELECT id,capability_id,drive_id,head_revision_no,created_at FROM storage.drive_shares LIMIT 0`,
+		`SELECT id,share_id,revision_no,actor_id,password_hash,expires_at,revoked_at FROM storage.drive_share_revisions LIMIT 0`,
+		`SELECT revision_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_revision_entries LIMIT 0`,
+		`SELECT revision_id,ordinal,entry_id,path,name,kind,file_count FROM storage.drive_share_revision_selections LIMIT 0`,
+		`SELECT share_id,client_key,window_started_at,failed_attempts FROM storage.drive_share_rate_limits LIMIT 0`,
+	}
+	for _, query := range queries {
+		rows, err := db.Query(query)
+		if err != nil {
+			return fmt.Errorf("initialize personal drive schema; apply the canonical schema and API grants: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("initialize personal drive schema: %w", err)
+		}
+	}
+	var canUpdateDrives, canWriteOperations, canWriteEntries, canUpdateShares, canWriteShareRevisions, canWriteShareEntries, canWriteSelections, canUpdateShareLimits bool
+	if err := db.QueryRow(`SELECT
+	 has_table_privilege(current_user,'storage.drives','UPDATE'),
+	 has_table_privilege(current_user,'storage.drive_operations','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_operation_entries','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_shares','UPDATE'),
+	 has_table_privilege(current_user,'storage.drive_share_revisions','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_share_revision_entries','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_share_revision_selections','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_share_rate_limits','UPDATE')`).Scan(
+		&canUpdateDrives, &canWriteOperations, &canWriteEntries, &canUpdateShares, &canWriteShareRevisions, &canWriteShareEntries, &canWriteSelections, &canUpdateShareLimits); err != nil {
+		return fmt.Errorf("validate personal drive API grants: %w", err)
+	}
+	if !canUpdateDrives || !canWriteOperations || !canWriteEntries || !canUpdateShares || !canWriteShareRevisions || !canWriteShareEntries || !canWriteSelections || !canUpdateShareLimits {
+		return fmt.Errorf("validate personal drive API grants: hsoj_api is missing required INSERT/UPDATE privileges")
+	}
+	var unconverted int
+	if err := db.QueryRow(`SELECT count(*) FROM storage.drives WHERE tree_format_version<>1`).Scan(&unconverted); err != nil {
+		return fmt.Errorf("validate personal drive conversion marker: %w", err)
+	}
+	if unconverted != 0 {
+		return fmt.Errorf("personal drive conversion is incomplete for %d drive(s); run the offline migration before starting the API", unconverted)
+	}
+	return nil
 }
 
 // Put stores content and returns the registry record.  With MinIO attached
@@ -197,6 +233,16 @@ func (s *Service) PutNamed(ctx context.Context, category Category, ownerID uuid.
 // Preparing immutable bytes never publishes a partially completed file batch.
 func (s *Service) PrepareProblemFile(ctx context.Context, owner uuid.UUID, slug, path, content, contentType string) (*FileRecord, error) {
 	return s.prepareObject(ctx, ProblemFile, owner, slug, path, content, contentType)
+}
+
+// PrepareUserData stages immutable personal-drive bytes in object storage but
+// does not register them. Drive batches call this for every file first, then
+// publish all registry rows and one complete tree snapshot in a transaction.
+func (s *Service) PrepareUserData(ctx context.Context, owner uuid.UUID, name, content, contentType string) (*FileRecord, error) {
+	if !validTreePath(name) {
+		return nil, ErrInvalid
+	}
+	return s.prepareObject(ctx, UserData, owner, "", name, content, contentType)
 }
 
 func (s *Service) prepareObject(ctx context.Context, category Category, ownerID uuid.UUID, problemSlug, name, content, contentType string) (*FileRecord, error) {
@@ -312,191 +358,9 @@ func (s *Service) EnsureUserDrive(ctx context.Context, ownerID uuid.UUID, displa
 		return drive, nil
 	}
 	drive := Drive{ID: uuid.NewString(), OwnerID: ownerID.String(),
-		Name: displayName + "'s drive", CreatedAt: time.Now().UTC()}
+		Name: displayName + "'s drive", CreatedAt: time.Now().UTC(), RevisionNo: 0}
 	s.drives[drive.ID] = &drive
 	s.ownerDrives[ownerID.String()] = drive.ID
-	if s.db != nil {
-		_, err := s.db.ExecContext(ctx, `
-			INSERT INTO storage.drives (id, name, bucket, owner_id, created_at)
-			VALUES ($1, $2, $3, $4, now())
-			ON CONFLICT DO NOTHING`,
-			drive.ID, drive.Name, s.bucket, ownerID)
-		if err != nil {
-			return Drive{}, err
-		}
-	}
+	s.driveSnapshots[drive.ID] = map[int64][]TreeEntry{0: {}}
 	return drive, nil
-}
-
-// Upload stores a new drive file (version 1).
-func (s *Service) Upload(ctx context.Context, ownerID uuid.UUID, name, contentType, content string) (DriveNode, error) {
-	if strings.TrimSpace(name) == "" || len(name) > 255 {
-		return DriveNode{}, ErrInvalid
-	}
-	drive, err := s.EnsureUserDrive(ctx, ownerID, "")
-	if err != nil {
-		return DriveNode{}, err
-	}
-	record, err := s.Put(ctx, UserData, ownerID, "", content, contentType)
-	if err != nil {
-		return DriveNode{}, err
-	}
-	node := DriveNode{
-		ID: record.ID, DriveID: drive.ID, Name: name, FileID: record.ID,
-		Version: 1, Size: record.Size, UpdatedAt: time.Now().UTC(),
-	}
-	if err := s.persistVersion(ctx, node, *record, true); err != nil {
-		return DriveNode{}, err
-	}
-	if s.db != nil {
-		return node, nil
-	}
-	s.mu.Lock()
-	s.nodes[node.ID] = &node
-	s.byDrive[drive.ID] = append(s.byDrive[drive.ID], node.ID)
-	s.versions[node.ID] = append(s.versions[node.ID], Version{VersionNo: 1, FileID: record.ID, Size: record.Size, Checksum: record.Checksum, CreatedAt: node.UpdatedAt})
-	s.mu.Unlock()
-	return node, nil
-}
-
-// NewVersion adds another immutable version to an existing drive file.
-func (s *Service) NewVersion(ctx context.Context, ownerID uuid.UUID, nodeID, contentType, content string) (DriveNode, error) {
-	if s.db != nil {
-		return s.sqlNewVersion(ctx, ownerID, nodeID, contentType, content)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	node, ok := s.nodes[nodeID]
-	if !ok {
-		return DriveNode{}, ErrNotFound
-	}
-	drive := s.drives[node.DriveID]
-	if drive == nil || drive.OwnerID != ownerID.String() {
-		return DriveNode{}, ErrForbidden
-	}
-	// Release while uploading; serialize the version transition after the upload.
-	s.mu.Unlock()
-	record, err := s.Put(ctx, UserData, ownerID, "", content, contentType)
-	s.mu.Lock()
-	if err != nil {
-		return DriveNode{}, err
-	}
-	next := *node
-	next.FileID = record.ID
-	next.Version++
-	next.Size = record.Size
-	next.UpdatedAt = time.Now().UTC()
-	next.DeletedAt = nil
-	if err := s.persistVersion(ctx, next, *record, false); err != nil {
-		return DriveNode{}, err
-	}
-	*node = next
-	s.versions[node.ID] = append(s.versions[node.ID], Version{VersionNo: next.Version, FileID: record.ID, Size: record.Size, Checksum: record.Checksum, CreatedAt: next.UpdatedAt})
-	return next, nil
-}
-
-// Nodes lists the drive's files (including soft-deleted ones for history).
-func (s *Service) Nodes(ownerID uuid.UUID) ([]DriveNode, error) {
-	if s.db != nil {
-		return s.sqlNodes(ownerID)
-	}
-	drive, err := s.EnsureUserDrive(context.Background(), ownerID, "")
-	if err != nil {
-		return nil, err
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]DriveNode, 0, len(s.byDrive[drive.ID]))
-	for _, id := range s.byDrive[drive.ID] {
-		out = append(out, *s.nodes[id])
-	}
-	return out, nil
-}
-
-// Versions returns the immutable history of one node's file.
-func (s *Service) Versions(ownerID, nodeID uuid.UUID) ([]Version, error) {
-	if s.db != nil {
-		return s.sqlVersions(ownerID, nodeID)
-	}
-	s.mu.RLock()
-	node, ok := s.nodes[nodeID.String()]
-	s.mu.RUnlock()
-	if !ok {
-		return nil, ErrNotFound
-	}
-	s.mu.RLock()
-	drive := s.drives[node.DriveID]
-	s.mu.RUnlock()
-	if drive.OwnerID != ownerID.String() {
-		return nil, ErrForbidden
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return append([]Version(nil), s.versions[node.ID]...), nil
-}
-
-// Delete soft-deletes a drive file (history stays).
-func (s *Service) Delete(ctx context.Context, ownerID, nodeID uuid.UUID) error {
-	if s.db != nil {
-		return s.sqlDeleteNode(ctx, ownerID, nodeID)
-	}
-	s.mu.RLock()
-	node, ok := s.nodes[nodeID.String()]
-	s.mu.RUnlock()
-	if !ok {
-		return ErrNotFound
-	}
-	s.mu.RLock()
-	drive := s.drives[node.DriveID]
-	s.mu.RUnlock()
-	if drive.OwnerID != ownerID.String() {
-		return ErrForbidden
-	}
-	now := time.Now().UTC()
-	s.mu.Lock()
-	node.DeletedAt = &now
-	s.mu.Unlock()
-	return s.SoftDelete(ctx, node.FileID)
-}
-
-// RestoreVersion rolls the file forward to a historical version by writing
-// it as a NEW version (history is immutable).
-func (s *Service) RestoreVersion(ctx context.Context, ownerID, nodeID uuid.UUID, versionNo int) (DriveNode, error) {
-	versions, err := s.Versions(ownerID, nodeID)
-	if err != nil {
-		return DriveNode{}, err
-	}
-
-	var target Version
-	found := false
-	for _, v := range versions {
-		if v.VersionNo == versionNo {
-			target = v
-			found = true
-		}
-	}
-	if !found {
-		return DriveNode{}, ErrNotFound
-	}
-	var record FileRecord
-	if s.db != nil {
-		record, err = s.fileRow(ctx, target.FileID)
-	} else {
-		s.mu.RLock()
-		f := s.files[target.FileID]
-		if f == nil {
-			err = ErrNotFound
-		} else {
-			record = *f
-		}
-		s.mu.RUnlock()
-	}
-	if err != nil {
-		return DriveNode{}, err
-	}
-	content, err := s.readObject(ctx, record)
-	if err != nil {
-		return DriveNode{}, err
-	}
-	return s.NewVersion(ctx, ownerID, nodeID.String(), record.ContentType, content)
 }
