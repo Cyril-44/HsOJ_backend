@@ -65,7 +65,7 @@ func importFixture(t *testing.T, stub *importStub, captcha bool) (*Server, strin
 			if err := r.ParseForm(); err != nil {
 				t.Error(err)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "score": 0.9, "action": r.Form.Get("response")})
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "hostname": "example.com", "score": 0.9, "action": r.Form.Get("response")})
 		}))
 		t.Cleanup(verifier.Close)
 		cfg.RecaptchaEnabled = true

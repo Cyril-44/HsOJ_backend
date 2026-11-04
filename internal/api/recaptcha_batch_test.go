@@ -24,7 +24,7 @@ func captchaBatchServer(t *testing.T) (*Server, string, *atomic.Int32) {
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		r.ParseForm()
-		json.NewEncoder(w).Encode(map[string]any{"success": true, "action": r.Form.Get("response"), "score": 0.9})
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "hostname": "example.com", "action": r.Form.Get("response"), "score": 0.9})
 	}))
 	t.Cleanup(provider.Close)
 	s := New(config.Config{JWTAccessSecret: "batch-access", JWTRefreshSecret: "batch-refresh", AccessTokenTTL: time.Hour, RefreshTokenTTL: 30 * 24 * time.Hour, RecaptchaEnabled: true, RecaptchaV3SecretKey: "v3", RecaptchaVerifyURL: provider.URL, RecaptchaV3MinScore: 0.5})
@@ -51,14 +51,23 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	get := func(path, bearer, proof string) int {
+	getWithHostAndPeer := func(path, bearer, proof, host, remote string) int {
 		r := httptest.NewRequest("GET", path, nil)
+		if host != "" {
+			r.Host = host
+		}
+		if remote != "" {
+			r.RemoteAddr = remote
+		}
 		r.Header.Set("Authorization", "Bearer "+bearer)
 		r.Header.Set("X-Recaptcha-Proof", proof)
 		w := httptest.NewRecorder()
 
 		s.Router().ServeHTTP(w, r)
 		return w.Code
+	}
+	get := func(path, bearer, proof string) int {
+		return getWithHostAndPeer(path, bearer, proof, "", "")
 	}
 	for i := 0; i < 30; i++ {
 		if got := get("/problems", token, response.Data.Proof); got != 200 {
@@ -78,6 +87,12 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	if got := get("/problems", token, response.Data.Proof+"tampered"); got != 403 {
 		t.Fatal("tampered proof accepted", got)
 	}
+	if got := getWithHostAndPeer("/problems", token, response.Data.Proof, "other.example", ""); got != 403 {
+		t.Fatal("proof crossed transport host", got)
+	}
+	if got := getWithHostAndPeer("/problems", token, response.Data.Proof, "", "192.0.2.99:1234"); got != 403 {
+		t.Fatal("proof crossed client IP", got)
+	}
 	r := httptest.NewRequest("POST", "/problems", strings.NewReader(`{}`))
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Proof", response.Data.Proof)
@@ -86,6 +101,62 @@ func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	s.Router().ServeHTTP(w, r)
 	if w.Code != 403 {
 		t.Fatal("read proof authorized mutation", w.Code)
+	}
+}
+
+func TestReadProofBindsTransportHostWhenConfiguredGoogleHostDiffers(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": true, "hostname": "hsoj.pages.dev",
+			"action": r.Form.Get("response"), "score": 0.9,
+		})
+	}))
+	defer provider.Close()
+	s := New(config.Config{
+		JWTAccessSecret: "read-proof-access", JWTRefreshSecret: "read-proof-refresh",
+		AccessTokenTTL: time.Hour, RefreshTokenTTL: 30 * 24 * time.Hour,
+		RecaptchaEnabled: true, RecaptchaAllowedHostnames: []string{"hsoj.pages.dev"},
+		RecaptchaV3SecretKey: "v3", RecaptchaVerifyURL: provider.URL, RecaptchaV3MinScore: 0.5,
+	})
+	_, bearer := fixUser(t, s, "read-proof-host@example.com")
+
+	exchange := httptest.NewRequest(http.MethodPost, "http://localhost/security/recaptcha/search", nil)
+	exchange.Header.Set("Authorization", "Bearer "+bearer)
+	exchange.Header.Set("X-Recaptcha-Token", "search")
+	exchangeResponse := httptest.NewRecorder()
+	s.Router().ServeHTTP(exchangeResponse, exchange)
+	if exchangeResponse.Code != http.StatusOK {
+		t.Fatalf("proof exchange: %d %s", exchangeResponse.Code, exchangeResponse.Body.String())
+	}
+	var body struct {
+		Data struct {
+			Proof string `json:"proof"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(exchangeResponse.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+
+	get := func(host, remote string) int {
+		r := httptest.NewRequest(http.MethodGet, "http://"+host+"/problems", nil)
+		if remote != "" {
+			r.RemoteAddr = remote
+		}
+		r.Header.Set("Authorization", "Bearer "+bearer)
+		r.Header.Set("X-Recaptcha-Proof", body.Data.Proof)
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := get("localhost", ""); got != http.StatusOK {
+		t.Fatalf("proof should bind the API transport host localhost: %d", got)
+	}
+	if got := get("hsoj.pages.dev", ""); got != http.StatusForbidden {
+		t.Fatalf("proof must not replace its transport-host binding with configured Google hostname: %d", got)
+	}
+	if got := get("localhost", "192.0.2.99:1234"); got != http.StatusForbidden {
+		t.Fatalf("proof should bind the immediate client peer: %d", got)
 	}
 }
 

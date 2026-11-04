@@ -23,7 +23,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		if r.Form.Get("secret") != "v3-secret" {
 			t.Error("download did not select v3 secret")
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "score": 0.9, "action": r.Form.Get("response")})
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "hostname": "example.com", "score": 0.9, "action": r.Form.Get("response")})
 	}))
 	defer verifier.Close()
 	s := New(config.Config{JWTAccessSecret: "a", JWTRefreshSecret: "r", AccessTokenTTL: time.Hour, RefreshTokenTTL: time.Hour, RecaptchaEnabled: true, RecaptchaV3SecretKey: "v3-secret", RecaptchaVerifyURL: verifier.URL, RecaptchaV3MinScore: 0.5})

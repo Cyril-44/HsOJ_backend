@@ -891,15 +891,19 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			}
 			if response.StatusCode/100 != 2 || json.NewDecoder(response.Body).Decode(&result) != nil || !result.Success {
 				s.recordCaptchaFailure(ip)
+				providerHost, hostErr := config.NormalizeRecaptchaHostname(result.Hostname)
+				if hostErr != nil {
+					providerHost = ""
+				}
 				slog.Warn("recaptcha verify rejected by provider",
 					"requestId", httpx.RequestID(r), "action", action, "v3", v3,
-					"host", result.Hostname, "requestHost", r.Host, "status", response.StatusCode)
+					"host", providerHost, "requestHost", r.Host, "status", response.StatusCode)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA verification failed", nil)
 				return
 			}
 			requestHost := strings.ToLower(hostOnly(r.Host))
-			responseHost := strings.ToLower(hostOnly(result.Hostname))
-			if responseHost != "" && responseHost != requestHost {
+			responseHost, hostnameMatches := s.recaptchaHostnameMatch(result.Hostname, r.Host)
+			if !hostnameMatches {
 				s.recordCaptchaFailure(ip)
 				slog.Warn("recaptcha hostname mismatch",
 					"requestId", httpx.RequestID(r), "action", action,
@@ -939,7 +943,32 @@ func hostOnly(host string) string {
 	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 		return parsedHost
 	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	}
 	return host
+}
+
+// recaptchaHostnameMatch checks Google's browser hostname against an exact
+// configured set when present. With no configured set, it falls back to the
+// canonical hostname in the API request authority. Origin and forwarded-host
+// headers are deliberately not consulted.
+func (s *Server) recaptchaHostnameMatch(providerHostname, requestHost string) (string, bool) {
+	providerHostname, err := config.NormalizeRecaptchaHostname(providerHostname)
+	if err != nil {
+		return "", false
+	}
+	if len(s.cfg.RecaptchaAllowedHostnames) == 0 {
+		requestHostname, err := config.NormalizeRecaptchaHostname(hostOnly(requestHost))
+		return providerHostname, err == nil && requestHostname == providerHostname
+	}
+	for _, allowed := range s.cfg.RecaptchaAllowedHostnames {
+		allowed, err := config.NormalizeRecaptchaHostname(allowed)
+		if err == nil && allowed == providerHostname {
+			return providerHostname, true
+		}
+	}
+	return providerHostname, false
 }
 
 func (s *Server) captchaFailureLimited(ip string) bool {

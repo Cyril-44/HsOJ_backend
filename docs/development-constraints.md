@@ -240,3 +240,15 @@ change.
     configured immediate proxy and uses a strict right-to-left X-Forwarded-For
     walk across trusted hops; malformed chains fall back to the socket peer.
     Keep CAPTCHA IP resolution independent from audit IP resolution.
+
+27. Google reCAPTCHA verification requires a non-empty, valid hostname. A
+    non-empty `recaptcha.allowed_hostnames` list (or
+    `RECAPTCHA_ALLOWED_HOSTNAMES`) is an exact set of browser hostnames returned
+    by Google, independent of the API request Host. An empty list falls back to
+    exact comparison with the canonical request hostname. Hostnames are ASCII
+    DNS names, `localhost` or canonical IP literals; normalize case and one
+    trailing dot, and reject ports, URLs, wildcards and comma values in YAML.
+    Do not infer the expected hostname from Origin or forwarded-host headers.
+    Configuration changes require an API restart. Read proofs remain bound to
+    the API transport Host, user, action, IP and expiry even when the Google
+    browser hostname comes from the configured list.

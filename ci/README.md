@@ -89,6 +89,15 @@ multipart，文件内容累计上限 200 MiB。解压展开期间限制 5,000 �
 验证策略与日志筛选回归覆盖：九类操作目录、禁用验证码后仍需身份认证、
 启用时失败拒绝、管理员边界、陈旧修订冲突、初始策略与恢复历史不可改写、
 跨实例即时读取、同名操作的分类隔离、操作人和日期区间组合，以及筛选不拆分整次回滚事务。
+
+CAPTCHA hostname 回归验证 v2/v3 使用精确配置的浏览器域名，即使 API 请求 Host
+是内部地址也可通过；本机 IP host、未配置域名、缺失/非法 Google hostname、伪造
+Origin/X-Forwarded-Host、v3 action/score 与读取 proof 的传输 Host/IP 绑定均有覆盖。
+域名通过 `recaptcha.allowed_hostnames` 或逗号分隔的
+`RECAPTCHA_ALLOWED_HOSTNAMES` 设置；仅精确匹配，不支持通配符。改动配置后重启 API。
+独立运行配置检查：`go test -race ./internal/platform/config -count=1`。CAPTCHA HTTP
+回归运行：
+`go test -race ./internal/api -run '^(TestRecaptchaVersionCredentialsAndProxy|TestRecaptchaFailsClosed|TestRecaptchaEmptyProxyConnectsDirectly|TestRecaptchaConfiguredExactHostnamesV2AndV3|TestRecaptchaWithoutAllowlistRequiresExactRequestHostname|TestRecaptchaPolicyAlignment|TestRecaptchaVerifyTransportRetry|TestReadProofReusesVerificationAndRejectsScopeChanges|TestReadProofBindsTransportHostWhenConfiguredGoogleHostDiffers|TestBatchDownloadOneVerificationAndAllOrNothingPermissions|TestFileDownloadAuthorizationAndCaptcha|TestImportVerifiesBeforeConsumingProviderLink)$' -count=1`。
 所有 PostgreSQL 验证使用独立临时数据库。
 
 题目目录回归验证直接查题库、标签计数、题目标题投影、发布与草稿隔离、

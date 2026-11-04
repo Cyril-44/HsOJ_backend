@@ -23,6 +23,7 @@ type Config struct {
 	AccessTokenTTL, RefreshTokenTTL                            time.Duration
 	WebSocketAllowedOrigins                                    []string
 	RecaptchaEnabled                                           bool
+	RecaptchaAllowedHostnames                                  []string
 	RecaptchaVerifyURL                                         string
 	RecaptchaV2SiteKey, RecaptchaV2SecretKey                   string
 	RecaptchaV3SiteKey, RecaptchaV3SecretKey                   string
@@ -45,6 +46,11 @@ func Load() (Config, error) {
 		if _, err := netip.ParsePrefix(raw); err != nil {
 			return Config{}, fmt.Errorf("auth.trusted_proxy_cidrs must contain valid IP CIDRs")
 		}
+	}
+	var err error
+	cfg.RecaptchaAllowedHostnames, err = normalizeRecaptchaHostnames(cfg.RecaptchaAllowedHostnames)
+	if err != nil {
+		return Config{}, fmt.Errorf("recaptcha.allowed_hostnames: %w", err)
 	}
 	if cfg.RecaptchaEnabled && (cfg.RecaptchaSecret(false) == "" || cfg.RecaptchaSecret(true) == "") {
 		return Config{}, fmt.Errorf("RECAPTCHA_V2_SECRET_KEY and RECAPTCHA_V3_SECRET_KEY are required when reCAPTCHA is enabled")
@@ -94,14 +100,15 @@ type fileConfig struct {
 		RefreshTokenTTL   string   `yaml:"refresh_token_ttl"`
 	} `yaml:"auth"`
 	Recaptcha struct {
-		Enabled     bool    `yaml:"enabled"`
-		V2SiteKey   string  `yaml:"v2_site_key"`
-		V2SecretKey string  `yaml:"v2_secret_key"`
-		V3SiteKey   string  `yaml:"v3_site_key"`
-		V3SecretKey string  `yaml:"v3_secret_key"`
-		Proxy       string  `yaml:"proxy"`
-		VerifyURL   string  `yaml:"verify_url"`
-		V3MinScore  float64 `yaml:"v3_min_score"`
+		Enabled          bool     `yaml:"enabled"`
+		AllowedHostnames []string `yaml:"allowed_hostnames"`
+		V2SiteKey        string   `yaml:"v2_site_key"`
+		V2SecretKey      string   `yaml:"v2_secret_key"`
+		V3SiteKey        string   `yaml:"v3_site_key"`
+		V3SecretKey      string   `yaml:"v3_secret_key"`
+		Proxy            string   `yaml:"proxy"`
+		VerifyURL        string   `yaml:"verify_url"`
+		V3MinScore       float64  `yaml:"v3_min_score"`
 	} `yaml:"recaptcha"`
 }
 
@@ -175,6 +182,9 @@ func applyFile(cfg *Config, path string) error {
 		}
 	}
 	cfg.RecaptchaEnabled = f.Recaptcha.Enabled
+	if f.Recaptcha.AllowedHostnames != nil {
+		cfg.RecaptchaAllowedHostnames = append([]string{}, f.Recaptcha.AllowedHostnames...)
+	}
 	cfg.RecaptchaV2SiteKey = f.Recaptcha.V2SiteKey
 	cfg.RecaptchaV2SecretKey = f.Recaptcha.V2SecretKey
 	cfg.RecaptchaV3SiteKey = f.Recaptcha.V3SiteKey
@@ -221,6 +231,12 @@ func applyEnv(cfg *Config) {
 	cfg.RecaptchaV2SecretKey = env("RECAPTCHA_V2_SECRET_KEY", cfg.RecaptchaV2SecretKey)
 	cfg.RecaptchaV3SiteKey = env("RECAPTCHA_V3_SITE_KEY", cfg.RecaptchaV3SiteKey)
 	cfg.RecaptchaV3SecretKey = env("RECAPTCHA_V3_SECRET_KEY", cfg.RecaptchaV3SecretKey)
+	if raw, ok := os.LookupEnv("RECAPTCHA_ALLOWED_HOSTNAMES"); ok {
+		cfg.RecaptchaAllowedHostnames = []string{}
+		if strings.TrimSpace(raw) != "" {
+			cfg.RecaptchaAllowedHostnames = strings.Split(raw, ",")
+		}
+	}
 	if proxy, ok := os.LookupEnv("RECAPTCHA_PROXY"); ok {
 		cfg.RecaptchaProxy = proxy
 	}
@@ -296,6 +312,80 @@ func splitComma(v string) []string {
 		}
 	}
 	return out
+}
+
+// NormalizeRecaptchaHostname validates and canonicalizes one exact hostname
+// returned by Google or configured as an allowed browser hostname. Ports,
+// URLs, wildcards, Unicode and hostname lists are deliberately rejected.
+func NormalizeRecaptchaHostname(host string) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", fmt.Errorf("hostname is empty")
+	}
+	if strings.HasSuffix(host, ".") {
+		host = strings.TrimSuffix(host, ".")
+		if strings.HasSuffix(host, ".") {
+			return "", fmt.Errorf("hostname has more than one trailing dot")
+		}
+	}
+	if host == "" || strings.ContainsAny(host, "/\\,@[]?#%") {
+		return "", fmt.Errorf("hostname contains an invalid character")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("IP hostname cannot contain a zone")
+		}
+		return addr.String(), nil
+	}
+	if strings.Contains(host, ":") {
+		return "", fmt.Errorf("hostname must not include a port")
+	}
+
+	canonical := strings.ToLower(host)
+	if canonical == "localhost" {
+		return canonical, nil
+	}
+	if len(canonical) > 253 {
+		return "", fmt.Errorf("hostname exceeds the DNS length limit")
+	}
+	for _, label := range strings.Split(canonical, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return "", fmt.Errorf("hostname has an invalid DNS label length")
+		}
+		if !asciiAlphaNumeric(label[0]) || !asciiAlphaNumeric(label[len(label)-1]) {
+			return "", fmt.Errorf("hostname labels must start and end with a letter or digit")
+		}
+		for i := 1; i < len(label)-1; i++ {
+			if !asciiAlphaNumeric(label[i]) && label[i] != '-' {
+				return "", fmt.Errorf("hostname contains an invalid DNS label character")
+			}
+		}
+	}
+	return canonical, nil
+}
+
+func asciiAlphaNumeric(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+}
+
+func normalizeRecaptchaHostnames(hostnames []string) ([]string, error) {
+	if len(hostnames) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(hostnames))
+	normalized := make([]string, 0, len(hostnames))
+	for _, hostname := range hostnames {
+		hostname, err := NormalizeRecaptchaHostname(hostname)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[hostname]; ok {
+			continue
+		}
+		seen[hostname] = struct{}{}
+		normalized = append(normalized, hostname)
+	}
+	return normalized, nil
 }
 
 // RecaptchaSecret selects credentials by captcha version.

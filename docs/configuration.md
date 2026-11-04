@@ -28,7 +28,7 @@ real configuration file to its operating-system owner (`0600`).
 | API | `app_env`, `http_port`, `http_addr`, CORS/WebSocket origins | `DATABASE_URL`, production JWT secrets |
 | Judge | `judge.jobs_stream`, `judge.results_stream` | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
-| reCAPTCHA | enabled flag, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY` |
+| reCAPTCHA | enabled flag, exact `allowed_hostnames`, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY`, `RECAPTCHA_ALLOWED_HOSTNAMES` |
 
 ## Login persistence and proxy protocol
 
@@ -61,9 +61,7 @@ reCAPTCHA v2 and v3 use separate `v2_site_key`/`v2_secret_key` and
 `RECAPTCHA_V2_SITE_KEY`, `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SITE_KEY` and
 `RECAPTCHA_V3_SECRET_KEY`. Site keys are for frontend integration; verification
 selects the secret matching the route's v2/v3 policy. Both secrets are required
-at startup when CAPTCHA is enabled. Legacy `site_key`/`secret_key` and
-`RECAPTCHA_SITE_KEY`/`RECAPTCHA_SECRET_KEY` remain accepted; the legacy secret
-is only a fallback for a missing version-specific secret.
+at startup when CAPTCHA is enabled.
 
 `recaptcha.proxy` (`RECAPTCHA_PROXY`) applies only to verification requests and
 accepts HTTP, HTTPS, SOCKS5 and SOCKS5H proxy URLs. Empty means direct, ignoring
@@ -74,6 +72,36 @@ reject the protected request without retrying directly.
 `RECAPTCHA_V3_MIN_SCORE` must be between 0 and 1. The middleware uses this
 threshold with the expected route action for v3 verification. Route policy
 contracts are described in [`structure.md`](./structure.md).
+
+`recaptcha.allowed_hostnames` is an optional exact list of browser hostnames
+that Google may return after token verification. For example, a request from
+Cloudflare Pages at `hsoj.pages.dev` can reach an API worker whose request
+`Host` is `localhost`; configure the public Pages hostname so verification
+compares Google’s `hsoj.pages.dev` result with that exact value:
+
+```yaml
+recaptcha:
+  allowed_hostnames:
+    - hsoj.pages.dev
+```
+
+When this list is non-empty, the API requires a non-empty, valid Google
+hostname that exactly matches one of its entries. This setting is independent
+of the API request `Host`; `Origin` and forwarded-host headers are ignored.
+Hostnames are trimmed, lowercased and normalized for one optional trailing
+dot. Use ASCII DNS names, `localhost` or IP literals. Wildcards, schemes,
+paths, ports and comma-separated values inside a YAML entry are rejected at
+startup. Restart the API after changing the list.
+
+An omitted or empty list falls back to comparing Google’s required hostname
+with the canonical hostname from the API request `Host`. That lets a direct
+LAN deployment continue to match the hostname used in its browser URL. If one
+API serves both the Pages site and a LAN site with a non-empty list, include
+each exact browser hostname that the Google keys authorize; alternatively,
+use environment-specific configuration so the LAN deployment can use the
+empty-list fallback. `RECAPTCHA_ALLOWED_HOSTNAMES` overrides YAML as a
+comma-separated list; setting it to an empty value restores the request-host
+fallback. These hostnames are configuration, not secrets.
 
 For MinIO, the API uploads objects and serves downloads through authenticated
 backend endpoints; it never returns presigned download URLs. The browser never

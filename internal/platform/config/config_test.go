@@ -203,6 +203,100 @@ func TestRecaptchaSplitConfiguration(t *testing.T) {
 	}
 }
 
+func TestRecaptchaAllowedHostnamesConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`recaptcha:
+  allowed_hostnames:
+    - " HSOJ.Pages.Dev. "
+    - "192.168.0.115"
+    - "2001:0db8:0:0::1"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	unsetEnvForTest(t, "RECAPTCHA_ALLOWED_HOSTNAMES")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"hsoj.pages.dev", "192.168.0.115", "2001:db8::1"}
+	if !reflect.DeepEqual(cfg.RecaptchaAllowedHostnames, want) {
+		t.Fatalf("YAML hostnames = %v, want %v", cfg.RecaptchaAllowedHostnames, want)
+	}
+
+	t.Setenv("RECAPTCHA_ALLOWED_HOSTNAMES", " API.Example.COM. , localhost ")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"api.example.com", "localhost"}; !reflect.DeepEqual(cfg.RecaptchaAllowedHostnames, want) {
+		t.Fatalf("environment hostnames = %v, want %v", cfg.RecaptchaAllowedHostnames, want)
+	}
+
+	t.Setenv("RECAPTCHA_ALLOWED_HOSTNAMES", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.RecaptchaAllowedHostnames) != 0 {
+		t.Fatalf("explicitly empty environment value must restore request-host fallback: %v", cfg.RecaptchaAllowedHostnames)
+	}
+}
+
+func TestRecaptchaAllowedHostnamesRejectInvalidValues(t *testing.T) {
+	for _, hostname := range []string{
+		"*.example.com", "https://example.com", "example.com:443", "example.com/path",
+		"bad_host.example", "foo,bar.example", "-bad.example", "bad-.example",
+		"example..com", "example.com..", "münich.example", "fe80::1%eth0",
+	} {
+		t.Run(hostname, func(t *testing.T) {
+			if _, err := NormalizeRecaptchaHostname(hostname); err == nil {
+				t.Fatalf("invalid hostname %q accepted", hostname)
+			}
+		})
+	}
+
+	for _, hostname := range []string{"hsoj.pages.dev", " HSOJ.Pages.Dev. ", "localhost", "192.168.0.115", "2001:0db8:0:0::1"} {
+		t.Run("valid/"+hostname, func(t *testing.T) {
+			if _, err := NormalizeRecaptchaHostname(hostname); err != nil {
+				t.Fatalf("valid hostname %q rejected: %v", hostname, err)
+			}
+		})
+	}
+
+	for _, yamlValue := range []string{
+		"  allowed_hostnames: [\"*.example.com\"]\n",
+		"  allowed_hostnames: [\"https://example.com\"]\n",
+		"  allowed_hostnames: [\"example.com:443\"]\n",
+		"  allowed_hostnames: [\"foo,bar.example\"]\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("recaptcha:\n"+yamlValue), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CONFIG_FILE", path)
+		unsetEnvForTest(t, "RECAPTCHA_ALLOWED_HOSTNAMES")
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid YAML hostname accepted: %s", yamlValue)
+		}
+	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	value, existed := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if existed {
+			_ = os.Setenv(key, value)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
 func TestRecaptchaRequiresBothSecrets(t *testing.T) {
 	for _, keys := range []string{"", "  v2_secret_key: v2\n", "  v3_secret_key: v3\n"} {
 		path := filepath.Join(t.TempDir(), "config.yaml")

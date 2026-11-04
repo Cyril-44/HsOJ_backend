@@ -16,7 +16,13 @@ info:
     Login/register use V2. Other enabled operations use V3. Existing per-route
     CAPTCHA annotations describe version/action when enabled, not unconditional
     verification requirements. Verification errors never fail open. Same-action GET requests may share a 60-second read proof through
-    X-Recaptcha-Proof; a proof cannot authorize mutations or downloads.
+    X-Recaptcha-Proof; a proof cannot authorize mutations or downloads. Google
+    must return a non-empty hostname. When `recaptcha.allowed_hostnames` (or
+    `RECAPTCHA_ALLOWED_HOSTNAMES`) is configured, the hostname must exactly
+    match one configured browser hostname, independently of the API request
+    Host. An empty list falls back to an exact canonical request-host match.
+    Origin and forwarded-host headers do not select the expected hostname.
+    Read proofs remain bound to the API transport Host, user, action and IP.
     Refresh/logout, public bootstrap and live event streams are CAPTCHA-exempt.
     Result polling is disabled by default and configurable as submission_read.
     Google tokens are acquired at operation time and verified once.

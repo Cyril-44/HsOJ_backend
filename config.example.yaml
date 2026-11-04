@@ -65,6 +65,13 @@ judge:
 # ---------------------------------------------------------------------------
 recaptcha:
   enabled: false
+  # Exact browser hostnames returned by Google (no wildcard, scheme or port).
+  # [] compares Google's hostname to the API request hostname. Set the
+  # production frontend hostname here when a proxy changes the API Host.
+  # RECAPTCHA_ALLOWED_HOSTNAMES accepts a comma-separated override; changes
+  # take effect after restarting the API. An explicitly empty env value uses
+  # the request-host fallback.
+  allowed_hostnames: []
   v2_site_key: ""               # v2 前端站点钥匙；RECAPTCHA_V2_SITE_KEY
   v2_secret_key: ""             # v2 校验密钥；使用 RECAPTCHA_V2_SECRET_KEY 注入
   v3_site_key: ""               # v3 前端站点钥匙；RECAPTCHA_V3_SITE_KEY

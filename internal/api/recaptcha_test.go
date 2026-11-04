@@ -63,8 +63,9 @@ func TestRecaptchaFailsClosed(t *testing.T) {
 		{name: "invalid proxy", proxy: "ftp://localhost", secret: "secret", status: 503},
 		{name: "unreachable proxy", proxy: "http://127.0.0.1:0", secret: "secret", reply: `{"success":true}`, status: 503},
 		{name: "failed provider", secret: "secret", reply: `{"success":false}`, status: 403},
-		{name: "wrong action", v3: true, secret: "secret", reply: `{"success":true,"action":"wrong","score":0.9}`, status: 403},
-		{name: "low score", v3: true, secret: "secret", reply: `{"success":true,"action":"submission","score":0.1}`, status: 403},
+		{name: "missing hostname", secret: "secret", reply: `{"success":true}`, status: 403},
+		{name: "wrong action", v3: true, secret: "secret", reply: `{"success":true,"hostname":"example.com","action":"wrong","score":0.9}`, status: 403},
+		{name: "low score", v3: true, secret: "secret", reply: `{"success":true,"hostname":"example.com","action":"submission","score":0.1}`, status: 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, tc.reply) }))
@@ -93,7 +94,9 @@ func TestRecaptchaFailsClosed(t *testing.T) {
 func TestRecaptchaEmptyProxyConnectsDirectly(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:0")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:0")
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"success":true}`) }))
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"success":true,"hostname":"example.com"}`)
+	}))
 	defer provider.Close()
 	s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaVerifyURL: provider.URL})
 	handler := s.requireRecaptcha("auth", false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
@@ -103,6 +106,80 @@ func TestRecaptchaEmptyProxyConnectsDirectly(t *testing.T) {
 	handler.ServeHTTP(response, req)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("direct verification: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestRecaptchaConfiguredExactHostnamesV2AndV3(t *testing.T) {
+	for _, tc := range []struct {
+		name, requestHost, providerHost string
+		v3                              bool
+		want                            int
+	}{
+		{name: "v2 uses configured browser host through internal API host", requestHost: "localhost", providerHost: "hsoj.pages.dev"},
+		{name: "v3 uses configured browser host through internal API host", requestHost: "localhost", providerHost: "HSOJ.PAGES.DEV.", v3: true},
+		{name: "allowed local IP literal", requestHost: "192.168.0.115:81", providerHost: "192.168.0.115"},
+		{name: "unlisted host rejected despite matching request host and forged headers", requestHost: "evil.example", providerHost: "evil.example", want: http.StatusForbidden},
+		{name: "provider port rejected", requestHost: "hsoj.pages.dev", providerHost: "hsoj.pages.dev:443", want: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true, "hostname": tc.providerHost,
+					"action": "submission", "score": 0.9,
+				})
+			}))
+			defer provider.Close()
+			s := New(config.Config{
+				RecaptchaEnabled: true, RecaptchaAllowedHostnames: []string{" HSOJ.Pages.Dev. ", "192.168.0.115"},
+				RecaptchaV2SecretKey: "v2", RecaptchaV3SecretKey: "v3",
+				RecaptchaVerifyURL: provider.URL, RecaptchaV3MinScore: 0.5,
+			})
+			handler := s.requireRecaptcha("submission", tc.v3)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "http://"+tc.requestHost+"/", nil)
+			req.Header.Set("X-Recaptcha-Token", "token")
+			if tc.name == "unlisted host rejected despite matching request host and forged headers" {
+				req.Header.Set("X-Forwarded-Host", "hsoj.pages.dev")
+				req.Header.Set("Origin", "https://hsoj.pages.dev")
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			want := tc.want
+			if want == 0 {
+				want = http.StatusNoContent
+			}
+			if response.Code != want {
+				t.Fatalf("verification status=%d, want=%d body=%s", response.Code, want, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestRecaptchaWithoutAllowlistRequiresExactRequestHostname(t *testing.T) {
+	for _, tc := range []struct {
+		name, providerReply string
+		want                int
+	}{
+		{name: "same hostname", providerReply: `{"success":true,"hostname":"example.com"}`, want: http.StatusNoContent},
+		{name: "different hostname", providerReply: `{"success":true,"hostname":"other.example"}`, want: http.StatusForbidden},
+		{name: "missing hostname", providerReply: `{"success":true}`, want: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, tc.providerReply) }))
+			defer provider.Close()
+			s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2", RecaptchaVerifyURL: provider.URL})
+			handler := s.requireRecaptcha("auth", false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
+			req.Header.Set("X-Recaptcha-Token", "token")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			if response.Code != tc.want {
+				t.Fatalf("verification status=%d, want=%d body=%s", response.Code, tc.want, response.Body.String())
+			}
+		})
 	}
 }
 
@@ -176,7 +253,7 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 		if r.Form.Get("secret") != "v3-secret" {
 			t.Errorf("policy %s must select the v3 secret", r.Form.Get("response"))
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "score": 0.9, "action": r.Form.Get("response")})
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "hostname": "example.com", "score": 0.9, "action": r.Form.Get("response")})
 	}))
 	defer verifier.Close()
 	s := New(config.Config{
@@ -310,7 +387,7 @@ func TestRecaptchaVerifyTransportRetry(t *testing.T) {
 				return
 			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "hostname": "example.com"})
 	}))
 	defer verifier.Close()
 	s := New(config.Config{
