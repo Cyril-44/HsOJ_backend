@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"net/netip"
 	"strings"
 )
 
@@ -12,19 +11,13 @@ func (s *Server) secureRefreshCookie(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil {
+	peer, ok := remotePeerIP(r)
+	if !ok {
 		return false
 	}
 	proto := r.Header.Values("X-Forwarded-Proto")
 	if len(proto) != 1 || !strings.EqualFold(strings.TrimSpace(proto[0]), "https") {
 		return false
 	}
-	for _, raw := range s.cfg.AuthTrustedProxyCIDRs {
-		prefix, err := netip.ParsePrefix(raw)
-		if err == nil && prefix.Contains(peer.Addr().Unmap()) {
-			return true
-		}
-	}
-	return false
+	return s.isTrustedProxy(peer)
 }

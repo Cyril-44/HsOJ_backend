@@ -17,6 +17,7 @@ import (
 // Sources.  The log viewer offers one checkbox per source.
 const (
 	SourceUser        = "user"        // 账号安全资料（密码/邮箱）
+	SourceAuth        = "auth"        // 登录与访问令牌签发
 	SourcePermissions = "permissions" // 用户权限覆盖（allow/deny/clear）
 	SourceAdmin       = "admin"       // 后台用户管理（角色/封禁）
 	SourceProblem     = "problem"     // 题目生命周期（元数据/删除/恢复/公开/授权）
@@ -29,7 +30,7 @@ const (
 	SourcePastebin = "pastebin"
 )
 
-var Sources = []string{SourceUser, SourcePermissions, SourceAdmin, SourceProblem, SourceTeam, SourceBlog, SourceContest, SourcePastebin}
+var Sources = []string{SourceUser, SourcePermissions, SourceAdmin, SourceProblem, SourceTeam, SourceBlog, SourceContest, SourcePastebin, SourceAuth}
 
 // Event is one audit row; Summary carries a short human-readable zh line.
 type Event struct {

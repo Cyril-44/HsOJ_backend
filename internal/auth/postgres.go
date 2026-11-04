@@ -16,7 +16,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // UseDatabase installs the authoritative account/session repository. Nothing
@@ -83,84 +82,13 @@ func loadAccount(ctx context.Context, q accountQuery, id uuid.UUID, lock bool) (
 }
 
 func (s *Service) sqlRegister(email, password, name string) (User, string, error) {
-	if !s.RegistrationEnabled() {
-		return User{}, "", ErrRegistrationClosed
-	}
-	email, err := normalizeEmail(email)
-	if err != nil {
-		return User{}, "", err
-	}
-	if err := validatePassword(password); err != nil {
-		return User{}, "", err
-	}
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 128 {
-		return User{}, "", ErrInvalidProfile
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return User{}, "", err
-	}
-	ctx := context.Background()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return User{}, "", err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742101)`); err != nil {
-		return User{}, "", err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(742102)`); err != nil {
-		return User{}, "", err
-	}
-	var enabled bool
-	if err := tx.QueryRowContext(ctx, `SELECT registration_enabled FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&enabled); err != nil {
-		return User{}, "", err
-	}
-	if !enabled {
-		return User{}, "", ErrRegistrationClosed
-	}
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth.users)`).Scan(&exists); err != nil {
-		return User{}, "", err
-	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", IsActive: true}
-	if !exists {
-		u.Role = "admin"
-	}
-	profile := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
-	raw, _ := json.Marshal(profile)
-	_, err = tx.ExecContext(ctx, `INSERT INTO auth.users(id,email,display_name,password_hash,role,preferred_locale,profile) VALUES($1,$2,$3,$4,$5,$6,$7)`, u.ID, email, name, string(hash), u.Role, u.PreferredLocale, raw)
-	if err != nil {
-		var pg *pgconn.PgError
-		if errors.As(err, &pg) && pg.Code == "23505" {
-			return User{}, "", ErrEmailExists
-		}
-		return User{}, "", err
-	}
-	revision := ProfileRevision{ID: uuid.New(), RevisionNo: 1, Profile: profile, ChangedBy: u.ID, Reason: "register", CreatedAt: profile.UpdatedAt}
-	raw, _ = json.Marshal(revision)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.profile_revisions(id,user_id,revision_no,data) VALUES($1,$2,1,$3)`, revision.ID, u.ID, raw); err != nil {
-		return User{}, "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return User{}, "", err
-	}
-	return u, s.Refresh(u), nil
+	issued, err := s.sqlRegisterRequest(context.Background(), AuthRequest{}, email, password, name, false)
+	return issued.User, issued.AccessToken, err
 }
 
 func (s *Service) sqlLogin(email, password string) (User, string, error) {
-	x, err := scanAccount(s.db.QueryRow(`SELECT `+accountColumns+` FROM auth.users WHERE email=$1`, strings.ToLower(strings.TrimSpace(email))))
-	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, "", ErrUnauthorized
-	}
-	if err != nil {
-		return User{}, "", err
-	}
-	if !x.user.IsActive || bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
-		return User{}, "", ErrUnauthorized
-	}
-	return x.user, s.Refresh(x.user), nil
+	issued, err := s.sqlLoginRequest(context.Background(), AuthRequest{}, email, password, false)
+	return issued.User, issued.AccessToken, err
 }
 
 func (s *Service) sqlUser(id uuid.UUID) (User, bool) {
@@ -229,38 +157,40 @@ func (s *Service) sqlNewSession(u User) string {
 	return token
 }
 
-func (s *Service) sqlRotate(token string) (User, string, error) {
+func (s *Service) sqlRotateWithStatus(ctx context.Context, token string, request *AuthRequest) (User, string, string, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := jwt.Parse(token, func(*jwt.Token) (any, error) { return []byte(s.refreshSecret), nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	if err != nil || !parsed.Valid {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	claims, ok := parsed.Claims.(jwt.MapClaims)
 	if !ok || claims["typ"] != "refresh" {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
-	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
 	defer tx.Rollback()
 	sub, ok := claims["sub"].(string)
 	if !ok {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	actor, err := uuid.Parse(sub)
 	if err != nil {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	x, err := loadAccount(ctx, tx, actor, true)
 	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	if err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
 	if !x.user.IsActive {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	var user uuid.UUID
 	var expires time.Time
@@ -269,40 +199,64 @@ func (s *Service) sqlRotate(token string) (User, string, error) {
 	var successor sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT user_id,expires_at,revoked_at,successor_hash,successor_token,grace_until FROM auth.sessions WHERE token_hash=$1 FOR UPDATE`, tokenHash(token)).Scan(&user, &expires, &revoked, &successor, &sealed, &grace)
 	if errors.Is(err, sql.ErrNoRows) {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	if err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
 	if claims["sub"] != user.String() || time.Now().After(expires) {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	if revoked.Valid {
 		if !grace.Valid || time.Now().After(grace.Time) || !successor.Valid {
-			return User{}, "", ErrUnauthorized
+			return User{}, "", "", 0, ErrUnauthorized
 		}
 		var usable bool
-		if err := tx.QueryRowContext(ctx, `SELECT revoked_at IS NULL AND expires_at>now() FROM auth.sessions WHERE token_hash=$1`, successor.String).Scan(&usable); err != nil || !usable {
-			return User{}, "", ErrUnauthorized
+		if err := tx.QueryRowContext(ctx, `SELECT revoked_at IS NULL AND expires_at>now() FROM auth.sessions WHERE token_hash=$1`, successor.String).Scan(&usable); err != nil {
+			return User{}, "", "", 0, err
+		}
+		if !usable {
+			return User{}, "", "", 0, ErrUnauthorized
 		}
 		next, err := s.openSession(sealed)
-		return x.user, next, err
+		if err != nil {
+			return User{}, "", "", 0, err
+		}
+		var days int
+		if err := tx.QueryRowContext(ctx, `SELECT persistence_days FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&days); err != nil {
+			return User{}, "", "", 0, err
+		}
+		ttl := time.Duration(days) * 24 * time.Hour
+		if request != nil {
+			if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, "refresh", "grace_replay"); err != nil {
+				return User{}, "", "", 0, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return User{}, "", "", 0, err
+		}
+		return x.user, next, "grace_replay", ttl, nil
 	}
 	var days int
 	if err := tx.QueryRowContext(ctx, `SELECT persistence_days FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&days); err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
 	next, nextExpires := s.mintSession(x.user, time.Duration(days)*24*time.Hour)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.sessions(token_hash,user_id,expires_at) VALUES($1,$2,$3)`, tokenHash(next), user, nextExpires); err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE auth.sessions SET revoked_at=now(),successor_hash=$2,successor_token=$3,grace_until=$4 WHERE token_hash=$1`, tokenHash(token), tokenHash(next), s.sealSession(next), time.Now().Add(rotateGrace)); err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
+	}
+	if request != nil {
+		if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, "refresh", "rotated"); err != nil {
+			return User{}, "", "", 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return User{}, "", err
+		return User{}, "", "", 0, err
 	}
-	return x.user, next, nil
+	return x.user, next, "rotated", time.Duration(days) * 24 * time.Hour, nil
 }
 
 func (s *Service) sqlRevoke(token string) {
@@ -333,59 +287,99 @@ func (s *Service) sqlRevoke(token string) {
 }
 
 func (s *Service) sqlMutateAccount(id uuid.UUID, run func(*account, *sql.Tx) error, changes ...accountChange) (*account, error) {
-	ctx := context.Background()
+	x, _, err := s.sqlMutateAccountWithSession(context.Background(), id, run, nil, "", changes...)
+	return x, err
+}
+
+func (s *Service) sqlMutateAccountWithSession(ctx context.Context, id uuid.UUID, run func(*account, *sql.Tx) error, request *AuthRequest, flow string, changes ...accountChange) (*account, IssuedSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, IssuedSession{}, err
 	}
 	defer tx.Rollback()
 	x, err := loadAccount(ctx, tx, id, true)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrUnauthorized
+		return nil, IssuedSession{}, ErrUnauthorized
 	}
 	if err != nil {
-		return nil, err
+		return nil, IssuedSession{}, err
+	}
+	if request != nil && !x.user.IsActive {
+		return nil, IssuedSession{}, ErrUnauthorized
 	}
 	before := x.user
 	oldRevisions := len(x.revisions)
 	if err := run(x, tx); err != nil {
-		return nil, err
+		return nil, IssuedSession{}, err
 	}
 	profile, err := json.Marshal(x.profile)
 	if err != nil {
-		return nil, err
+		return nil, IssuedSession{}, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE auth.users SET email=$2,display_name=$3,password_hash=$4,role=$5,is_active=$6,preferred_locale=$7,default_code_open=$8,profile=$9 WHERE id=$1`, id, x.user.Email, x.user.DisplayName, string(x.hash), x.user.Role, x.user.IsActive, x.user.PreferredLocale, x.user.DefaultCodeOpen, profile)
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "23505" {
-			return nil, ErrEmailExists
+			return nil, IssuedSession{}, ErrEmailExists
 		}
-		return nil, err
+		return nil, IssuedSession{}, err
 	}
 	for _, revision := range x.revisions[oldRevisions:] {
 		raw, err := json.Marshal(revision)
 		if err != nil {
-			return nil, err
+			return nil, IssuedSession{}, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth.profile_revisions(id,user_id,revision_no,data) VALUES($1,$2,$3,$4)`, revision.ID, id, revision.RevisionNo, raw); err != nil {
-			return nil, err
+			return nil, IssuedSession{}, err
 		}
 	}
 	change := accountChange{id, "account_update", "account change"}
 	source := "user"
+	if request != nil {
+		switch flow {
+		case "email_change", "password_change":
+			change.Action = flow
+			change.Reason = ""
+		}
+	}
 	if len(changes) > 0 {
 		change = changes[0]
 		source = "admin"
 	}
 	detail, _ := json.Marshal(map[string]any{"before": before, "after": x.user})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8)`, uuid.New(), source, change.Action, change.Actor, id.String(), change.Action, change.Reason, detail); err != nil {
-		return nil, err
+	summary := change.Action
+	if request != nil && flow == "email_change" {
+		summary = "修改了账号邮箱"
+	}
+	if request != nil && flow == "password_change" {
+		summary = "修改了账号密码"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8)`, uuid.New(), source, change.Action, change.Actor, id.String(), summary, change.Reason, detail); err != nil {
+		return nil, IssuedSession{}, err
+	}
+	issued := IssuedSession{User: x.user}
+	if request != nil {
+		var days int
+		if err := tx.QueryRowContext(ctx, `SELECT persistence_days FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&days); err != nil {
+			return nil, IssuedSession{}, err
+		}
+		issued.RefreshTTL = time.Duration(days) * 24 * time.Hour
+		issued.AccessToken = s.Refresh(x.user)
+		issued.RefreshToken, err = s.insertSessionTx(ctx, tx, x.user, issued.RefreshTTL)
+		if err != nil {
+			return nil, IssuedSession{}, err
+		}
+		if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, flow, ""); err != nil {
+			return nil, IssuedSession{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, IssuedSession{}, err
 	}
-	return x, nil
+	return x, issued, nil
 }
 
 func revokeUserSessions(tx *sql.Tx, id uuid.UUID) error {

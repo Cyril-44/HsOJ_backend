@@ -164,7 +164,7 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 	if len(history) != 3 || history[0].RevisionNo != 3 || history[1].PersistenceDays != 7 {
 		t.Fatal("restore rewrote settings history")
 	}
-	w = doJSON(t, restarted, http.MethodGet, "/admin/logs", access, "")
+	w = doJSON(t, restarted, http.MethodGet, "/admin/logs?sources=admin", access, "")
 	var envelope struct {
 		Data struct {
 			Items []struct {
@@ -176,7 +176,9 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	if len(envelope.Data.Items) != 2 || envelope.Data.Items[1].Action != "login_settings_update" || envelope.Data.Items[1].TargetID == "" {
+	if len(envelope.Data.Items) != 2 ||
+		envelope.Data.Items[0].Action != "login_settings_restore" || envelope.Data.Items[0].TargetID == "" ||
+		envelope.Data.Items[1].Action != "login_settings_update" || envelope.Data.Items[1].TargetID == "" {
 		t.Fatalf("audit history lost across restart: %s", w.Body.String())
 	}
 }

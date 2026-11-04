@@ -701,21 +701,26 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "email, password and displayName are required", map[string]any{"fields": []string{"email", "password", "displayName"}, "reason": "format"})
 		return
 	}
-	u, t, e := s.auth.Register(x.Email, x.Password, x.DisplayName)
+	issued, e := s.auth.RegisterSession(r.Context(), auth.AuthRequest{IP: s.auditClientIP(r)}, x.Email, x.Password, x.DisplayName)
 	if errors.Is(e, auth.ErrRegistrationClosed) {
 		httpx.Fail(w, r, 403, "registration_closed", "registration is closed", nil)
 		return
 	}
-	if e == auth.ErrInvalidProfile {
+	if errors.Is(e, auth.ErrInvalidProfile) {
 		httpx.Fail(w, r, 400, "invalid_input", "password must be 12-72 characters", map[string]any{"field": "password", "reason": "length"})
 		return
 	}
-	if e != nil {
-		httpx.Fail(w, r, 409, "email_exists", e.Error(), nil)
+	if errors.Is(e, auth.ErrEmailExists) {
+		httpx.Fail(w, r, 409, "email_exists", "email already exists", nil)
 		return
 	}
-	s.setRefreshCookie(w, r, u)
-	httpx.Write(w, r, 201, map[string]any{"user": u, "accessToken": t})
+	if e != nil {
+		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
+		return
+	}
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, s.auditClientIP(r), authFlowRegister, "")
+	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
+	httpx.Write(w, r, 201, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var x struct{ Email, Password string }
@@ -723,13 +728,21 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "email and password are required", map[string]any{"fields": []string{"email", "password"}, "reason": "format"})
 		return
 	}
-	u, t, e := s.auth.Login(x.Email, x.Password)
-	if e != nil {
+	ip := s.auditClientIP(r)
+	issued, e := s.auth.LoginSession(r.Context(), auth.AuthRequest{IP: ip}, x.Email, x.Password)
+	if errors.Is(e, auth.ErrUnauthorized) {
+		s.recordMemoryAuthEvent("login_failure", uuid.Nil, ip, authFlowLogin, "")
 		httpx.Fail(w, r, 401, "invalid_credentials", "email or password is incorrect", map[string]any{"field": "password"})
 		return
 	}
-	s.setRefreshCookie(w, r, u)
-	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": t})
+	if e != nil {
+		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
+		return
+	}
+	s.recordMemoryAuthEvent("login_success", issued.User.ID, ip, authFlowLogin, "")
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowLogin, "")
+	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
+	httpx.Write(w, r, 200, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie("refresh_token")
@@ -737,21 +750,27 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 401, "unauthorized", "refresh token required", nil)
 		return
 	}
-	u, token, err := s.auth.RotateRefreshToken(c.Value)
-	if err != nil {
+	ip := s.auditClientIP(r)
+	issued, err := s.auth.RefreshSession(r.Context(), auth.AuthRequest{IP: ip}, c.Value)
+	if errors.Is(err, auth.ErrUnauthorized) {
 		httpx.Fail(w, r, 401, "unauthorized", "refresh token invalid or replayed", nil)
 		return
 	}
-	s.writeRefreshCookie(w, r, token)
-	httpx.Write(w, r, 200, map[string]any{"user": u, "accessToken": s.auth.Refresh(u), "refreshTokenRotated": token != ""})
-}
-func (s *Server) setRefreshCookie(w http.ResponseWriter, r *http.Request, u auth.User) {
-	s.writeRefreshCookie(w, r, s.auth.NewRefreshToken(u))
+	if err != nil {
+		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
+		return
+	}
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowRefresh, issued.Rotation)
+	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
+	httpx.Write(w, r, 200, map[string]any{"user": issued.User, "accessToken": issued.AccessToken, "refreshTokenRotated": issued.RefreshToken != ""})
 }
 func (s *Server) writeRefreshCookie(w http.ResponseWriter, r *http.Request, token string) {
+	s.writeRefreshCookieWithTTL(w, r, token, s.auth.RefreshTTL())
+}
+
+func (s *Server) writeRefreshCookieWithTTL(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {
 	// The browser sees /api/auth/... behind the proxy. Root scope works with
 	// both direct API requests and deployments using any proxy prefix.
-	ttl := s.auth.RefreshTTL()
 	http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: token, Path: "/", HttpOnly: true, Secure: s.secureRefreshCookie(r), SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()), Expires: time.Now().Add(ttl)})
 	s.expireRefreshCookie(w, r, "/auth")
 }
@@ -1095,23 +1114,30 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "currentPassword and newEmail are required", nil)
 		return
 	}
-	updated, err := s.auth.ChangeEmail(u.ID, x.CurrentPassword, x.NewEmail)
-	if err == auth.ErrUnauthorized {
+	ip := s.auditClientIP(r)
+	issued, err := s.auth.ChangeEmailSession(r.Context(), auth.AuthRequest{IP: ip}, u.ID, x.CurrentPassword, x.NewEmail)
+	if errors.Is(err, auth.ErrUnauthorized) {
 		httpx.Fail(w, r, 401, "invalid_credentials", "currentPassword is incorrect", map[string]any{"field": "password"})
 		return
 	}
-	if err == auth.ErrEmailExists {
-		httpx.Fail(w, r, 409, "email_exists", err.Error(), nil)
+	if errors.Is(err, auth.ErrEmailExists) {
+		httpx.Fail(w, r, 409, "email_exists", "email already exists", nil)
 		return
 	}
-	if err != nil {
+	if errors.Is(err, auth.ErrInvalidProfile) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid email", nil)
 		return
 	}
-	s.auditLog.Record(audit.SourceUser, "email_change", u.ID, "user", u.ID.String(),
-		"修改了账号邮箱", "", map[string]any{"newEmail": x.NewEmail})
-	s.setRefreshCookie(w, r, updated)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"user": updated, "accessToken": s.auth.Refresh(updated)})
+	if err != nil {
+		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
+		return
+	}
+	if s.stateStore == nil {
+		s.auditLog.Record(audit.SourceUser, "email_change", u.ID, "user", u.ID.String(), "修改了账号邮箱", "", nil)
+	}
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowEmailChange, "")
+	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -1123,19 +1149,26 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "currentPassword and newPassword are required", nil)
 		return
 	}
-	err := s.auth.ChangePassword(u.ID, x.CurrentPassword, x.NewPassword)
-	if err == auth.ErrUnauthorized {
+	ip := s.auditClientIP(r)
+	issued, err := s.auth.ChangePasswordSession(r.Context(), auth.AuthRequest{IP: ip}, u.ID, x.CurrentPassword, x.NewPassword)
+	if errors.Is(err, auth.ErrUnauthorized) {
 		httpx.Fail(w, r, 401, "invalid_credentials", "currentPassword is incorrect", map[string]any{"field": "password"})
 		return
 	}
-	if err != nil {
+	if errors.Is(err, auth.ErrInvalidProfile) {
 		httpx.Fail(w, r, 400, "invalid_input", "password must contain at least 12 characters", nil)
 		return
 	}
-	s.auditLog.Record(audit.SourceUser, "password_change", u.ID, "user", u.ID.String(),
-		"修改了账号密码", "", nil)
-	s.setRefreshCookie(w, r, u)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": s.auth.Refresh(u), "passwordChanged": true})
+	if err != nil {
+		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
+		return
+	}
+	if s.stateStore == nil {
+		s.auditLog.Record(audit.SourceUser, "password_change", u.ID, "user", u.ID.String(), "修改了账号密码", "", nil)
+	}
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowPasswordChange, "")
+	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": issued.AccessToken, "passwordChanged": true})
 }
 
 func (s *Server) problems(w http.ResponseWriter, r *http.Request) {

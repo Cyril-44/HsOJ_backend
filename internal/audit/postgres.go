@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"time"
@@ -9,6 +10,25 @@ import (
 )
 
 func NewWithDB(db *sql.DB) *Service { return &Service{db: db} }
+
+// InsertTx appends an audit event using the caller's transaction. Request
+// flows that issue credentials use it so a failed audit write rolls back the
+// corresponding session or account mutation before anything is returned.
+func InsertTx(ctx context.Context, tx *sql.Tx, event Event) error {
+	if event.ID == uuid.Nil {
+		event.ID = uuid.New()
+	}
+	if event.OccurredAt.IsZero() {
+		event.OccurredAt = time.Now().UTC()
+	}
+	raw, err := json.Marshal(event.Detail)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail,occurred_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		event.ID, event.Source, event.Action, event.ActorID, event.TargetType, event.TargetID, event.Summary, event.Reason, raw, event.OccurredAt)
+	return err
+}
 
 func (s *Service) insert(source, action string, actor uuid.UUID, targetType, targetID, summary, reason string, detail map[string]any) {
 	raw, err := json.Marshal(detail)

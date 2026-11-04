@@ -198,19 +198,24 @@ type rotatedToken struct {
 }
 
 func (s *Service) RotateRefreshToken(token string) (User, string, error) {
+	u, next, _, _, err := s.RotateRefreshTokenWithStatus(token)
+	return u, next, err
+}
+
+func (s *Service) RotateRefreshTokenWithStatus(token string) (User, string, string, time.Duration, error) {
 	if s.db != nil {
-		return s.sqlRotate(token)
+		return s.sqlRotateWithStatus(context.Background(), token, nil)
 	}
 	t, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return []byte(s.refreshSecret), nil }, jwt.WithValidMethods([]string{"HS256"}))
 	if err != nil || !t.Valid {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	claims, ok := t.Claims.(jwt.MapClaims)
 	if !ok {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	if typ, _ := claims["typ"].(string); typ != "refresh" {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	sum := sha256.Sum256([]byte(token))
 	key := hex.EncodeToString(sum[:])
@@ -220,28 +225,28 @@ func (s *Service) RotateRefreshToken(token string) (User, string, error) {
 	if !exists {
 		grace, replayed := s.rotated[key]
 		if !replayed || !time.Now().UTC().Before(grace.expires) {
-			return User{}, "", ErrUnauthorized
+			return User{}, "", "", 0, ErrUnauthorized
 		}
 		if claims["sub"] != grace.user.String() {
-			return User{}, "", ErrUnauthorized
+			return User{}, "", "", 0, ErrUnauthorized
 		}
 		acc := s.accountByIDLocked(grace.user)
 		if acc == nil || !acc.user.IsActive {
-			return User{}, "", ErrUnauthorized
+			return User{}, "", "", 0, ErrUnauthorized
 		}
-		return acc.user, grace.next, nil
+		return acc.user, grace.next, "grace_replay", s.refreshTTL, nil
 	}
 	if claims["sub"] != id.String() {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	acc := s.accountByIDLocked(id)
 	if acc == nil || !acc.user.IsActive {
-		return User{}, "", ErrUnauthorized
+		return User{}, "", "", 0, ErrUnauthorized
 	}
 	delete(s.refresh, key)
 	next := s.newRefreshTokenLocked(acc.user)
 	s.rotated[key] = rotatedToken{user: id, next: next, expires: time.Now().UTC().Add(rotateGrace)}
-	return acc.user, next, nil
+	return acc.user, next, "rotated", s.refreshTTL, nil
 }
 
 // RevokeRefreshToken also invalidates a replacement issued during rotation,

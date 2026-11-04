@@ -234,18 +234,7 @@ func (s *Service) sqlPreferences(id uuid.UUID, input PreferencesInput) (User, er
 
 func (s *Service) sqlEmail(id uuid.UUID, password, email string) (User, error) {
 	x, err := s.sqlMutateAccount(id, func(x *account, tx *sql.Tx) error {
-		if bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
-			return ErrUnauthorized
-		}
-		normalized, err := normalizeEmail(email)
-		if err != nil {
-			return err
-		}
-		if x.user.Email != normalized {
-			x.user.Email = normalized
-			return revokeUserSessions(tx, id)
-		}
-		return nil
+		return applyEmailChange(x, tx, id, password, email)
 	})
 	if err != nil {
 		return User{}, err
@@ -255,20 +244,39 @@ func (s *Service) sqlEmail(id uuid.UUID, password, email string) (User, error) {
 
 func (s *Service) sqlPassword(id uuid.UUID, current, next string) error {
 	_, err := s.sqlMutateAccount(id, func(x *account, tx *sql.Tx) error {
-		if bcrypt.CompareHashAndPassword(x.hash, []byte(current)) != nil {
-			return ErrUnauthorized
-		}
-		if err := validatePassword(next); err != nil {
-			return err
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
-		if err != nil {
-			return err
-		}
-		x.hash = hash
-		return revokeUserSessions(tx, id)
+		return applyPasswordChange(x, tx, id, current, next)
 	})
 	return err
+}
+
+func applyEmailChange(x *account, tx *sql.Tx, id uuid.UUID, password, email string) error {
+	if bcrypt.CompareHashAndPassword(x.hash, []byte(password)) != nil {
+		return ErrUnauthorized
+	}
+	normalized, err := normalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	if x.user.Email == normalized {
+		return nil
+	}
+	x.user.Email = normalized
+	return revokeUserSessions(tx, id)
+}
+
+func applyPasswordChange(x *account, tx *sql.Tx, id uuid.UUID, current, next string) error {
+	if bcrypt.CompareHashAndPassword(x.hash, []byte(current)) != nil {
+		return ErrUnauthorized
+	}
+	if err := validatePassword(next); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	x.hash = hash
+	return revokeUserSessions(tx, id)
 }
 
 func (s *Service) sqlCaptcha(ctx context.Context, verification CaptchaVerification) error {

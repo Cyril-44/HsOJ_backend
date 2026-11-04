@@ -10,6 +10,11 @@
 幂等重试及搜索。实时验证启动临时 Unix socket Redis，通过真实 HTTP SSE 接收通知，
 并检查事务 outbox 排空；不连接线上 Redis。已接入 `ci/postgres.py`。
 
+`TestSQLAuthAuditLogs` 覆盖登录成功/失败、注册、刷新及宽限重放、邮箱/密码变更、
+可信代理 IP、审计分类筛选和管理员边界，并检查认证事件没有凭据；
+`TestSQLAuthAuditFailuresRollbackIssuance` 注入审计写入失败，验证账号、会话及刷新
+轮换一起回滚，HTTP 返回 503 且不下发 Cookie。两项都由 `ci/postgres.py` 在隔离库运行。
+
 提交可见性回归覆盖公开记录但不开源、题目 View 拒绝、撤回、历史恢复、仅作者修改、
 团队成员不会隐式读取私有记录，以及比赛/临时提交固定私有。隔离 PostgreSQL 验证
 跨实例即时生效、并发版本冲突、重测保留设置和不可变审计；一次性初始化命令验证

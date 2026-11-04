@@ -691,7 +691,10 @@ paths:
         Immutable audit rows for security-relevant mutations, newest first.
         Sources: user (account security changes — password/email), permissions
         (permission-override batches), admin (role changes and suspensions),
-        problem (problem lifecycle — meta/delete/restore/expose).
+        problem (problem lifecycle — meta/delete/restore/expose), auth (login
+        outcomes and issued access tokens). Authentication event detail records
+        a canonical IP and bounded flow/rotation codes; credential and token
+        values are never included.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/LogSources'}
@@ -1104,7 +1107,9 @@ paths:
         administrator-configured persistence (30 days by default). Secure is
         enabled for direct TLS or a single X-Forwarded-Proto=https value from
         an immediate peer in auth.trusted_proxy_cidrs; plain HTTP is supported
-        in every application environment.
+        in every application environment. Registration and access-token
+        issuance are audited transactionally with the new session. Auth audit
+        details contain the resolved IP and the `register` flow only.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -1132,6 +1137,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        "503": {description: Authentication persistence or audit write failed; account/session were not committed, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /auth/login:
     post:
       parameters:
@@ -1141,7 +1147,10 @@ paths:
         Issues the same persistent refresh cookie as registration. Its Secure
         attribute follows the actual browser protocol, independently of app_env.
         Changing JWT_REFRESH_SECRET invalidates previously issued sessions;
-        normal API restarts with unchanged secrets preserve them.
+        normal API restarts with unchanged secrets preserve them. Successful
+        and failed login checks are audited without the submitted email
+        or credential material; session creation and success events commit
+        together.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -1168,6 +1177,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        "503": {description: Authentication persistence or audit write failed; no session or token was issued, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /auth/logout:
     post:
       parameters:
@@ -1198,9 +1208,13 @@ paths:
         from a configured trusted immediate proxy, not app_env. Proxy protocol
         headers from other peers or ambiguous values are ignored. Refresh
         sessions and the rotation grace window survive API restarts with
-        unchanged JWT secrets.
+        unchanged JWT secrets. Each successful HTTP access-token response is
+        audited with the resolved IP, `refresh` flow, and either `rotated` or
+        `grace_replay`; a grace replay returns the existing successor.
       responses:
         "200": {description: Token refreshed}
+        "401": {description: Refresh cookie is missing or invalid}
+        "503": {description: Session rotation or audit write failed; rotation was rolled back, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /i18n/locales:
     get:
       responses:
@@ -1350,6 +1364,7 @@ paths:
   /auth/email:
     patch:
       summary: Change email after current-password verification
+      description: The account mutation, session revocation/replacement, existing user audit event, and access-token issuance event commit together. Auth audit detail does not contain email values.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1384,9 +1399,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        "503": {description: Account/session persistence or audit write failed; changes were not committed, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /auth/password:
     patch:
       summary: Change password after current-password verification
+      description: The password mutation, session revocation/replacement, existing user audit event, and access-token issuance event commit together. Auth audit detail does not contain credential values.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1415,6 +1432,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        "503": {description: Account/session persistence or audit write failed; changes were not committed, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /users:
     get:
       summary: Public user directory for the users page
@@ -5469,14 +5487,14 @@ components:
       required: [id, source, action, actorId, summary, occurredAt]
       properties:
         id: {type: string, format: uuid}
-        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest, pastebin]}
+        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest, pastebin, auth]}
         action: {type: string, description: Untranslated code name}
-        actorId: {type: string, format: uuid}
+        actorId: {type: string, format: uuid, description: Zero UUID for unauthenticated login failures}
         targetType: {type: string}
         targetId: {type: string}
         summary: {type: string}
         reason: {type: string}
-        detail: {type: object, additionalProperties: true}
+        detail: {type: object, additionalProperties: true, description: Auth details may include canonical ip, flow, and refresh rotation code; no credential or token material}
         occurredAt: {type: string, format: date-time}
     LogActionOption:
       type: object

@@ -226,3 +226,17 @@ change.
     and finite-lived. Reconnect reconciles SQL history; notifications may repeat.
     Reuse existing Markdown sanitization and Redis transports rather than a second
     identity system or in-memory message store.
+
+26. The site-wide audit log records successful and failed login checks,
+    and every access token returned by an HTTP auth flow. Authentication events
+    use the `auth` source and store only a canonical client IP plus bounded flow
+    and refresh-rotation codes; never store passwords, email values, bearer or
+    refresh tokens, token hashes, cookies or request bodies in those events.
+    Unauthenticated failures use the zero UUID actor. Do not create durable
+    anonymous events for missing or invalid refresh cookies. Account/session
+    changes and their success events commit in one PostgreSQL transaction before
+    issuing cookies or access tokens; audit persistence failures return 503 and
+    roll back the operation. Audit IP forwarding is accepted only from a
+    configured immediate proxy and uses a strict right-to-left X-Forwarded-For
+    walk across trusted hops; malformed chains fall back to the socket peer.
+    Keep CAPTCHA IP resolution independent from audit IP resolution.
