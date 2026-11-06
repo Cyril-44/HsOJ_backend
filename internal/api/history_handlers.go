@@ -13,13 +13,13 @@ import (
 )
 
 func (s *Server) adminOperations(w http.ResponseWriter, r *http.Request) {
-	if s.stateStore == nil {
-		httpx.Fail(w, r, 503, "database_required", "database is required", nil)
-		return
-	}
-	filter, err := parseLogFilter(r)
+	filter, err := parseLogFilterOptions(r, false)
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", err.Error(), nil)
+		return
+	}
+	if s.stateStore == nil {
+		httpx.Fail(w, r, 503, "database_required", "database is required", nil)
 		return
 	}
 	page, size := parsePageParams(r, 50, 100)

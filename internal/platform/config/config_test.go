@@ -100,6 +100,35 @@ func TestLoadPortAndAddressOverrides(t *testing.T) {
 	}
 }
 
+func TestAuditGeoIPPathConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	v4YAML := filepath.Join(dir, "v4.xdb")
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("audit:\n  geoip_ipv4_path: "+v4YAML+"\n  geoip_ipv6_path: /from/yaml/v6.xdb\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	unsetEnvForTest(t, "AUDIT_GEOIP_IPV4_PATH")
+	unsetEnvForTest(t, "AUDIT_GEOIP_IPV6_PATH")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuditGeoIPV4Path != v4YAML || cfg.AuditGeoIPV6Path != "/from/yaml/v6.xdb" {
+		t.Fatalf("YAML geo paths = %q %q", cfg.AuditGeoIPV4Path, cfg.AuditGeoIPV6Path)
+	}
+
+	t.Setenv("AUDIT_GEOIP_IPV4_PATH", "/from/env/v4.xdb")
+	t.Setenv("AUDIT_GEOIP_IPV6_PATH", "/from/env/v6.xdb")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuditGeoIPV4Path != "/from/env/v4.xdb" || cfg.AuditGeoIPV6Path != "/from/env/v6.xdb" {
+		t.Fatalf("environment geo paths = %q %q", cfg.AuditGeoIPV4Path, cfg.AuditGeoIPV6Path)
+	}
+}
+
 // TestExampleConfigParsesAndApplies guards config.example.yaml: every key
 // must parse and the documented defaults (bucket, port, stub off) apply.
 func TestExampleConfigParsesAndApplies(t *testing.T) {

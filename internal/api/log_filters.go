@@ -13,8 +13,38 @@ import (
 )
 
 func parseLogFilter(r *http.Request) (audit.Filter, error) {
+	return parseLogFilterOptions(r, true)
+}
+
+func parseLogFilterOptions(r *http.Request, allowGroups bool) (audit.Filter, error) {
 	f := audit.Filter{}
 	q := r.URL.Query()
+	if !allowGroups {
+		for _, value := range q["groups"] {
+			if strings.TrimSpace(value) != "" {
+				return audit.Filter{}, fmt.Errorf("groups are not supported for operation history")
+			}
+		}
+	}
+	seenGroups := map[string]bool{}
+	for _, raw := range q["groups"] {
+		for _, value := range strings.Split(raw, ",") {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if len(value) > 256 || len(seenGroups) >= 200 {
+				return f, fmt.Errorf("invalid groups filter")
+			}
+			if !slices.Contains(audit.Groups, value) {
+				return f, fmt.Errorf("unknown group")
+			}
+			if !seenGroups[value] {
+				f.Groups = append(f.Groups, value)
+				seenGroups[value] = true
+			}
+		}
+	}
 	for name, dst := range map[string]*[]string{"sources": &f.Sources, "actions": &f.Actions, "actorIds": &f.ActorIDs} {
 		seen := map[string]bool{}
 		for _, value := range strings.Split(q.Get(name), ",") {

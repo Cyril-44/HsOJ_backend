@@ -207,6 +207,11 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/LogSources'}
         - {$ref: '#/components/parameters/LogActions'}
+        - name: groups
+          in: query
+          required: false
+          description: Unsupported on restore history. Any non-empty value is rejected instead of broadening a transaction selection.
+          schema: {type: string}
         - {$ref: '#/components/parameters/LogActors'}
         - {$ref: '#/components/parameters/LogFrom'}
         - {$ref: '#/components/parameters/LogTo'}
@@ -701,10 +706,15 @@ paths:
         outcomes and issued access tokens). Authentication event detail records
         a canonical IP and bounded flow/rotation codes; credential and token
         values are never included.
+        Curated groups are ORed with raw source/action selections:
+        account_security is auth or non-drive user events; drive_operations is
+        only user actions with the literal drive_ prefix. Actor and date filters
+        always AND with that union.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/LogSources'}
         - {$ref: '#/components/parameters/LogActions'}
+        - {$ref: '#/components/parameters/LogGroups'}
         - {$ref: '#/components/parameters/LogActors'}
         - {$ref: '#/components/parameters/LogFrom'}
         - {$ref: '#/components/parameters/LogTo'}
@@ -725,6 +735,7 @@ paths:
                       items: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}
                       availableSources: {type: array, items: {type: string}}
                       availableActions: {type: array, items: {$ref: '#/components/schemas/LogActionOption'}}
+                      availableGroups: {type: array, items: {type: string, enum: [account_security, drive_operations]}}
                       total: {type: integer}
                       page: {type: integer}
                       pageSize: {type: integer}
@@ -5277,13 +5288,18 @@ components:
     LogSources:
       name: sources
       in: query
-      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest, pastebin). OR with selected actions; neither supplied means all.
+      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest, pastebin, auth). OR with selected actions/groups; no source, action, or group supplied means all.
       schema: {type: string}
     LogActions:
       name: actions
       in: query
-      description: Comma-separated source:action pairs, case-sensitive. OR with whole categories. Raw action codes come from availableActions, independent of current filters/page.
+      description: Comma-separated source:action pairs, case-sensitive. OR with whole categories/groups. Raw action codes come from availableActions, independent of current filters/page.
       schema: {type: string}
+    LogGroups:
+      name: groups
+      in: query
+      description: Comma-separated and/or repeated curated categories, OR with raw source/action selections. account_security is auth plus user events whose action does not start with literal drive_; drive_operations is only user actions with that literal prefix.
+      schema: {type: string, pattern: '^(account_security|drive_operations)(,(account_security|drive_operations))*$'}
     LogActors:
       name: actorIds
       in: query
@@ -5502,12 +5518,25 @@ components:
         reason: {type: string}
         detail: {type: object, additionalProperties: true, description: Auth details may include canonical ip, flow, and refresh rotation code; no credential or token material}
         occurredAt: {type: string, format: date-time}
+        ipLocation:
+          $ref: '#/components/schemas/AuditIPLocation'
     LogActionOption:
       type: object
       required: [source, action]
       properties:
         source: {type: string}
         action: {type: string, description: Untranslated code name}
+    AuditIPLocation:
+      type: object
+      required: [kind]
+      description: Response-only offline derivation; it is never written to audit detail/history. Private addresses are classified without opening a location database.
+      properties:
+        kind: {type: string, enum: [location, private, unknown]}
+        country: {type: string}
+        countryCode: {type: string}
+        region: {type: string}
+        city: {type: string}
+        isp: {type: string}
     RecaptchaSelection:
       type: object
       required: [revisionNo, enabled]

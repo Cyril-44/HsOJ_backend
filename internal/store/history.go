@@ -63,7 +63,7 @@ func (s *Store) FilteredChanges(ctx context.Context, filter audit.Filter, page, 
 	if err := s.DB.QueryRowContext(ctx, changesCTE()+`SELECT count(*) FROM changes`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.QueryContext(ctx, changesCTE()+`SELECT change_id,actor_id,action,reason,occurred_at,rows,restorable,sources FROM changes`+where+` ORDER BY occurred_at DESC,change_id DESC LIMIT $6 OFFSET $7`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.QueryContext(ctx, changesCTE()+`SELECT change_id,actor_id,action,reason,occurred_at,rows,restorable,sources FROM changes`+where+` ORDER BY occurred_at DESC,change_id DESC LIMIT $7 OFFSET $8`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return nil, 0, err
 	}

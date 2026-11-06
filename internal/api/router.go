@@ -23,6 +23,7 @@ import (
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/platform/iplocation"
 	"hsoj/internal/platform/redisconn"
 	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
@@ -56,6 +57,7 @@ type Server struct {
 	translator     *translate.Translator
 	recaptcha      *recaptcha.Service
 	redis          *redis.Client
+	ipLocations    *iplocation.Resolver
 	idempotency    *idempotencyCache
 	captchaMu      sync.Mutex
 	captchaFailed  map[string][]time.Time
@@ -119,8 +121,12 @@ func newServer(cfg config.Config) (server *Server, err error) {
 
 	// PostgreSQL is the business source of truth; MinIO stores immutable bytes.
 	var stateStore *store.Store
+	var ipLocations *iplocation.Resolver
 	defer func() {
 		if server == nil {
+			if ipLocations != nil {
+				ipLocations.Close()
+			}
 			if stateStore != nil {
 				_ = stateStore.DB.Close()
 			}
@@ -197,6 +203,12 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		}
 	} else {
 		slog.Warn("PostgreSQL not configured; business state and file registry are memory-only")
+	}
+	if cfg.AuditGeoIPV4Path != "" || cfg.AuditGeoIPV6Path != "" {
+		ipLocations, err = iplocation.NewResolver(cfg.AuditGeoIPV4Path, cfg.AuditGeoIPV6Path)
+		if err != nil {
+			return nil, fmt.Errorf("initialize audit GeoIP resolver: %w", err)
+		}
 	}
 	contentService.SetOperationSink(func(operation content.Operation) {
 		auditService.Record(audit.SourceBlog, operation.Action, operation.ActorID, operation.EntityType, operation.EntityID.String(), operation.Action+" "+operation.EntityType, operation.Reason, operation.Detail)
@@ -291,6 +303,7 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		storageService: storageService,
 		translator:     translator,
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
+		ipLocations: ipLocations,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
 		stateStore: stateStore,
 	}
@@ -2261,6 +2274,9 @@ func (s *Server) Close() {
 	}
 	if s.redis != nil {
 		_ = s.redis.Close()
+	}
+	if s.ipLocations != nil {
+		s.ipLocations.Close()
 	}
 	if s.stateStore != nil {
 		_ = s.stateStore.DB.Close()

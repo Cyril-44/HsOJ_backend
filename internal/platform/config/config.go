@@ -19,6 +19,7 @@ type Config struct {
 	JudgeJobsStream, JudgeResultsStream                        string
 	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey, MinIOBucket string
 	MinIOUseSSL                                                bool
+	AuditGeoIPV4Path, AuditGeoIPV6Path                         string
 	JWTAccessSecret, JWTRefreshSecret                          string
 	AccessTokenTTL, RefreshTokenTTL                            time.Duration
 	WebSocketAllowedOrigins                                    []string
@@ -99,6 +100,10 @@ type fileConfig struct {
 		AccessTokenTTL    string   `yaml:"access_token_ttl"`
 		RefreshTokenTTL   string   `yaml:"refresh_token_ttl"`
 	} `yaml:"auth"`
+	Audit struct {
+		GeoIPV4Path string `yaml:"geoip_ipv4_path"`
+		GeoIPV6Path string `yaml:"geoip_ipv6_path"`
+	} `yaml:"audit"`
 	Recaptcha struct {
 		Enabled          bool     `yaml:"enabled"`
 		AllowedHostnames []string `yaml:"allowed_hostnames"`
@@ -158,6 +163,12 @@ func applyFile(cfg *Config, path string) error {
 		cfg.MinIOSecretKey = f.MinIO.SecretKey
 	}
 	cfg.MinIOUseSSL = f.MinIO.UseSSL
+	if f.Audit.GeoIPV4Path != "" {
+		cfg.AuditGeoIPV4Path = f.Audit.GeoIPV4Path
+	}
+	if f.Audit.GeoIPV6Path != "" {
+		cfg.AuditGeoIPV6Path = f.Audit.GeoIPV6Path
+	}
 	if f.Auth.TrustedProxyCIDRs != nil {
 		cfg.AuthTrustedProxyCIDRs = f.Auth.TrustedProxyCIDRs
 	}
@@ -212,6 +223,8 @@ func applyEnv(cfg *Config) {
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
 	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)
 	cfg.MinIOUseSSL = envBool("MINIO_USE_SSL", cfg.MinIOUseSSL)
+	cfg.AuditGeoIPV4Path = env("AUDIT_GEOIP_IPV4_PATH", cfg.AuditGeoIPV4Path)
+	cfg.AuditGeoIPV6Path = env("AUDIT_GEOIP_IPV6_PATH", cfg.AuditGeoIPV6Path)
 	if raw, ok := os.LookupEnv("AUTH_TRUSTED_PROXY_CIDRS"); ok {
 		cfg.AuthTrustedProxyCIDRs = []string{}
 		if strings.TrimSpace(raw) != "" {

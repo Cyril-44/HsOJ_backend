@@ -32,6 +32,7 @@ try:
     dsn = urlunsplit(url._replace(path='/' + name))
     env = {**os.environ, 'LIVE_DATABASE_URL': dsn, 'UNIFIED_MODEL_TEST_DATABASE_URL': dsn}
     result = subprocess.run(['go', 'test', '-race', '-p', '1', './ci/integration',
+                             './internal/audit',
                              './internal/storage', './internal/problem',
                              './cmd/rebuild-problem-model', './cmd/rename-problem',
                              './cmd/update-read-indexes', './cmd/migrate-contest-access',

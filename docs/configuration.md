@@ -29,6 +29,7 @@ real configuration file to its operating-system owner (`0600`).
 | Judge | `judge.jobs_stream`, `judge.results_stream` | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
 | reCAPTCHA | enabled flag, exact `allowed_hostnames`, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY`, `RECAPTCHA_ALLOWED_HOSTNAMES` |
+| Audit GeoIP | `audit.geoip_ipv4_path`, `audit.geoip_ipv6_path` | `AUDIT_GEOIP_IPV4_PATH`, `AUDIT_GEOIP_IPV6_PATH` |
 
 ## Login persistence and proxy protocol
 
@@ -53,6 +54,22 @@ encryption. Use HTTPS for externally accessible deployments. After updating a
 site whose HTTP browser discarded the old Secure cookie, log in once to obtain
 a new persistent cookie. Cookie scope remains `/`, SameSite remains `Lax`, and
 logout expires it through the same protocol handling.
+
+## Audit IP locations
+
+The optional `audit.geoip_ipv4_path` and `audit.geoip_ipv6_path` settings point
+to local ip2region XDB files for their respective canonical address families.
+Their environment overrides are `AUDIT_GEOIP_IPV4_PATH` and
+`AUDIT_GEOIP_IPV6_PATH`; both default to empty. No network location provider is
+used when the paths are empty or when a login/log is read.
+
+The files are read-only reference data. Explicitly configured but missing,
+malformed, or family-mismatched files stop API startup. Locations are derived
+only for the page returned by `/admin/logs`: the canonical IP remains in
+`event.detail.ip`, while `ipLocation` is a response-only DTO. Private, loopback,
+link-local, and unspecified addresses are classified locally without a database
+lookup. Missing or failed lookups return `kind: unknown` rather than fabricated
+geography, and no audit event or history row is modified.
 
 ## Service integrations
 

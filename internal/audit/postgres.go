@@ -57,7 +57,7 @@ func (s *Service) querySQL(filter Filter, page, pageSize int) ([]Event, int) {
 	if err := s.db.QueryRow(`SELECT count(*) FROM audit.events `+where, args...).Scan(&total); err != nil {
 		panic(err)
 	}
-	rows, err := s.db.Query(`SELECT id,source,action,actor_id,target_type,target_id,summary,reason,detail,occurred_at FROM audit.events `+where+` ORDER BY occurred_at DESC,id DESC LIMIT $6 OFFSET $7`, append(args, pageSize, (page-1)*pageSize)...)
+	rows, err := s.db.Query(`SELECT id,source,action,actor_id,target_type,target_id,summary,reason,detail,occurred_at FROM audit.events `+where+` ORDER BY occurred_at DESC,id DESC LIMIT $7 OFFSET $8`, append(args, pageSize, (page-1)*pageSize)...)
 	if err != nil {
 		panic(err)
 	}

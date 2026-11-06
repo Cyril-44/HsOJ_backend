@@ -15,6 +15,13 @@
 `TestSQLAuthAuditFailuresRollbackIssuance` 注入审计写入失败，验证账号、会话及刷新
 轮换一起回滚，HTTP 返回 503 且不下发 Cookie。两项都由 `ci/postgres.py` 在隔离库运行。
 
+审计分组回归覆盖 `account_security` / `drive_operations` 与原 source/action 的
+并集、actor/日期交集、literal `drive_` 前缀、题目 `file_*` 不误入网盘、分页、
+管理员边界和恢复历史拒绝 groups。内存与 HTTP 用例随常规包测试；SQL 分组用例
+需要 `LIVE_DATABASE_URL` 指向由 `db/schema.sql` 初始化的隔离库。IP 归属地回归
+使用测试内生成的小型 XDB fixture，验证离线查询、私有地址、未知/畸形输入、
+并发与关闭，不需要下载或提交正式数据库。
+
 提交可见性回归覆盖公开记录但不开源、题目 View 拒绝、撤回、历史恢复、仅作者修改、
 团队成员不会隐式读取私有记录，以及比赛/临时提交固定私有。隔离 PostgreSQL 验证
 跨实例即时生效、并发版本冲突、重测保留设置和不可变审计；一次性初始化命令验证

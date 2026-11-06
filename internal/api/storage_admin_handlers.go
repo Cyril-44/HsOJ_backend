@@ -12,6 +12,7 @@ import (
 	"hsoj/internal/auth"
 	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/platform/iplocation"
 	"hsoj/internal/storage"
 )
 
@@ -96,8 +97,19 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]bool{"passwordChanged": true})
 }
 
+type adminLogItem struct {
+	audit.Event
+	IPLocation *iplocation.Location `json:"ipLocation,omitempty"`
+}
+
+func auditEventIP(event audit.Event) string {
+	ip, _ := event.Detail["ip"].(string)
+	return ip
+}
+
 // adminLogs serves the site-wide audit log: one random-access page plus the
-// total, optionally filtered to a comma-separated source list.
+// total, optionally filtered to comma-separated source, action, and curated
+// group lists. IP locations are derived only for the returned page.
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
 	filter, err := parseLogFilter(r)
 	if err != nil {
@@ -106,9 +118,15 @@ func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	page, pageSize := parsePageParams(r, 50, 100)
 	items, total := s.auditLog.QueryFiltered(filter, page, pageSize)
+	dtoItems := make([]adminLogItem, 0, len(items))
+	for _, item := range items {
+		dto := adminLogItem{Event: item, IPLocation: s.ipLocations.Locate(auditEventIP(item))}
+		dtoItems = append(dtoItems, dto)
+	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{
-		"items": items, "total": total, "page": page, "pageSize": pageSize,
+		"items": dtoItems, "total": total, "page": page, "pageSize": pageSize,
 		"availableSources": audit.Sources, "availableActions": s.auditLog.ActionOptions(),
+		"availableGroups": audit.Groups,
 	})
 }
 

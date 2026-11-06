@@ -252,3 +252,15 @@ change.
     Configuration changes require an API restart. Read proofs remain bound to
     the API transport Host, user, action, IP and expiry even when the Google
     browser hostname comes from the configured list.
+
+28. Audit-log grouping must use the literal `drive_` prefix when distinguishing
+    personal-drive operations from account-security `user` events; SQL must not
+    use an unescaped `LIKE 'drive_%'` pattern. `/admin/logs` unions curated
+    groups with raw source/action selections before ANDing actor/date filters,
+    while `/admin/operations` rejects any non-empty group because grouped
+    restore selection could split or broaden a transaction. Authentication and
+    account events retain the canonical client IP only in audit
+    `event.detail.ip`; any location is derived offline from configured ip2region
+    data solely for the returned `/admin/logs` page and must never be persisted
+    in a top-level event field or audit history. Private addresses are labeled
+    locally, and absent/failing lookups are unknown rather than fabricated.
