@@ -44,3 +44,18 @@ UNIFIED_MODEL_HTTP_BENCH=1 \
 第二组命令会向指定测试库添加规模 fixture。查询计划可通过
 `UNIFIED_MODEL_QUERY_PLAN` 指定的私有文件保存。新库的索引已包含在 `db/schema.sql`；
 `go run ./cmd/update-read-indexes` 供维护账户并发补索引，应用账户不需要 DDL 权限。
+
+## 内容修订历史索引
+
+当前帖子、讨论和回复读取无需这些索引即可工作；大修订历史会受益于按资源和修订号
+倒序读取的索引。索引定义同时存在于 `db/schema.sql` 和
+`internal/store/read_indexes.sql`。在已有数据库上，必须由 PostgreSQL 表所有者并发
+安装；此操作不改写业务数据，也不重建表：
+
+```bash
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d "$DATABASE_NAME" \
+  < /home/cyril/HsOJ/api/internal/store/read_indexes.sql
+```
+
+应用角色没有创建这些索引的权限。部署完成后可运行
+`go run ./cmd/update-read-indexes -check` 检查索引是否有效。

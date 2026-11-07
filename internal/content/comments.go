@@ -29,7 +29,17 @@ type Reply struct {
 
 type ReplyView struct {
 	Reply
-	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
+	AuthorDisplayName string           `json:"authorDisplayName,omitempty"`
+	ChildCount        int              `json:"childCount"`
+	Parent            *ReplyParentView `json:"parent,omitempty"`
+}
+
+// ReplyParentView contains only the parent floor metadata needed to jump to it.
+type ReplyParentView struct {
+	ID                uuid.UUID `json:"id"`
+	Floor             int       `json:"floor"`
+	AuthorID          uuid.UUID `json:"authorId"`
+	AuthorDisplayName string    `json:"authorDisplayName,omitempty"`
 }
 
 type ReplyRevision struct {
@@ -198,12 +208,19 @@ func (s *Service) replyRevisions(store *replyStore, actor, replyID uuid.UUID) ([
 	if !ok {
 		return nil, ErrNotFound
 	}
-	// Revision history is visible to the author and to domain moderators
-	// (audit); ordinary readers only ever see active replies in lists.
-	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+	if !s.canViewReplyLocked(store, actor, stored) {
 		return nil, ErrForbidden
 	}
 	return append([]ReplyRevision(nil), stored.revisions...), nil
+}
+
+func (s *Service) canViewReplyLocked(store *replyStore, actor uuid.UUID, stored *storedReply) bool {
+	if store == &s.commentStore {
+		post := s.posts[stored.targetID]
+		return post != nil && s.canReadPostLocked(actor, post)
+	}
+	thread := s.discussions[stored.targetID]
+	return thread != nil && s.canReadDiscussionLocked(actor, thread)
 }
 
 // restoreReplyRevision creates a new active revision copied from a
@@ -249,12 +266,25 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 // by the caller (blog visibility or discussion readability); the floor store
 // additionally accepts any active reader of the thread.
 func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) {
+	if query.Page == 0 && query.PageSize == 0 && query.Cursor == "" {
+		query.Page = 1
+		query.PageSize = defaultPageSize
+	}
 	query, offset, err := normalizeListQuery(query)
 	if err != nil {
 		return Page{}, err
 	}
 	if query.Sort != "floor" && query.Sort != "createdAt" {
 		return Page{}, ErrInvalidInput
+	}
+	if query.View == "" {
+		query.View = "linear"
+	}
+	if query.View != "linear" && query.View != "tree" {
+		return Page{}, ErrInvalidInput
+	}
+	if query.View == "tree" && query.Q == "" && query.ParentID == nil {
+		query.ParentID = ptrUUID(uuid.Nil)
 	}
 	needle := strings.ToLower(query.Q)
 	s.mu.RLock()
@@ -277,6 +307,9 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 		views = append(views, stored.view(s.names))
 	}
 	s.mu.RUnlock()
+	for i := range views {
+		views[i] = s.decorateReply(store, views[i])
+	}
 	sort.Slice(views, func(i, j int) bool {
 		cmp := compareReplies(views[i], views[j], query.Sort)
 		if query.Order == "desc" {
@@ -294,6 +327,22 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 		next = encodeCursor(end)
 	}
 	return Page{Items: views[offset:end], NextCursor: next, Total: len(views), Page: query.Page, PageSize: query.PageSize}, nil
+}
+
+func ptrUUID(id uuid.UUID) *uuid.UUID { return &id }
+
+func (s *Service) decorateReply(store *replyStore, view ReplyView) ReplyView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, child := range store.items {
+		if child.ParentID == view.ID && child.State == StateActive {
+			view.ChildCount++
+		}
+	}
+	if parent, ok := store.items[view.ParentID]; ok && parent.State == StateActive {
+		view.Parent = &ReplyParentView{ID: parent.ID, Floor: parent.Floor, AuthorID: parent.AuthorID, AuthorDisplayName: s.names.DisplayName(parent.AuthorID)}
+	}
+	return view
 }
 
 func compareReplies(a, b ReplyView, key string) int {

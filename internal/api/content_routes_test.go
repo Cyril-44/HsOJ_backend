@@ -107,6 +107,10 @@ func TestBlogHTTPFlow(t *testing.T) {
 	if err := json.Unmarshal(record.Body.Bytes(), &history); err != nil || len(history.Data.Items) != 2 {
 		t.Fatalf("revisions: %s (%v)", record.Body.String(), err)
 	}
+	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour/revisions?page=9223372036854775807&pageSize=100", authorToken, "")
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("overflowing history page should be rejected: %d %s", record.Code, record.Body.String())
+	}
 	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/revisions/"+history.Data.Items[0].ID+"/restore",
 		authorToken, `{"reason":"rollback wording"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":3`) {
@@ -178,11 +182,11 @@ func TestBlogCommentsSearchAndSortHTTP(t *testing.T) {
 		t.Fatalf("floor sort: %d %s", record.Code, record.Body.String())
 	}
 	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?authorId="+otherID.String(), commenterToken, "")
-	if !strings.Contains(record.Body.String(), `"floor":2`) || strings.Contains(record.Body.String(), `"floor":1`) {
+	if !strings.Contains(record.Body.String(), `"total":1`) || !strings.Contains(record.Body.String(), `"floor":2`) {
 		t.Fatalf("author filter: %s", record.Body.String())
 	}
 	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?parentId="+first.Data.ID, commenterToken, "")
-	if !strings.Contains(record.Body.String(), `"floor":3`) || strings.Contains(record.Body.String(), `"floor":1`) {
+	if !strings.Contains(record.Body.String(), `"total":1`) || !strings.Contains(record.Body.String(), `"floor":3`) {
 		t.Fatalf("branch filter: %s", record.Body.String())
 	}
 
@@ -204,14 +208,22 @@ func TestBlogCommentsSearchAndSortHTTP(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"state":"active"`) {
 		t.Fatalf("restore comment: %d %s", record.Code, record.Body.String())
 	}
-	// Revision history is author/moderator-only.
+	// Revision history follows current parent-blog visibility.
 	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions", otherToken, "")
-	if record.Code != http.StatusForbidden {
-		t.Fatalf("stranger revisions: %d", record.Code)
+	if record.Code != http.StatusOK {
+		t.Fatalf("authorized blog viewer revisions: %d", record.Code)
 	}
 	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions", commenterToken, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":1`) {
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":1`) || strings.Contains(record.Body.String(), `"body"`) {
 		t.Fatalf("author revisions: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions/1", otherToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revision":{"id"`) || !strings.Contains(record.Body.String(), `"body":`) {
+		t.Fatalf("viewer revision detail: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID, otherToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"childCount":1`) {
+		t.Fatalf("reply detail metadata: %d %s", record.Code, record.Body.String())
 	}
 }
 

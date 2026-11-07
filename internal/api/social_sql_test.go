@@ -54,33 +54,30 @@ func TestSQLSocialModules(t *testing.T) {
 		var p social.Paste
 		json.Unmarshal(req("POST", "/pastes", token, social.PasteInput{Body: "# Private\noriginal", ExpectedVersion: 0}, 200), &p)
 		path := "/pastes/" + p.ID.String()
-	var history social.Page[social.Paste]
-	json.Unmarshal(req("GET", path+"/history", token, nil, 200), &history)
-	if history.Total != 1 || len(history.Items) != 1 || history.Items[0].Version != 1 {
-		t.Fatal("new private paste must expose its initial history revision", history)
-	}
-	json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 1, Body: "# Private\noriginal"}, 200), &p)
-	if p.Version != 1 {
-		t.Fatal("no-op save appended a revision", p)
-	}
-	json.Unmarshal(req("GET", path+"/history", token, nil, 200), &history)
-	if history.Total != 1 || len(history.Items) != 1 || history.Items[0].Version != 1 {
-		t.Fatal("no-op save changed initial paste history", history)
-	}
+		var history social.Page[social.Paste]
+		json.Unmarshal(req("GET", path+"/history", token, nil, 200), &history)
+		if history.Total != 1 || len(history.Items) != 1 || history.Items[0].Version != 1 {
+			t.Fatal("new private paste must expose its initial history revision", history)
+		}
+		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 1, Body: "# Private\noriginal"}, 200), &p)
+		if p.Version != 1 {
+			t.Fatal("no-op save appended a revision", p)
+		}
+		json.Unmarshal(req("GET", path+"/history", token, nil, 200), &history)
+		if history.Total != 1 || len(history.Items) != 1 || history.Items[0].Version != 1 {
+			t.Fatal("no-op save changed initial paste history", history)
+		}
 		req("GET", path, viewToken, nil, 404)
 		req("GET", path+"/history/1", viewToken, nil, 404)
 		req("PATCH", path, viewToken, social.PasteInput{ExpectedVersion: 1, Body: "foreign"}, 403)
-	var freshPublic social.Paste
-	json.Unmarshal(req("POST", "/pastes", token, social.PasteInput{Body: "Public from creation", IsPublic: true, ExpectedVersion: 0}, 200), &freshPublic)
-	var publicHistory social.Page[social.Paste]
-	json.Unmarshal(req("GET", "/pastes/"+freshPublic.ID.String()+"/history", viewToken, nil, 200), &publicHistory)
-	if publicHistory.Total != 1 || len(publicHistory.Items) != 1 || publicHistory.Items[0].Version != 1 {
-		t.Fatal("public paste history must expose its initial revision", publicHistory)
-	}
+		var freshPublic social.Paste
+		json.Unmarshal(req("POST", "/pastes", token, social.PasteInput{Body: "Public from creation", IsPublic: true, ExpectedVersion: 0}, 200), &freshPublic)
+		req("GET", "/pastes/"+freshPublic.ID.String()+"/history", viewToken, nil, 404)
+		req("GET", "/pastes/"+freshPublic.ID.String(), viewToken, nil, 200)
 		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 1, Body: "# Shared", IsPublic: true}, 200), &p)
 		req("GET", path, viewToken, nil, 200)
 		req("GET", path+"/history/1", viewToken, nil, 404)
-		req("GET", path+"/history/2", viewToken, nil, 200)
+		req("GET", path+"/history/2", viewToken, nil, 404)
 		req("PATCH", path, token, social.PasteInput{ExpectedVersion: 1, Body: "stale"}, 409)
 		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 2, Body: "# Shared", IsPublic: true}, 200), &p)
 		if p.Version != 2 {

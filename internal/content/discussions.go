@@ -633,16 +633,7 @@ func (s *Service) CreateFloor(actor, discussionID, parentID uuid.UUID, body stri
 
 func (s *Service) ListFloors(actor, discussionID uuid.UUID, query ListQuery) (Page, error) {
 	if s.db != nil {
-		var dbResult0 Page
-		var dbResult1 error
-		databaseError := s.runDatabase(discussionID.String(), actor, false, "ListFloors", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ListFloors(actor, discussionID, query)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
+		return s.listRepliesSQL(actor, discussionID, true, query)
 	}
 
 	s.mu.RLock()
@@ -656,6 +647,25 @@ func (s *Service) ListFloors(actor, discussionID uuid.UUID, query ListQuery) (Pa
 		return Page{}, ErrForbidden
 	}
 	return s.listReplies(&s.floorStore, query)
+}
+
+func (s *Service) Floor(actor, floorID uuid.UUID) (ReplyView, error) {
+	if s.db != nil {
+		return s.replySQL(actor, floorID, true)
+	}
+	s.mu.RLock()
+	stored, ok := s.floorStore.items[floorID]
+	if !ok {
+		s.mu.RUnlock()
+		return ReplyView{}, ErrNotFound
+	}
+	if !s.canViewReplyLocked(&s.floorStore, actor, stored) {
+		s.mu.RUnlock()
+		return ReplyView{}, ErrForbidden
+	}
+	view := stored.view(s.names)
+	s.mu.RUnlock()
+	return s.decorateReply(&s.floorStore, view), nil
 }
 
 func (s *Service) UpdateFloor(actor, floorID uuid.UUID, body, reason string) (ReplyView, error) {
@@ -819,16 +829,11 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 
 func (s *Service) ListComments(actor uuid.UUID, slug string, query ListQuery) (Page, error) {
 	if s.db != nil {
-		var dbResult0 Page
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, false, "ListComments", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ListComments(actor, slug, query)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
+		target, err := s.resolvePostID(slug)
+		if err != nil {
+			return Page{}, err
 		}
-		return dbResult0, dbResult1
+		return s.listRepliesSQL(actor, target, false, query)
 	}
 
 	s.mu.RLock()
@@ -843,6 +848,25 @@ func (s *Service) ListComments(actor uuid.UUID, slug string, query ListQuery) (P
 		return Page{}, ErrForbidden
 	}
 	return s.listReplies(&s.commentStore, query)
+}
+
+func (s *Service) Comment(actor, commentID uuid.UUID) (ReplyView, error) {
+	if s.db != nil {
+		return s.replySQL(actor, commentID, false)
+	}
+	s.mu.RLock()
+	stored, ok := s.commentStore.items[commentID]
+	if !ok {
+		s.mu.RUnlock()
+		return ReplyView{}, ErrNotFound
+	}
+	if !s.canViewReplyLocked(&s.commentStore, actor, stored) {
+		s.mu.RUnlock()
+		return ReplyView{}, ErrForbidden
+	}
+	view := stored.view(s.names)
+	s.mu.RUnlock()
+	return s.decorateReply(&s.commentStore, view), nil
 }
 
 func (s *Service) UpdateComment(actor, commentID uuid.UUID, body, reason string) (ReplyView, error) {

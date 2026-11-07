@@ -304,9 +304,19 @@ func TestSharedCommentComponentOnBlogs(t *testing.T) {
 	if err != nil || len(revisions) != 2 || revisions[0].Body != "great **markdown** post" {
 		t.Fatalf("revisions: %v %+v", err, revisions)
 	}
-	// Ordinary readers cannot read revision history.
-	if _, err := service.CommentRevisions(outsider, first.ID); err == nil {
-		t.Fatal("revision history is author/moderator only")
+	// Any current viewer of the parent blog can read immutable comment history.
+	if _, err := service.CommentRevisions(member, first.ID); err != nil {
+		t.Fatalf("authorized blog viewer must read comment history: %v", err)
+	}
+	if _, err := service.CommentRevisions(outsider, first.ID); err != nil {
+		t.Fatalf("public blog viewer must read comment history: %v", err)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if _, err := service.ReplyRevisionPage(owner, first.ID, false, maxInt, 100); err != ErrInvalidInput {
+		t.Fatalf("overflowing reply history page should be invalid: %v", err)
+	}
+	if _, err := service.PostRevisionPage(member, "commented", maxInt, 100); err != ErrInvalidInput {
+		t.Fatalf("overflowing post history page should be invalid: %v", err)
 	}
 	// Moderators retract any comment; authors retract their own.
 	admin := identities.add("team-admin")

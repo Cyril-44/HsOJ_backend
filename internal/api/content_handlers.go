@@ -38,7 +38,7 @@ func contentListQuery(r *http.Request) content.ListQuery {
 	params := r.URL.Query()
 	query := content.ListQuery{
 		Q: params.Get("q"), Sort: params.Get("sort"), Order: params.Get("order"),
-		Cursor: params.Get("cursor"),
+		Cursor: params.Get("cursor"), View: params.Get("view"),
 	}
 	if params.Get("page") != "" || params.Get("pageSize") != "" {
 		query.Page, query.PageSize = parsePageParams(r, 20, 100)
@@ -59,6 +59,27 @@ func contentListQuery(r *http.Request) content.ListQuery {
 		}
 	}
 	return query
+}
+
+func validReplyListFilters(r *http.Request) bool {
+	params := r.URL.Query()
+	for _, key := range []string{"authorId", "parentId"} {
+		if raw := params.Get(key); raw != "" {
+			if _, err := uuid.Parse(raw); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func parseRevisionNo(w http.ResponseWriter, r *http.Request) (int, bool) {
+	n, err := strconv.Atoi(chi.URLParam(r, "revisionNo"))
+	if err != nil || n < 1 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision number", nil)
+		return 0, false
+	}
+	return n, true
 }
 
 func optionalDomainID(r *http.Request, name string) (uuid.UUID, bool) {
@@ -120,17 +141,24 @@ func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusCreated, map[string]any{"post": post, "revisions": revisions})
+	httpx.Write(w, r, http.StatusCreated, map[string]any{"post": post, "revisions": blogRevisionResponse(u.ID, post, revisions)})
 }
 
 func (s *Server) getPost(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	post, revisions, err := s.contentService.Post(u.ID, chi.URLParam(r, "slug"))
+	post, err := s.contentService.PostCurrent(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": []content.PostRevision{}})
+}
+
+func blogRevisionResponse(actor uuid.UUID, post content.Post, revisions []content.PostRevision) []content.PostRevision {
+	if actor != post.AuthorID {
+		return []content.PostRevision{}
+	}
+	return revisions
 }
 
 func (s *Server) updatePost(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +183,7 @@ func (s *Server) updatePost(w http.ResponseWriter, r *http.Request) {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": blogRevisionResponse(u.ID, post, revisions)})
 }
 
 func (s *Server) deletePost(w http.ResponseWriter, r *http.Request) {
@@ -178,17 +206,32 @@ func (s *Server) restorePost(w http.ResponseWriter, r *http.Request) {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": blogRevisionResponse(u.ID, post, revisions)})
 }
 
 func (s *Server) postRevisions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	_, revisions, err := s.contentService.Post(u.ID, chi.URLParam(r, "slug"))
+	page, size := parsePageParams(r, 20, 100)
+	history, err := s.contentService.PostRevisionPage(u.ID, chi.URLParam(r, "slug"), page, size)
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+	httpx.Write(w, r, http.StatusOK, history)
+}
+
+func (s *Server) postRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	n, ok := parseRevisionNo(w, r)
+	if !ok {
+		return
+	}
+	revision, err := s.contentService.PostRevisionNumber(u.ID, chi.URLParam(r, "slug"), n)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"revision": revision})
 }
 
 func (s *Server) restorePostRevision(w http.ResponseWriter, r *http.Request) {
@@ -210,7 +253,7 @@ func (s *Server) restorePostRevision(w http.ResponseWriter, r *http.Request) {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": revisions})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": blogRevisionResponse(u.ID, post, revisions)})
 }
 
 func (s *Server) moderatePost(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +295,10 @@ func (s *Server) postReasonAction(w http.ResponseWriter, r *http.Request, run fu
 // Blog comments (shared comment component, part one)
 
 func (s *Server) listPostComments(w http.ResponseWriter, r *http.Request) {
+	if !validReplyListFilters(r) {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment filters", nil)
+		return
+	}
 	u, _ := s.auth.ContextUser(r.Context())
 	page, err := s.contentService.ListComments(u.ID, chi.URLParam(r, "slug"), contentListQuery(r))
 	if err != nil {
@@ -259,6 +306,21 @@ func (s *Server) listPostComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) getComment(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	view, err := s.contentService.Comment(u.ID, id)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
 }
 
 func (s *Server) createComment(w http.ResponseWriter, r *http.Request) {
@@ -335,12 +397,32 @@ func (s *Server) commentRevisions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
 		return
 	}
-	revisions, err := s.contentService.CommentRevisions(u.ID, commentID)
+	page, size := parsePageParams(r, 20, 100)
+	history, err := s.contentService.ReplyRevisionPage(u.ID, commentID, false, page, size)
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+	httpx.Write(w, r, http.StatusOK, history)
+}
+
+func (s *Server) commentRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	n, ok := parseRevisionNo(w, r)
+	if !ok {
+		return
+	}
+	revision, err := s.contentService.ReplyRevisionNumber(u.ID, id, false, n)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"revision": revision})
 }
 
 func (s *Server) restoreCommentRevision(w http.ResponseWriter, r *http.Request) {
@@ -463,12 +545,12 @@ func (s *Server) getDiscussion(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
 		return
 	}
-	discussion, revisions, err := s.contentService.Discussion(u.ID, discussionID)
+	discussion, err := s.contentService.DiscussionCurrent(u.ID, discussionID)
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": revisions})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"discussion": discussion, "revisions": []content.DiscussionRevision{}})
 }
 
 func (s *Server) updateDiscussion(w http.ResponseWriter, r *http.Request) {
@@ -547,12 +629,32 @@ func (s *Server) discussionRevisions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion id", nil)
 		return
 	}
-	_, revisions, err := s.contentService.Discussion(u.ID, discussionID)
+	page, size := parsePageParams(r, 20, 100)
+	history, err := s.contentService.DiscussionRevisionPage(u.ID, discussionID, page, size)
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+	httpx.Write(w, r, http.StatusOK, history)
+}
+
+func (s *Server) discussionRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid discussion id", nil)
+		return
+	}
+	n, ok := parseRevisionNo(w, r)
+	if !ok {
+		return
+	}
+	revision, err := s.contentService.DiscussionRevisionNumber(u.ID, id, n)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"revision": revision})
 }
 
 func (s *Server) restoreDiscussionRevision(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +754,10 @@ func (s *Server) moderateDiscussion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listFloors(w http.ResponseWriter, r *http.Request) {
+	if !validReplyListFilters(r) {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor filters", nil)
+		return
+	}
 	u, _ := s.auth.ContextUser(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -664,6 +770,21 @@ func (s *Server) listFloors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, page)
+}
+
+func (s *Server) getFloor(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor id", nil)
+		return
+	}
+	view, err := s.contentService.Floor(u.ID, id)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
 }
 
 func (s *Server) createFloor(w http.ResponseWriter, r *http.Request) {
@@ -803,12 +924,32 @@ func (s *Server) floorRevisions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
 		return
 	}
-	revisions, err := s.contentService.FloorRevisions(u.ID, floorID)
+	page, size := parsePageParams(r, 20, 100)
+	history, err := s.contentService.ReplyRevisionPage(u.ID, floorID, true, page, size)
 	if err != nil {
 		s.writeContentError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": revisions})
+	httpx.Write(w, r, http.StatusOK, history)
+}
+
+func (s *Server) floorRevision(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid floor id", nil)
+		return
+	}
+	n, ok := parseRevisionNo(w, r)
+	if !ok {
+		return
+	}
+	revision, err := s.contentService.ReplyRevisionNumber(u.ID, id, true, n)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"revision": revision})
 }
 
 func (s *Server) restoreFloorRevision(w http.ResponseWriter, r *http.Request) {

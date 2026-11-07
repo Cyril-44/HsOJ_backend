@@ -41,7 +41,7 @@ func (s *Service) Paste(ctx context.Context, actor, id uuid.UUID, version int) (
 	if version == 0 {
 		return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+pasteJoin+`WHERE p.id=$1 AND (p.owner_id=$2 OR r.is_public)`, id, actor))
 	}
-	return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id JOIN content.paste_revisions current ON current.paste_id=p.id AND current.revision_no=p.revision_no WHERE p.id=$1 AND r.revision_no=$3 AND (p.owner_id=$2 OR current.is_public AND r.is_public)`, id, actor, version))
+	return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id WHERE p.id=$1 AND p.owner_id=$2 AND r.revision_no=$3`, id, actor, version))
 }
 func (s *Service) Pastes(ctx context.Context, actor uuid.UUID, scope, q string, page, size int) (Page[Paste], error) {
 	page, size = Bounds(page, size)
@@ -147,14 +147,13 @@ func (s *Service) PasteHistory(ctx context.Context, actor, id uuid.UUID, page, s
 	}
 	defer tx.Rollback()
 	var allowed bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+pasteJoin+`WHERE p.id=$1 AND (p.owner_id=$2 OR r.is_public))`, id, actor).Scan(&allowed); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM content.pastes WHERE id=$1 AND owner_id=$2)`, id, actor).Scan(&allowed); err != nil {
 		return out, err
 	}
 	if !allowed {
 		return out, ErrNotFound
 	}
-	// Publishing the current Markdown never discloses former private versions.
-	from := ` FROM content.pastes p JOIN content.paste_revisions current ON current.paste_id=p.id AND current.revision_no=p.revision_no JOIN content.paste_revisions r ON r.paste_id=p.id WHERE p.id=$1 AND (p.owner_id=$2 OR current.is_public AND r.is_public)`
+	from := ` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id WHERE p.id=$1 AND p.owner_id=$2`
 	if err = tx.QueryRowContext(ctx, `SELECT count(*)`+from, id, actor).Scan(&out.Total); err != nil {
 		return out, err
 	}

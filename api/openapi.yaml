@@ -3796,11 +3796,11 @@ paths:
     parameters:
       - {name: slug, in: path, required: true, schema: {type: string}}
     get:
-      summary: Read one blog with its visible revision history
+      summary: Read the current blog; revisions is empty and history is owner-only
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Blog detail and revisions
+          description: Current blog with an empty revisions array
           content:
             application/json:
               schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
@@ -3855,16 +3855,30 @@ paths:
               schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
   /posts/{slug}/revisions:
     get:
-      summary: Immutable blog revision history
+      summary: Author-only paged blog revision metadata
       security: [{bearerAuth: []}]
       parameters:
         - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
       responses:
         "200":
           description: Revisions ordered by revisionNo
           content:
             application/json:
               schema: {$ref: '#/components/schemas/PostRevisionListEnvelope'}
+  /posts/{slug}/revisions/{revisionNo}:
+    get:
+      summary: Read one full blog revision by number (author only)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - {name: revisionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {description: Full immutable revision}
+        "400": {description: Invalid revision number}
+        "403": {description: Author access required}
+        "404": {description: Revision not found}
   /posts/{slug}/revisions/{revisionId}/restore:
     post:
       summary: Roll the blog forward to a historical revision (history is never rewritten)
@@ -3939,7 +3953,9 @@ paths:
     get:
       summary: Search and sort blog comments (markdown, tieba floors)
       description: |
-        Flat sequential floors by default (sort=floor, order=asc). `q` is a
+        Linear sequential floors by default. `view=tree` pages roots, while
+        `parentId` selects immediate children. `q` in tree view searches all
+        replies and returns matching nodes with parent metadata. `q` is a
         case-insensitive substring match over markdown bodies; `parentId`
         narrows the listing to one reply branch; `authorId` filters by
         author; cursor pagination is opaque.
@@ -3952,6 +3968,7 @@ paths:
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
         - {name: authorId, in: query, schema: {type: string, format: uuid}}
         - {name: parentId, in: query, schema: {type: string, format: uuid}}
+        - {name: view, in: query, schema: {type: string, enum: [linear, tree], default: linear}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -3981,6 +3998,12 @@ paths:
   /comments/{id}:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read one comment with parent and child-count metadata
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Comment visible to current parent-resource viewers, content: {application/json: {schema: {$ref: '#/components/schemas/ReplyEnvelope'}}}}
+        "404": {description: Comment or parent resource not found}
     patch:
       summary: Edit a comment by creating a new revision (author only)
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
@@ -4030,17 +4053,30 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
   /comments/{id}/revisions:
     get:
-      summary: Immutable comment revision history (author or moderators)
+      summary: Paged comment revision metadata for current parent-resource viewers
       security: [{bearerAuth: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
       responses:
         "200":
           description: Revisions
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ReplyRevisionListEnvelope'}
-        "403": {description: Revision history is author/moderator-only, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Current parent resource access denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /comments/{id}/revisions/{revisionNo}:
+    get:
+      summary: Read one full comment revision by revision number
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {description: Full immutable revision}
+        "400": {description: Invalid revision number}
+        "404": {description: Revision or parent resource not found}
   /comments/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll a comment forward to a historical revision
@@ -4106,11 +4142,11 @@ paths:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     get:
-      summary: Read a thread (OP) with its revision history
+      summary: Read current thread; revision history is available to current viewers
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Thread detail and revisions
+          description: Current thread with an empty revisions array
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
@@ -4164,16 +4200,29 @@ paths:
               schema: {$ref: '#/components/schemas/DiscussionDetailEnvelope'}
   /discussions/{id}/revisions:
     get:
-      summary: Immutable OP revision history
+      summary: Paged OP revision metadata for current discussion viewers
       security: [{bearerAuth: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
       responses:
         "200":
           description: Revisions
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DiscussionRevisionListEnvelope'}
+  /discussions/{id}/revisions/{revisionNo}:
+    get:
+      summary: Read one full OP revision by number
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {description: Full immutable revision}
+        "400": {description: Invalid revision number}
+        "404": {description: Revision not found}
   /discussions/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll the OP forward to a historical revision
@@ -4261,7 +4310,8 @@ paths:
       description: |
         Same search/sort contract as blog comments: q substring over markdown
         bodies, sort=floor|createdAt, order, authorId, parentId branch filter,
-        opaque cursor paging. Floors number sequentially from 1.
+        opaque cursor paging, and `view=tree` roots with separately loaded
+        children. Floors number sequentially from 1.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/DirectoryPage'}
@@ -4271,6 +4321,7 @@ paths:
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
         - {name: authorId, in: query, schema: {type: string, format: uuid}}
         - {name: parentId, in: query, schema: {type: string, format: uuid}}
+        - {name: view, in: query, schema: {type: string, enum: [linear, tree], default: linear}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -4301,6 +4352,12 @@ paths:
   /discussion-posts/{id}:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read one floor with parent and child-count metadata
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Floor visible to current discussion viewers, content: {application/json: {schema: {$ref: '#/components/schemas/ReplyEnvelope'}}}}
+        "404": {description: Floor or discussion not found}
     patch:
       summary: Edit a floor by creating a new revision (author only)
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
@@ -4350,16 +4407,29 @@ paths:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
   /discussion-posts/{id}/revisions:
     get:
-      summary: Immutable floor revision history (author or moderators)
+      summary: Paged floor revision metadata for current discussion viewers
       security: [{bearerAuth: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
       responses:
         "200":
           description: Revisions
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ReplyRevisionListEnvelope'}
+  /discussion-posts/{id}/revisions/{revisionNo}:
+    get:
+      summary: Read one full floor revision by revision number
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        "200": {description: Full immutable revision}
+        "400": {description: Invalid revision number}
+        "404": {description: Revision or parent resource not found}
   /discussion-posts/{id}/revisions/{revisionId}/restore:
     post:
       summary: Roll a floor forward to a historical revision
@@ -4831,7 +4901,7 @@ paths:
           "description": "version_conflict or reused message key with different content"
   "/pastes/{id}/history":
     "get":
-      "summary": "Page historical summaries under current document visibility"
+      "summary": "Page paste revision history for the immutable owner only"
       "security": [{"bearerAuth":[]}]
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"page","in":"query","schema":{"type":"integer","minimum":1,"default":1}},{"name":"pageSize","in":"query","schema":{"type":"integer","minimum":1,"maximum":100,"default":30}}]
       "responses":
@@ -4867,7 +4937,7 @@ paths:
           "description": "version_conflict or reused message key with different content"
   "/pastes/{id}/history/{version}":
     "get":
-      "summary": "Read an immutable historical Markdown version"
+      "summary": "Read an immutable historical Markdown version (owner only)"
       "security": [{"bearerAuth":[]}]
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"version","in":"path","required":true,"schema":{"type":"integer","minimum":1}}]
       "responses":
@@ -7928,11 +7998,14 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
             items:
               type: array
-              items: {$ref: '#/components/schemas/PostRevision'}
+              items: {$ref: '#/components/schemas/ContentRevisionMeta'}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     PostCreateRequest:
@@ -7962,13 +8035,15 @@ components:
         reason: {type: string, minLength: 1, maxLength: 2048}
     Reply:
       type: object
-      required: [id, floor, authorId, body, revisionNo, state, createdAt, updatedAt]
+      required: [id, floor, authorId, body, revisionNo, state, createdAt, updatedAt, childCount]
       properties:
         id: {type: string, format: uuid}
         parentId: {type: string, format: uuid, description: Floor being replied to (贴吧回复某楼)}
         floor: {type: integer, minimum: 1}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
+        childCount: {type: integer, minimum: 0}
+        parent: {$ref: '#/components/schemas/ReplyParent'}
         body: {type: string, description: Markdown}
         revisionNo: {type: integer}
         state: {$ref: '#/components/schemas/ContentRevisionState'}
@@ -7984,7 +8059,7 @@ components:
         error: {nullable: true}
     ReplyList:
       type: object
-      required: [items]
+      required: [items, total, page, pageSize]
       properties:
         total: {type: integer, minimum: 0}
         page: {type: integer, minimum: 1}
@@ -8017,13 +8092,36 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
             items:
               type: array
-              items: {$ref: '#/components/schemas/ReplyRevision'}
+              items: {$ref: '#/components/schemas/ContentRevisionMeta'}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ReplyParent:
+      type: object
+      required: [id, floor, authorId]
+      properties:
+        id: {type: string, format: uuid}
+        floor: {type: integer}
+        authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+    ContentRevisionMeta:
+      type: object
+      required: [id, revisionNo, state, changedBy, createdAt]
+      properties:
+        id: {type: string, format: uuid}
+        revisionNo: {type: integer, minimum: 1}
+        state: {$ref: '#/components/schemas/ContentRevisionState'}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+        title: {type: string}
+        visibility: {$ref: '#/components/schemas/PostVisibility'}
     ReplyCreateRequest:
       type: object
       required: [body]
@@ -8132,11 +8230,14 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
             items:
               type: array
-              items: {$ref: '#/components/schemas/DiscussionRevision'}
+              items: {$ref: '#/components/schemas/ContentRevisionMeta'}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DiscussionCreateRequest:

@@ -94,6 +94,7 @@ type ListQuery struct {
 	Order    string // asc | desc (desc default)
 	Limit    int
 	Cursor   string
+	View     string // linear | tree
 }
 
 type Page struct {

@@ -145,6 +145,9 @@ change.
     histories load on demand, and delayed catalogs must not reset editing state.
     Read indexes are defined in the schema; `go run ./cmd/update-read-indexes`
     adds them concurrently to existing databases without rewriting business rows.
+    Content revision page indexes are included in the canonical schema and the
+    maintenance SQL. Existing installations require the table owner to run the
+    maintenance SQL; API operations remain functional before index installation.
 
 15. Single-problem submission metric ordering is server-side and precedes paging.
     Sort projected current judgments only; hidden/unfinished/compiler/system-error
@@ -264,3 +267,14 @@ change.
     data solely for the returned `/admin/logs` page and must never be persisted
     in a top-level event field or audit history. Private addresses are labeled
     locally, and absent/failing lookups are unknown rather than fabricated.
+
+29. Blog body history is author-only, including against administrators and
+    editors who are not the author. Discussion OP/floor and blog comment history
+    follows current parent-resource visibility. History lists are paged metadata
+    without bodies; one full revision is fetched by numeric revision number and
+    restoration appends a new revision. Current resource reads do not preload or
+    return body history. Reply lists support server-side search and linear or
+    root-paged tree views; replies retain their parent floor ID, and detail
+    reads include parent metadata and direct-child counts. Paste history and
+    historical paste detail are owner-only, even when the current paste is
+    public.

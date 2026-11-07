@@ -9,3 +9,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_history ON problem.acl_revis
 CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS content_post_revisions_page ON content.post_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS content_discussion_revisions_page ON content.discussion_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS content_comment_revisions_page ON content.comment_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS content_floor_revisions_page ON content.floor_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
