@@ -34,6 +34,7 @@ try:
     result = subprocess.run(['go', 'test', '-race', '-p', '1', './ci/integration',
                              './internal/audit',
                              './internal/storage', './internal/problem',
+                             './internal/content',
                              './cmd/rebuild-problem-model', './cmd/rename-problem',
                              './cmd/update-read-indexes', './cmd/migrate-contest-access',
                              './cmd/migrate-drive-tree', '-count=1'],

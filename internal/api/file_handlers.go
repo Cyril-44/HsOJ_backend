@@ -303,6 +303,10 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 // (题目文件树的「输入链接」上传)：存为 uploadDir 指定目录下的文件，
 // 名称取 body.name 或 URL basename，路径经 SanitizeRelPath。
 func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	slug, ok := s.problemFileSpace(w, r)
 	if !ok {
 		return
@@ -317,16 +321,6 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "url is required", nil)
 		return
 	}
-	fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
-	if err != nil {
-		var imp *importError
-		if errors.As(err, &imp) {
-			httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
-			return
-		}
-		s.writeStorageError(w, r, err)
-		return
-	}
 	dir := ""
 	if strings.TrimSpace(input.Dir) != "" {
 		clean, err := SanitizeRelPath(input.Dir)
@@ -336,6 +330,22 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 		}
 		dir = clean
 	}
+	observer := func(bytes, total int64) {
+		if progress {
+			s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "downloading", FileIndex: 1, FileCount: 1, Bytes: bytes, TotalBytes: total})
+		}
+	}
+	fetched, err := s.fetchImportObserved(r.Context(), input.URL, input.Name, observer)
+	if err != nil {
+		var imp *importError
+		if errors.As(err, &imp) {
+			httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+			return
+		}
+		s.writeStorageError(w, r, err)
+		return
+	}
+	// Directory and filename validation precedes the object write.
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		name = fetched.Name
@@ -349,10 +359,16 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	if progress {
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "saving", FileIndex: 1, FileCount: 1})
+	}
 	record, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, full, fetched.Content, contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
+	}
+	if progress {
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "committing", FileIndex: 1, FileCount: 1})
 	}
 	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "import", "从链接导入题目文件", []storage.FileRecord{*record}, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
 		s.writeStorageError(w, r, err)

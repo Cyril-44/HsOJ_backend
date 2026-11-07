@@ -66,9 +66,18 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	if query.ProblemSlug != "" {
 		where = append(where, "s.data->'submission'->>'problemId'=(SELECT id::text FROM problem.problems WHERE slug="+param(strings.ToLower(strings.TrimSpace(query.ProblemSlug)))+")")
 	}
+	if query.CreatedFrom != nil {
+		where = append(where, "(s.data->'submission'->>'createdAt')::timestamptz >= "+param(query.CreatedFrom.UTC()))
+	}
+	if query.CreatedBefore != nil {
+		where = append(where, "(s.data->'submission'->>'createdAt')::timestamptz < "+param(query.CreatedBefore.UTC()))
+	}
+	if len(query.Languages) > 0 {
+		where = append(where, "s.data->'submission'->>'language'=ANY("+param(query.Languages)+"::text[])")
+	}
 	if text := strings.ToLower(strings.TrimSpace(query.Q)); text != "" {
 		value := param(text)
-		where = append(where, "(strpos(lower(COALESCE(p.slug,s.data->'submission'->>'problemSlug')),"+value+")>0 OR starts_with(s.id,"+value+"))")
+		where = append(where, "(strpos(lower(COALESCE(p.slug,s.data->'submission'->>'problemSlug')),"+value+")>0 OR strpos(lower(COALESCE(s.data->'submission'->>'problemTitle','')),"+value+")>0 OR starts_with(s.id,"+value+"))")
 	}
 	if len(query.UserIDs) > 0 {
 		ids := []string{}

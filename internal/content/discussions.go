@@ -66,8 +66,10 @@ type DiscussionUpdate struct {
 
 type DiscussionQuery struct {
 	ListQuery
-	DomainID *uuid.UUID
-	Pinned   *bool
+	DomainID      *uuid.UUID
+	Pinned        *bool
+	CreatedFrom   *time.Time
+	CreatedBefore *time.Time
 }
 
 func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Discussion, []DiscussionRevision, error) {
@@ -451,16 +453,7 @@ func (s *Service) ModerateDiscussion(actor, discussionID uuid.UUID, state Modera
 
 func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page, error) {
 	if s.db != nil {
-		var dbResult0 Page
-		var dbResult1 error
-		databaseError := s.runDatabase("", actor, false, "ListDiscussions", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ListDiscussions(actor, query)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
+		return s.listDiscussionsSQL(actor, query)
 	}
 
 	normalized, offset, err := normalizeListQuery(query.ListQuery)
@@ -491,6 +484,9 @@ func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page,
 			continue
 		}
 		if query.Pinned != nil && *query.Pinned != stored.IsPinned {
+			continue
+		}
+		if query.CreatedFrom != nil && stored.CreatedAt.Before(*query.CreatedFrom) || query.CreatedBefore != nil && !stored.CreatedAt.Before(*query.CreatedBefore) {
 			continue
 		}
 		if needle != "" && !strings.Contains(strings.ToLower(stored.Title), needle) &&

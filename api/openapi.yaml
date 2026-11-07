@@ -839,6 +839,8 @@ paths:
         '404': {description: Directory does not exist}
     post:
       summary: Stage and atomically upload multiple personal drive files
+      parameters:
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events.}
       description: |
         One operation and one whole-drive snapshot. JSON requests are limited to a 2 MiB body,
         whether or not an Idempotency-Key is supplied. Multipart requests use repeated `relativePath`
@@ -2776,6 +2778,11 @@ paths:
           type: string
         description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
           draft.
+      - name: uploadId
+        in: query
+        required: false
+        schema: {type: string, format: uuid}
+        description: Optional identifier for transient upload.progress SSE events while importing a URL.
       requestBody:
         required: true
         content:
@@ -3238,7 +3245,8 @@ paths:
         Idempotency-Key header.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
         required: true
         content:
@@ -3272,6 +3280,21 @@ paths:
         "413": {description: import_too_large — file exceeds the 200 MiB import limit}
         "429": {description: import_rate_limited — provider rate-limited the download}
         "502": {description: import_unreachable / import_upstream_error — provider unreachable or failed}
+  /uploads/{uploadId}/events:
+    get:
+      summary: Stream transient upload progress
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: uploadId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: Server-sent events; stream.open and stream.ping carry empty objects, upload.progress carries UploadProgress.
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "401": {description: Authentication required}
+        "400": {description: Invalid upload UUID}
+        "503": {description: Upload progress streaming unavailable}
   /files/{id}/download-url:
     get:
       summary: Resolve a file to an authenticated backend download URL
@@ -3367,8 +3390,12 @@ paths:
         - {name: teamId, in: query, schema: {type: string, format: uuid}}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
-        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over the problem slug or the submission UUID prefix.}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: Case-insensitive substring over the visible problem title, problem slug, or submission UUID prefix.}
         - {name: user, in: query, schema: {type: string}, description: Submitter filter — a display-name substring (case-insensitive) or a verbatim user UUID.}
+        - {name: status, in: query, style: form, explode: true, schema: {type: array, items: {type: string, enum: [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded, output_limit_exceeded, runtime_error, compile_error, system_error, uke, skipped, pending, queued, running, submitted]}}, description: Repeatable OR filter over the authorized projected status. CSP participants see queued/running, compile_error, or submitted as applicable until results open.}
+        - {name: language, in: query, style: form, explode: true, schema: {type: array, items: {type: string}}, description: Repeatable OR filter over exact canonical stored language refs, including a version when present (for example cpp/17).}
+        - {name: createdFrom, in: query, schema: {type: string, format: date-time}, description: Inclusive RFC3339 creation time lower bound; must be earlier than createdBefore when both are supplied.}
+        - {name: createdBefore, in: query, schema: {type: string, format: date-time}, description: Exclusive RFC3339 creation time upper bound; must be later than createdFrom when both are supplied.}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: 1-based page; presence of page/pageSize switches the endpoint from cursor mode to random-access pages.}
         - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
@@ -3760,6 +3787,8 @@ paths:
         - {name: domainId, in: query, schema: {type: string}, description: Filter by owning domain; `0` is the global root domain}
         - {name: authorId, in: query, schema: {type: string, format: uuid}}
         - {name: visibility, in: query, schema: {type: string, enum: [public, domain, private]}}
+        - {name: createdFrom, in: query, schema: {type: string, format: date-time}, description: Inclusive RFC3339 creation time lower bound.}
+        - {name: createdBefore, in: query, schema: {type: string, format: date-time}, description: Exclusive RFC3339 creation time upper bound.}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -4110,6 +4139,8 @@ paths:
         - {name: domainId, in: query, schema: {type: string}, description: Owning domain; `0` is the global root domain}
         - {name: authorId, in: query, schema: {type: string, format: uuid}}
         - {name: pinned, in: query, schema: {type: boolean}}
+        - {name: createdFrom, in: query, schema: {type: string, format: date-time}, description: Inclusive RFC3339 creation time lower bound.}
+        - {name: createdBefore, in: query, schema: {type: string, format: date-time}, description: Exclusive RFC3339 creation time upper bound.}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
         - {name: cursor, in: query, schema: {type: string}}
       responses:
@@ -5415,6 +5446,15 @@ components:
       name: X-Recaptcha-Token
       description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+    UploadProgress:
+      type: object
+      required: [phase]
+      properties:
+        phase: {type: string, enum: [downloading, saving, committing]}
+        fileIndex: {type: integer, minimum: 1}
+        fileCount: {type: integer, minimum: 1}
+        bytes: {type: integer, format: int64, minimum: 0}
+        totalBytes: {type: integer, format: int64, minimum: 0, description: Omitted when the upstream content length is unknown.}
     "Paste":
       "type": "object"
       "required": ["id","ownerId","version","body","isPublic","createdAt","updatedAt"]

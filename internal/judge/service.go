@@ -450,8 +450,12 @@ type SubmissionQuery struct {
 	// Q is a substring search over the problem slug and the submission id
 	// (case-insensitive); UserIDs narrows to submissions authored by any of
 	// the listed users (the API layer resolves name searches into IDs).
-	Q       string
-	UserIDs []uuid.UUID
+	Q             string
+	UserIDs       []uuid.UUID
+	Statuses      []string // canonical verdict codes plus queued, running, submitted
+	Languages     []string // canonical language IDs (for example cpp, python)
+	CreatedFrom   *time.Time
+	CreatedBefore *time.Time
 	// Offset pagination (1-based): when PageSize > 0 the caller gets a
 	// random-access page plus the match total instead of a cursor run.
 	Page     int
@@ -575,6 +579,9 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 			continue
 		}
 		if view, err := s.viewLocked(actor, &items[i]); err == nil {
+			if !matchesProjectedFilters(view, query) {
+				continue
+			}
 			// Lists report whether source is readable but never dump it.
 			view.Source = nil
 			view.Answers = nil
@@ -602,6 +609,54 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 	return out[start:end], total, nil
 }
 
+// matchesProjectedFilters deliberately runs after authorization and contest
+// projection: participant filters must not reveal a sealed final verdict.
+func matchesProjectedFilters(view SubmissionView, query SubmissionQuery) bool {
+	if len(query.Languages) > 0 {
+		matched := false
+		for _, language := range query.Languages {
+			if view.Language == language {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if query.CreatedFrom != nil && view.CreatedAt.Before(*query.CreatedFrom) {
+		return false
+	}
+	if query.CreatedBefore != nil && !view.CreatedAt.Before(*query.CreatedBefore) {
+		return false
+	}
+	if len(query.Statuses) > 0 {
+		status := string(view.CurrentRevision.VerdictCode)
+		if view.ResultVisibility == "compile_only" {
+			if view.CurrentRevision.CompilationFinishedAt == nil {
+				status = string(view.CurrentRevision.Status)
+			} else if view.CurrentRevision.CompilationStatus == "failed" {
+				status = "compile_error"
+			} else {
+				status = "submitted"
+			}
+		} else if view.CurrentRevision.Status == SubmissionStatusQueued || view.CurrentRevision.Status == SubmissionStatusRunning {
+			status = string(view.CurrentRevision.Status)
+		}
+		matched := false
+		for _, candidate := range query.Statuses {
+			if candidate == status {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 // matchesQueryLocked applies the listing filters before the regular
 // per-viewer visibility check (which always runs in viewLocked).
 func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
@@ -623,6 +678,7 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	if query.Q != "" {
 		needle := strings.ToLower(strings.TrimSpace(query.Q))
 		if !strings.Contains(strings.ToLower(stored.ProblemSlug), needle) &&
+			!strings.Contains(strings.ToLower(stored.ProblemTitle), needle) &&
 			!strings.HasPrefix(strings.ToLower(stored.ID.String()), needle) {
 			return false
 		}

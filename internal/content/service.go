@@ -282,8 +282,10 @@ type PostUpdate struct {
 
 type PostQuery struct {
 	ListQuery
-	DomainID   *uuid.UUID
-	Visibility *Visibility
+	DomainID      *uuid.UUID
+	Visibility    *Visibility
+	CreatedFrom   *time.Time
+	CreatedBefore *time.Time
 }
 
 func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevision, error) {
@@ -660,16 +662,7 @@ type PostListItem struct {
 
 func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 	if s.db != nil {
-		var dbResult0 Page
-		var dbResult1 error
-		databaseError := s.runDatabase("", actor, false, "ListPosts", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ListPosts(actor, query)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
-		}
-		return dbResult0, dbResult1
+		return s.listPostsSQL(actor, query)
 	}
 
 	normalized, offset, err := normalizeListQuery(query.ListQuery)
@@ -684,6 +677,9 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 	items := make([]storedPost, 0, len(s.posts))
 	for _, stored := range s.posts {
 		if !s.postListableLocked(actor, stored, query) {
+			continue
+		}
+		if query.CreatedFrom != nil && stored.CreatedAt.Before(*query.CreatedFrom) || query.CreatedBefore != nil && !stored.CreatedAt.Before(*query.CreatedBefore) {
 			continue
 		}
 		items = append(items, *stored)

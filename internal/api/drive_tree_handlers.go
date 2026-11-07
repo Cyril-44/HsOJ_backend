@@ -47,6 +47,11 @@ func (s *Server) driveEntriesRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) driveEntriesJSON(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	var input struct {
 		ExpectedRevision *int64             `json:"expectedRevision"`
 		Directory        string             `json:"directory"`
@@ -97,12 +102,18 @@ func (s *Server) driveEntriesJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		content = append(content, driveStagedContent{name: file.Name, contentType: driveContentType(file.ContentType, file.Name, raw), content: raw})
 	}
-	for _, link := range input.URLs {
+	for i, link := range input.URLs {
 		if strings.TrimSpace(link.URL) == "" || link.Name != "" && !validDriveInputPath(link.Name) {
 			s.writeStorageError(w, r, storage.ErrInvalid)
 			return
 		}
-		fetched, fetchErr := s.fetchImport(r.Context(), link.URL, link.Name)
+		fileIndex := len(input.Files) + i + 1
+		observer := func(bytes, total int64) {
+			if progress {
+				s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "downloading", FileIndex: fileIndex, FileCount: len(input.Files) + len(input.URLs), Bytes: bytes, TotalBytes: total})
+			}
+		}
+		fetched, fetchErr := s.fetchImportObserved(r.Context(), link.URL, link.Name, observer)
 		if fetchErr != nil {
 			s.writeImportError(w, r, fetchErr)
 			return
@@ -122,7 +133,7 @@ func (s *Server) driveEntriesJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		content = append(content, driveStagedContent{name: name, contentType: driveContentType(fetched.ContentType, name, []byte(fetched.Content)), content: []byte(fetched.Content)})
 	}
-	s.commitDriveUploads(w, r, *input.ExpectedRevision, opID, input.Directory, content)
+	s.commitDriveUploadsProgress(w, r, *input.ExpectedRevision, opID, input.Directory, content, uploadID, progress)
 }
 
 func (s *Server) driveEntriesMultipart(w http.ResponseWriter, r *http.Request) {
@@ -251,9 +262,16 @@ func (s *Server) driveEntriesMultipart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) commitDriveUploads(w http.ResponseWriter, r *http.Request, expected int64, opID uuid.UUID, directory string, files []driveStagedContent) {
+	s.commitDriveUploadsProgress(w, r, expected, opID, directory, files, uuid.Nil, false)
+}
+
+func (s *Server) commitDriveUploadsProgress(w http.ResponseWriter, r *http.Request, expected int64, opID uuid.UUID, directory string, files []driveStagedContent, uploadID uuid.UUID, progress bool) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	staged := make([]storage.FileRecord, 0, len(files))
 	additions := make([]storage.TreeEntry, 0, len(files))
+	if progress {
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "saving", FileCount: len(files)})
+	}
 	for _, file := range files {
 		record, err := s.storageService.PrepareUserData(r.Context(), actor.ID, file.name, string(file.content), file.contentType)
 		if err != nil {
@@ -263,6 +281,9 @@ func (s *Server) commitDriveUploads(w http.ResponseWriter, r *http.Request, expe
 		staged = append(staged, *record)
 		base := path.Base(file.name)
 		additions = append(additions, storage.TreeEntry{ID: record.ID, Path: file.name, Name: base, Kind: storage.TreeFile, FileID: record.ID, Size: record.Size, CreatedAt: record.CreatedAt, ContentType: record.ContentType, Checksum: record.Checksum})
+	}
+	if progress {
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "committing", FileCount: len(files)})
 	}
 	result, err := s.storageService.ApplyDriveOperation(r.Context(), actor.ID, actor.DisplayName, expected, opID, "upload", "", storage.TreeOperation{Action: "upload", DestinationPath: directory, Additions: additions}, staged)
 	if err != nil {

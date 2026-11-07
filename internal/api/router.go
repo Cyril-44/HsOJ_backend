@@ -442,6 +442,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/chat/conversations/with/{userId}", s.chatConversations)
 			r.Get("/chat/conversations/{id}/messages", s.chatMessages)
 			r.Get("/chat/events", s.chatEvents)
+			r.Get("/uploads/{uploadId}/events", s.uploadEvents)
 			r.Get("/teams/{teamId}/join-requests", s.teamRequests)
 			r.Get("/teams/{teamId}/invitations", s.teamInvitations)
 			r.Get("/team-invitations/{invitationId}", s.teamInvitation)
@@ -1584,6 +1585,20 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	// Substring search: q matches problem slug / submission id; user matches
 	// a submitter by display name (or a verbatim submitter UUID).
 	query.Q = r.URL.Query().Get("q")
+	for _, status := range r.URL.Query()["status"] {
+		if !validSubmissionListStatus(status) {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission status filter", map[string]any{"field": "status"})
+			return
+		}
+		query.Statuses = append(query.Statuses, status)
+	}
+	query.Languages = r.URL.Query()["language"]
+	var dateErr error
+	query.CreatedFrom, query.CreatedBefore, dateErr = parseDirectoryDates(r.URL.Query())
+	if dateErr != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", dateErr.Error(), nil)
+		return
+	}
 	if raw := strings.TrimSpace(r.URL.Query().Get("user")); raw != "" {
 		if id, err := uuid.Parse(raw); err == nil {
 			query.UserIDs = []uuid.UUID{id}

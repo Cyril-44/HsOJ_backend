@@ -118,6 +118,10 @@ type importFetch struct {
 // mode (bad URL, network, provider status, size, HTML page) into an
 // importError with a code the frontend can localize.
 func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*importFetch, error) {
+	return s.fetchImportObserved(ctx, rawURL, nameHint, nil)
+}
+
+func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, &importError{400, "import_invalid_url", "url does not parse", map[string]any{"field": "url", "reason": "format"}}
@@ -169,12 +173,26 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 	if resp.ContentLength > importMaxBytes {
 		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes, "size": resp.ContentLength}}
 	}
-	content, err := io.ReadAll(io.LimitReader(resp.Body, importMaxBytes+1))
+	total := resp.ContentLength
+	if total <= 0 {
+		total = 0
+	}
+	if observe != nil {
+		observe(0, total)
+	}
+	reader := io.Reader(io.LimitReader(resp.Body, importMaxBytes+1))
+	if observe != nil {
+		reader = &importProgressReader{reader: reader, total: total, observe: observe}
+	}
+	content, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, &importError{502, "import_unreachable", "download interrupted: " + err.Error(), map[string]any{"field": "url", "host": host}}
 	}
 	if int64(len(content)) > importMaxBytes {
 		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes}}
+	}
+	if observe != nil {
+		observe(int64(len(content)), total)
 	}
 	contentType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
 	name := importFileName(resp, target, nameHint)
@@ -192,6 +210,25 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 			map[string]any{"field": "url", "contentType": contentType}}
 	}
 	return &importFetch{Content: string(content), ContentType: contentType, Name: importFileName(resp, target, nameHint), Bytes: int64(len(content))}, nil
+}
+
+type importProgressReader struct {
+	reader  io.Reader
+	total   int64
+	observe func(int64, int64)
+	read    int64
+	last    time.Time
+}
+
+func (r *importProgressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.read += int64(n)
+	now := time.Now()
+	if n > 0 && (r.last.IsZero() || now.Sub(r.last) >= 250*time.Millisecond) {
+		r.observe(r.read, r.total)
+		r.last = now
+	}
+	return n, err
 }
 
 func importFileName(resp *http.Response, target *url.URL, nameHint string) string {

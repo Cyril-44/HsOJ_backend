@@ -100,6 +100,12 @@ func optionalDomainID(r *http.Request, name string) (uuid.UUID, bool) {
 func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	query := content.PostQuery{ListQuery: contentListQuery(r)}
+	var dateErr error
+	query.CreatedFrom, query.CreatedBefore, dateErr = parseDirectoryDates(r.URL.Query())
+	if dateErr != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", dateErr.Error(), nil)
+		return
+	}
 	if id, ok := optionalDomainID(r, "domainId"); ok {
 		query.DomainID = &id
 	}
@@ -488,6 +494,12 @@ func (s *Server) restoreReplyRevision(w http.ResponseWriter, r *http.Request, ru
 func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	query := content.DiscussionQuery{ListQuery: contentListQuery(r)}
+	var dateErr error
+	query.CreatedFrom, query.CreatedBefore, dateErr = parseDirectoryDates(r.URL.Query())
+	if dateErr != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", dateErr.Error(), nil)
+		return
+	}
 	if id, ok := optionalDomainID(r, "domainId"); ok {
 		query.DomainID = &id
 	}
