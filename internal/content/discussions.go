@@ -264,7 +264,10 @@ func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string
 	if !ok {
 		return Discussion{}, nil, ErrNotFound
 	}
-	if !s.canManageDiscussionLocked(actor, stored) {
+	if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
+		return Discussion{}, nil, ErrForbidden
+	}
+	if stored.DeletedAt == nil && !s.canManageDiscussionLocked(actor, stored) {
 		return Discussion{}, nil, ErrForbidden
 	}
 	if stored.DeletedAt == nil {
@@ -311,6 +314,9 @@ func (s *Service) RestoreDiscussionRevision(actor, discussionID, revisionID uuid
 	stored, ok := s.discussions[discussionID]
 	if !ok {
 		return Discussion{}, nil, ErrNotFound
+	}
+	if stored.DeletedAt != nil {
+		return Discussion{}, nil, ErrForbidden
 	}
 	if actor != stored.AuthorID {
 		return Discussion{}, nil, ErrForbidden

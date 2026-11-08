@@ -46,6 +46,9 @@ func (s *Service) RestoreAudit(ctx context.Context, tx *sql.Tx, actor uuid.UUID,
 			return store.ErrHistoryConflict
 		}
 		if contentChanged {
+			if p.DeletedAt != nil && (next.identities == nil || !next.identities.IsAdmin(actor)) {
+				return ErrUnauthorized
+			}
 			if old.Current == uuid.Nil {
 				return next.DeleteProblem(actor, slug, reason)
 			}

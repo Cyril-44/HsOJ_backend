@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -135,7 +136,10 @@ func TestAdminProblemTrash(t *testing.T) {
 	}
 
 	// Restore removes the entry from the bin.
-	if _, err := s.problemService.RestoreProblem(ownerID, "trash-new", "恢复误删"); err != nil {
+	if _, err := s.problemService.RestoreProblem(ownerID, "trash-new", "恢复误删"); !errors.Is(err, problem.ErrUnauthorized) {
+		t.Fatalf("problem owner restore was not rejected as unauthorized: %v", err)
+	}
+	if _, err := s.problemService.RestoreProblem(adminID, "trash-new", "恢复误删"); err != nil {
 		t.Fatal(err)
 	}
 	if items = fetch("", ""); len(items) != 1 || items[0]["slug"] != "trash-old" {

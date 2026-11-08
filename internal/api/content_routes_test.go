@@ -111,18 +111,25 @@ func TestBlogHTTPFlow(t *testing.T) {
 	if record.Code != http.StatusBadRequest {
 		t.Fatalf("overflowing history page should be rejected: %d %s", record.Code, record.Body.String())
 	}
+	adminID, adminToken := registerContentUser(t, s, "site-admin@example.com")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/restore", authorToken, `{"reason":"owner bypass"}`); record.Code != http.StatusForbidden {
+		t.Fatalf("blog owner restored deleted blog: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/restore", adminToken, `{"reason":"admin restore"}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":3`) {
+		t.Fatalf("admin restore: %d %s", record.Code, record.Body.String())
+	}
 	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/revisions/"+history.Data.Items[0].ID+"/restore",
 		authorToken, `{"reason":"rollback wording"}`)
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":3`) {
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":4`) {
 		t.Fatalf("revision restore: %d %s", record.Code, record.Body.String())
 	}
 
 	// Moderation tier: a platform admin hides the blog; readers get 404,
 	// the admin keeps access, and the state is reversible.
-	adminID, adminToken := registerContentUser(t, s, "site-admin@example.com")
-	if err := s.auth.SetRole(adminID, "admin"); err != nil {
-		t.Fatal(err)
-	}
 	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/moderate", adminToken,
 		`{"state":"hidden","reason":"reports"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"moderationState":"hidden"`) {

@@ -71,6 +71,15 @@ func (s *Server) pastes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := socialID(r, "id")
+	if r.Method == "DELETE" {
+		out, err := s.socialService.DeletePaste(r.Context(), actor.ID, id, input.ExpectedVersion, input.Reason)
+		if err != nil {
+			s.socialError(w, r, err)
+			return
+		}
+		httpx.Write(w, r, 200, out)
+		return
+	}
 	if r.Method == "PATCH" && id == uuid.Nil {
 		s.socialError(w, r, social.ErrInvalid)
 		return

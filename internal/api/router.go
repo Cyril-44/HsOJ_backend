@@ -450,6 +450,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.withIdempotency, s.requireRecaptcha("content_publish", true))
 				r.Post("/pastes", s.pastes)
 				r.Patch("/pastes/{id}", s.pastes)
+				r.Delete("/pastes/{id}", s.pastes)
 				r.Post("/chat/messages", s.chatMessages)
 			})
 			r.Group(func(r chi.Router) {
@@ -519,6 +520,11 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
 			r.With(s.requirePlatformAdmin).Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
 			r.With(s.requirePlatformAdmin).Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/trash", s.adminTrash)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/trash/{type}/{id}/restore", s.adminTrashRestore)
+			})
 			// Problem recycle bin: platform admin read, bearer-only (no
 			// captcha, no idempotency per the OpenAPI contract).
 			r.Group(func(r chi.Router) {
@@ -1032,6 +1038,179 @@ func (s *Server) adminProblemTrash(w http.ResponseWriter, r *http.Request) {
 		items = []problem.DeletedProblemSummary{}
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": size})
+}
+
+type adminTrashEntry struct {
+	Type      string    `json:"type"`
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Version   int       `json:"version,omitempty"`
+	DeletedAt time.Time `json:"deletedAt"`
+	DeletedBy string    `json:"deletedBy,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+}
+
+func (s *Server) adminTrash(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		httpx.Fail(w, r, 503, "database_unavailable", "recycle bin is unavailable", nil)
+		return
+	}
+	typ := r.URL.Query().Get("type")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	page, size := parsePageParams(r, 50, 100)
+	offset := (page - 1) * size
+	if typ == "problems" {
+		u, _ := s.auth.ContextUser(r.Context())
+		entries, total, err := s.problemService.AdminProblemTrashPage(u.ID, r.Header.Get("Accept-Language"), q, page, size)
+		if err != nil {
+			s.writeProblemError(w, r, err)
+			return
+		}
+		items := make([]adminTrashEntry, 0, len(entries))
+		for _, entry := range entries {
+			items = append(items, adminTrashEntry{Type: "problems", ID: entry.Slug, Title: entry.Title, DeletedAt: entry.DeletedAt, DeletedBy: entry.DeletedBy.String(), Reason: entry.Reason})
+		}
+		httpx.Write(w, r, 200, map[string]any{"items": items, "total": total, "page": page, "pageSize": size})
+		return
+	}
+	var countSQL, rowsSQL string
+	switch typ {
+	case "contests":
+		countSQL = `SELECT count(*) FROM domain.contests WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0)`
+		rowsSQL = `SELECT c.id,data->>'name',(data->>'deletedAt')::timestamptz,coalesce(e.actor_id::text,''),coalesce(e.reason,''),0 FROM domain.contests c LEFT JOIN LATERAL (SELECT actor_id,reason FROM audit.events WHERE target_type='domain.contests' AND target_id=c.id AND action='DeleteContest' ORDER BY occurred_at DESC LIMIT 1) e ON true WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
+	case "discussions":
+		countSQL = `SELECT count(*) FROM content.discussions WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0)`
+		rowsSQL = `SELECT id,data->>'title',(data->>'deletedAt')::timestamptz,coalesce((SELECT o.data->>'actorId' FROM content.operations o WHERE o.data->>'entityType'='discussion' AND o.data->>'entityId'=d.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),coalesce((SELECT o.data->>'reason' FROM content.operations o WHERE o.data->>'entityType'='discussion' AND o.data->>'entityId'=d.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),0 FROM content.discussions d WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
+	case "blogs":
+		countSQL = `SELECT count(*) FROM content.posts WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0 OR strpos(lower(data->>'slug'),lower($1))>0)`
+		rowsSQL = `SELECT id,coalesce(data->>'title',data->>'slug'),(data->>'deletedAt')::timestamptz,coalesce((SELECT o.data->>'actorId' FROM content.operations o WHERE o.data->>'entityType'='post' AND o.data->>'entityId'=p.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),coalesce((SELECT o.data->>'reason' FROM content.operations o WHERE o.data->>'entityType'='post' AND o.data->>'entityId'=p.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),0 FROM content.posts p WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0 OR strpos(lower(data->>'slug'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
+	case "pastes":
+		countSQL = `SELECT count(*) FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(r.body),lower($1))>0)`
+		rowsSQL = `SELECT p.id::text,left(r.body,120),p.deleted_at,coalesce(p.deleted_by::text,''),coalesce((SELECT e.detail->>'reason' FROM audit.events e WHERE e.source='pastebin' AND e.action='paste_delete' AND e.target_id=p.id::text ORDER BY e.occurred_at DESC LIMIT 1),''),p.revision_no FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(r.body),lower($1))>0) ORDER BY p.deleted_at DESC,p.id LIMIT $2 OFFSET $3`
+	default:
+		httpx.Fail(w, r, 400, "invalid_input", "type must be problems, contests, discussions, blogs, or pastes", nil)
+		return
+	}
+	ctx := r.Context()
+	tx, err := s.stateStore.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+		return
+	}
+	defer tx.Rollback()
+	var total int
+	if err := tx.QueryRowContext(ctx, countSQL, q).Scan(&total); err != nil {
+		httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+		return
+	}
+	rows, err := tx.QueryContext(ctx, rowsSQL, q, size, offset)
+	if err != nil {
+		httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+		return
+	}
+	defer rows.Close()
+	items := []adminTrashEntry{}
+	for rows.Next() {
+		var it adminTrashEntry
+		it.Type = typ
+		if err = rows.Scan(&it.ID, &it.Title, &it.DeletedAt, &it.DeletedBy, &it.Reason, &it.Version); err != nil {
+			httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+			return
+		}
+		items = append(items, it)
+	}
+	if rows.Err() != nil {
+		httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+		return
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		httpx.Fail(w, r, 500, "internal_error", "failed to read recycle bin", nil)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"items": items, "total": total, "page": page, "pageSize": size})
+}
+
+func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		httpx.Fail(w, r, 503, "database_unavailable", "recycle bin is unavailable", nil)
+		return
+	}
+	var input struct {
+		Reason          string `json:"reason"`
+		ExpectedVersion int    `json:"expectedVersion"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" {
+		httpx.Fail(w, r, 400, "invalid_input", "reason is required", nil)
+		return
+	}
+	u, _ := s.auth.ContextUser(r.Context())
+	id := chi.URLParam(r, "id")
+	var err error
+	switch chi.URLParam(r, "type") {
+	case "problems":
+		_, err = s.problemService.RestoreProblem(u.ID, id, input.Reason)
+	case "contests":
+		var contestID uuid.UUID
+		contestID, err = uuid.Parse(id)
+		if err != nil {
+			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
+			return
+		}
+		_, err = s.domainService.RestoreDeletedContest(r.Context(), u.ID, contestID, input.Reason)
+	case "blogs":
+		if _, e := uuid.Parse(id); e != nil {
+			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
+			return
+		}
+		var slug string
+		if e := s.stateStore.DB.QueryRowContext(r.Context(), `SELECT data->>'slug' FROM content.posts WHERE id=$1`, id).Scan(&slug); e != nil {
+			if errors.Is(e, sql.ErrNoRows) {
+				httpx.Fail(w, r, 404, "not_found", "blog not found", nil)
+			} else {
+				httpx.Fail(w, r, 500, "internal_error", "failed to find blog", nil)
+			}
+			return
+		}
+		_, _, err = s.contentService.RestorePost(u.ID, slug, input.Reason)
+	case "discussions":
+		var discussionID uuid.UUID
+		discussionID, err = uuid.Parse(id)
+		if err != nil {
+			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
+			return
+		}
+		_, _, err = s.contentService.RestoreDiscussion(u.ID, discussionID, input.Reason)
+	case "pastes":
+		var pasteID uuid.UUID
+		pasteID, err = uuid.Parse(id)
+		if err != nil {
+			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
+			return
+		}
+		if s.socialService == nil {
+			httpx.Fail(w, r, 503, "social_unavailable", "paste service unavailable", nil)
+			return
+		}
+		_, err = s.socialService.RestorePaste(r.Context(), u.ID, pasteID, input.ExpectedVersion, input.Reason)
+	default:
+		httpx.Fail(w, r, 400, "invalid_input", "unknown recycle bin type", nil)
+		return
+	}
+	if err != nil {
+		switch chi.URLParam(r, "type") {
+		case "pastes":
+			s.socialError(w, r, err)
+		case "blogs", "discussions":
+			s.writeContentError(w, r, err)
+		case "contests":
+			s.writeDomainError(w, r, err)
+		default:
+			s.writeProblemError(w, r, err)
+		}
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"restored": true})
 }
 
 // users serves GET /users: the public directory.  Anonymous access allowed;

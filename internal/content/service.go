@@ -504,7 +504,10 @@ func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []Pos
 	if err != nil {
 		return Post{}, nil, err
 	}
-	if !s.canManagePostLocked(actor, stored) {
+	if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
+		return Post{}, nil, ErrForbidden
+	}
+	if stored.DeletedAt == nil && !s.canManagePostLocked(actor, stored) {
 		return Post{}, nil, ErrForbidden
 	}
 	if stored.DeletedAt == nil {
@@ -552,6 +555,9 @@ func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID u
 	stored, err := s.postBySlugLocked(slug)
 	if err != nil {
 		return Post{}, nil, err
+	}
+	if stored.DeletedAt != nil {
+		return Post{}, nil, ErrForbidden
 	}
 	if actor != stored.AuthorID {
 		return Post{}, nil, ErrForbidden

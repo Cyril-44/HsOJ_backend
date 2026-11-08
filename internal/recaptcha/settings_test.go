@@ -47,6 +47,8 @@ func TestCatalogIsUnambiguousAndKeepsExemptions(t *testing.T) {
 		{"POST", "/auth/login", "login", true}, {"POST", "/auth/register", "register", true},
 		{"GET", "/problems/p/files", "resource_list", true}, {"POST", "/problems/p/files", "problem_files", true},
 		{"POST", "/problems/p/rejudge", "submission_rejudge", true}, {"POST", "/problems/p/ide/run", "ide_run", false},
+		{"DELETE", "/pastes/p", "paste_write", true},
+		{"POST", "/admin/trash/pastes/p/restore", "trash_restore", true},
 		{"GET", "/admin/logs", "admin_read", false}, {"PUT", "/admin/recaptcha", "recaptcha_settings", true},
 		{"GET", "/files/f/raw", "file_download", true}, {"GET", "/auth/me", "", false},
 		{"POST", "/auth/refresh", "", false}, {"GET", "/domains/0", "", false},

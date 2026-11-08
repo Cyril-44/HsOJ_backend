@@ -1030,8 +1030,11 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.identities == nil || !s.identities.IsAdmin(actor) {
+		return ProblemDetail{}, ErrUnauthorized
+	}
 	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionManage) {
+	if p == nil {
 		return ProblemDetail{}, ErrNotFound
 	}
 	if p.DeletedAt == nil {

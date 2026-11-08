@@ -49,7 +49,7 @@ var Catalog = []Operation{
 	op("content_list", "search", "search", "GET", "/(posts|discussions)", true),
 	op("paste_list", "search", "search", "GET", "/pastes", true),
 	op("paste_read", "read", "read", "GET", "/pastes/.*", true),
-	op("paste_write", "content", "content_publish", "POST,PATCH", "/pastes(/.*)?", true),
+	op("paste_write", "content", "content_publish", "POST,PATCH,DELETE", "/pastes(/.*)?", true),
 	op("chat_write", "content", "content_publish", "POST", "/chat/messages", false),
 	op("team_invitation_accept", "teams", "team_write", "POST", "/team-invitations/[^/]+/accept", true),
 	op("resource_list", "search", "search", "GET", "/(problems|posts|discussions|teams|domains|contests)/.*/(search|members|users|comments|posts|files)", true),
@@ -91,6 +91,7 @@ var Catalog = []Operation{
 	op("operation_rollback", "admin", "admin", "POST", "/admin/operations/[^/]+/rollback", true),
 	op("llm_settings", "admin", "admin", "POST,PUT", "/admin/llm(/.*)?", false),
 	op("translation_manage", "admin", "admin", "POST,PUT", "/admin/translate/.*", false),
+	op("trash_restore", "admin", "admin", "POST", "/admin/trash/[^/]+/[^/]+/restore", true),
 	op("admin_read", "admin", "read", "GET", "/admin(/.*)?", false),
 }
 var Groups = []string{"account", "search", "read", "problems", "judge", "files", "content", "teams", "admin"}

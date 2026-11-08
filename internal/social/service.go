@@ -39,6 +39,13 @@ func New(db *sql.DB, client *redis.Client) (*Service, error) {
 		if count != len(tables) {
 			return nil, fmt.Errorf("community schema is missing; apply the reviewed social DDL before starting API")
 		}
+		var deletedColumns int
+		if err := db.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_schema='content' AND table_name='pastes' AND column_name IN ('deleted_at','deleted_by')`).Scan(&deletedColumns); err != nil {
+			return nil, err
+		}
+		if deletedColumns != 2 {
+			return nil, fmt.Errorf("Pastebin recycle-bin schema is missing; apply db/migrations/paste-recycle-bin.sql as the database owner before starting API")
+		}
 	}
 	return &Service{DB: db, Redis: client, Prefix: "hsoj:chat:" + name + ":"}, nil
 }

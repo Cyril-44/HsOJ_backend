@@ -272,7 +272,10 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err != nil || count != 1 || len(deleted) != 1 || deleted[0].Title != pendingTitle[0].Title {
 		t.Fatal("SQL recycle bin lost draft title or pagination", err)
 	}
-	if _, err := first.RestoreProblem(owner.ID, privateSlug, "restore resource"); err != nil {
+	if _, err := first.RestoreProblem(owner.ID, privateSlug, "restore resource"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("owner restored deleted problem: %v", err)
+	}
+	if _, err := first.RestoreProblem(bootstrap.ID, privateSlug, "restore resource"); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := second.Editor(owner.ID, privateSlug)

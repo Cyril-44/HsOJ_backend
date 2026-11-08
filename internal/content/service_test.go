@@ -155,6 +155,12 @@ func TestBlogPermissionTiers(t *testing.T) {
 
 func TestBlogRevisionLifecycle(t *testing.T) {
 	service, _, identities, _, _, _, outsider := newFixture(t)
+	var admin uuid.UUID
+	for id, yes := range identities.admins {
+		if yes {
+			admin = id
+		}
+	}
 	created, revisions, err := service.CreatePost(outsider, PostInput{
 		Slug: "revisions", Title: "V1", Body: "first body", Visibility: VisibilityPublic,
 	})
@@ -175,7 +181,13 @@ func TestBlogRevisionLifecycle(t *testing.T) {
 	if _, _, err := service.Post(outsider, "revisions"); err != nil {
 		t.Fatalf("author still sees retracted post: %v", err)
 	}
-	restored, revisions, err := service.RestorePost(outsider, "revisions", "back again")
+	if _, _, err := service.RestorePost(outsider, "revisions", "back again"); err == nil {
+		t.Fatal("owner must not restore a retracted blog")
+	}
+	if _, _, err := service.RestorePostRevision(admin, "revisions", created.CurrentRevisionID, "rollback deleted"); err == nil {
+		t.Fatal("historical restore must not revive a deleted blog")
+	}
+	restored, revisions, err := service.RestorePost(admin, "revisions", "back again")
 	if err != nil || len(revisions) != 3 || restored.DeletedAt != nil {
 		t.Fatalf("restore: %v %+v", err, revisions)
 	}
@@ -424,7 +436,16 @@ func TestDiscussionTiebaFlow(t *testing.T) {
 	if err := service.DeleteDiscussion(admin, thread.ID, "cleanup"); err != nil {
 		t.Fatal(err)
 	}
-	restored, _, err := service.RestoreDiscussion(member, thread.ID, "revived")
+	if _, _, err := service.RestoreDiscussion(member, thread.ID, "revived"); err == nil {
+		t.Fatal("discussion author must not restore a deleted thread")
+	}
+	var platform uuid.UUID
+	for id, yes := range identities.admins {
+		if yes {
+			platform = id
+		}
+	}
+	restored, _, err := service.RestoreDiscussion(platform, thread.ID, "revived")
 	if err != nil || restored.DeletedAt != nil {
 		t.Fatalf("thread restore: %v %+v", err, restored)
 	}

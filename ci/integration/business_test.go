@@ -163,7 +163,22 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err := p2.DeleteProblem(owner.ID, slug, "hide"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p1.RestoreProblem(owner.ID, slug, "unhide"); err != nil {
+	// Registration promotes the first account to bootstrap admin. Downgrade it
+	// here so the restore denial below exercises the ordinary owner role.
+	if err := accounts.SetRole(owner.ID, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p1.RestoreProblem(owner.ID, slug, "unhide"); !errors.Is(err, problem.ErrUnauthorized) {
+		t.Fatalf("problem owner restored deleted problem: %v", err)
+	}
+	admin, _, err := accounts.Register(uuid.NewString()+"@example.com", "password1234", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := accounts.SetRole(admin.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p1.RestoreProblem(admin.ID, slug, "unhide"); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := p2.Problem(owner.ID, slug)
