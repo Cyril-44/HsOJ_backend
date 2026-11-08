@@ -64,6 +64,25 @@ func TestRecaptchaSettingsPermissionsAndRestore(t *testing.T) {
 	if w := doJSON(t, s, "PUT", "/admin/recaptcha", token, mustJSON(map[string]any{"enabled": invalidFlags, "baseRevisionNo": 0, "reason": "invalid null"})); w.Code != 400 {
 		t.Fatalf("null selection accepted: %d", w.Code)
 	}
+	for name, selections := range map[string]map[string]bool{
+		"partial catalog": {"login": false},
+		"unknown operation": func() map[string]bool {
+			copy := make(map[string]bool, len(flags))
+			for key, value := range flags {
+				copy[key] = value
+			}
+			delete(copy, "login")
+			copy["retired_operation"] = false
+			return copy
+		}(),
+	} {
+		if w := doJSON(t, s, "PUT", "/admin/recaptcha", token, mustJSON(map[string]any{"enabled": selections, "baseRevisionNo": 0, "reason": "invalid selection"})); w.Code != 400 {
+			t.Fatalf("%s accepted: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	if w := doJSON(t, s, "PUT", "/admin/recaptcha", token, mustJSON(map[string]any{"enabled": flags, "baseRevisionNo": 0, "reason": strings.Repeat("x", 2049)})); w.Code != 400 {
+		t.Fatalf("overlong reason accepted: %d", w.Code)
+	}
 	if w := doJSON(t, s, "PUT", "/admin/recaptcha", token, body); w.Code != 200 {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
 	}
