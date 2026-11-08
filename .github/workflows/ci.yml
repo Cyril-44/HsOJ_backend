@@ -13,6 +13,11 @@ jobs:
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      - name: Install Redis for local stream fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes redis-server
+          redis-server --version
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
