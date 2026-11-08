@@ -594,12 +594,13 @@ func (s *Server) getContest(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
-	access, err := s.domainService.ContestAccess(u.ID, contestID, time.Now().UTC())
+	now := time.Now().UTC()
+	access, err := s.domainService.ContestAccess(u.ID, contestID, now)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	if !access.ReadProblems {
+	if !access.ReadProblems && now.Before(contest.EndsAt) {
 		contest.Problems = []domain.ContestProblem{}
 	}
 	httpx.Write(w, r, http.StatusOK, struct {
