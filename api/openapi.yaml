@@ -2024,7 +2024,7 @@ paths:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Contest detail behind the current contest ACL
-      description: Includes current per-viewer permissions. The problems array is empty until scoped statement access is available.
+      description: Includes current per-viewer permissions. Linked problem metadata stays hidden before the contest ends until scoped statement access is available; after the end it is included for visible viewers, while statement access remains governed by the contest problem endpoint.
       security: [{bearerAuth: []}]
       responses:
         "200":

@@ -313,6 +313,24 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 		t.Fatalf("platform admin must bypass the window: %d %s", record.Code, record.Body.String())
 	}
 
+	// Contest detail keeps linked metadata secret before the start, then exposes
+	// it after the end without granting scoped statement access to ordinary viewers.
+	futureDetailPath := "/contests/" + futureContest.ID.String()
+	if record := doJSON(t, s, http.MethodGet, futureDetailPath, memberToken, ""); record.Code != http.StatusOK || strings.Contains(record.Body.String(), `"problemSlug":"cfg-contest-task"`) {
+		t.Fatalf("upcoming contest must hide linked problem metadata: %d %s", record.Code, record.Body.String())
+	}
+	endedStart, endedAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
+	if _, err := s.domainService.UpdateContest(ownerID, futureContest.ID, domain.ContestUpdate{StartsAt: &endedStart, EndsAt: &endedAt, Reason: "end fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	endedDetail := doJSON(t, s, http.MethodGet, futureDetailPath, memberToken, "")
+	if endedDetail.Code != http.StatusOK || !strings.Contains(endedDetail.Body.String(), `"problemSlug":"cfg-contest-task"`) {
+		t.Fatalf("ended contest should expose linked problem metadata: %d %s", endedDetail.Code, endedDetail.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, futurePath, memberToken, ""); record.Code != http.StatusForbidden {
+		t.Fatalf("ended contest must not grant scoped statement access: %d %s", record.Code, record.Body.String())
+	}
+
 	// Unknown labels resolve to 404.
 	if record := doJSON(t, s, http.MethodGet, "/contests/"+runningContest.ID.String()+"/problems/Z", memberToken, ""); record.Code != http.StatusNotFound {
 		t.Fatalf("unknown label: %d", record.Code)
