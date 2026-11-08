@@ -39,6 +39,33 @@ func TestSettingsRestoreAndConflictPreserveHistory(t *testing.T) {
 		t.Fatal("restore rewrote history")
 	}
 }
+
+func TestPersistedPolicyProjectsRetiredAndNewCatalogOperations(t *testing.T) {
+	// This represents a complete revision written before drive_write was added
+	// and legacy_submit was removed. Explicitly disabled and enabled selections
+	// must survive projection, while the new operation uses its catalog default.
+	persisted := map[string]bool{
+		"login":             false,
+		"submission_create": true,
+		"legacy_submit":     true,
+	}
+	got := normalizeEnabled(persisted)
+	if len(got) != len(Catalog) {
+		t.Fatalf("normalized policy has %d keys, want current catalog size %d", len(got), len(Catalog))
+	}
+	if got["login"] || !got["submission_create"] || !got["drive_write"] {
+		t.Fatalf("explicit selections or new default lost: login=%v submission=%v drive_write=%v", got["login"], got["submission_create"], got["drive_write"])
+	}
+	if _, exists := got["legacy_submit"]; exists {
+		t.Fatal("retired operation remains in policy")
+	}
+	for id := range Defaults() {
+		if _, exists := got[id]; !exists {
+			t.Fatalf("current catalog operation %q is missing", id)
+		}
+	}
+}
+
 func TestCatalogIsUnambiguousAndKeepsExemptions(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, id string

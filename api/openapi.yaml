@@ -82,6 +82,11 @@ paths:
   /admin/recaptcha:
     get:
       summary: Read verification policy and nine-group operation catalog
+      description: >-
+        The current revision projects persisted selections onto the current catalog:
+        newly catalogued operations use their declared defaults and retired operation
+        IDs are omitted. The immutable history endpoint retains each revision's
+        original stored selections.
       security: [{bearerAuth: []}]
       responses:
         "200": {description: Admin policy, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaSettingsEnvelope'}}}}
@@ -130,6 +135,10 @@ paths:
   /admin/recaptcha/revisions/{revisionId}/restore:
     post:
       summary: Restore selections by appending a new policy revision
+      description: >-
+        Appends a revision projected onto the current operation catalog. Newly
+        catalogued operations use their declared defaults and retired IDs are
+        omitted; the selected historical revision remains unchanged.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: admin, operation: recaptcha_settings}
       parameters:

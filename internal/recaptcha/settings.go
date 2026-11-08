@@ -40,13 +40,23 @@ func readRevision(row interface{ Scan(...any) error }) (Revision, error) {
 		return r, err
 	}
 	err = json.Unmarshal(raw, &r.Enabled)
-	// Newly catalogued operations inherit their declared default.
-	for k, v := range Defaults() {
-		if _, ok := r.Enabled[k]; !ok {
-			r.Enabled[k] = v
-		}
-	}
 	return r, err
+}
+
+// normalizeEnabled projects persisted revisions onto the current server-owned
+// catalog. Missing operations inherit their defaults; retired operation IDs no
+// longer participate in policy writes or restore operations.
+func normalizeEnabled(enabled map[string]bool) map[string]bool {
+	defaults := Defaults()
+	normalized := make(map[string]bool, len(defaults))
+	for id, fallback := range defaults {
+		value, ok := enabled[id]
+		if !ok {
+			value = fallback
+		}
+		normalized[id] = value
+	}
+	return normalized
 }
 
 const columns = `id,revision_no,enabled,changed_by,reason,created_at`
@@ -57,6 +67,9 @@ func (s *Service) Current(ctx context.Context) (Revision, error) {
 		if err == sql.ErrNoRows {
 			return Initial(), nil
 		}
+		if err == nil {
+			r.Enabled = normalizeEnabled(r.Enabled)
+		}
 		return r, err
 	}
 	s.mu.Lock()
@@ -64,7 +77,9 @@ func (s *Service) Current(ctx context.Context) (Revision, error) {
 	if len(s.fixtures) == 0 {
 		return Initial(), nil
 	}
-	return copyRevision(s.fixtures[len(s.fixtures)-1]), nil
+	r := copyRevision(s.fixtures[len(s.fixtures)-1])
+	r.Enabled = normalizeEnabled(r.Enabled)
+	return r, nil
 }
 func copyRevision(r Revision) Revision {
 	m := map[string]bool{}
@@ -124,7 +139,7 @@ func (s *Service) Update(ctx context.Context, actor uuid.UUID, enabled map[strin
 			found := false
 			for _, r := range s.fixtures {
 				if r.ID == *restoreID {
-					enabled = r.Enabled
+					enabled = normalizeEnabled(r.Enabled)
 					found = true
 					break
 				}
@@ -170,6 +185,7 @@ func (s *Service) Update(ctx context.Context, actor uuid.UUID, enabled map[strin
 			return Revision{}, err
 		}
 		enabled = old.Enabled
+		enabled = normalizeEnabled(enabled)
 		action = "recaptcha_settings_restore"
 	}
 	if current == 0 {
