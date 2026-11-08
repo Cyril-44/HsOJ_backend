@@ -1710,7 +1710,7 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	writeChanged := func(current judge.SubmissionView) {
 		raw, err := json.Marshal(current)
-		if err != nil || current.ResultVisibility == "compile_only" && bytes.Equal(previous, raw) {
+		if err != nil || bytes.Equal(previous, raw) {
 			return
 		}
 		previous = raw
@@ -1726,9 +1726,7 @@ func (s *Server) submissionEvents(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			if view.ResultVisibility == "compile_only" {
-				writeChanged(current)
-			}
+			writeChanged(current)
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
 				return
 			}

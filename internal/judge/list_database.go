@@ -25,6 +25,29 @@ type listProblemStore struct {
 	permissions map[string]bool
 }
 
+type listContestAccessKey struct {
+	actor   uuid.UUID
+	contest uuid.UUID
+}
+
+// listContestPolicy holds contest authorization facts only for the detached
+// service used by one database-backed ListPaged call.
+type listContestPolicy struct {
+	ContestVisibilitySource
+	contestResultPolicy
+	decisions map[listContestAccessKey][5]bool
+}
+
+func (p *listContestPolicy) ContestSubmissionAccess(actor, contest uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool) {
+	key := listContestAccessKey{actor: actor, contest: contest}
+	if decision, ok := p.decisions[key]; ok {
+		return decision[0], decision[1], decision[2], decision[3], decision[4]
+	}
+	manage, results, shared, caseFiles, caseDetails = p.contestResultPolicy.ContestSubmissionAccess(actor, contest, now)
+	p.decisions[key] = [5]bool{manage, results, shared, caseFiles, caseDetails}
+	return
+}
+
 func (p *listProblemStore) Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error) {
 	key := listProblemKey{actor, slug}
 	if value, ok := p.details[key]; ok {
@@ -53,9 +76,15 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	args := []any{}
 	where := []string{"s.deleted_at IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}}
+	next := NewService(store, s.identities)
+	next.contestVisibility = s.contestVisibility
+	if policy, ok := s.contestVisibility.(contestResultPolicy); ok {
+		next.contestVisibility = &listContestPolicy{ContestVisibilitySource: s.contestVisibility, contestResultPolicy: policy, decisions: map[listContestAccessKey][5]bool{}}
+	}
 	manageContest, sharedContest := false, false
 	if query.ContestID != uuid.Nil {
-		manageContest, _, sharedContest, _, _ = s.contestAccess(actor, query.ContestID)
+		manageContest, _, sharedContest, _, _ = next.contestAccess(actor, query.ContestID)
 	}
 	if query.Scope == "mine" && (query.ContestID == uuid.Nil || !manageContest && !sharedContest) {
 		where = append(where, "s.data->'submission'->>'userId'="+param(actor.String()))
@@ -111,9 +140,6 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	if err != nil {
 		return nil, 0, err
 	}
-	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}}
-	next := NewService(store, s.identities)
-	next.contestVisibility = s.contestVisibility
 	next.teamAccess = s.teamAccess
 	for rows.Next() {
 		var rawSubmission, rawRevision []byte

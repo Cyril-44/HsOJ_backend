@@ -42,13 +42,19 @@ func (s *Service) IsJudgeArtifact(fileID uuid.UUID) (bool, error) {
 }
 
 func (s *Service) judgeArtifactSubmission(fileID uuid.UUID) (uuid.UUID, bool, error) {
-	if s.db != nil {
+	var query interface{ QueryRow(string, ...any) *sql.Row }
+	if s.tx != nil {
+		query = s.tx
+	} else if s.db != nil {
+		query = s.db
+	}
+	if query != nil {
 		var parent string
-		err := s.db.QueryRow(`SELECT parent_id FROM judge.artifacts WHERE id=$1 AND deleted_at IS NULL`, fileID.String()).Scan(&parent)
-		if errors.Is(err, sql.ErrNoRows) {
-			return uuid.Nil, false, nil
-		}
+		err := query.QueryRow(`SELECT parent_id FROM judge.artifacts WHERE id=$1 AND deleted_at IS NULL`, fileID.String()).Scan(&parent)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return uuid.Nil, false, nil
+			}
 			return uuid.Nil, false, err
 		}
 		submissionID, err := uuid.Parse(parent)
@@ -56,10 +62,9 @@ func (s *Service) judgeArtifactSubmission(fileID uuid.UUID) (uuid.UUID, bool, er
 			return uuid.Nil, false, err
 		}
 		return submissionID, true, nil
-	} else {
-		s.mu.RLock()
-		item, exists := s.artifacts[fileID]
-		s.mu.RUnlock()
-		return item.SubmissionID, exists, nil
 	}
+	s.mu.RLock()
+	item, exists := s.artifacts[fileID]
+	s.mu.RUnlock()
+	return item.SubmissionID, exists, nil
 }

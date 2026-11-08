@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/domain"
 	"hsoj/internal/judge"
+	"hsoj/internal/platform/config"
+	"hsoj/internal/storage"
 )
 
 func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
@@ -90,5 +93,67 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 		return recorder
 	}(); response.Code != http.StatusForbidden {
 		t.Fatalf("entrant batch generic testdata download: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestSQLTemporarySubmissionRejectsRememberedJudgeArtifacts(t *testing.T) {
+	dsn := os.Getenv("LIVE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("LIVE_DATABASE_URL not set")
+	}
+	s := New(config.Config{DatabaseURL: dsn, AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "artifact-sql-a", JWTRefreshSecret: "artifact-sql-r"})
+	closeFixture(t, s)
+	sinkBootstrapAdmin(t, s)
+	owner, _ := fixUser(t, s, "artifact-sql-"+uuid.NewString()+"@example.test")
+	slug := "artifact-sql-" + uuid.NewString()[:8]
+	contestProblemFixture(t, s, owner.String(), slug, true)
+	view, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{Actor: owner, ProblemSlug: slug, Language: "python/3", SourceText: "print(2)"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.CurrentRevision.ExpectedCaseIDs) != 1 {
+		t.Fatalf("SQL submission case IDs: %+v", view.CurrentRevision.ExpectedCaseIDs)
+	}
+	if err := s.judgeService.ApplyResult(judge.JobResult{
+		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: view.CurrentRevision.RevisionNo, Verdict: "wrong_answer", CaseCount: 1,
+		CaseResults: []judge.CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: view.CurrentRevision.ExpectedCaseIDs[0], CaseNo: 1, Verdict: "wrong_answer", Output: "remembered protected output"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.judgeService.View(owner, view.ID)
+	if err != nil || len(stored.CurrentRevision.CaseResults) != 1 || stored.CurrentRevision.CaseResults[0].Artifacts.Output == nil {
+		t.Fatalf("SQL artifact fixture unavailable: %v", err)
+	}
+	artifactID := stored.CurrentRevision.CaseResults[0].Artifacts.Output.FileID
+	put := func(content string) uuid.UUID {
+		t.Helper()
+		file, err := s.storageService.Put(context.Background(), storage.UserData, owner, "", content, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uuid.MustParse(file.ID)
+	}
+	inputID, answerID := put("1"), put("2")
+	createTemporary := func(source uuid.UUID, in uuid.UUID, reason string) error {
+		t.Helper()
+		metadata := &judge.TemporaryInput{
+			TypeCode: "traditional", SourceFileID: source, Files: []judge.TemporaryFile{{Name: "one.in", FileID: in}, {Name: "one.out", FileID: answerID}},
+		}
+		if source == uuid.Nil {
+			metadata.Source = "print(2)"
+		} else {
+			metadata.Files = append(metadata.Files, judge.TemporaryFile{Name: "main.py", FileID: source})
+		}
+		_, err := s.judgeService.Create(context.Background(), judge.SubmissionInput{Actor: owner, Language: "python/3", Reason: reason, Temporary: metadata}, nil)
+		return err
+	}
+	if err := createTemporary(artifactID, inputID, "artifact source ingress"); err != judge.ErrInvalidSubmission {
+		t.Fatalf("remembered judge output accepted as temporary source: %v", err)
+	}
+	if err := createTemporary(uuid.Nil, artifactID, "artifact input ingress"); err != judge.ErrInvalidSubmission {
+		t.Fatalf("remembered judge output accepted as temporary input: %v", err)
+	}
+	if err := createTemporary(uuid.Nil, inputID, "ordinary temporary fixture"); err != nil {
+		t.Fatalf("ordinary owned temporary inputs rejected: %v", err)
 	}
 }

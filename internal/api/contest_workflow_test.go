@@ -224,19 +224,40 @@ func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 	if compiled.ResultVisibility != "compile_only" || compiled.CurrentRevision.CompilationStatus != "succeeded" {
 		t.Fatal("participant's submission was not sealed immediately")
 	}
+	end := time.Now().UTC().Add(-time.Second)
+	if _, err := s.domainService.UpdateContest(owner, c.ID, domain.ContestUpdate{EndsAt: &end, Reason: "exercise aggregate stream"}); err != nil {
+		t.Fatal(err)
+	}
 	event.Phase = judge.ProgressCaseStarted
 	event.Case = &judge.CaseProgress{CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1}
 	if err := s.judgeService.ApplyProgress("500-3", event); err != nil {
 		t.Fatal(err)
 	}
-	result := judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, Score: 100, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: event.Case.CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
-	if err := s.judgeService.ApplyResult(result); err != nil {
+	aggregateRunning := read()
+	if aggregateRunning.ResultVisibility != "aggregate" || aggregateRunning.CurrentRevision.Status != judge.SubmissionStatusRunning || len(aggregateRunning.CurrentRevision.CaseResults) != 0 {
+		t.Fatalf("aggregate stream projection: %+v", aggregateRunning)
+	}
+	event.Phase = judge.ProgressCaseFinished
+	event.Case.Verdict, event.Case.Score, event.Case.TimeMS = "accepted", 100, 987
+	if err := s.judgeService.ApplyProgress("500-4", event); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case extra := <-snapshots:
-		t.Fatalf("judging completion emitted a sealed event: %+v", extra)
+		t.Fatalf("partial testcase event changed aggregate view: %+v", extra)
 	case <-time.After(200 * time.Millisecond):
+	}
+	result := judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, Score: 100, TotalTimeMS: 987, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: event.Case.CaseID, CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 987}}}
+	if err := s.judgeService.ApplyResult(result); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case final := <-snapshots:
+		if final.ResultVisibility != "aggregate" || final.CurrentRevision.Score != 100 || final.CurrentRevision.TotalTimeMS != 987 {
+			t.Fatalf("aggregate terminal result was not revealed: %+v", final)
+		}
+	case <-ctx.Done():
+		t.Fatal("aggregate terminal event was not emitted")
 	}
 	response.Body.Close()
 }

@@ -55,6 +55,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	}
 	defer u.Tx.Rollback()
 	next := NewService(s.problems, s.identities)
+	next.tx = u.Tx
 	next.objects = s.objects
 	next.storageInfo = s.storageInfo
 	next.contestVisibility = s.contestVisibility

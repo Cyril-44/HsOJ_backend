@@ -187,6 +187,7 @@ type idempotencyRecord struct {
 
 type Service struct {
 	db          *sql.DB
+	tx          *sql.Tx
 	pendingJobs []queuedJob
 	mu          sync.RWMutex
 
