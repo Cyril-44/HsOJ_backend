@@ -106,7 +106,7 @@ func TestScoreboardAccessFollowsFormatAndManagement(t *testing.T) {
 					t.Fatalf("manager board: %+v %v", board, err)
 				}
 				if format == FormatCSP {
-					_, results, _ := f.service.ContestSubmissionAccess(actor, f.contest.ID, now)
+					_, results, _, _, _ := f.service.ContestSubmissionAccess(actor, f.contest.ID, now)
 					if !results {
 						t.Fatal("contest editors must see complete judgment results")
 					}

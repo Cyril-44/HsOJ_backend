@@ -53,11 +53,11 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	args := []any{}
 	where := []string{"s.deleted_at IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	manageContest := false
+	manageContest, sharedContest := false, false
 	if query.ContestID != uuid.Nil {
-		manageContest, _, _ = s.contestAccess(actor, query.ContestID)
+		manageContest, _, sharedContest, _, _ = s.contestAccess(actor, query.ContestID)
 	}
-	if query.Scope == "mine" && (query.ContestID == uuid.Nil || !manageContest) {
+	if query.Scope == "mine" && (query.ContestID == uuid.Nil || !manageContest && !sharedContest) {
 		where = append(where, "s.data->'submission'->>'userId'="+param(actor.String()))
 	}
 	if query.Scope == "public" {

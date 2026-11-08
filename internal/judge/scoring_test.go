@@ -361,9 +361,8 @@ func TestSSEAndResultShareShape(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// /result and the SSE snapshot both route through View; assert the
-	// result side carries the full contract shape and that a live event
-	// (when buffered) carries the identical shape.
+	// /result carries the authorized result shape. SSE notifications are
+	// invalidation signals; the stream handler re-reads View for its actor.
 	viaResult, err := service.Result(view.UserID, view.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -392,9 +391,8 @@ func TestSSEAndResultShareShape(t *testing.T) {
 	}
 	select {
 	case event := <-events:
-		if event.Data.CurrentRevision.CaseResults[0].Artifacts == nil ||
-			event.Data.CurrentRevision.MaxScore == nil {
-			t.Fatal("SSE broadcast is not isomorphic to /result")
+		if event.Type != "submission.updated" {
+			t.Fatalf("unexpected SSE notification: %q", event.Type)
 		}
 	default:
 		t.Fatal("expected the SSE broadcast to carry the updated view")

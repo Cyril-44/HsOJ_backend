@@ -466,8 +466,8 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	revealed, err := open().View(entrant.ID, sealed.ID)
-	if err != nil || revealed.ResultVisibility != "full" || revealed.CurrentRevision.TotalTimeMS != 123 || revealed.CurrentRevision.Score != 10 {
-		t.Fatal("SQL contest end did not reveal results", err)
+	if err != nil || revealed.ResultVisibility != "aggregate" || revealed.CurrentRevision.TotalTimeMS != 123 || revealed.CurrentRevision.Score != 10 || len(revealed.CurrentRevision.CaseResults) != 0 {
+		t.Fatal("SQL contest end did not reveal aggregate results", err)
 	}
 
 }

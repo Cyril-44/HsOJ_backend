@@ -129,9 +129,20 @@ change.
     its linked problem. Never turn participation into an ordinary problem grant.
     Registered contestants use contest submission endpoints for linked problems;
     ordinary submission and IDE paths must not bypass competition rules.
-    CSP ordinary participants see only their own source and compilation information until the end,
-    including history, lists and live events. Contest authors, active platform administrators and effective ACL editors may read all contest submissions and full judging results. Compilation completion must be published before testcase execution; sealed status/timestamps and SSE must not disclose later judgment completion. Contest submissions are private and personal; clients cannot select a team or publish source. Every contest format hides all
-    testcase file details and downloads, including stored artifact UUIDs.
+    During the contest, ordinary submission visibility and per-format summaries
+    remain unchanged. CSP ordinary participants see only their own source and
+    compilation information until the end, including history, lists and live events.
+    Contest authors, active platform administrators and effective ACL editors may
+    read all submissions and testcase details/files during and after the contest.
+    After the end, eligible contestants and viewers under current contest ACL and
+    invitation rules may list and open all contest submissions, but receive only
+    aggregate results: no testcase details, diagnostics or artifact UUIDs. Case
+    preview and raw/batch judge artifact downloads remain editor-only. Keep the
+    contest-scoped testcase endpoint; never broaden ordinary problem file access
+    through a remembered file UUID. Compilation completion must be published
+    before testcase execution; sealed status/timestamps and SSE must not disclose
+    later judgment completion. Contest submissions are private and personal;
+    clients cannot select a team or publish source.
     Scoreboards follow format policy; active contest managers can always view the live scoreboard, including CSP/NOI and freezes. CSP ordinary participant submission details remain compilation-only until the end.
     Managers can edit contest rules; invalid edits must be atomic and successful
     edits retain immutable history. Zero freeze/penalty values are meaningful.

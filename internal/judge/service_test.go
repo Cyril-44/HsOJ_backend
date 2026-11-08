@@ -282,7 +282,7 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	}
 	select {
 	case event, ok := <-events:
-		if !ok || event.Type != "submission.updated" || event.Data.CurrentRevision.Verdict != "accepted" {
+		if !ok || event.Type != "submission.updated" {
 			t.Fatalf("unexpected live result event: %#v ok=%v", event, ok)
 		}
 	default:

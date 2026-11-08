@@ -32,7 +32,8 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	}
 	owner, ownerToken := account("owner")
 	reader, readerToken := account("contestant")
-	_, otherToken := account("other-contestant")
+	otherUser, otherToken := account("other-contestant")
+	_, outsiderToken := account("outsider")
 	editor, editorToken := account("editor")
 	admin, adminToken := account("admin")
 	if err := s.auth.SetRole(admin, "admin"); err != nil {
@@ -41,7 +42,7 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	slug := "history-" + uuid.NewString()[:8]
 	tests := contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "CSP history", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: domain.GlobalDomainID, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "CSP history", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "user", SubjectID: reader, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: otherUser, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: editor, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,9 +120,13 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 		if !v.Data.SourceAvailable || v.Data.Source == nil || *v.Data.Source != "print(2)" || len(v.Data.Revisions) != 2 {
 			t.Fatal("editor lost source or old evaluation")
 		}
-		if v.Data.CaseFilesAvailable || len(v.Data.Revisions[0].CaseResults) != 1 || v.Data.Revisions[0].CaseResults[0].Artifacts != nil {
-			t.Fatal("contest file restrictions or editor testcase access changed")
+		if !v.Data.CaseFilesAvailable || len(v.Data.Revisions[0].CaseResults) != 1 || v.Data.Revisions[0].CaseResults[0].Artifacts == nil {
+			t.Fatal("contest editor testcase access missing")
 		}
+	}
+	managerPreview := "/submissions/" + first.ID.String() + "/revisions/" + first.CurrentRevisionID.String() + "/cases/" + tests.Groups[0].Cases[0].ID.String() + "/previews"
+	if r := doJSON(t, s, "GET", managerPreview, editorToken, ""); r.Code != http.StatusOK {
+		t.Fatalf("contest editor testcase preview unavailable: %d %s", r.Code, r.Body.String())
 	}
 	for _, path := range []string{"/submissions/" + first.ID.String(), "/submissions/" + first.ID.String() + "/result", "/submissions/" + first.ID.String() + "/revisions"} {
 		r := doJSON(t, s, "GET", path, readerToken, "")
@@ -143,8 +148,56 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if r := doJSON(t, s, "GET", "/submissions/"+other.ID.String(), readerToken, ""); r.Code != 403 {
 		t.Fatalf("another entrant's private source visible: %d", r.Code)
 	}
-	// Revoking edit permission immediately removes access to others' records.
+	// A former contestant cannot retain owner access through the submission UUID.
 	acl, err := s.domainService.ContestACL(owner, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readerGrant uuid.UUID
+	for _, g := range acl.Items {
+		if g.SubjectKind == "user" && g.SubjectID == reader && g.Permission == "view" {
+			readerGrant = g.ID
+		}
+	}
+	if readerGrant == uuid.Nil {
+		t.Fatal("contestant view grant missing")
+	}
+	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{readerGrant}, Reason: "revoke contestant"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := doJSON(t, s, "GET", "/submissions/"+first.ID.String(), readerToken, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("revoked author retained own submission access: %d", r.Code)
+	}
+	acl, err = s.domainService.ContestACL(owner, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, Subjects: []domain.ContestGrantSubject{{Kind: "user", ID: reader}}, Permissions: []string{"view"}, Effect: "allow", Reason: "restore contestant"}); err != nil {
+		t.Fatal(err)
+	}
+	ended := time.Now().UTC().Add(-time.Second)
+	if _, err := s.domainService.UpdateContest(owner, c.ID, domain.ContestUpdate{EndsAt: &ended, Reason: "fixture end"}); err != nil {
+		t.Fatal("end contest fixture", err)
+	}
+	postEnd := doJSON(t, s, "GET", "/submissions/"+other.ID.String(), readerToken, "")
+	if postEnd.Code != 200 {
+		t.Fatalf("eligible contestant could not open another contest submission: %d", postEnd.Code)
+	}
+	if r := doJSON(t, s, "GET", "/submissions/"+other.ID.String(), outsiderToken, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("contest outsider read a remembered submission UUID: %d", r.Code)
+	}
+	if records := list(readerToken, 2); len(records) != 2 {
+		t.Fatalf("eligible contestant could not list all post-contest submissions: %d", len(records))
+	}
+	if strings.Contains(postEnd.Body.String(), `"cases"`) || strings.Contains(postEnd.Body.String(), "PRIVATE-OUTPUT") || strings.Contains(postEnd.Body.String(), `"fileId"`) {
+		t.Fatalf("post-contest aggregate view exposed testcase details: %s", postEnd.Body.String())
+	}
+	preview := "/submissions/" + first.ID.String() + "/revisions/" + first.CurrentRevisionID.String() + "/cases/" + tests.Groups[0].Cases[0].ID.String() + "/previews"
+	if r := doJSON(t, s, "GET", preview, readerToken, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("post-contest testcase preview allowed: %d", r.Code)
+	}
+	// Revoking edit permission immediately removes access to others' records.
+	acl, err = s.domainService.ContestACL(owner, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,8 +210,10 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{grant}, Reason: "end collaboration"}); err != nil {
 		t.Fatal(err)
 	}
-	list(editorToken, 0)
-	if r := doJSON(t, s, "GET", "/submissions/"+first.ID.String(), editorToken, ""); r.Code != 403 {
-		t.Fatalf("revoked editor can still read records: %d", r.Code)
+	list(editorToken, 2)
+	if r := doJSON(t, s, "GET", "/submissions/"+first.ID.String(), editorToken, ""); r.Code != 200 {
+		t.Fatalf("eligible viewer lost post-contest aggregate access after edit revocation: %d", r.Code)
+	} else if strings.Contains(r.Body.String(), `"cases"`) || strings.Contains(r.Body.String(), `"caseFilesAvailable":true`) {
+		t.Fatalf("revoked editor retained testcase detail access: %s", r.Body.String())
 	}
 }

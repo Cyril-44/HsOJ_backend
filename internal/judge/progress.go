@@ -62,7 +62,7 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 		return ErrInvalidSubmission
 	}
 	if s.db != nil {
-		var view SubmissionView
+		var submissionID uuid.UUID
 		err := s.runDatabase(event.JobID, uuid.Nil, true, "ApplyProgress", "judge progress: "+event.Phase, func(rows *Service) error {
 			jobID, e := uuid.Parse(event.JobID)
 			if e != nil {
@@ -75,11 +75,11 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 			if err := rows.ApplyProgress(version, event); err != nil {
 				return err
 			}
-			view, e = rows.View(stored.UserID, stored.ID)
-			return e
+			submissionID = stored.ID
+			return nil
 		})
-		if err == nil && view.ID != uuid.Nil {
-			s.publish(view.ID, LiveEvent{Type: "submission.updated", Data: view})
+		if err == nil && submissionID != uuid.Nil {
+			s.publish(submissionID, LiveEvent{Type: "submission.updated"})
 		}
 		return err
 	}
@@ -185,14 +185,10 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 		changed = true
 		break
 	}
-	id, owner := stored.ID, stored.UserID
+	id := stored.ID
 	s.mu.Unlock()
 	if changed {
-		view, e := s.View(owner, id)
-		if e != nil {
-			return e
-		}
-		s.publish(id, LiveEvent{Type: "submission.updated", Data: view})
+		s.publish(id, LiveEvent{Type: "submission.updated"})
 	}
 	return nil
 }

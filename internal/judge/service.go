@@ -664,8 +664,8 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 		if query.ContestID == uuid.Nil {
 			return false
 		}
-		manage, _, _ := s.contestAccess(actor, query.ContestID)
-		if !manage {
+		manage, _, shared, _, _ := s.contestAccess(actor, query.ContestID)
+		if !manage && !shared {
 			return false
 		}
 	}
@@ -896,7 +896,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		return SubmissionView{}, ErrSubmissionNotFound
 	}
 	if stored.ContestID != uuid.Nil {
-		manage, _, _ := s.contestAccess(actor, stored.ContestID)
+		manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
 		if !manage {
 			s.mu.Unlock()
 			return SubmissionView{}, ErrSubmissionForbidden
@@ -997,7 +997,7 @@ func (s *Service) objectPipeline() (ObjectStore, StorageEndpoint, error) {
 
 func (s *Service) ApplyResult(result JobResult) error {
 	if s.db != nil {
-		var view SubmissionView
+		var submissionID uuid.UUID
 		err := s.runDatabase(result.JobID, uuid.Nil, true, "ApplyResult", "judge result", func(rows *Service) error {
 			jobID, e := uuid.Parse(result.JobID)
 			if e != nil {
@@ -1020,11 +1020,11 @@ func (s *Service) ApplyResult(result JobResult) error {
 			if err := rows.ApplyResult(result); err != nil {
 				return err
 			}
-			view, e = rows.View(stored.UserID, stored.ID)
-			return e
+			submissionID = stored.ID
+			return nil
 		})
-		if err == nil && view.ID != uuid.Nil {
-			s.publish(view.ID, LiveEvent{Type: "submission.updated", Data: view})
+		if err == nil && submissionID != uuid.Nil {
+			s.publish(submissionID, LiveEvent{Type: "submission.updated"})
 		}
 		return err
 	}
@@ -1040,7 +1040,6 @@ func (s *Service) ApplyResult(result JobResult) error {
 		return ErrSubmissionNotFound
 	}
 	stored := s.items[id]
-	ownerID := stored.UserID
 	for i := range stored.revisions {
 		if stored.revisions[i].JobID != jobID {
 			continue
@@ -1115,11 +1114,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 		break
 	}
 	s.mu.Unlock()
-	view, err := s.View(ownerID, id)
-	if err != nil {
-		return err
-	}
-	s.publish(id, LiveEvent{Type: "submission.updated", Data: view})
+	s.publish(id, LiveEvent{Type: "submission.updated"})
 	return nil
 }
 
@@ -1207,8 +1202,8 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 		return actor == stored.UserID || s.identities.IsAdmin(actor)
 	}
 	if stored.ContestID != uuid.Nil {
-		manage, _, _ := s.contestAccess(actor, stored.ContestID)
-		return manage || actor == stored.UserID
+		manage, _, shared, _, activeEntitlement := s.contestAccess(actor, stored.ContestID)
+		return manage || shared || actor == stored.UserID && activeEntitlement
 	}
 	if actor == stored.UserID || s.identities.IsAdmin(actor) {
 		return true
@@ -1221,7 +1216,7 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
 	if stored.ContestID != uuid.Nil {
-		manage, _, _ := s.contestAccess(actor, stored.ContestID)
+		manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
 		return manage || actor == stored.UserID
 	}
 	return actor == stored.UserID || s.identities.IsAdmin(actor) || stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView)

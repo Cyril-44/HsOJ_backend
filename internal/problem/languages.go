@@ -29,7 +29,7 @@ var languageVersions = []LanguageVersion{
 	{Language: "java", Version: "17", DisplayName: "Java 17"},
 	{Language: "java", Version: "21", DisplayName: "Java 21"},
 	{Language: "java", Version: "25", DisplayName: "Java 25"},
-	{Language: "pascal", Version: "fpc", DisplayName: "Free Pascal"},
+	{Language: "pascal", Version: "fpc", DisplayName: "Pascal"},
 	{Language: "python", Version: "3", DisplayName: "Python 3"},
 	{Language: "go", Version: "", DisplayName: "Go"},
 	{Language: "c", Version: "", DisplayName: "C"},

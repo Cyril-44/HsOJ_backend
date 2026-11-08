@@ -19,7 +19,8 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 	if err != nil {
 		return storage.FileRecord{}, storage.ErrInvalid
 	}
-	if allowed, err := s.judgeService.ArtifactDownloadAllowed(actor, fileID); err != nil || !allowed {
+	artifact, allowed, bypassOwner, err := s.judgeService.ArtifactDownloadDecision(actor, fileID)
+	if err != nil || artifact && !allowed {
 		return storage.FileRecord{}, storage.ErrForbidden
 	}
 	record, err := s.storageService.Record(id)
@@ -33,6 +34,9 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 		if _, err := s.problemService.Problem(actor, record.ProblemSlug); err != nil {
 			return record, storage.ErrForbidden
 		}
+		return record, nil
+	}
+	if artifact && bypassOwner {
 		return record, nil
 	}
 	return s.storageService.AuthorizeDownload(actor, id)

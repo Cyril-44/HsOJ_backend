@@ -6,6 +6,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
+	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
@@ -53,6 +54,16 @@ func (s *Server) forkTemporarySubmission(w http.ResponseWriter, r *http.Request)
 	}
 	for _, header := range config.Headers {
 		add(header.Name, header.Source)
+	}
+	for _, task := range tasks {
+		if task.asset.FileID == uuid.Nil {
+			continue
+		}
+		artifact, err := s.judgeService.IsJudgeArtifact(task.asset.FileID)
+		if err != nil || artifact {
+			s.writeJudgeError(w, r, judge.ErrInvalidSubmission)
+			return
+		}
 	}
 	files := make([]temporaryUploadedFile, len(tasks))
 	group, ctx := errgroup.WithContext(r.Context())

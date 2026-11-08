@@ -16,6 +16,7 @@ type ContestAccess struct {
 	Submit            bool `json:"submit"`
 	Scoreboard        bool `json:"scoreboard"`
 	Registered        bool `json:"registered"`
+	View              bool `json:"-"`
 }
 
 func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAccess, error) {
@@ -36,20 +37,22 @@ func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAcce
 	defer s.mu.RUnlock()
 	decision := s.contestDecisionLocked(&c, actor)
 	_, registered := s.participants[id][actor]
-	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
+	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, View: decision.View, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
 
 }
 
 // ContestSubmissionAccess is consumed by every judge-result read path.
-// A contest's testcase files stay private even after the scoreboard opens.
-func (s *Service) ContestSubmissionAccess(actor, id uuid.UUID, now time.Time) (manage, results, shared bool) {
+// Ordinary contestants gain shared aggregate results after the contest ends;
+// testcase detail remains an editor-only capability.
+func (s *Service) ContestSubmissionAccess(actor, id uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool) {
 	access, err := s.ContestAccess(actor, id, now)
 	c, ok := s.Contest(id)
 	if err != nil || !ok {
-		return false, false, false
+		return false, false, false, false, false
 	}
-	return access.Manage, access.Manage || c.Format != FormatCSP || !now.Before(c.EndsAt),
-		access.Sitewide && (!now.Before(c.EndsAt) || c.Format == FormatFullyOpen && c.ScoreboardVisibility == ScoreboardLive)
+	ended := !now.Before(c.EndsAt)
+	return access.Manage, access.Manage || c.Format != FormatCSP || ended,
+		access.View && ended, access.Manage, access.Manage || access.View && !ended
 }
 
 type ContestPenaltyError struct{ Until time.Time }

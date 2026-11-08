@@ -3514,7 +3514,7 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Submission with current case results and immutable revision history
+          description: Submission with current results and immutable history. After a contest ends, eligible ordinary contest viewers receive aggregate results without testcase details; contest editors retain testcase details and artifacts.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
@@ -3629,7 +3629,7 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         "200":
-          description: Current result revision, including testcase-level results
+          description: Current result revision. Post-contest ordinary viewers receive aggregate results without testcase details.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionRevisionEnvelope'}
@@ -3643,7 +3643,7 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         "200":
-          description: Immutable submit/rejudge revision history
+          description: Immutable submit/rejudge history. Post-contest ordinary viewers receive aggregate results without testcase details.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionRevisionListEnvelope'}
@@ -3652,8 +3652,9 @@ paths:
       summary: Read a bounded preview of the files from one pinned testcase
       description: |
         Requires submission visibility and file_read verification (one reusable read proof).
-        Input and answer additionally require problem edit permission, matching testdata access.
-        Contest submissions always return 403, including managers and Fully Open.
+        Input and answer additionally require problem edit permission, matching testdata access,
+        except that effective contest editors and platform administrators may inspect pinned
+        contest testcase files. Ordinary contest viewers cannot access testcase previews.
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.
         Old evaluations read their original file UUIDs; the stored revision is never modified.
         Empty files return preview=""; denied or missing files return an explicit status.
@@ -6702,7 +6703,7 @@ components:
       properties:
         language: {type: string, enum: [cpp, java, pascal, python, go, c]}
         version: {type: string}
-        displayName: {type: string, description: '"C++ 17", "Java 8", "Free Pascal"…'}
+        displayName: {type: string, description: '"C++ 17", "Java 8", "Pascal"…'}
     LanguageCatalog:
       type: object
       required: [items]
@@ -7227,7 +7228,7 @@ components:
     SubmissionRevision:
       type: object
       required: [id, revisionNo, trigger, jobId, runId, problemRevisionId, testdataRevisionId, sourceSha256, isOpenSource, requestedBy, status, createdAt]
-      description: CSP ordinary-entrant views omit all judging metrics, verdicts, cases and progress until the contest ends. Contest authors, active platform administrators and effective ACL editors receive full judging results for every contestant. Status becomes done or failed immediately at the durable compilation checkpoint; updatedAt remains fixed and SSE suppresses identical sealed snapshots, hiding test execution duration. Compilation information remains available. Contest case files and checker diagnostics are never exposed, including Fully Open and historical revisions.
+      description: CSP ordinary-entrant views omit all judging metrics, verdicts, cases and progress until the contest ends. After contest end, eligible ordinary contest viewers receive aggregate metrics without testcase details or diagnostics. Contest authors, active platform administrators and effective ACL editors receive full judging results and testcase files for every contestant. Status becomes done or failed immediately at the durable compilation checkpoint; updatedAt remains fixed and SSE suppresses identical sealed snapshots, hiding test execution duration. Compilation information remains available.
       oneOf:
         - required: [resultVisibility]
           properties:
@@ -7235,8 +7236,11 @@ components:
         - required: [verdict, score, totalTimeMs, peakMemoryKb, cases]
           properties:
             resultVisibility: {enum: [full]}
+        - required: [verdict, score, totalTimeMs, peakMemoryKb]
+          properties:
+            resultVisibility: {enum: [aggregate]}
       properties:
-        resultVisibility: {type: string, enum: [full, compile_only]}
+        resultVisibility: {type: string, enum: [full, aggregate, compile_only]}
         compilationFinishedAt: {type: string, format: date-time, description: Immutable compilation checkpoint for this evaluation run; compilationStatus is authoritative independently of whether a log artifact is included.}
         compilationStatus: {type: string, enum: [pending, compiling, succeeded, failed]}
         id: {type: string, format: uuid}
@@ -7368,8 +7372,8 @@ components:
         - type: object
           required: [sourceAvailable, codePermission, currentRevision, revisions]
           properties:
-            resultVisibility: {type: string, enum: [full, compile_only]}
-            caseFilesAvailable: {type: boolean, description: Always false for contest submissions.}
+            resultVisibility: {type: string, enum: [full, aggregate, compile_only], description: Aggregate views omit testcase details after contest end.}
+            caseFilesAvailable: {type: boolean, description: True for ordinary submissions with testcase access and for contest submissions only for effective contest editors or platform administrators.}
             canRejudge: {type: boolean, description: Contest submissions require contest management permission.}
             canEditSharing: {type: boolean, description: Only the author of an ordinary submission can edit visibility}
             sharing: {$ref: '#/components/schemas/SubmissionSharing'}

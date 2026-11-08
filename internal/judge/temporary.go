@@ -84,7 +84,8 @@ func (s *Service) temporaryInputs(ctx context.Context, actor uuid.UUID, input *T
 		}
 		names[file.Name], ids[file.FileID] = true, true
 		object, ok := objects.Record(file.FileID.String())
-		if file.FileID == uuid.Nil || !ok || object.Category != "userdata" || object.OwnerID != actor || object.Bytes < 0 || object.Bytes > 64<<20 {
+		artifact, artifactErr := s.IsJudgeArtifact(file.FileID)
+		if artifactErr != nil || artifact || file.FileID == uuid.Nil || !ok || object.Category != "userdata" || object.OwnerID != actor || object.Bytes < 0 || object.Bytes > 64<<20 {
 			return fail()
 		}
 		total += object.Bytes

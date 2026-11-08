@@ -19,7 +19,8 @@ type CaseFile struct {
 
 type CaseFileContext struct {
 	Submission
-	Files []CaseFile
+	Files              []CaseFile
+	CaseFilesAvailable bool
 }
 
 func (s *Service) CaseFiles(actor, submissionID, revisionID uuid.UUID, caseID string) ([]CaseFile, error) {
@@ -38,8 +39,14 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 	if stored == nil {
 		return CaseFileContext{}, ErrSubmissionNotFound
 	}
+	caseFilesAvailable := false
 	if stored.ContestID != uuid.Nil {
-		return CaseFileContext{}, ErrSubmissionForbidden
+		_, _, _, allowed, _ := s.contestAccess(actor, stored.ContestID)
+		if !allowed {
+			return CaseFileContext{}, ErrSubmissionForbidden
+		}
+		// The caller uses this entitlement to authorize input and answer previews.
+		caseFilesAvailable = true
 	}
 	if !s.canViewSubmission(actor, stored) {
 		return CaseFileContext{}, ErrSubmissionForbidden
@@ -53,7 +60,7 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 				continue
 			}
 			if c.Artifacts == nil {
-				return CaseFileContext{Submission: stored.Submission, Files: []CaseFile{}}, nil
+				return CaseFileContext{Submission: stored.Submission, Files: []CaseFile{}, CaseFilesAvailable: caseFilesAvailable}, nil
 			}
 			var result []CaseFile
 			for _, item := range []struct {
@@ -87,7 +94,7 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 				}
 				result = append(result, file)
 			}
-			return CaseFileContext{Submission: stored.Submission, Files: result}, nil
+			return CaseFileContext{Submission: stored.Submission, Files: result, CaseFilesAvailable: caseFilesAvailable}, nil
 		}
 	}
 	return CaseFileContext{}, ErrSubmissionNotFound
@@ -120,7 +127,15 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 	next := NewService(s.problems, s.identities)
 	next.contestVisibility = s.contestVisibility
 	stored := &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{{ID: revision}}}
-	if submission.ContestID != uuid.Nil || !next.canViewSubmission(actor, stored) {
+	storedCaseFilesAvailable := false
+	if submission.ContestID != uuid.Nil {
+		_, _, _, allowed, _ := s.contestAccess(actor, submission.ContestID)
+		if !allowed {
+			return CaseFileContext{}, ErrSubmissionForbidden
+		}
+		storedCaseFilesAvailable = true
+	}
+	if !next.canViewSubmission(actor, stored) {
 		return CaseFileContext{}, ErrSubmissionForbidden
 	}
 	if len(rawCase) == 0 {
@@ -157,5 +172,7 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 		}
 	}
 	next.items[id] = stored
-	return next.CaseFileContext(ctx, actor, id, revision, caseID)
+	result, err := next.CaseFileContext(ctx, actor, id, revision, caseID)
+	result.CaseFilesAvailable = storedCaseFilesAvailable
+	return result, err
 }

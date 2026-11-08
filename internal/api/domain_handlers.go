@@ -220,7 +220,7 @@ func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": views})
 }
 
-// Contest records retain the normal owner/manager visibility and result policy.
+// Contest records use owner, editor and effective post-contest viewer policy.
 func (s *Server) contestSubmissions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "contestId"))

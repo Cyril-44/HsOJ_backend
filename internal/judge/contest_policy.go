@@ -1,9 +1,7 @@
 package judge
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,15 +11,21 @@ import (
 func (revision SubmissionRevision) MarshalJSON() ([]byte, error) {
 	type plain SubmissionRevision
 	raw, err := json.Marshal(plain(revision))
-	if err != nil || revision.ResultVisibility != "compile_only" {
+	if err != nil || revision.ResultVisibility != "compile_only" && revision.ResultVisibility != "aggregate" {
 		return raw, err
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"verdict", "verdictCode", "score", "maxScore", "subtaskResults", "message", "totalTimeMs", "maxTimeMs", "peakMemoryKb", "cases", "progress", "finishedAt"} {
-		delete(fields, name)
+	if revision.ResultVisibility == "compile_only" {
+		for _, name := range []string{"verdict", "verdictCode", "score", "maxScore", "subtaskResults", "message", "totalTimeMs", "maxTimeMs", "peakMemoryKb", "cases", "progress", "finishedAt"} {
+			delete(fields, name)
+		}
+	} else {
+		for _, name := range []string{"cases", "progress", "message"} {
+			delete(fields, name)
+		}
 	}
 	return json.Marshal(fields)
 }
@@ -32,40 +36,63 @@ type ContestInputStore interface {
 }
 
 type contestResultPolicy interface {
-	ContestSubmissionAccess(actor, contestID uuid.UUID, now time.Time) (manage, results, shared bool)
+	ContestSubmissionAccess(actor, contestID uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool)
 }
 
-func (s *Service) contestAccess(actor, contestID uuid.UUID) (manage, results, shared bool) {
+func (s *Service) contestAccess(actor, contestID uuid.UUID) (manage, results, shared, caseFiles, caseDetails bool) {
 	if policy, ok := s.contestVisibility.(contestResultPolicy); ok {
 		return policy.ContestSubmissionAccess(actor, contestID, time.Now().UTC())
 	}
-	// A missing policy must never expose participant results.
+	// A missing policy must never expose participant results or testcase files.
 	admin := s.identities != nil && s.identities.IsAdmin(actor)
-	return admin, admin, false
+	return admin, admin, false, admin, admin
 }
 
 func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 	if view.ContestID == uuid.Nil {
 		return
 	}
-	manage, results, _ := s.contestAccess(actor, view.ContestID)
+	manage, results, _, caseFiles, caseDetails := s.contestAccess(actor, view.ContestID)
 	view.CanRejudge = manage
-	view.CaseFilesAvailable = false
+	view.CaseFilesAvailable = caseFiles
 	view.ResultVisibility = "full"
 	if !results {
 		view.ResultVisibility = "compile_only"
+	} else if !caseDetails {
+		view.ResultVisibility = "aggregate"
 	}
 	for i := range view.Revisions {
 		r := &view.Revisions[i]
 		r.ResultVisibility = view.ResultVisibility
-		for j := range r.CaseResults {
-			r.CaseResults[j].Artifacts = nil
-			r.CaseResults[j].Message = ""
-			r.CaseResults[j].CheckerMessage = ""
+		if !caseFiles {
+			for j := range r.CaseResults {
+				r.CaseResults[j].Artifacts = nil
+				r.CaseResults[j].Message = ""
+				r.CaseResults[j].CheckerMessage = ""
+			}
+		}
+		if !caseDetails && results {
+			r.CaseResults = nil
+			if !view.SourceAvailable {
+				r.CompileOutput = nil
+				r.Message = ""
+			}
+			// While execution is still in flight, partial testcase results can
+			// change totals and UpdatedAt on every SSE event. Keep the aggregate
+			// view stable until the judgment reaches a terminal state.
+			if r.Status != SubmissionStatusDone && r.Status != SubmissionStatusFailed {
+				r.Score, r.MaxScore = 0, nil
+				r.TotalTimeMS, r.MaxTimeMS, r.PeakMemoryKB = 0, 0, 0
+				r.SubtaskResults = nil
+				r.Verdict, r.VerdictCode = "submitted", "pending"
+				r.FinishedAt = nil
+			}
 		}
 		// Checker diagnostics may include actual test bytes. Compilation has
 		// its own artifact and is the only diagnostic allowed in contest views.
-		r.Message = ""
+		if !caseFiles {
+			r.Message = ""
+		}
 		if !results {
 			compilationFailed := r.CompilationStatus == "failed"
 			wasRunning := r.Status != SubmissionStatusQueued
@@ -96,46 +123,9 @@ func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 			view.UpdatedAt = *view.CurrentRevision.CompilationFinishedAt
 		}
 	}
-}
-
-// ArtifactDownloadAllowed closes the raw/batch download path for remembered
-// testcase output UUIDs. Compilation artifacts remain downloadable.
-func (s *Service) ArtifactDownloadAllowed(actor, fileID uuid.UUID) (bool, error) {
-	var submissionID uuid.UUID
-	if s.db != nil {
-		var parent string
-		err := s.db.QueryRow(`SELECT parent_id FROM judge.artifacts WHERE id=$1 AND deleted_at IS NULL`, fileID.String()).Scan(&parent)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return true, nil
-			}
-			return false, err
-		}
-		var errParse error
-		submissionID, errParse = uuid.Parse(parent)
-		if errParse != nil {
-			return false, errParse
-		}
-	} else {
-		s.mu.RLock()
-		record, ok := s.artifacts[fileID]
-		s.mu.RUnlock()
-		if !ok {
-			return true, nil
-		}
-		submissionID = record.SubmissionID
-	}
-	view, err := s.View(actor, submissionID)
-	if err != nil {
-		return false, err
-	}
-	if view.ContestID == uuid.Nil {
-		return true, nil
-	}
-	for _, revision := range view.Revisions {
-		if revision.CompileOutput != nil && revision.CompileOutput.FileID == fileID {
-			return true, nil
+	if results && !caseDetails {
+		if view.CurrentRevision.Status != SubmissionStatusDone && view.CurrentRevision.Status != SubmissionStatusFailed {
+			view.UpdatedAt = view.CreatedAt
 		}
 	}
-	return false, nil
 }

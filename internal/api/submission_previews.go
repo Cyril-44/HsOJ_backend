@@ -54,7 +54,7 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 	previews := map[string]caseFilePreview{}
 	canReadTests := view.Temporary && (actor.ID == view.UserID || s.auth.IsAdmin(actor.ID))
 	if !view.Temporary {
-		canReadTests = s.problemService.Can(actor.ID, view.ProblemSlug, problem.PermissionEdit)
+		canReadTests = view.CaseFilesAvailable || s.problemService.Can(actor.ID, view.ProblemSlug, problem.PermissionEdit)
 	}
 	values := make([]caseFilePreview, len(files))
 	var group sync.WaitGroup

@@ -10,13 +10,14 @@ import (
 )
 
 type contestPolicyFixture struct {
-	manager uuid.UUID
-	visible bool
+	manager   uuid.UUID
+	visible   bool
+	aggregate bool
 }
 
 func (*contestPolicyFixture) ContestPubliclyVisible(uuid.UUID) bool { return false }
-func (p *contestPolicyFixture) ContestSubmissionAccess(actor, _ uuid.UUID, _ time.Time) (bool, bool, bool) {
-	return actor == p.manager, p.visible || actor == p.manager, false
+func (p *contestPolicyFixture) ContestSubmissionAccess(actor, _ uuid.UUID, _ time.Time) (bool, bool, bool, bool, bool) {
+	return actor == p.manager, p.visible || actor == p.manager, p.visible, actor == p.manager, !p.aggregate
 }
 
 func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T) {
@@ -58,10 +59,10 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 			t.Fatal("compiler information was hidden")
 		}
 	}
-	if allowed, err := s.ArtifactDownloadAllowed(owner, outputID); err != nil || allowed {
+	if recognized, allowed, _, err := s.ArtifactDownloadDecision(owner, outputID); err != nil || !recognized || allowed {
 		t.Fatal("remembered testcase output UUID was readable", err)
 	}
-	if allowed, err := s.ArtifactDownloadAllowed(owner, compileID); err != nil || !allowed {
+	if recognized, allowed, _, err := s.ArtifactDownloadDecision(owner, compileID); err != nil || !recognized || !allowed {
 		t.Fatal("compile log was not readable", err)
 	}
 	if _, err := s.CaseFiles(owner, view.ID, raw.ID, ids[0][0]); err != ErrSubmissionForbidden {
@@ -79,8 +80,14 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 		t.Fatal("read projection rewrote original results")
 	}
 	manager, err := s.View(policy.manager, view.ID)
-	if err != nil || !manager.CanRejudge || !manager.SourceAvailable || manager.CurrentRevision.CaseResults[0].Artifacts != nil {
-		t.Fatal("manager policy or contest file restriction changed", err)
+	if err != nil || !manager.CanRejudge || !manager.SourceAvailable || manager.CurrentRevision.CaseResults[0].Artifacts == nil || !manager.CaseFilesAvailable {
+		t.Fatal("manager testcase access was not available", err)
+	}
+	if _, err := s.CaseFiles(policy.manager, view.ID, raw.ID, ids[0][0]); err != nil {
+		t.Fatal("manager could not read testcase files", err)
+	}
+	if recognized, allowed, _, err := s.ArtifactDownloadDecision(policy.manager, outputID); err != nil || !recognized || !allowed {
+		t.Fatal("manager could not download testcase artifact", err)
 	}
 }
 
@@ -134,5 +141,42 @@ func TestContestCompilationCheckpointHidesJudgingDuration(t *testing.T) {
 	raw, _ = json.Marshal(final)
 	if string(raw) != string(before) {
 		t.Fatalf("terminal result revealed judging completion:\n%s\n%s", before, raw)
+	}
+}
+
+func TestAggregateProjectionHidesCompilerDiagnosticsAndPartialTotals(t *testing.T) {
+	s, _, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
+	s.items[view.ID].ContestID = uuid.New()
+	s.SetContestVisibilitySource(&contestPolicyFixture{manager: uuid.New(), visible: true, aggregate: true})
+	reader := uuid.New()
+	stored := s.items[view.ID]
+	stored.revisions[0].CompileOutput = s.storeArtifactLocked(view.ID, "source line and private compiler diagnostic")
+	stored.revisions[0].Message = "private compiler diagnostic"
+	event := JobProgress{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Phase: ProgressCompiled}
+	if err := s.ApplyProgress("200-1", event); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.View(reader, view.ID)
+	if err != nil || first.ResultVisibility != "aggregate" || first.CurrentRevision.CompileOutput != nil || first.CurrentRevision.Message != "" {
+		t.Fatalf("aggregate projection exposed compiler diagnostics: %+v %v", first.CurrentRevision, err)
+	}
+	firstJSON, _ := json.Marshal(first)
+	event.Phase = ProgressCaseStarted
+	event.Case = &CaseProgress{CaseID: ids[0][0], CaseNo: 1}
+	if err := s.ApplyProgress("200-2", event); err != nil {
+		t.Fatal(err)
+	}
+	event.Phase = ProgressCaseFinished
+	event.Case.Verdict, event.Case.Score, event.Case.TimeMS = "accepted", 100, 321
+	if err := s.ApplyProgress("200-3", event); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.View(reader, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondJSON, _ := json.Marshal(second)
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatalf("partial results changed aggregate view:\n%s\n%s", firstJSON, secondJSON)
 	}
 }
