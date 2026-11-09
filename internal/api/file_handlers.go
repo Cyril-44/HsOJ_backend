@@ -529,7 +529,12 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	record, err := s.storageService.Put(r.Context(), category, actor.ID, problemSlug, string(content), contentType)
+	var record *storage.FileRecord
+	if category == storage.Assets {
+		record, err = s.storageService.PutNamed(r.Context(), category, actor.ID, problemSlug, nameHint, string(content), contentType)
+	} else {
+		record, err = s.storageService.Put(r.Context(), category, actor.ID, problemSlug, string(content), contentType)
+	}
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
