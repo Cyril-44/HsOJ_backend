@@ -61,9 +61,9 @@ paths:
         "content":
           "application/json":
             "schema":
-              "type":"object"
-              "required":["reason"]
-              "properties":{"reason":{"type":"string","minLength":1,"maxLength":2048},"expectedVersion":{"type":"integer","minimum":1}}
+              "type": "object"
+              "required": ["reason"]
+              "properties": {"reason":{"type":"string","minLength":1,"maxLength":2048},"expectedVersion":{"type":"integer","minimum":1}}
       "responses":
         "200": {"description":"Resource restored with append-only history"}
         "400": {"description":"Invalid input"}
