@@ -87,6 +87,47 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 	return nil
 }
 
+func (s *Service) updateBankDatabase(actor, id uuid.UUID, input BankUpdateInput) (Bank, error) {
+	u, err := store.BeginUnit(s.db, context.Background(), true, actor, "UpdateBank", input.Reason)
+	if err != nil {
+		return Bank{}, err
+	}
+	defer u.Tx.Rollback()
+	var isAdmin bool
+	if actor == uuid.Nil {
+		return Bank{}, ErrUnauthorized
+	}
+	if err := u.Tx.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active AND role='admin')`, actor).Scan(&isAdmin); err != nil {
+		return Bank{}, err
+	}
+	if !isAdmin {
+		return Bank{}, ErrUnauthorized
+	}
+	row, err := u.LoadOne("problem.banks", "", id.String())
+	if errors.Is(err, sql.ErrNoRows) {
+		return Bank{}, ErrNotFound
+	}
+	if err != nil {
+		return Bank{}, err
+	}
+	bank, err := store.DecodeRow[Bank](row)
+	if err != nil {
+		return Bank{}, err
+	}
+	changed, err := applyBankUpdate(&bank, input)
+	if err != nil {
+		return Bank{}, err
+	}
+	if !changed {
+		return bank, nil
+	}
+	row = store.NewRow("problem.banks", "", id.String(), bank)
+	if err := u.Save([]store.Row{row}); err != nil {
+		return Bank{}, err
+	}
+	return bank, nil
+}
+
 type requestFacts struct {
 	actor  uuid.UUID
 	admin  bool
@@ -341,7 +382,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	if err := saveRequest(tx, next, snapshot, actor, action, reason); err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) {
-			if pg.Code == "23505" && pg.ConstraintName == "problems_slug_key" {
+			if pg.Code == "23505" && (pg.ConstraintName == "problems_slug_key" || pg.ConstraintName == "problem_bank_slug") {
 				return ErrSlugExists
 			}
 			if pg.Code == "23503" || pg.Code == "23514" {

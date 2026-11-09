@@ -270,6 +270,44 @@ func TestProblemBankFilter(t *testing.T) {
 	}
 }
 
+func TestAdminProblemBankManagement(t *testing.T) {
+	s := fixServer(t)
+	sinkBootstrapAdmin(t, s)
+	adminID, adminToken := fixUser(t, s, "bankmanage-admin@hsoj.local")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	_, userToken := fixUser(t, s, "bankmanage-user@hsoj.local")
+	created := doJSON(t, s, http.MethodPost, "/problem-banks", adminToken, `{"slug":"archive","displayName":"Archive","adapter":"builtin","reason":"initial bank"}`)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create bank: %d %s", created.Code, created.Body.String())
+	}
+	var envelope struct {
+		Data problem.Bank `json:"data"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	id := envelope.Data.ID.String()
+	patchPath := "/admin/problem-banks/" + id
+	if res := doJSON(t, s, http.MethodPatch, patchPath, userToken, `{"displayName":"Unauthorized","reason":"test"}`); res.Code != http.StatusForbidden {
+		t.Fatalf("ordinary user must be rejected: %d %s", res.Code, res.Body.String())
+	}
+	if res := doJSON(t, s, http.MethodPatch, patchPath, adminToken, `{"displayName":"  Archive  2 ","isEnabled":false,"reason":"retire source bank"}`); res.Code != http.StatusOK {
+		t.Fatalf("update bank: %d %s", res.Code, res.Body.String())
+	} else if !strings.Contains(res.Body.String(), `"slug":"archive"`) || !strings.Contains(res.Body.String(), `"displayName":"Archive  2"`) || !strings.Contains(res.Body.String(), `"isEnabled":false`) {
+		t.Fatalf("mutable update changed identity or failed normalization: %s", res.Body.String())
+	}
+	primary := s.problemService.Banks()[0]
+	if res := doJSON(t, s, http.MethodPatch, "/admin/problem-banks/"+primary.ID.String(), adminToken, `{"isEnabled":false,"reason":"attempt primary disable"}`); res.Code != http.StatusBadRequest {
+		t.Fatalf("primary bank disable must fail: %d %s", res.Code, res.Body.String())
+	}
+	list := doJSON(t, s, http.MethodGet, "/problem-banks", adminToken, "")
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"slug":"archive"`) || !strings.Contains(list.Body.String(), `"isEnabled":false`) {
+		t.Fatalf("disabled bank should remain listed: %d %s", list.Code, list.Body.String())
+	}
+}
+
 // Per-problem language pinning: entries with options/templates gate
 // submissions, templates ride the detail view only, and bad entries are
 // rejected at create time.

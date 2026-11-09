@@ -2427,6 +2427,31 @@ paths:
         "403": {description: Administrator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "422": {description: Remote adapter not implemented, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/problem-banks/{bankId}:
+    patch:
+      summary: Rename a problem bank or enable/disable a non-primary local bank
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - name: bankId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemBankUpdateInput'}
+      responses:
+        "200":
+          description: Updated problem bank
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemBankEnvelope'}
+        "400": {description: Invalid input, including attempts to disable the primary bank, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Administrator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Problem bank not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "422": {description: Remote banks cannot be changed, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /problem-types:
     get:
       security: [{bearerAuth: []}]
@@ -6121,7 +6146,7 @@ components:
       additionalProperties: false
       properties:
         slug: {type: string, minLength: 2, maxLength: 128, pattern: '^[a-z0-9][a-z0-9_-]+$'}
-        displayName: {type: string, minLength: 1, maxLength: 128}
+        displayName: {type: string, minLength: 1, maxLength: 128, description: Trimmed before storage; maximum 128 Unicode code points}
         kind: {$ref: '#/components/schemas/ProblemBankKind'}
         adapter: {type: string}
         endpoint: {type: string}
@@ -6129,6 +6154,7 @@ components:
         config:
           type: object
           additionalProperties: true
+        reason: {type: string, minLength: 1, maxLength: 2048, description: Optional trimmed audit reason}
     ProblemBankEnvelope:
       type: object
       required: [data, meta]
@@ -6136,6 +6162,15 @@ components:
         data: {$ref: '#/components/schemas/ProblemBank'}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ProblemBankUpdateInput:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      minProperties: 2
+      properties:
+        displayName: {type: string, minLength: 1, maxLength: 128, description: Trimmed before validation and storage}
+        isEnabled: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 2048}
     ProblemBankList:
       type: object
       required: [items]

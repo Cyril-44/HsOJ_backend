@@ -490,6 +490,7 @@ func (s *Server) Router() http.Handler {
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
 				r.Get("/admin/users", s.adminListUsers)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}/password", s.adminSetPassword)
@@ -1598,6 +1599,25 @@ func (s *Server) createProblemBank(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusCreated, created)
+}
+func (s *Server) updateProblemBank(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "bankId"))
+	if err != nil {
+		s.writeProblemError(w, r, problem.ErrInvalidInput)
+		return
+	}
+	var input problem.BankUpdateInput
+	if decode(r, &input) != nil {
+		s.writeProblemError(w, r, problem.ErrInvalidInput)
+		return
+	}
+	updated, err := s.problemService.UpdateBank(u.ID, id, input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, updated)
 }
 func (s *Server) problemTypes(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.problemService.Types()})

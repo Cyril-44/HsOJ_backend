@@ -41,6 +41,46 @@ func TestProblemTypeAndBankModel(t *testing.T) {
 	}
 }
 
+func TestUpdateBankMutableFieldsAndValidation(t *testing.T) {
+	service := NewService(adminIdentityDirectory{})
+	admin := uuid.New()
+	created, err := service.CreateBank(admin, BankInput{Slug: "archive", DisplayName: "Archive", Adapter: "builtin", Reason: "initial catalog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "  New Archive  "
+	disabled := false
+	updated, err := service.UpdateBank(admin, created.ID, BankUpdateInput{DisplayName: &name, IsEnabled: &disabled, Reason: "organize banks"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.DisplayName != "New Archive" || updated.IsEnabled || updated.Slug != "archive" || updated.ID != created.ID {
+		t.Fatalf("unexpected bank update: %#v", updated)
+	}
+	primary := service.Banks()[0]
+	if _, err := service.UpdateBank(admin, primary.ID, BankUpdateInput{IsEnabled: &disabled, Reason: "attempt"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("disabling primary bank should fail: %v", err)
+	}
+	if _, err := service.UpdateBank(admin, created.ID, BankUpdateInput{Reason: "missing field"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty update should fail: %v", err)
+	}
+}
+
+func TestCreateBankOptionalReasonAndDisplayNameLimit(t *testing.T) {
+	service := NewService(adminIdentityDirectory{})
+	admin := uuid.New()
+	bank, err := service.CreateBank(admin, BankInput{Slug: "no-reason", DisplayName: "  No reason  ", Adapter: "builtin"})
+	if err != nil || bank.DisplayName != "No reason" {
+		t.Fatalf("create without optional reason: %#v %v", bank, err)
+	}
+	if _, err := service.CreateBank(admin, BankInput{Slug: "blank-reason", DisplayName: "Blank", Adapter: "builtin", Reason: "  "}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("blank supplied reason should be invalid: %v", err)
+	}
+	if _, err := service.CreateBank(admin, BankInput{Slug: "long-name", DisplayName: strings.Repeat("界", 129), Adapter: "builtin"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("129-rune display name should be invalid: %v", err)
+	}
+}
+
 func TestProblemRevisionAndPermissionHistory(t *testing.T) {
 	service := NewService()
 	owner := uuid.New()
