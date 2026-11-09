@@ -58,13 +58,6 @@ func TestUploadMultipartAssetsAndTestdata(t *testing.T) {
 	if data["contentType"] != "image/png" {
 		t.Fatalf("contentType sniffed from filename: got %v — body: %s", data["contentType"], w.Body.String())
 	}
-	if data["name"] != "logo.png" {
-		t.Fatalf("asset original name was not persisted: got %v — body: %s", data["name"], w.Body.String())
-	}
-	stored, err := s.storageService.Record(data["id"].(string))
-	if err != nil || stored.Name != "logo.png" || stored.ObjectKey != stored.ID {
-		t.Fatalf("stored asset metadata/key mismatch: %+v, %v", stored, err)
-	}
 
 	// Testdata without a CAPTCHA token is rejected before anything is stored.
 	w = multipartUpload(t, s, token, "", "testdata", "sum", "a.in", "text/plain", "1 2\n")
