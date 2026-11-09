@@ -7,13 +7,13 @@ package domain
 import (
 	"database/sql"
 	"errors"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/internal/platform/assetref"
 )
 
 var (
@@ -482,16 +482,9 @@ func (s *Service) UpdateTeam(actor, teamID uuid.UUID, update TeamUpdate) (Domain
 	return s.teamViewLocked(*d, actor), nil
 }
 
-// validIconURL: empty (frontend initial placeholder) or an HTTP(S) URL.
+// validIconURL accepts empty values, HTTP(S) URLs, or exact raw asset references.
 func validIconURL(raw string) bool {
-	if raw == "" {
-		return true
-	}
-	if len(raw) > 2048 {
-		return false
-	}
-	parsed, err := url.ParseRequestURI(raw)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+	return assetref.IsURLOrImageReference(raw)
 }
 
 // TeamView returns the team profile with viewer-computed fields filled.

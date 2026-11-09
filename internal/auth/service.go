@@ -15,8 +15,8 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"hsoj/internal/platform/assetref"
 	"net/mail"
-	"net/url"
 	"sync"
 )
 
@@ -816,14 +816,7 @@ func (s *Service) ChangePassword(id uuid.UUID, currentPassword, newPassword stri
 }
 
 func validAvatarURL(raw string) bool {
-	if raw == "" {
-		return true
-	}
-	if len(raw) > 2048 {
-		return false
-	}
-	parsed, err := url.ParseRequestURI(raw)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+	return assetref.IsURLOrImageReference(raw)
 }
 func validLocale(locale string) bool {
 	return locale == "zh-CN" || locale == "en-US"
