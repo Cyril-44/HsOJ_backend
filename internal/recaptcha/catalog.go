@@ -75,6 +75,7 @@ var Catalog = []Operation{
 	op("problem_grants", "admin", "problem_write", "POST,PATCH,DELETE", "/problems/[^/]+/acl(/.*)?", true),
 	op("problem_edit", "problems", "problem_write", "PATCH,POST,DELETE", "/problems/[^/]+(/.*)?", true),
 	op("bank_create", "problems", "problem_write", "POST", "/problem-banks", true),
+	op("bank_update", "admin", "admin", "PATCH", "/admin/problem-banks/[^/]+", true),
 	op("comment_write", "content", "comment_publish", "POST,PATCH,DELETE", "/(posts/[^/]+/comments|comments/.*)", true),
 	op("post_write", "content", "content_publish", "POST,PATCH,DELETE", "/posts(/.*)?", true),
 	op("discussion_write", "content", "discussion_publish", "POST,PATCH,DELETE", "/discussions(/.*)?", true),

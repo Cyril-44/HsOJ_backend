@@ -62,6 +62,13 @@ type BankInput struct {
 	Endpoint    string         `json:"endpoint,omitempty"`
 	IsEnabled   *bool          `json:"isEnabled,omitempty"`
 	Config      map[string]any `json:"config,omitempty"`
+	Reason      string         `json:"reason,omitempty"`
+}
+
+type BankUpdateInput struct {
+	DisplayName *string `json:"displayName,omitempty"`
+	IsEnabled   *bool   `json:"isEnabled,omitempty"`
+	Reason      string  `json:"reason"`
 }
 
 type TypeDefinition struct {
@@ -410,10 +417,15 @@ func (s *Service) Banks() []Bank {
 }
 
 func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
+	var err error
+	input, err = normalizeBankCreateInput(input)
+	if err != nil {
+		return Bank{}, err
+	}
 	if s.db != nil {
 		var dbResult0 Bank
 		var dbResult1 error
-		databaseError := s.runDatabase("", actor, true, "CreateBank", "", func(rows *Service) error {
+		databaseError := s.runDatabase("", actor, true, "CreateBank", input.Reason, func(rows *Service) error {
 			dbResult0, dbResult1 = rows.CreateBank(actor, input)
 			return dbResult1
 		})
@@ -432,7 +444,7 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 		return Bank{}, ErrUnauthorized
 	}
 	input.Slug = strings.ToLower(strings.TrimSpace(input.Slug))
-	if !validSlug(input.Slug) || strings.TrimSpace(input.DisplayName) == "" {
+	if !validSlug(input.Slug) {
 		return Bank{}, ErrInvalidInput
 	}
 	if input.Kind == "" {
@@ -453,7 +465,7 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 	}
 	now := time.Now().UTC()
 	bank := Bank{
-		ID: uuid.New(), Slug: input.Slug, DisplayName: strings.TrimSpace(input.DisplayName),
+		ID: uuid.New(), Slug: input.Slug, DisplayName: input.DisplayName,
 		Kind: BankKindLocal, Adapter: "builtin", IsEnabled: enabled, Config: cloneMap(input.Config),
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -461,6 +473,90 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 	s.banksBySlug[bank.Slug] = bank.ID
 
 	return bank, nil
+}
+
+func normalizeBankCreateInput(input BankInput) (BankInput, error) {
+	input.Slug = strings.ToLower(strings.TrimSpace(input.Slug))
+	input.DisplayName = strings.TrimSpace(input.DisplayName)
+	if !validSlug(input.Slug) || input.DisplayName == "" || utf8.RuneCountInString(input.DisplayName) > 128 {
+		return BankInput{}, ErrInvalidInput
+	}
+	if strings.TrimSpace(input.Reason) == "" {
+		if input.Reason != "" {
+			return BankInput{}, ErrInvalidInput
+		}
+	} else if len(input.Reason) > 2048 {
+		return BankInput{}, ErrInvalidInput
+	} else {
+		input.Reason = strings.TrimSpace(input.Reason)
+	}
+	return input, nil
+}
+
+// UpdateBank changes only the mutable display name and enabled state. Identity,
+// slug, kind, adapter and bank ownership are immutable.
+func (s *Service) UpdateBank(actor, id uuid.UUID, input BankUpdateInput) (Bank, error) {
+	var err error
+	input, err = normalizeBankUpdateInput(input)
+	if err != nil {
+		return Bank{}, err
+	}
+	if s.db != nil {
+		return s.updateBankDatabase(actor, id, input)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if actor == uuid.Nil || s.identities == nil || !s.identities.IsAdmin(actor) {
+		return Bank{}, ErrUnauthorized
+	}
+	bank, ok := s.banks[id]
+	if !ok {
+		return Bank{}, ErrNotFound
+	}
+	changed, err := applyBankUpdate(&bank, input)
+	if err != nil {
+		return Bank{}, err
+	}
+	if changed {
+		s.banks[id] = bank
+	}
+	return bank, nil
+}
+
+func normalizeBankUpdateInput(input BankUpdateInput) (BankUpdateInput, error) {
+	if input.DisplayName == nil && input.IsEnabled == nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+		return BankUpdateInput{}, ErrInvalidInput
+	}
+	if input.DisplayName != nil {
+		name := strings.TrimSpace(*input.DisplayName)
+		if name == "" || utf8.RuneCountInString(name) > 128 {
+			return BankUpdateInput{}, ErrInvalidInput
+		}
+		input.DisplayName = &name
+	}
+	input.Reason = strings.TrimSpace(input.Reason)
+	return input, nil
+}
+
+func applyBankUpdate(bank *Bank, input BankUpdateInput) (bool, error) {
+	if bank.Kind == BankKindRemote {
+		return false, ErrRemoteBank
+	}
+	if bank.IsPrimary && input.IsEnabled != nil && !*input.IsEnabled {
+		return false, ErrInvalidInput
+	}
+	originalName, originalEnabled := bank.DisplayName, bank.IsEnabled
+	if input.DisplayName != nil {
+		bank.DisplayName = *input.DisplayName
+	}
+	if input.IsEnabled != nil {
+		bank.IsEnabled = *input.IsEnabled
+	}
+	changed := bank.DisplayName != originalName || bank.IsEnabled != originalEnabled
+	if changed {
+		bank.UpdatedAt = time.Now().UTC()
+	}
+	return changed, nil
 }
 
 func (s *Service) Types() []TypeDefinition {
