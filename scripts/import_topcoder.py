@@ -1,65 +1,64 @@
 #!/usr/bin/env python3
 """TopCoder SRM problem importer for HsOJ.
 
-Two sources (--source, default bgcoder):
-  * bgcoder  — https://topcoder.bgcoder.com mirror: every statement from
-    SRM/TCO/TCCC 2001-2024 as print.php?id=N (N = 1..6471).  The print
-    pages lay out ALL examples with explanations, so samples = the full
-    example set (no curated selection).  Test data = the problem's full
-    SRM system tests from /tests/{pm}.html when the mirror lists them
-    (~80% of the set; early-era problems fall back to the examples).
-    The original archive pm id is recovered from each page's print-meta,
-    keeping slugs (tc<pm>) identical to archive-source imports.
-  * archive  — https://archive.topcoder.com/ProblemArchive listing +
-    ProblemStatement pages (currently offline: the site redirects to the
-    marketing site).  Samples use the curated rule: first min(n/2, 5)
-    plus every explained example; test data = the full example set
-    (the archive exposed no system tests).
+Source: the https://topcoder.bgcoder.com community mirror — every statement
+from SRM/TCO/TCCC 2001-2024 as print.php?id=N (N = 1..6471).  The print
+pages lay out ALL examples with explanations, so samples = the full example
+set.  Test data = the problem's full SRM system tests from /tests/{pm}.html
+when the mirror lists them (~80% of the set; early-era problems fall back
+to the examples).  The original archive pm id is recovered from each page's
+print-meta, so slugs are tc<pm>.
 
-Both import into HsOJ as traditional problems: custom statement sections,
-the full example set as test data, a generated grader in the user-code
-prepend area (never shown to users), C++ starter templates, and TopCoder
-categories as tags.  Problems land in the script-created TopCoder bank.
+Each problem imports as a traditional problem with a hidden C++ grader in
+the typeConfig wrap: the grader reads the method parameters from stdin in
+lenient TopCoder notation (parameters on one line or many, list elements
+wrapped across lines — {"a",
+ "b"} reads the same as {"a","b"}), calls the solution class and prints
+the return value in canonical TopCoder notation.  Expected outputs are
+normalized to that same canonical form, so judging lines up.  See
+tc_grader.py for the grammar.
+
+API flow (current editor contract): problems are created with one en-US
+branch of custom sections; the test-data set and any refreshes go through
+PATCH /problems/{slug}/editor with expectedRevision optimistic concurrency
+(testdata module + inline {text} assets) and are then published via POST
+/problems/{slug}/publish.  Problems land in the script-created TopCoder
+bank.
 
 Usage:
   python3 scripts/import_topcoder.py --base http://127.0.0.1:8080 \
-      --email admin@example.com --password ... [--source bgcoder] \
-      [--limit 100] [--concurrency 4] [--sleep 0.2] [--force] \
-      [--state import-state.json]
+      --email admin@example.com --password ... [--limit 100] \
+      [--concurrency 4] [--sleep 0.2] [--force] [--state import-state.json] \
+      [--dry-run] [--selftest]
 
-Resumable via the state file (keyed by archive statement id): by default
-already-imported problems are skipped; with --force they are refreshed
-in place (statement sections, tags/difficulty and the full test-data
-set are republished as new revisions; history is preserved, and a
-problem the server no longer knows is recreated).  --concurrency N
-runs N import workers in parallel; --sleep throttles each worker
-between problems (defaults are gentler for the community mirror).
-Only the current API/database contract is supported.
+--selftest runs the offline grader/normalizer checks (no network, no API).
+--dry-run parses the mirror and reports per-problem counts without talking
+to the API at all.  Real runs are resumable via the state file (keyed by
+the archive statement id): already-imported problems are skipped; with
+--force they are refreshed in place (a new editor revision republishing
+statement sections, tags/difficulty, the grader and the full test-data
+set; history is preserved, and a problem the server no longer knows is
+recreated).
 """
 
 import argparse
 import html
-import tc_grader
 import json
 import re
 import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+import tc_grader
 
-BASE = "https://archive.topcoder.com"
-ARCHIVE_URL = BASE + "/ProblemArchive"
-STATEMENT_URL = BASE + "/ProblemStatement/pm/{}"
 # Community mirror with full statements (print.php?id=N, N = 1..6471);
-# used since archive.topcoder.com went dark (redirects to the marketing
-# site since 2026-09).  Each print page carries the original archive pm id
-# in its print-meta block, so imported slugs (tc<pm>) stay identical to the
-# archive-source ones.
+# used since archive.topcoder.com went dark (it redirects to the marketing
+# site).  Each print page carries the original archive pm id in its
+# print-meta block, so imported slugs (tc<pm>) match the historical ids.
 BGCODER_BASE = "https://topcoder.bgcoder.com"
 BGCODER_HOME = BGCODER_BASE + "/"
 BGCODER_PRINT = BGCODER_BASE + "/print.php?id={}"
@@ -67,11 +66,11 @@ BGCODER_PRINT = BGCODER_BASE + "/print.php?id={}"
 # problems whose tests the archive published have a page (early-era
 # problems 404 and fall back to the statement examples as test data).
 BGCODER_TESTS = BGCODER_BASE + "/tests/{}.html"
+# Kept only for the Info link of mirror-fallback ids (no archive pm id on
+# the print page).
+ARCHIVE_STATEMENT = "https://archive.topcoder.com/ProblemStatement/pm/{}"
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-DIFFICULTY_BY_LEVEL = {
-    ("1", "1"): "hard", ("1", "2"): "medium", ("1", "3"): "hard",
-    ("2", "1"): "easy", ("2", "2"): "easy", ("2", "3"): "medium",
-}
+MAX_TAGS = 16
 
 
 def http_get(url, timeout=30, retries=3, ua="hsoj-importer/1.0"):
@@ -95,43 +94,7 @@ def strip_tags(fragment):
 
 
 # ---------------------------------------------------------------------------
-# Archive listing
-
-
-def parse_archive(data):
-    """Yield one dict per archive row."""
-    rows = re.findall(r"<tr><td class=\"text-start[^>]*>.*?</tr>", data, re.S)
-    for row in rows:
-        cells = re.findall(r"<td.*?</td>", row, re.S)
-        if len(cells) < 9:
-            continue
-        cell_text = []
-        cell_hrefs = []
-        for cell in cells:
-            cell_text.append(re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", cell))).strip())
-            hrefs = re.findall(r"href=\"([^\"]+)\"", cell)
-            cell_hrefs.append(hrefs[0] if hrefs else "")
-        statement = re.search(r"/ProblemStatement/pm/(\d+)", cell_hrefs[0] or "")
-        if not statement:
-            continue
-        round_id = re.search(r"/RoundOverview/rd/(\d+)", cell_hrefs[1] or "")
-        yield {
-            "statement_id": statement.group(1),
-            "round_id": round_id.group(1) if round_id else "",
-            "name": cell_text[0],
-            "round": cell_text[1],
-            "date": cell_text[2],
-            "writer": cell_text[3],
-            "categories": [c.strip() for c in cell_text[4].split(",") if c.strip()],
-            "div1_level": cell_text[5],
-            "div1_rate": cell_text[6],
-            "div2_level": cell_text[7],
-            "div2_rate": cell_text[8],
-        }
-
-
-# ---------------------------------------------------------------------------
-# bgcoder.com mirror (full-statement source)
+# Mirror parsing
 
 
 def parse_bgcoder_index(data):
@@ -156,7 +119,7 @@ def clean_bgcoder_statement(statement):
 
 
 def parse_bgcoder(data, bg_id):
-    """Parse one print.php page into the archive-entry shape (keyed by the
+    """Parse one print.php page into the import-entry shape (keyed by the
     original archive pm id) plus the parsed statement fields under _parsed."""
     title = re.search(r"<title>(.*?)</title>", data, re.S)
     if not title or "Problem not found" in title.group(0):
@@ -166,24 +129,20 @@ def parse_bgcoder(data, bg_id):
 
     # print-meta dl: date / original pm+rd urls / writer / categories.
     # Scoped to the print-meta block — the Definition dl above it pairs
-    # dt without dd ((be sure your method is public)) which would
-    # mis-pair across sections otherwise.
+    # dt without dd ((be sure your method is public)) that would mis-pair
+    # across sections otherwise.
     meta = {}
     if m := re.search(r'<dl class="print-meta">(.*?)</dl>', data, re.S):
         meta = dict(re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", m.group(1), re.S))
         meta = {re.sub(r"<[^>]+>", "", k).strip(): re.sub(r"<[^>]+>", "", v).strip()
                 for k, v in meta.items()}
     statement_id = ""
-    round_id = ""
     if url := meta.get("Problem url", ""):
-        if m := re.search(r"/pm/(\d+)", url):
+        if m := re.search(r"pm/(\d+)", url):
             statement_id = m.group(1)
-    if url := meta.get("Problem stats url", ""):
-        if m := re.search(r"/rd/(\d+)/pm/", url):
-            round_id = m.group(1)
     if not statement_id:
         # No archive link on the page: fall back to the mirror id so the
-        # slug is still deterministic (tc + bg id).
+        # slug is still deterministic (tc + b + bg id).
         statement_id = f"b{bg_id}"
 
     # Round + division from the <title> ("used in SRM 604 (Division II
@@ -201,22 +160,18 @@ def parse_bgcoder(data, bg_id):
 
     name = html.unescape(re.search(r'<h1[^>]*>(.*?)</h1>', data, re.S).group(1)).strip()
     categories = [c.strip() for c in meta.get("Categories", "").split(",") if c.strip()]
-    entry = {
+    return {
         "bg_id": bg_id,
         "statement_id": statement_id,
-        "round_id": round_id,
         "name": name,
         "round": round_name,
         "date": meta.get("Date", ""),
         "writer": meta.get("Writer", ""),
         "categories": categories,
         "div1_level": div1_level,
-        "div1_rate": "",
         "div2_level": div2_level,
-        "div2_rate": "",
         "_parsed": parsed,
     }
-    return entry
 
 
 def fetch_system_tests(entry):
@@ -224,8 +179,8 @@ def fetch_system_tests(entry):
     problem; None otherwise (early-era problems have no tests page — the
     archive never published their tests).  Same <li><div> layout as
     statement examples, legacy table layout as fallback."""
-    if "bg_id" not in entry or entry["statement_id"].startswith("b"):
-        return None  # archive source / mirror-fallback id: no tests page
+    if entry["statement_id"].startswith("b"):
+        return None  # mirror-fallback id: no tests page
     try:
         # retries=1: a missing page 404s immediately instead of backing off
         raw = http_get(BGCODER_TESTS.format(entry["statement_id"]), timeout=60,
@@ -245,32 +200,31 @@ def fetch_system_tests(entry):
 
 
 def parse_statement(data):
-    """Extract structured content from one ProblemStatement page."""
+    """Extract structured content from one statement page."""
     body = re.sub(r"<script.*?</script>", "", data, flags=re.S)
 
-    # Section boundaries.
-    def section(name, nxt):
-        match = re.search(r"<h3>\s*" + name + r".*?</h3>(.*?)(?=<h3>\s*" + nxt + ")",
+    # Every section runs to the next <h3> (pages may omit Notes/Constraints).
+    def section(name):
+        match = re.search(r"<h3>\s*" + name + r".*?</h3>(.*?)(?=<h3>|$)",
                           body, re.S | re.I)
         return match.group(1) if match else ""
 
-    statement_html = section("Problem Statement", "Definition")
-    definition_html = section("Definition", "Notes|Constraints")
-    notes_html = section("Notes", "Constraints")
-    constraints_html = section("Constraints", "Examples")
+    statement_html = section("Problem Statement")
+    definition_html = section("Definition")
+    notes_html = section("Notes")
+    constraints_html = section("Constraints")
     examples_html = re.search(
         r"<h3>\s*Examples.*?</h3>(.*?)(?=<h3>|$)", body, re.S | re.I)
 
-    result = {
+    examples_fragment = examples_html.group(1) if examples_html else ""
+    return {
         "statement": html_to_markdown(statement_html),
         "definition": parse_definition(definition_html),
         "notes": parse_list_section(notes_html),
         "constraints": parse_list_section(constraints_html),
-        "examples": (parse_examples(examples_html.group(1) if examples_html else "")
-                     or parse_examples_legacy(examples_html.group(1) if examples_html else "")),
-        "images": collect_images(statement_html),
+        "examples": (parse_examples(examples_fragment)
+                     or parse_examples_legacy(examples_fragment)),
     }
-    return result
 
 
 IMAGE_HOST_FALLBACK = "https://community.topcoder.com"
@@ -423,22 +377,8 @@ def parse_examples_legacy(html_fragment):
     return examples
 
 
-def collect_images(html_fragment):
-    """Content images with community-host fallbacks (archive strips them)."""
-    images = []
-    for src in re.findall(r"<img[^>]+src=\"([^\"]+)\"", html_fragment):
-        if "/_next/" in src or "favicon" in src:
-            continue
-        if src.startswith("http"):
-            images.append(src)
-            continue
-        parsed = urllib.parse.urlparse(BASE)
-        images.append(f"{parsed.scheme}://{parsed.netloc}{src}")
-    return images
-
-
 # ---------------------------------------------------------------------------
-# HsOJ API client
+# HsOJ API client (current editor contract)
 
 
 class HsOJClient:
@@ -454,7 +394,7 @@ class HsOJClient:
         if idempotency_key:
             req.add_header("Idempotency-Key", idempotency_key)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
@@ -486,45 +426,61 @@ class HsOJClient:
             raise RuntimeError(f"create problem: {result['error']}")
         return result["data"]
 
-    def patch_meta(self, slug, payload, key):
-        result = self.request("PATCH", f"/problems/{slug}/meta", payload, idempotency_key=key)
-        if result.get("error"):
-            raise RuntimeError(f"patch meta: {result['error']}")
-        return result["data"]
+    def editor_version(self, slug):
+        result = self.request("GET", f"/problems/{slug}/editor")
+        return result["data"]["version"]
 
-    def upload_testdata(self, slug, content, content_type="text/plain"):
-        result = self.request("POST", "/files", {
-            "category": "testdata", "problemSlug": slug,
-            "contentType": content_type, "content": content,
-        })
-        if result.get("error"):
-            raise RuntimeError(f"upload: {result['error']}")
-        return result["data"]["id"]
-
-    def publish_testdata(self, slug, draft, key):
-        result = self.request("POST", f"/problems/{slug}/testdata/publish", draft,
+    def patch_editor(self, slug, payload, key):
+        result = self.request("PATCH", f"/problems/{slug}/editor", payload,
                               idempotency_key=key)
         if result.get("error"):
-            raise RuntimeError(f"publish testdata: {result['error']}")
+            raise RuntimeError(f"patch editor: {result['error']}")
         return result["data"]
 
-    def publish_revision(self, slug, revision_id, reason, key):
+    def publish(self, slug, expected_revision, reason, key):
         result = self.request("POST", f"/problems/{slug}/publish",
-                              {"revisionId": revision_id, "reason": reason},
+                              {"expectedRevision": expected_revision, "reason": reason},
                               idempotency_key=key)
         if result.get("error"):
-            raise RuntimeError(f"publish revision: {result['error']}")
+            raise RuntimeError(f"publish: {result['error']}")
         return result["data"]
+
+
+def editor_write(client, slug, key_prefix, build_payload, attempts=3):
+    """Run one editor mutation with optimistic-concurrency retries: the
+    current revision is read, the payload built against it, and a 409
+    revision_conflict (a concurrent edit) simply retries."""
+    for attempt in range(attempts):
+        version = client.editor_version(slug)
+        try:
+            return client.patch_editor(slug, build_payload(version),
+                                       key=f"{key_prefix}-v{version}")
+        except RuntimeError as exc:
+            if "revision_conflict" not in str(exc) or attempt == attempts - 1:
+                raise
+    raise RuntimeError("unreachable")
+
+
+def editor_publish(client, slug, key_prefix, reason, attempts=3):
+    """Publish the current editor revision, retrying on conflicts."""
+    for attempt in range(attempts):
+        version = client.editor_version(slug)
+        try:
+            return client.publish(slug, version, reason, key=f"{key_prefix}-v{version}")
+        except RuntimeError as exc:
+            if "revision_conflict" not in str(exc) or attempt == attempts - 1:
+                raise
+    raise RuntimeError("unreachable")
 
 
 # ---------------------------------------------------------------------------
 # Conversion
 
 
-def slugify(name, round_name, statement_id):
+def slugify(entry):
     """统一题号：tc + TopCoder statement id（如 tc18239）；题目名保留在
     title and the Info section's original-problem link."""
-    return f"tc{statement_id}"
+    return f"tc{entry['statement_id']}"
 
 
 def difficulty_of(entry):
@@ -546,29 +502,49 @@ def display_difficulty(entry):
     return "unrated"
 
 
-def build_sections(problem, parsed):
-    """Custom-mode sections: Info / Statement / Definition / Constraints
-    (markdown blocks)."""
-    base = "https://archive.topcoder.com"
-    info = [f"- Original problem: [{problem['name']}]({base}/ProblemStatement/pm/{problem['statement_id']})"]
-    if problem.get("round"):
-        if problem.get("round_id"):
-            info.append(f"- Round: [{problem['round']}]({base}/RoundOverview/rd/{problem['round_id']})"
-                        f" · [Statistics]({base}/ProblemDetail/rd/{problem['round_id']}/pm/{problem['statement_id']})")
-        else:
-            info.append(f"- Round: {problem['round']}")
+def original_link(entry):
+    """Where the imported statement came from."""
+    if entry.get("bg_id"):
+        return f"[{entry['name']}]({BGCODER_PRINT.format(entry['bg_id'])})"
+    return f"[{entry['name']}]({ARCHIVE_STATEMENT.format(entry['statement_id'])})"
+
+
+JUDGE_IO_SECTION = (
+    "This problem is judged by a hidden C++ grader wrapped around your class:\n"
+    "\n"
+    "- **Input**: the method parameters in TopCoder notation, in signature\n"
+    "  order.  Whitespace is free — parameters may sit on one line or one per\n"
+    "  line, and list elements may wrap across lines, e.g.\n"
+    '  `{"a",\n'
+    '   "b"}`\n'
+    "  reads exactly like `{\"a\",\"b\"}`.\n"
+    "- **Output**: the return value in canonical TopCoder notation — strings\n"
+    "  quoted and escaped, lists as `{a,b}` joined with single commas,\n"
+    "  doubles with up to 10 significant digits.\n"
+    "\n"
+    "The standard library is already included; write only the solution class\n"
+    "(the grader provides `main`)."
+)
+
+
+def build_sections(entry, parsed):
+    """Custom-mode sections: Info / Statement / Definition / Judge I/O /
+    Constraints (markdown blocks)."""
+    info = [f"- Original problem: {original_link(entry)}"]
+    if entry.get("round"):
+        info.append(f"- Round: {entry['round']}")
     credits = []
-    if problem.get("writer"):
-        credits.append(f"Writer: {problem['writer']}")
-    if problem.get("date"):
-        credits.append(f"Date: {problem['date'][:10]}")
+    if entry.get("writer"):
+        credits.append(f"Writer: {entry['writer']}")
+    if entry.get("date"):
+        credits.append(f"Date: {entry['date'][:10]}")
     if credits:
         info.append("- " + " · ".join(credits))
-    level = display_difficulty(problem)
+    level = display_difficulty(entry)
     if level != "unrated":
         info.append(f"- Difficulty: {level}")
-    if problem["categories"]:
-        info.append(f"- Categories: {', '.join(problem['categories'])}")
+    if entry["categories"]:
+        info.append(f"- Categories: {', '.join(entry['categories'])}")
     sections = [{"type": "markdown", "title": "Info", "markdown": "\n".join(info)}]
     sections.append({"type": "markdown", "title": "Statement",
                      "markdown": html_to_markdown(parsed["statement"])})
@@ -580,6 +556,7 @@ def build_sections(problem, parsed):
             value = re.sub(r"\s+", " ", definition[key]).strip().strip("`")
             def_lines.append(f"- **{key}**: `{value}`")
     sections.append({"type": "markdown", "title": "Definition", "markdown": "\n".join(def_lines)})
+    sections.append({"type": "markdown", "title": "Judge I/O", "markdown": JUDGE_IO_SECTION})
 
     convention = []
     if parsed["notes"]:
@@ -590,23 +567,43 @@ def build_sections(problem, parsed):
             convention.append("")
         convention.extend(f"- {constraint}" for constraint in parsed["constraints"])
     if convention:
-        sections.append({"type": "markdown", "title": "Constraints", "markdown": "\n".join(convention)})
+        sections.append({"type": "markdown", "title": "Constraints",
+                         "markdown": "\n".join(convention)})
     return sections
 
 
-def sample_sections(examples):
-    """One existing-template sample section per selected example."""
+def canonical_output(case, ret_type):
+    """The expected answer in the grader's canonical notation (raw text as
+    the fallback when it does not parse as one value of the return type)."""
+    return tc_grader.normalize_expected(case["expected"], ret_type) \
+        or case["expected"].strip()
+
+
+def sample_sections(examples, ret_type):
+    """One sample section per example: verbatim input on the left, the
+    canonical expected output the grader would print on the right."""
     sections = []
     for i, example in enumerate(examples, 1):
         sections.append({
             "type": "sample", "title": f"Sample #{i}",
             "sample": {
                 "input": "\n".join(example["input"]) + "\n",
-                "output": example["expected"] + "\n",
+                "output": canonical_output(example, ret_type) + "\n",
                 **({"explanation": example["explanation"]} if example["explanation"] else {}),
             },
         })
     return sections
+
+
+def build_branch(entry, parsed, samples, ret_type):
+    """The single en-US content branch of the problem."""
+    return {
+        "branch": "Default",
+        "language": "en-US",
+        "title": problem_title(entry),
+        "statementMode": "custom",
+        "sections": build_sections(entry, parsed) + sample_sections(samples, ret_type),
+    }
 
 
 def problem_title(entry):
@@ -617,169 +614,152 @@ def problem_title(entry):
     return entry["name"]
 
 
-def sample_selection(examples):
-    """First min(n/2, 5), extended with every example carrying an explanation."""
-    sample_count = min(len(examples) // 2, 5)
-    selected, seen = [], set()
-    for i, example in enumerate(examples):
-        if i < sample_count or example["explanation"]:
-            if i not in seen:
-                seen.add(i)
-                selected.append(example)
-    return selected
-
-
-def build_draft(cases, file_ids, tag, expected_version):
-    """Test-data publish payload carrying the given case set; file_ids is
-    keyed "{statement_id}-{tag}{n}" (tag: st = system tests, ex = examples)."""
-    statement_id = file_ids["statement_id"]
-    out = []
-    for i in range(1, len(cases) + 1):
-        entry = file_ids.get(f"{statement_id}-{tag}{i}")
-        if entry is None:
-            continue
-        out.append({
-            "type": "traditional", "weight": 1,
-            "input": {"fileId": entry["input"]},
-            "expectedOutput": {"fileId": entry["answer"]},
-        })
-    reason = ("TopCoder import: full system-test set as test data" if tag == "st"
-              else "TopCoder import: full example set as test data")
+def testdata_payload(cases, ret_type):
+    """Editor testdata module: one sum group over the full case set, each
+    case's answer normalized to the grader's canonical output."""
     return {
-        "expectedVersion": expected_version,
-        "typeCode": "traditional", "subtaskMode": False,
-        "groups": [{"name": "samples", "scoringType": "sum",
-                    "scoreWeight": 100, "cases": out}],
-        "reason": reason,
+        "subtaskMode": False,
+        "groups": [{
+            "name": "tests", "ordinal": 1, "scoringType": "sum", "score": 100,
+            "cases": [{
+                "type": "traditional",
+                "input": {"text": "\n".join(case["input"]) + "\n"},
+                "expectedOutput": {"text": canonical_output(case, ret_type) + "\n"},
+            } for case in cases],
+        }],
     }
+
+
+def testdata_cases(entry, parsed):
+    """Test data = the problem's full SRM system tests when the mirror
+    lists them, else the statement's example set (early-era problems)."""
+    if system_tests := fetch_system_tests(entry):
+        return system_tests
+    return list(parsed["examples"])
 
 
 # ---------------------------------------------------------------------------
-# Main
-
-
-def resolve_entry(entry):
-    """Fetch + parse the source page for entries that don't carry _parsed
-    yet (in place).  bgcoder placeholders learn their archive pm id, name
-    and metadata here; returns None when the mirror has no such problem."""
-    if "_parsed" in entry:
-        return entry
-    if "bg_id" in entry:
-        bg_id = entry["bg_id"]
-        raw = http_get(BGCODER_PRINT.format(bg_id), ua=BROWSER_UA).decode("utf-8", "replace")
-        full = parse_bgcoder(raw, bg_id)
-        if full is None:
-            return None
-        entry.update(full)
-        return entry
-    raw = http_get(STATEMENT_URL.format(entry["statement_id"])).decode("utf-8", "replace")
-    entry["_parsed"] = parse_statement(raw)
-    return entry
+# Import
 
 
 def import_problem(client, entry, bank_id, force=False, existing=None, dry_run=False):
-    """Fetch, parse and import (or, with force + existing state, overwrite)
-    one problem.  The slug is deterministic: tc<statement_id>.  Archive
-    entries carry only metadata, so the statement page is fetched here;
-    bgcoder entries arrive fully parsed (the print page has everything)."""
-    if resolve_entry(entry) is None:
-        return {"slug": f"bg{entry['bg_id']}", "status": "skipped",
-                "reason": "mirror has no such problem"}
+    """Parse and import (or, with force + existing state, refresh in place)
+    one problem.  The slug is deterministic: tc<statement_id>."""
     parsed = entry["_parsed"]
     statement_id = entry["statement_id"]
-    slug = slugify(entry["name"], entry["round"], statement_id)
-    if not parsed["definition"].get("Class") or not parsed["examples"]:
+    slug = slugify(entry)
+    definition = parsed.get("definition") or {}
+    if not definition.get("Class") or not parsed["examples"]:
         return {"slug": slug, "status": "skipped",
                 "reason": "missing class definition or examples"}
+    signature = tc_grader.parse_signature(definition.get("Method signature", ""))
+    if signature is None:
+        return {"slug": slug, "status": "skipped",
+                "reason": "unsupported method signature"}
+    ret_type = signature[0]
 
-    # Statement samples: the bgcoder mirror lays out every example with its
-    # explanation, so samples = all of them; archive pages keep the curated
-    # rule (first min(n/2, 5) + every explained one).  Test data is always
-    # the full example set.
-    if entry.get("bg_id"):
-        samples = list(parsed["examples"])
-        if system_tests := fetch_system_tests(entry):
-            entry["_testdata"], entry["_testdata_tag"] = system_tests, "st"
-        else:
-            entry["_testdata"], entry["_testdata_tag"] = list(parsed["examples"]), "ex"
-    else:
-        samples = sample_selection(parsed["examples"])
-
+    # The mirror lays out every example with its explanation, so the
+    # statement samples are all of them.
+    samples = list(parsed["examples"])
+    cases = testdata_cases(entry, parsed)
     if dry_run:
         return {"slug": slug, "status": "dry-run", "examples": len(parsed["examples"]),
-                "samples": len(samples), "tests": len(entry.get("_testdata") or parsed["examples"])}
+                "samples": len(samples), "tests": len(cases)}
 
     if force and existing:
-        return overwrite_problem(client, entry, slug, parsed, samples, existing)
-    return create_problem(client, entry, bank_id, slug, parsed, samples, existing=existing)
+        return refresh_problem(client, entry, slug, parsed, samples, cases,
+                               ret_type, existing)
+    return create_problem(client, entry, bank_id, slug, parsed, samples, cases,
+                          ret_type, existing=existing)
 
 
-def create_problem(client, entry, bank_id, slug, parsed, samples, existing=None):
-    statement_id = entry["statement_id"]
-    create_payload = {
+def create_payload(entry, bank_id, slug, parsed, samples, ret_type):
+    return {
         "bankId": bank_id,
         "slug": slug,
-        "locale": "en-US",
-        "title": problem_title(entry),
-        "statementMode": "custom",
-        "sections": build_sections(entry, parsed) + sample_sections(samples),
         "typeCode": "traditional",
         "typeConfig": tc_grader.build_grader_wrap(parsed) or {},
-        "visibility": "public",
-        "tags": entry["categories"],
+        "branches": [build_branch(entry, parsed, samples, ret_type)],
+        "tags": entry["categories"][:MAX_TAGS],
         "difficulty": difficulty_of(entry),
         "languages": tc_grader.build_languages(parsed),
-        "reason": f"TopCoder import ({problem_title(entry)}, {statement_id})",
+        "reason": f"TopCoder import ({problem_title(entry)}, {entry['statement_id']})",
     }
+
+
+def create_problem(client, entry, bank_id, slug, parsed, samples, cases, ret_type,
+                   existing=None):
+    statement_id = entry["statement_id"]
     try:
-        detail = client.create_problem(create_payload, key=f"tc-create-{statement_id}")
+        client.create_problem(create_payload(entry, bank_id, slug, parsed, samples, ret_type),
+                              key=f"tc-create-{statement_id}")
     except RuntimeError as exc:
-        if "409" not in str(exc):
+        if "HTTP 409" not in str(exc):
             raise
         # The problem already exists server-side (a previous run was
         # interrupted before it could record the state file): refresh it
         # in place instead of failing the batch.
-        outcome = overwrite_problem(client, entry, slug, parsed, samples, existing)
+        outcome = refresh_problem(client, entry, slug, parsed, samples, cases,
+                                  ret_type, existing)
         outcome["status"] = "updated"
         return outcome
-    publish_full_testdata(client, entry, slug, parsed)
-    client.publish_revision(slug, detail["currentRevision"]["id"],
-                            f"TopCoder import ({problem_title(entry)})",
-                            key=f"tc-publish-{statement_id}")
+    publish_full_testdata(client, slug, entry, cases, ret_type)
     return {"slug": slug, "status": "imported",
-            "examples": len(parsed["examples"]), "samples": len(samples)}
+            "examples": len(parsed["examples"]), "samples": len(samples),
+            "tests": len(cases)}
 
 
-def overwrite_problem(client, entry, slug, parsed, samples, existing):
-    """--force path: refresh statement sections, tags/difficulty and the
-    full test-data set on the existing problem (new revisions, history
-    preserved).  Falls back to create when the server no longer knows the
-    problem (e.g. the database was rebuilt)."""
+def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, existing):
+    """--force path: refresh the grader, statement sections, tags/difficulty
+    and the full test-data set on the existing problem (new editor
+    revisions; history is preserved).  Falls back to create when the server
+    no longer knows the problem (e.g. the database was rebuilt)."""
     statement_id = entry["statement_id"]
-    locale = {
-        "locale": "en-US",
-        "title": problem_title(entry),
-        "statementMode": "custom",
-        "sections": build_sections(entry, parsed) + sample_sections(samples),
-    }
+    reason = f"TopCoder re-import ({problem_title(entry)}, {statement_id})"
+
+    def build(version):
+        return {
+            "expectedRevision": version,
+            "reason": reason,
+            "typeConfig": tc_grader.build_grader_wrap(parsed) or {},
+            "branches": [build_branch(entry, parsed, samples, ret_type)],
+            "metadata": {"tags": entry["categories"][:MAX_TAGS],
+                         "difficulty": difficulty_of(entry),
+                         "languages": tc_grader.build_languages(parsed)},
+        }
+
     try:
-        client.request("PATCH", f"/problems/{slug}",
-                       {"locales": [locale],
-                        "reason": f"TopCoder archive re-import ({entry['round']}, {statement_id})"},
-                       idempotency_key=f"tc-refresh-{statement_id}")
-        client.request("PATCH", f"/problems/{slug}/meta",
-                       {"tags": entry["categories"], "difficulty": difficulty_of(entry)},
-                       idempotency_key=f"tc-meta-{statement_id}")
-        publish_full_testdata(client, entry, slug, parsed)
-        return {"slug": slug, "status": "updated",
-                "examples": len(parsed["examples"]), "samples": len(samples)}
+        editor_write(client, slug, f"tc-refresh-{statement_id}", build)
     except RuntimeError as exc:
-        if "404" not in str(exc):
+        if "HTTP 404" not in str(exc):
             raise
         # Server lost the problem: recreate from scratch.
-        outcome = create_problem(client, entry, bank_id_from_state(existing), slug, parsed, samples)
+        outcome = create_problem(client, entry, bank_id_from_state(existing), slug,
+                                 parsed, samples, cases, ret_type)
         outcome["status"] = "recreated"
         return outcome
+    write_testdata(client, slug, entry, cases, ret_type)
+    editor_publish(client, slug, f"tc-publish-{statement_id}",
+                   f"TopCoder re-import ({slug})")
+    return {"slug": slug, "status": "updated",
+            "examples": len(parsed["examples"]), "samples": len(samples),
+            "tests": len(cases)}
+
+
+def write_testdata(client, slug, entry, cases, ret_type):
+    """Write the full case set into the editor's testdata module."""
+    statement_id = entry["statement_id"]
+    reason = f"TopCoder import testdata ({statement_id}, {len(cases)} cases)"
+    editor_write(client, slug, f"tc-testdata-{statement_id}",
+                 lambda v: {"expectedRevision": v, "reason": reason,
+                            "testdata": testdata_payload(cases, ret_type)})
+
+
+def publish_full_testdata(client, slug, entry, cases, ret_type):
+    """Fresh problems: stage the testdata draft, then publish everything."""
+    write_testdata(client, slug, entry, cases, ret_type)
+    editor_publish(client, slug, f"tc-publish-{entry['statement_id']}",
+                   f"TopCoder import ({slug})")
 
 
 def bank_id_from_state(existing):
@@ -787,26 +767,6 @@ def bank_id_from_state(existing):
     if not bank_id:
         raise RuntimeError("recreate requires bankId in the state entry")
     return bank_id
-
-
-def publish_full_testdata(client, entry, slug, parsed):
-    """Test data = the problem's full SRM system tests when the mirror
-    lists them, else the statement's example set (early-era problems)."""
-    statement_id = entry["statement_id"]
-    cases = entry.get("_testdata") or parsed["examples"]
-    tag = entry.get("_testdata_tag", "ex")
-    file_ids = {"statement_id": statement_id}
-    for i, case in enumerate(cases, 1):
-        file_ids[f"{statement_id}-{tag}{i}"] = {
-            "input": client.upload_testdata(slug, "\n".join(case["input"]) + "\n"),
-            "answer": client.upload_testdata(slug, case["expected"] + "\n"),
-        }
-    current = client.request("GET", f"/problems/{slug}/testdata/draft")
-    version = current["data"]["version"]
-    draft = build_draft(cases, file_ids, tag, expected_version=version)
-    # Key includes the target version so repeated --force runs never
-    # collide with earlier publish attempts.
-    client.publish_testdata(slug, draft, key=f"tc-testdata-{statement_id}-v{version}")
 
 
 def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
@@ -835,62 +795,70 @@ def preflight(client):
     print("preflight ok")
 
 
+def resolve_entry(entry):
+    """Fetch + parse the source page for entries that don't carry _parsed
+    yet (in place).  bgcoder placeholders learn their archive pm id, name
+    and metadata here; returns None when the mirror has no such problem."""
+    if "_parsed" in entry:
+        return entry
+    raw = http_get(BGCODER_PRINT.format(entry["bg_id"]), ua=BROWSER_UA).decode("utf-8", "replace")
+    full = parse_bgcoder(raw, entry["bg_id"])
+    if full is None:
+        return None
+    entry.update(full)
+    return entry
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="http://127.0.0.1:8080")
-    parser.add_argument("--email", required=True)
-    parser.add_argument("--password", required=True)
-    parser.add_argument("--source", choices=("bgcoder", "archive"), default="bgcoder",
-                        help="problem source: bgcoder mirror (default; archive.topcoder.com "
-                             "currently redirects to the marketing site) or the original archive")
+    parser.add_argument("--email", required=False)
+    parser.add_argument("--password", required=False)
     parser.add_argument("--limit", type=int, default=0, help="max problems to process (0 = all)")
     parser.add_argument("--state", default="import-state.json")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--concurrency", type=int, default=0,
-                        help="parallel import workers (default 4 for bgcoder, 8 for archive)")
-    parser.add_argument("--sleep", type=float, default=0,
-                        help="seconds a worker pauses after each problem "
-                             "(default 0.2 for bgcoder, 0.01 for archive)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="parse and count only; never talk to the API")
+    parser.add_argument("--concurrency", type=int, default=4,
+                        help="parallel import workers")
+    parser.add_argument("--sleep", type=float, default=0.2,
+                        help="seconds a worker pauses after each problem")
     parser.add_argument("--force", action="store_true",
                         help="overwrite previously imported problems instead of skipping them")
+    parser.add_argument("--selftest", action="store_true",
+                        help="run the offline grader/normalizer checks and exit")
     args = parser.parse_args()
-    if not args.concurrency:
-        args.concurrency = 4 if args.source == "bgcoder" else 8
-    if not args.sleep:
-        args.sleep = 0.2 if args.source == "bgcoder" else 0.01
 
-    if args.source == "bgcoder":
-        entries = list(parse_bgcoder_index(
-            http_get(BGCODER_HOME, timeout=60, ua=BROWSER_UA).decode("utf-8", "replace")))
-        print(f"bgcoder mirror ids parsed: {len(entries)}")
-    else:
-        archive = http_get(ARCHIVE_URL, timeout=120).decode("utf-8", "replace")
-        entries = list(parse_archive(archive))
-        print(f"archive rows parsed: {len(entries)}")
+    if args.selftest:
+        return 1 if tc_grader.selftest() else 0
+    if not args.dry_run and (not args.email or not args.password):
+        parser.error("--email and --password are required unless --dry-run/--selftest")
+
+    entries = list(parse_bgcoder_index(
+        http_get(BGCODER_HOME, timeout=60, ua=BROWSER_UA).decode("utf-8", "replace")))
+    print(f"bgcoder mirror ids parsed: {len(entries)}")
 
     try:
         state = json.load(open(args.state, encoding="utf-8"))
     except FileNotFoundError:
         state = {"imported": {}}
 
-    client = HsOJClient(args.base, token="")
-    client.login(args.email, args.password)
-    preflight(client)
-    bank_id = ensure_topcoder_bank(client)
+    client = None
+    bank_id = None
+    if not args.dry_run:
+        client = HsOJClient(args.base, token="")
+        client.login(args.email, args.password)
+        preflight(client)
+        bank_id = ensure_topcoder_bank(client)
 
-    # Task list: pre-skip imported problems (archive entries know their id
-    # upfront; bgcoder ids are only known after fetching the print page, so
-    # their skip check runs inside the worker).  Cap by --limit.
-    tasks = []
-    for entry in entries:
-        if not args.force and "statement_id" in entry \
-                and state["imported"].get(entry["statement_id"]):
-            continue
-        tasks.append(entry)
+    # Task list: pre-skip imported problems (statement ids are only known
+    # after fetching the print page, so their skip check runs inside the
+    # worker).  Cap by --limit.
+    tasks = entries
     if args.limit:
         tasks = tasks[:args.limit]
-    print(f"tasks: {len(tasks)} (source={args.source}, force={args.force}, concurrency={args.concurrency})")
+    print(f"tasks: {len(tasks)} (force={args.force}, dry-run={args.dry_run},"
+          f" concurrency={args.concurrency})")
 
     lock = threading.Lock()
     counters = {"ok": 0, "failed": 0, "skipped": 0, "done": 0}
@@ -904,8 +872,8 @@ def main():
             else:
                 existing = state["imported"].get(entry["statement_id"])
                 if existing and not args.force:
-                    outcome = {"slug": slugify(entry["name"], entry["round"], entry["statement_id"]),
-                               "status": "skipped", "reason": "already imported"}
+                    outcome = {"slug": slugify(entry), "status": "skipped",
+                               "reason": "already imported"}
                 else:
                     outcome = import_problem(client, entry, bank_id,
                                              force=args.force, existing=existing,
