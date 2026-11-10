@@ -16,7 +16,7 @@ import stat
 import sys
 import uuid
 import threading
-import subprocess
+import copy
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -400,65 +400,27 @@ def download_source_object(s3, bucket, item, target):
         raise ImportErrorSafe(f"source object unavailable for {item['path']} ({type(exc).__name__})") from None
 
 
-def generated_line_checker():
-    """BZOJ lines checker behavior encoded in a testlib-compatible checker."""
-    return r'''#include "testlib.h"
-#include <algorithm>
-#include <fstream>
-#include <string>
-#include <vector>
-static std::string norm(std::string s) {
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\f' || s.back() == '\t' ||
-           s.back() == '\r' || s.back() == '\v' || s.back() == '\n')) s.pop_back();
-    for (char &c : s) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    return s;
-}
-static bool nextNonEmpty(InStream &f, std::string &line, long long &emptyBefore) {
-    emptyBefore = 0;
-    while (!f.eof()) {
-        std::string raw = f.readLine();
-        raw = norm(raw);
-        if (raw.empty()) { ++emptyBefore; continue; }
-        line = raw;
-        return true;
-    }
-    return false; // trailing blank lines are intentionally ignored
-}
-int main(int argc, char *argv[]) {
-    registerTestlibCmd(argc, argv);
-    if (argc < 4) quitf(_fail, "checker requires output and answer files");
-    std::string outLine, ansLine; long long outEmpty, ansEmpty;
-    while (true) {
-        bool hasOut = nextNonEmpty(ouf, outLine, outEmpty);
-        bool hasAns = nextNonEmpty(ans, ansLine, ansEmpty);
-        if (!hasOut || !hasAns) {
-            if (hasOut != hasAns) quitf(_wa, "line count differs");
-            break;
-        }
-        if (outEmpty != ansEmpty || outLine != ansLine) quitf(_wa, "line output differs");
-    }
-    quitf(_ok, "accepted");
-}'''
-
-
 def html_to_markdown_assets(body, uploaded):
     """Keep canonical HTML layout inert and add authenticated local media links."""
-    refs = re.findall(r"(?:src|href)=[\"']\.\./file/([^\"'#]+)", body, re.I)
+    body = re.sub(r"(?m)^[\t ]+", "", body)
     appendix = []
-    for ref in refs:
-        name = Path(ref).name
-        file_id = uploaded.get(name)
-        if not file_id:
-            continue
+    for name, file_id in sorted(uploaded.items()):
         display_name = safe_display_name(name)
-        suffix = Path(display_name).suffix.lower()
+        suffix = Path(safe_upload_name(name)).suffix.lower()
         safe_raster = suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
         link = f"/files/{file_id}/raw"
-        label = display_name.replace("\\", "\\\\").replace("]", "\\]").replace("(", "\\(").replace(")", "\\)")
+        label = markdown_label(display_name)
         appendix.append(f"\n\n![{label}]({link})" if safe_raster else
                         f"\n\n[Original attachment: {label}]({link})")
-    inert = re.sub(r"\s+(?:src|href)=[\"']\.\./file/[^\"']+[\"']", "", body, flags=re.I)
+    local_file_attribute = re.compile(
+        r"\s+(?:src|href)\s*=\s*(?:\"\.\./file/[^\"]*\"|'\.\./file/[^']*'|\.\./file/[^\s>]+)",
+        re.I)
+    inert = local_file_attribute.sub("", body)
     return inert + "".join(appendix)
+
+
+def markdown_label(value):
+    return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
 
 def build_testdata(pairs, uploaded):
@@ -472,14 +434,16 @@ def build_testdata(pairs, uploaded):
             "scoringType": "sum", "score": 100, "cases": cases}]}
 
 
-def editor_payload(record, editor, uploaded, checker_id):
+def editor_payload(record, editor, uploaded):
     pairs = testcase_pairs(record)
     branch = statement_branch(record, uploaded)
     payload = {"expectedRevision": editor["version"],
                "reason": f"BZOJ archive import ({record['displayId']})",
                "typeCode": "traditional", "branches": [branch]}
-    if checker_id:
-        payload["typeConfig"] = {"checker": {"kind": "testlib", "source": {"fileId": checker_id}}}
+    current_config = copy.deepcopy(revision_of(editor).get("typeConfig") or {})
+    if "checker" in current_config:
+        current_config.pop("checker", None)
+        payload["typeConfig"] = current_config
     # No source cases means an intentionally statement-only, non-submittable problem.
     if pairs:
         payload["testdata"] = build_testdata(pairs, uploaded)
@@ -520,11 +484,19 @@ def source_path(source_root, relative):
 
 
 def safe_display_name(source_name):
-    # Some legacy archive filenames include query-shaped suffixes literally.
-    # Keep those exact names for manifest matching, but do not expose them as
-    # browser download names or use PHP-like MIME types for opaque bytes.
-    name = Path(source_name).name.split("?", 1)[0]
+    # Keep query-shaped filename suffixes distinguishable in statement links
+    # while avoiding them in the uploaded file's Content-Disposition name.
+    name, _, query = Path(source_name).name.partition("?")
+    if query:
+        query = re.sub(r"[^A-Za-z0-9._=-]", "_", query)
+        name = f"{name} (query {query})"
     name = re.sub(r"[\x00-\x1f\x7f\\/:*\"<>|]", "_", name).strip(" .")
+    return name[:200] or "attachment"
+
+
+def safe_upload_name(source_name):
+    name = Path(source_name).name.split("?", 1)[0]
+    name = re.sub(r"[\x00-\x1f\x7f\\/:*?\"<>|]", "_", name).strip(" .")
     return name[:200] or "attachment"
 
 
@@ -608,27 +580,41 @@ def revision_of(editor):
 
 def upload_source_assets(client, record, source_root, existing_editor):
     uploaded = {}
-    old_statement = "\n".join(str(branch.get("statement", ""))
-                                for branch in revision_of(existing_editor).get("branches", []))
+    old_parts = []
+    for branch in revision_of(existing_editor).get("branches", []):
+        for section in branch.get("sections", []):
+            if section.get("type") == "markdown" and isinstance(section.get("markdown"), str):
+                old_parts.append(section["markdown"])
+    old_statement = "\n".join(old_parts)
     for attachment in record["statementAttachments"]:
-        display_name = safe_display_name(attachment["filename"])
-        match = re.search(r"(?:\[Original attachment: " + re.escape(display_name) +
-                          r"\]|!\[" + re.escape(display_name) +
-                          r"\])\(/files/([0-9a-fA-F-]{36})/raw\)", old_statement)
-        if match:
-            client.verify_download_hash(match.group(1), attachment["sha256"], attachment["size"])
-            uploaded[attachment["filename"]] = match.group(1)
+        existing_id = existing_attachment_id(old_statement, safe_display_name(attachment["filename"]))
+        if existing_id:
+            client.verify_download_hash(existing_id, attachment["sha256"], attachment["size"])
+            uploaded[attachment["filename"]] = existing_id
             continue
         local = source_path(source_root, attachment["sourcePath"])
-        display_name = safe_display_name(attachment["filename"])
-        suffix = Path(display_name).suffix.lower()
+        upload_name = safe_upload_name(attachment["filename"])
+        suffix = Path(upload_name).suffix.lower()
         mime = ({".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                  ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
                  ".avif": "image/avif"}.get(suffix, "application/octet-stream"))
-        result = stream_local_asset(client, str(record["displayId"]), display_name, local,
+        result = stream_local_asset(client, str(record["displayId"]), upload_name, local,
                                     mime, attachment["size"], attachment["sha256"])
         uploaded[attachment["filename"]] = result["id"]
     return uploaded
+
+
+def existing_attachment_id(markdown, display_name):
+    label = re.escape(markdown_label(display_name))
+    patterns = (
+        r"!\[" + label + r"\]\(/files/([0-9a-fA-F-]{36})/raw\)",
+        r"\[Original attachment: " + label + r"\]\(/files/([0-9a-fA-F-]{36})/raw\)",
+    )
+    for source in patterns:
+        match = re.search(source, markdown)
+        if match:
+            return match.group(1)
+    return None
 
 
 def statement_branch(record, uploaded):
@@ -642,39 +628,6 @@ def statement_branch(record, uploaded):
         sections.append({"type": "sample", "title": f"Sample {index}", "sample": sample_value})
     return {"branch": "Default", "language": "zh-CN", "title": record["title"],
             "statementMode": "custom", "sections": sections}
-
-
-def upload_checker(client, s3, bucket, slug, record, editor):
-    current = revision_of(editor).get("typeConfig", {})
-    checker = current.get("checker", {}) if isinstance(current, dict) else {}
-    source = checker.get("source", {}) if isinstance(checker, dict) else {}
-    if source.get("fileId"):
-        return source["fileId"]
-    if not testcase_pairs(record):
-        return None
-    with tempfile.TemporaryDirectory(prefix="bzoj-checker-") as work:
-        path = Path(work) / "checker.cpp"
-        if record.get("checkerPath"):
-            checker_entry = next(item for item in record["testFiles"]
-                                 if item["path"] == record["checkerPath"])
-            download_source_object(s3, bucket, checker_entry, path)
-        else:
-            path.write_text(generated_line_checker(), encoding="utf-8")
-        files = client.get_files(slug)
-        existing = {item.get("path"): item for item in list_items(files)}
-        tree_path = "__judge__/checker.cpp"
-        if tree_path in existing:
-            item = existing[tree_path]
-            expected_hash = file_sha256(path)
-            actual_hash = item.get("checksum", "").removeprefix("sha256:").lower()
-            if item.get("size") != path.stat().st_size or not actual_hash or actual_hash != expected_hash:
-                raise ImportErrorSafe(f"existing checker path differs for displayId {record['displayId']}")
-            return item["id"]
-        items = client.upload_batch(slug, [tree_path], [path])
-        result = list_items(items)
-        if len(result) != 1 or result[0].get("path") != tree_path:
-            raise ImportErrorSafe(f"checker upload response mismatch for displayId {record['displayId']}")
-        return result[0]["id"]
 
 
 def existing_uploaded(client, slug, record):
@@ -802,11 +755,10 @@ def import_one(record, bank_id, base, token, s3, bucket, source_root):
         finally:
             os.unlink(temp_path)
     present = upload_testdata_files(client, s3, bucket, slug, record, present)
-    checker_id = upload_checker(client, s3, bucket, slug, record, client.get_editor(slug))
     # Refresh the editor revision after file-tree operations, then write the
-    # entire judging configuration and ordered testcase snapshot once.
+    # ordered testcase snapshot with the built-in default comparison.
     editor = client.get_editor(slug)
-    payload = editor_payload(record, editor, present, checker_id)
+    payload = editor_payload(record, editor, present)
     config = record.get("typeConfig") or {}
     if isinstance(config.get("timeLimitMs"), int):
         payload["timeLimitMs"] = 1000 if config["timeLimitMs"] == 0 else config["timeLimitMs"]
@@ -840,6 +792,8 @@ def is_complete(client, problem, editor, desired_patch, uploaded):
         if key in desired_patch and revision.get(key) != desired_patch[key]:
             return False
     if desired_patch.get("typeConfig") and revision.get("typeConfig") != desired_patch["typeConfig"]:
+        return False
+    if "checker" in (revision.get("typeConfig") or {}):
         return False
     if not testcase_pairs_from_patch_match(client, problem["slug"], desired_patch):
         return False
@@ -875,9 +829,9 @@ def testcase_pairs_from_patch_match(client, slug, desired_patch):
     return True
 
 
-def selftest():
+def selftest(manifest_records=None):
     sample = {"_line": 1, "source": "bzojch", "displayId": 1000, "typeCode": "traditional",
-              "title": "sample", "bodyHtml": '<main><img src="../file/a.png"></main>',
+              "title": "sample", "bodyHtml": '  <main>\n\t<img SRC = ../file/a.png?tid=7>\n\t<p>literal</p>\n  </main>',
               "statementAttachments": [{"filename": "a.png", "sourcePath": "file/a.png",
                                         "size": 3, "sha256": "000"}],
               "testFiles": [{"path": "10.in", "uuid": "00000000-0000-0000-0000-000000000000", "size": 1},
@@ -890,11 +844,33 @@ def selftest():
     pairs = testcase_pairs(sample)
     if len(pairs) != 1 or pairs[0][0] != "10":
         raise ImportErrorSafe("case ordering fixture failed")
-    branch = statement_branch(sample, {"a.png": "00000000-0000-0000-0000-000000000002"})
+    uploaded = {"a.png": "00000000-0000-0000-0000-000000000002",
+                "diagram.jpg": "00000000-0000-0000-0000-000000000004"}
+    branch = statement_branch(sample, uploaded)
     markdown = branch["sections"][0]["markdown"]
     if (branch["statementMode"] != "custom" or len(branch["sections"]) != 2 or
-            "../file/" in markdown or "![a.png](/files/00000000-0000-0000-0000-000000000002/raw)" not in markdown):
+            "../file/" in markdown or "  <main>" in markdown or "\n\t" in markdown or
+            "![a.png](/files/00000000-0000-0000-0000-000000000002/raw)" not in markdown or
+            "![diagram.jpg](/files/00000000-0000-0000-0000-000000000004/raw)" not in markdown):
         raise ImportErrorSafe("statement attachment fixture failed")
+    if existing_attachment_id(
+            "math $x^2$ ![plot\\[1\\].png](/files/00000000-0000-0000-0000-000000000007/raw)",
+            "plot[1].png") != "00000000-0000-0000-0000-000000000007":
+        raise ImportErrorSafe("existing attachment ID fixture failed")
+
+    default_record = dict(sample)
+    default_record["testFiles"] = []
+    default_record["testGroups"] = []
+    default_record["samples"] = []
+    default_record.pop("checkerPath", None)
+    editor = {"version": 7, "currentRevision": {"id": "00000000-0000-0000-0000-000000000005",
+              "typeConfig": {"checker": {"kind": "testlib", "source": {"fileId": "checker"}},
+                             "fileIO": {"input": "task.in"}}}}
+    payload = editor_payload(default_record, editor, uploaded)
+    if ("checker" in payload.get("typeConfig", {}) or
+            payload["typeConfig"].get("fileIO") != {"input": "task.in"} or
+            "testdata" in payload):
+        raise ImportErrorSafe("default comparison fixture retained a checker or testdata")
 
     class UploadFixture(BaseHTTPRequestHandler):
         received = None
@@ -944,33 +920,18 @@ def selftest():
                 b'filename="10.in"' not in body or b"input" not in body):
             raise ImportErrorSafe("multipart upload fields or If-Match fixture failed")
 
-    root = Path(__file__).resolve().parents[2]
-    include = root / "judger" / "assets" / "testlib"
-    compiler = os.environ.get("CXX", "g++")
-    with tempfile.TemporaryDirectory(prefix="bzoj-checker-selftest-") as temp:
-        work = Path(temp)
-        source, binary = work / "checker.cpp", work / "checker"
-        source.write_text(generated_line_checker(), encoding="utf-8")
-        compiled = subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(include),
-                                   str(source), "-o", str(binary)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if compiled.returncode:
-            raise ImportErrorSafe("generated checker compilation failed")
-        inp, out, ans = work / "input", work / "output", work / "answer"
-        inp.write_text("case\n", encoding="ascii")
-        out.write_bytes(b"Answer \t\r\n\n")
-        ans.write_bytes(b"answer\n")
-        accepted = subprocess.run([str(binary), str(inp), str(out), str(ans)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if accepted.returncode != 0:
-            detail = (accepted.stdout + accepted.stderr).decode("utf-8", "replace")[:160]
-            raise ImportErrorSafe(f"generated checker positive fixture failed (exit {accepted.returncode}): {detail}")
-        out.write_bytes(b"answer\nextra\n")
-        rejected = subprocess.run([str(binary), str(inp), str(out), str(ans)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if rejected.returncode == 0:
-            raise ImportErrorSafe("generated checker negative fixture failed")
-    print("selftest ok: testcase paths, statement attachments, multipart upload, generated checker")
+    media_count = 0
+    if manifest_records is not None:
+        for record in manifest_records:
+            mapped = {item["filename"]: str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                                        f"bzoj/{record['displayId']}/{item['filename']}"))
+                      for item in record["statementAttachments"]}
+            statement = html_to_markdown_assets(record["bodyHtml"], mapped)
+            for file_id in mapped.values():
+                if statement.count(f"/files/{file_id}/raw") != 1:
+                    raise ImportErrorSafe(f"displayId {record['displayId']}: manifest media fixture failed")
+            media_count += len(mapped)
+    print(f"selftest ok: media={media_count} attachments, default comparison, multipart upload")
 
 
 def append_summary(path, result):
@@ -1007,10 +968,8 @@ def main():
     parser.add_argument("--source-endpoint")
     parser.add_argument("--source-bucket")
     parser.add_argument("--source-secret-file", help="mode-0600 JSON source credentials")
-    parser.add_argument("--source-dir",
-                        help="read-only bzojch checkout for statement media")
-    parser.add_argument("--inventory",
-                        help="read-only [uuid,size] inventory used by preflight")
+    parser.add_argument("--source-dir", help="read-only bzojch checkout for statement media")
+    parser.add_argument("--inventory", help="read-only [uuid,size] inventory used by preflight")
     parser.add_argument("--summary", default="bzoj-import-summary.jsonl",
                         help="append-only local status evidence during --apply")
     parser.add_argument("--concurrency", type=int, default=3,
@@ -1018,11 +977,12 @@ def main():
     parser.add_argument("--apply", action="store_true", help="perform writes through the authenticated API")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--only", help="comma-separated display IDs")
-    parser.add_argument("--selftest", action="store_true", help="verify testcase mapping and generated checker offline")
+    parser.add_argument("--selftest", action="store_true",
+                        help="verify testcase mapping, media rendering, and multipart upload offline")
     args = parser.parse_args()
     try:
         if args.selftest:
-            selftest()
+            selftest(load_manifest(args.manifest) if args.manifest else None)
             return 0
         if not args.manifest:
             raise ImportErrorSafe("manifest path is required unless --selftest is selected")
@@ -1032,8 +992,8 @@ def main():
             raise ImportErrorSafe("--inventory was provided but is not a readable file")
         if args.limit < 0 or not 1 <= args.concurrency <= 6:
             raise ImportErrorSafe("--limit must be nonnegative and --concurrency must be 1..6")
-        only = {int(v) for v in args.only.split(",")} if args.only else None
-        if only and any(v < MIN_ID or v > MAX_ID for v in only):
+        only = {int(value) for value in args.only.split(",")} if args.only else None
+        if only and any(value < MIN_ID or value > MAX_ID for value in only):
             raise ImportErrorSafe(f"--only IDs must be within {MIN_ID}..{MAX_ID}")
         records = load_manifest(args.manifest)
         selected, errors = validate_manifest(records, only, args.limit)
@@ -1042,7 +1002,7 @@ def main():
         print(f"manifest={len(records)} selected={len(selected)} errors={len(errors)}")
         if errors:
             return 2
-        inventory = load_inventory(args.inventory) if args.inventory and Path(args.inventory).is_file() else {}
+        inventory = load_inventory(args.inventory) if args.inventory else {}
         preflight_errors, statement_only = preflight_records(selected, args.source_dir, inventory)
         for error in preflight_errors:
             print(f"ERROR: {error}", file=sys.stderr)
