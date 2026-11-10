@@ -3,10 +3,10 @@
 
 Source: the https://topcoder.bgcoder.com community mirror — every statement
 from SRM/TCO/TCCC 2001-2024 as print.php?id=N (N = 1..6471).  The print
-pages lay out ALL examples with explanations, so samples = the full example
-set.  Test data = the problem's full SRM system tests from /tests/{pm}.html
-when the mirror lists them (~80% of the set; early-era problems fall back
-to the examples).  The original archive pm id is recovered from each page's
+pages lay out all structured examples with explanations; they appear as
+Example sections and are also test cases. Test data includes every SRM system
+test from /tests/{pm}.html when available, appended after examples without
+dropping duplicates. Early-era problems use examples only. The original archive pm id is recovered from each page's
 print-meta, so slugs are tc<pm>.
 
 Each problem imports as a traditional problem with a hidden C++ grader in
@@ -21,19 +21,21 @@ tc_grader.py for the grammar.
 API flow (current editor contract): problems are created with one en-US
 branch of custom sections; the test-data set and any refreshes go through
 PATCH /problems/{slug}/editor with expectedRevision optimistic concurrency
-(testdata module + inline {text} assets) and are then published via POST
+(testdata module; large case sets use immutable UUID file assets) and are then published via POST
 /problems/{slug}/publish.  Problems land in the script-created TopCoder
 bank.
 
 Usage:
   python3 scripts/import_topcoder.py --base http://127.0.0.1:8080 \
       --email admin@example.com --password ... [--limit 100] \
-      [--concurrency 4] [--sleep 0.2] [--force] [--state import-state.json] \
-      [--dry-run] [--selftest]
+      [--concurrency 4] [--sleep 0.2] [--force] [--state topcoder-import-state.json] \
+      [--dry-run] [--preflight] [--selftest]
 
 --selftest runs the offline grader/normalizer checks (no network, no API).
---dry-run parses the mirror and reports per-problem counts without talking
-to the API at all.  Real runs are resumable via the state file (keyed by
+--dry-run parses selected mirror entries without API or resume-state writes;
+source HTML is cached privately for repeatability. --preflight scans the
+entire mirror, independent of --limit, and populates that cache for apply.
+Real runs are resumable via the separate TopCoder state file (keyed by
 the archive statement id): already-imported problems are skipped; with
 --force they are refreshed in place (a new editor revision republishing
 statement sections, tags/difficulty, the grader and the full test-data
@@ -42,12 +44,17 @@ recreated).
 """
 
 import argparse
+import hashlib
 import html
 import json
+import os
+import pathlib
 import re
+import secrets
 import sys
 import threading
 import time
+import tempfile
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +68,8 @@ import tc_grader
 # print-meta block, so imported slugs (tc<pm>) match the historical ids.
 BGCODER_BASE = "https://topcoder.bgcoder.com"
 BGCODER_HOME = BGCODER_BASE + "/"
+BGCODER_FIRST_ID = 1
+BGCODER_LAST_ID = 6471
 BGCODER_PRINT = BGCODER_BASE + "/print.php?id={}"
 # Full SRM system tests per problem, keyed by the archive pm id; only
 # problems whose tests the archive published have a page (early-era
@@ -71,18 +80,51 @@ BGCODER_TESTS = BGCODER_BASE + "/tests/{}.html"
 ARCHIVE_STATEMENT = "https://archive.topcoder.com/ProblemStatement/pm/{}"
 BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 MAX_TAGS = 16
+SOURCE_CACHE_DIR = None
 
 
 def http_get(url, timeout=30, retries=3, ua="hsoj-importer/1.0"):
+    cache_path = None
+    if SOURCE_CACHE_DIR:
+        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        cache_path = pathlib.Path(SOURCE_CACHE_DIR) / f"{cache_key}.cache"
+        if cache_path.is_file():
+            return cache_path.read_bytes()
+        if cache_path.with_suffix(".404").is_file():
+            raise urllib.error.HTTPError(url, 404, "cached missing source page", {}, None)
     last = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": ua})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
+                body = resp.read()
+                if cache_path:
+                    cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    fd, temp_name = tempfile.mkstemp(prefix=".fetch-", dir=cache_path.parent)
+                    try:
+                        with os.fdopen(fd, "wb") as stream:
+                            stream.write(body)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temp_name, cache_path)
+                    finally:
+                        try:
+                            os.unlink(temp_name)
+                        except FileNotFoundError:
+                            pass
+                return body
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                if cache_path:
+                    cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    cache_path.with_suffix(".404").touch(mode=0o600, exist_ok=True)
+                    cache_path.with_suffix(".404").chmod(0o600)
+                raise
+            last = exc
         except Exception as exc:  # noqa: BLE001 - retry any transport error
             last = exc
-            time.sleep(1.5 * (attempt + 1))
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
     raise RuntimeError(f"GET {url} failed after {retries} attempts: {last}")
 
 
@@ -100,6 +142,10 @@ def strip_tags(fragment):
 def parse_bgcoder_index(data):
     """Homepage id-list: one placeholder entry per print.php?id=N link."""
     ids = sorted({int(m) for m in re.findall(r'print\.php\?id=(\d+)', data)})
+    expected = set(range(BGCODER_FIRST_ID, BGCODER_LAST_ID + 1))
+    missing = expected.difference(ids)
+    if missing:
+        raise RuntimeError(f"Bgcoder index is incomplete: {len(missing)} ids missing; first: {min(missing)}")
     return [{"bg_id": i} for i in ids]
 
 
@@ -182,17 +228,25 @@ def fetch_system_tests(entry):
     if entry["statement_id"].startswith("b"):
         return None  # mirror-fallback id: no tests page
     try:
-        # retries=1: a missing page 404s immediately instead of backing off
+        # A genuine 404 means this archive entry has no published system
+        # tests. Transport/server failures must fail preflight, never silently
+        # downgrade the corpus to examples.
         raw = http_get(BGCODER_TESTS.format(entry["statement_id"]), timeout=60,
                        retries=1, ua=BROWSER_UA).decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001 - no tests page is a normal outcome
-        return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise RuntimeError(f"system tests request failed for {entry['statement_id']}: HTTP {exc.code}") from exc
     fragment = re.search(r"<h3[^>]*>.*?</h3>(.*)", raw, re.S)
     if not fragment:
         return None
     cases = parse_examples(fragment.group(1)) or parse_examples_legacy(fragment.group(1))
-    cases = [case for case in cases if case["input"] and case["expected"] != ""]
-    return cases or None
+    if not cases:
+        raise RuntimeError(f"system tests page for {entry['statement_id']} contains no parseable cases")
+    invalid = [i for i, case in enumerate(cases, 1) if not case["input"] or case["expected"] == ""]
+    if invalid:
+        raise RuntimeError(f"system tests for {entry['statement_id']} contain invalid cases: {invalid[:5]}")
+    return cases
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +259,7 @@ def parse_statement(data):
 
     # Every section runs to the next <h3> (pages may omit Notes/Constraints).
     def section(name):
-        match = re.search(r"<h3>\s*" + name + r".*?</h3>(.*?)(?=<h3>|$)",
+        match = re.search(r"<h3\b[^>]*>\s*" + name + r".*?</h3>(.*?)(?=<h3\b|$)",
                           body, re.S | re.I)
         return match.group(1) if match else ""
 
@@ -214,7 +268,7 @@ def parse_statement(data):
     notes_html = section("Notes")
     constraints_html = section("Constraints")
     examples_html = re.search(
-        r"<h3>\s*Examples.*?</h3>(.*?)(?=<h3>|$)", body, re.S | re.I)
+        r"<h3\b[^>]*>\s*Examples.*?</h3>(.*?)(?=<h3\b|$)", body, re.S | re.I)
 
     examples_fragment = examples_html.group(1) if examples_html else ""
     return {
@@ -223,8 +277,64 @@ def parse_statement(data):
         "notes": parse_list_section(notes_html),
         "constraints": parse_list_section(constraints_html),
         "examples": (parse_examples(examples_fragment)
-                     or parse_examples_legacy(examples_fragment)),
+                     or parse_examples_legacy(examples_fragment)
+                     or parse_old_plain_examples(html_to_markdown(statement_html))),
     }
+
+
+def parse_old_plain_examples(statement):
+    """Extract equation-style examples from the earliest pre-2004 prose pages."""
+    match = re.search(r"\bExample(?:s)?\s*:?\s*(.*?)(?=\bHere (?:is|are) (?:the )?method signature\b|$)",
+                      statement, re.S | re.I)
+    if not match:
+        return []
+    body = match.group(1)
+    out = []
+    # Explicit input/output blocks from the earliest archive statement format.
+    for item in re.finditer(r"\bInput\s*:\s*([^\n]+)\s*\n\s*Output\s*:\s*([^\n]+)", body, re.I):
+        out.append({"input": [item.group(1).strip()], "expected": item.group(2).strip(), "explanation": ""})
+    if out:
+        return out
+
+    # One-argument examples written as `argument - should return value` or
+    # `argument -> value` are unambiguous and preserve the original tokens.
+    lines = body.splitlines()
+    for line_no, line in enumerate(lines):
+        pair = re.match(r"^\s*(.*?)\s+-\s+should return\s+(\S+)\s*$", line, re.I)
+        if not pair and line.count("->") == 1:
+            pair = re.match(r"^\s*(.*?)\s*->\s*(\S+)\s*$", line)
+        if pair and pair.group(1) and pair.group(2):
+            out.append({"input": [pair.group(1).strip()], "expected": pair.group(2).strip(), "explanation": ""})
+    if out:
+        return out
+
+    # Several pages spell out all argument values and the result explicitly.
+    args = []
+    for line_no, line in enumerate(lines):
+        item = re.match(r"^\s*Arg\s*\d+\s*=\s*(.*?)\s*$", line, re.I)
+        if item:
+            args.append(item.group(1))
+        elif re.match(r"^\s*Should return\s*:", line, re.I):
+            value = re.sub(r"^\s*Should return\s*:\s*", "", line, flags=re.I).strip()
+            if not value:
+                for candidate in lines[line_no + 1:]:
+                    if candidate.strip():
+                        value = candidate.strip()
+                        break
+            if args:
+                out.append({"input": args, "expected": value, "explanation": ""})
+                args = []
+    if out:
+        return out
+
+    # Bare `input = output` rows are safe only if the whole Example block is
+    # made of such rows; this avoids mistaking explanatory arithmetic for tests.
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    pairs = [re.match(r"^(.*?)\s+=\s+(.*?)$", line) for line in lines]
+    if lines and all(pair and pair.group(1) and pair.group(2) for pair in pairs):
+        return [{"input": [pair.group(1)], "expected": pair.group(2), "explanation": ""}
+                for pair in pairs]
+    return []
 
 
 IMAGE_HOST_FALLBACK = "https://community.topcoder.com"
@@ -293,10 +403,12 @@ def parse_definition(html_fragment):
     """Definition sections are <dl><dt>key</dt><dd>value</dd>...</dl>; the
     pre-2004 pages on the bgcoder mirror use two-cell table rows
     ("Class:" | value) instead.  Both normalize to the same dict."""
-    pairs = re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", html_fragment, re.S)
+    # Some early print pages have an unrelated metadata <dl> after Definition;
+    # prefer the explicit two-cell TopCoder table when present.
+    pairs = re.findall(r'<td[^>]*>([A-Za-z][A-Za-z ]*?:)\s*</td>\s*<td[^>]*>(.*?)</td>',
+                       html_fragment, re.S)
     if not pairs:
-        pairs = re.findall(r'<td[^>]*>([A-Za-z][A-Za-z ]*?:)\s*</td>\s*<td[^>]*>(.*?)</td>',
-                           html_fragment, re.S)
+        pairs = re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", html_fragment, re.S)
     definition = {}
     for key, value in pairs:
         key = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", key))).strip().rstrip(":")
@@ -388,6 +500,8 @@ class HsOJClient:
 
     def request(self, method, path, payload=None, idempotency_key=None):
         data = json.dumps(payload).encode() if payload is not None else None
+        if data and len(data) > 2 * 1024 * 1024:
+            raise RuntimeError(f"{method} {path} JSON body exceeds API 2 MiB limit ({len(data)} bytes)")
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Authorization", "Bearer " + self.token)
         req.add_header("Content-Type", "application/json")
@@ -405,13 +519,8 @@ class HsOJClient:
                 message = parsed.get("error", {}).get("message", detail[:300])
             except (ValueError, AttributeError):
                 pass
-            hint = ""
-            if code.startswith("recaptcha"):
-                hint = (" — the server enforces reCAPTCHA on this route; "
-                        "temporarily disable it (recaptcha.enabled=false or "
-                        "RECAPTCHA_ENABLED=false) and restart the API for the import")
             raise RuntimeError(
-                f"{method} {path} -> HTTP {exc.code} [{code or 'no-code'}]: {message}{hint}"
+                f"{method} {path} -> HTTP {exc.code} [{code or 'no-code'}]: {message}"
             ) from None
         return json.loads(body) if body else {}
 
@@ -419,6 +528,30 @@ class HsOJClient:
         result = self.request("POST", "/auth/login", {"email": email, "password": password})
         self.token = result["data"]["accessToken"]
         return self.token
+
+    def upload_testdata(self, slug, name, content):
+        """Stream one immutable testcase file; multipart uploads bypass JSON caps."""
+        boundary = "----HsOJImport" + secrets.token_hex(16)
+        chunks = []
+        for field, value in (("category", "testdata"), ("problemSlug", slug), ("name", name),
+                             ("contentType", "text/plain; charset=utf-8")):
+            chunks.extend([f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n".encode(),
+                           value.encode("utf-8"), b"\r\n"])
+        chunks.extend([f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n".encode(),
+                       content.encode("utf-8"), b"\r\n", f"--{boundary}--\r\n".encode()])
+        req = urllib.request.Request(self.base + "/files/upload", data=b"".join(chunks), method="POST")
+        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        captcha = os.environ.get("HSOJ_IMPORT_RECAPTCHA_TOKEN", "")
+        if captcha:
+            req.add_header("X-Recaptcha-Token", captcha)
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            raise RuntimeError(f"POST /files/upload -> HTTP {exc.code}: {detail}") from None
+        return result["data"]["id"]
 
     def create_problem(self, payload, key):
         result = self.request("POST", "/problems", payload, idempotency_key=key)
@@ -545,6 +678,10 @@ def build_sections(entry, parsed):
         info.append(f"- Difficulty: {level}")
     if entry["categories"]:
         info.append(f"- Categories: {', '.join(entry['categories'])}")
+    if entry.get("grader_disabled_reason"):
+        info.append(f"- Submission judging unavailable: {entry['grader_disabled_reason']}")
+    if entry.get("statement_note"):
+        info.append(f"- {entry['statement_note']}")
     sections = [{"type": "markdown", "title": "Info", "markdown": "\n".join(info)}]
     sections.append({"type": "markdown", "title": "Statement",
                      "markdown": html_to_markdown(parsed["statement"])})
@@ -556,7 +693,8 @@ def build_sections(entry, parsed):
             value = re.sub(r"\s+", " ", definition[key]).strip().strip("`")
             def_lines.append(f"- **{key}**: `{value}`")
     sections.append({"type": "markdown", "title": "Definition", "markdown": "\n".join(def_lines)})
-    sections.append({"type": "markdown", "title": "Judge I/O", "markdown": JUDGE_IO_SECTION})
+    if entry.get("_grader_enabled", True):
+        sections.append({"type": "markdown", "title": "Judge I/O", "markdown": JUDGE_IO_SECTION})
 
     convention = []
     if parsed["notes"]:
@@ -585,7 +723,7 @@ def sample_sections(examples, ret_type):
     sections = []
     for i, example in enumerate(examples, 1):
         sections.append({
-            "type": "sample", "title": f"Sample #{i}",
+            "type": "sample", "title": f"Example #{i}",
             "sample": {
                 "input": "\n".join(example["input"]) + "\n",
                 "output": canonical_output(example, ret_type) + "\n",
@@ -614,7 +752,7 @@ def problem_title(entry):
     return entry["name"]
 
 
-def testdata_payload(cases, ret_type):
+def testdata_payload(cases, ret_type, file_assets=None):
     """Editor testdata module: one sum group over the full case set, each
     case's answer normalized to the grader's canonical output."""
     return {
@@ -623,19 +761,35 @@ def testdata_payload(cases, ret_type):
             "name": "tests", "ordinal": 1, "scoringType": "sum", "score": 100,
             "cases": [{
                 "type": "traditional",
-                "input": {"text": "\n".join(case["input"]) + "\n"},
-                "expectedOutput": {"text": canonical_output(case, ret_type) + "\n"},
-            } for case in cases],
+                "input": ({"fileId": file_assets[i][0]} if file_assets else
+                          {"text": "\n".join(case["input"]) + "\n"}),
+                "expectedOutput": ({"fileId": file_assets[i][1]} if file_assets else
+                                   {"text": canonical_output(case, ret_type) + "\n"}),
+            } for i, case in enumerate(cases)],
         }],
     }
 
 
-def testdata_cases(entry, parsed):
-    """Test data = the problem's full SRM system tests when the mirror
-    lists them, else the statement's example set (early-era problems)."""
-    if system_tests := fetch_system_tests(entry):
-        return system_tests
-    return list(parsed["examples"])
+def requires_file_assets(cases, ret_type):
+    """Select UUID assets for large JSON or blank text assets rejected inline."""
+    if any(not "\n".join(case["input"]).strip()
+           or not canonical_output(case, ret_type).strip() for case in cases):
+        return True
+    payload = {"testdata": testdata_payload(cases, ret_type)}
+    return len(json.dumps(payload).encode("utf-8")) > 1500 * 1024
+
+
+def testdata_cases(entry, parsed, system_tests=None):
+    """Judge every published system case and every statement example.
+
+    Keep every source case, including exact or conflicting duplicates. Keep
+    examples first for stable numbering and useful failure output.
+    """
+    examples = list(parsed["examples"])
+    system_tests = (fetch_system_tests(entry) if system_tests is None else system_tests) or []
+    entry["_system_test_count"] = len(system_tests)
+    cases = examples + system_tests
+    return cases
 
 
 # ---------------------------------------------------------------------------
@@ -649,22 +803,30 @@ def import_problem(client, entry, bank_id, force=False, existing=None, dry_run=F
     statement_id = entry["statement_id"]
     slug = slugify(entry)
     definition = parsed.get("definition") or {}
-    if not definition.get("Class") or not parsed["examples"]:
-        return {"slug": slug, "status": "skipped",
-                "reason": "missing class definition or examples"}
     signature = tc_grader.parse_signature(definition.get("Method signature", ""))
-    if signature is None:
-        return {"slug": slug, "status": "skipped",
-                "reason": "unsupported method signature"}
-    ret_type = signature[0]
-
-    # The mirror lays out every example with its explanation, so the
-    # statement samples are all of them.
+    grader_enabled = bool(definition.get("Class") and signature)
+    if not grader_enabled:
+        entry["grader_disabled_reason"] = "the mirror does not provide a supported class and method signature"
+    elif not parsed["examples"]:
+        entry["statement_note"] = "Machine-readable examples were not available; source statement text is retained."
+    entry["_grader_enabled"] = grader_enabled
+    ret_type = signature[0] if signature else None
     samples = list(parsed["examples"])
-    cases = testdata_cases(entry, parsed)
+    system_tests = fetch_system_tests(entry)
+    cases = testdata_cases(entry, parsed, system_tests)
+    if not cases:
+        entry["_grader_enabled"] = False
+        entry["grader_disabled_reason"] = "the mirror exposes neither machine-readable examples nor system tests"
+    create_bytes = len(json.dumps(create_payload(entry, bank_id, slug, parsed, samples, ret_type)).encode("utf-8"))
     if dry_run:
         return {"slug": slug, "status": "dry-run", "examples": len(parsed["examples"]),
-                "samples": len(samples), "tests": len(cases)}
+                "samples": len(samples), "tests": len(cases),
+                "systemTests": entry.get("_system_test_count", 0),
+                "graderEnabled": entry.get("_grader_enabled", False),
+                "problemCreateBytes": create_bytes,
+                "testdataStorage": "uuid-files" if requires_file_assets(cases, ret_type) else "inline"}
+    if create_bytes > 2 * 1024 * 1024:
+        raise RuntimeError(f"problem statement/config payload is {create_bytes} bytes; API limit is 2097152")
 
     if force and existing:
         return refresh_problem(client, entry, slug, parsed, samples, cases,
@@ -678,11 +840,14 @@ def create_payload(entry, bank_id, slug, parsed, samples, ret_type):
         "bankId": bank_id,
         "slug": slug,
         "typeCode": "traditional",
-        "typeConfig": tc_grader.build_grader_wrap(parsed) or {},
+        "typeConfig": (tc_grader.build_grader_wrap(parsed) or {}) if entry.get("_grader_enabled", True) else {},
         "branches": [build_branch(entry, parsed, samples, ret_type)],
         "tags": entry["categories"][:MAX_TAGS],
         "difficulty": difficulty_of(entry),
-        "languages": tc_grader.build_languages(parsed),
+        "languages": tc_grader.build_languages(parsed) if entry.get("_grader_enabled", True) else [],
+        "grants": [{"subjectKind": "domain", "subjectId": "00000000-0000-0000-0000-000000000000",
+                    "permission": "view", "effect": "allow",
+                    "reason": "TopCoder problems are visible site-wide"}],
         "reason": f"TopCoder import ({problem_title(entry)}, {entry['statement_id']})",
     }
 
@@ -706,7 +871,8 @@ def create_problem(client, entry, bank_id, slug, parsed, samples, cases, ret_typ
     publish_full_testdata(client, slug, entry, cases, ret_type)
     return {"slug": slug, "status": "imported",
             "examples": len(parsed["examples"]), "samples": len(samples),
-            "tests": len(cases)}
+            "tests": len(cases), "systemTests": entry.get("_system_test_count", 0),
+            "graderEnabled": entry.get("_grader_enabled", False)}
 
 
 def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, existing):
@@ -721,11 +887,11 @@ def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, exist
         return {
             "expectedRevision": version,
             "reason": reason,
-            "typeConfig": tc_grader.build_grader_wrap(parsed) or {},
+            "typeConfig": (tc_grader.build_grader_wrap(parsed) or {}) if entry.get("_grader_enabled", True) else {},
             "branches": [build_branch(entry, parsed, samples, ret_type)],
             "metadata": {"tags": entry["categories"][:MAX_TAGS],
                          "difficulty": difficulty_of(entry),
-                         "languages": tc_grader.build_languages(parsed)},
+                         "languages": tc_grader.build_languages(parsed) if entry.get("_grader_enabled", True) else []},
         }
 
     try:
@@ -739,20 +905,33 @@ def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, exist
         outcome["status"] = "recreated"
         return outcome
     write_testdata(client, slug, entry, cases, ret_type)
+    ensure_root_view(client, slug)
     editor_publish(client, slug, f"tc-publish-{statement_id}",
                    f"TopCoder re-import ({slug})")
     return {"slug": slug, "status": "updated",
             "examples": len(parsed["examples"]), "samples": len(samples),
-            "tests": len(cases)}
+            "tests": len(cases), "systemTests": entry.get("_system_test_count", 0)}
 
 
 def write_testdata(client, slug, entry, cases, ret_type):
     """Write the full case set into the editor's testdata module."""
     statement_id = entry["statement_id"]
     reason = f"TopCoder import testdata ({statement_id}, {len(cases)} cases)"
+    inline = testdata_payload(cases, ret_type)
+    file_assets = None
+    # Leave headroom for PATCH metadata and JSON envelope under the API's
+    # 2 MiB body cap. Use UUID-backed testdata objects for large corpora.
+    if requires_file_assets(cases, ret_type):
+        file_assets = []
+        for i, case in enumerate(cases, 1):
+            input_text = "\n".join(case["input"]) + "\n"
+            output_text = canonical_output(case, ret_type) + "\n"
+            input_id = client.upload_testdata(slug, f"tc-{statement_id}-{i}.in", input_text)
+            output_id = client.upload_testdata(slug, f"tc-{statement_id}-{i}.out", output_text)
+            file_assets.append((input_id, output_id))
+    payload = testdata_payload(cases, ret_type, file_assets)
     editor_write(client, slug, f"tc-testdata-{statement_id}",
-                 lambda v: {"expectedRevision": v, "reason": reason,
-                            "testdata": testdata_payload(cases, ret_type)})
+                 lambda v: {"expectedRevision": v, "reason": reason, "testdata": payload})
 
 
 def publish_full_testdata(client, slug, entry, cases, ret_type):
@@ -767,6 +946,25 @@ def bank_id_from_state(existing):
     if not bank_id:
         raise RuntimeError("recreate requires bankId in the state entry")
     return bank_id
+
+
+def ensure_root_view(client, slug):
+    """Add the required sitewide View grant to an existing imported problem."""
+    acl = client.request("GET", f"/problems/{slug}/acl").get("data", {})
+    grants = acl.get("items", [])
+    root_id = "00000000-0000-0000-0000-000000000000"
+    if any(g.get("subjectKind") == "domain" and g.get("subjectId") == root_id
+           and g.get("permission") == "view" and g.get("effect") == "allow"
+           and (not g.get("expiresAt") or g["expiresAt"] > time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+           for g in grants):
+        return
+    revision = acl.get("revision", 0)
+    client.request("POST", f"/problems/{slug}/acl", {
+        "expectedRevision": revision,
+        "subjects": [{"kind": "domain", "id": root_id}],
+        "permissions": ["view"], "effect": "allow",
+        "reason": "TopCoder import sitewide visibility",
+    })
 
 
 def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
@@ -815,10 +1013,17 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--email", required=False)
     parser.add_argument("--password", required=False)
+    parser.add_argument("--token-file", help="read an API bearer token from a file with mode 0600")
+    parser.add_argument("--cache-dir", default="~/.cache/hsoj/topcoder",
+                        help="private source-page cache reused by preflight and import")
     parser.add_argument("--limit", type=int, default=0, help="max problems to process (0 = all)")
-    parser.add_argument("--state", default="import-state.json")
+    parser.add_argument("--only", help="comma-separated Bgcoder print page IDs (1..6471) for a bounded pilot")
+    parser.add_argument("--state", default="topcoder-import-state.json",
+                        help="TopCoder-only resume file (never use import-state.json)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="parse and count only; never talk to the API")
+                help="parse selected entries and count only; does not write API or resume state (sources are cached)")
+    parser.add_argument("--preflight", action="store_true",
+                        help="scan the complete corpus and report source/test coverage without API or resume-state writes")
     parser.add_argument("--concurrency", type=int, default=4,
                         help="parallel import workers")
     parser.add_argument("--sleep", type=float, default=0.2,
@@ -829,46 +1034,102 @@ def main():
                         help="run the offline grader/normalizer checks and exit")
     args = parser.parse_args()
 
+    if args.state.rsplit("/", 1)[-1] == "import-state.json":
+        parser.error("--state must use a TopCoder-specific filename; import-state.json is reserved")
+
     if args.selftest:
         return 1 if tc_grader.selftest() else 0
-    if not args.dry_run and (not args.email or not args.password):
-        parser.error("--email and --password are required unless --dry-run/--selftest")
+    global SOURCE_CACHE_DIR
+    SOURCE_CACHE_DIR = os.path.expanduser(args.cache_dir)
+    pathlib.Path(SOURCE_CACHE_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
+    pathlib.Path(SOURCE_CACHE_DIR).chmod(0o700)
+
+    access_token = os.environ.get("HSOJ_IMPORT_ACCESS_TOKEN", "").strip()
+    if args.token_file:
+        token_path = pathlib.Path(args.token_file)
+        if os.name == "posix" and token_path.stat().st_mode & 0o077:
+            parser.error("--token-file must have permissions 0600 (no group/other access)")
+        access_token = token_path.read_text(encoding="utf-8").strip()
+    args.email = args.email or os.environ.get("HSOJ_IMPORT_EMAIL")
+    args.password = args.password or os.environ.get("HSOJ_IMPORT_PASSWORD")
+    if not (args.dry_run or args.preflight) and not (access_token or (args.email and args.password)):
+        parser.error("set HSOJ_IMPORT_ACCESS_TOKEN or --token-file, or provide HSOJ_IMPORT_EMAIL and HSOJ_IMPORT_PASSWORD")
 
     entries = list(parse_bgcoder_index(
         http_get(BGCODER_HOME, timeout=60, ua=BROWSER_UA).decode("utf-8", "replace")))
     print(f"bgcoder mirror ids parsed: {len(entries)}")
 
-    try:
-        state = json.load(open(args.state, encoding="utf-8"))
-    except FileNotFoundError:
-        state = {"imported": {}}
-
-    client = None
-    bank_id = None
-    if not args.dry_run:
-        client = HsOJClient(args.base, token="")
-        client.login(args.email, args.password)
-        preflight(client)
-        bank_id = ensure_topcoder_bank(client)
+    state = {"imported": {}}
+    if not args.dry_run and not args.preflight:
+        try:
+            with open(args.state, encoding="utf-8") as stream:
+                state = json.load(stream)
+        except FileNotFoundError:
+            pass
+        if not isinstance(state, dict) or not isinstance(state.get("imported"), dict):
+            raise SystemExit(f"invalid TopCoder state file: {args.state}")
 
     # Task list: pre-skip imported problems (statement ids are only known
     # after fetching the print page, so their skip check runs inside the
     # worker).  Cap by --limit.
     tasks = entries
-    if args.limit:
+    if args.only:
+        try:
+            only_ids = {int(value.strip()) for value in args.only.split(",") if value.strip()}
+        except ValueError:
+            parser.error("--only expects comma-separated numeric Bgcoder print IDs")
+        unknown_ids = only_ids.difference({entry["bg_id"] for entry in entries})
+        if not only_ids or unknown_ids:
+            parser.error(f"--only contains IDs absent from the current Bgcoder index: {sorted(unknown_ids)}")
+        tasks = [entry for entry in entries if entry["bg_id"] in only_ids]
+    if args.limit and not args.preflight:
         tasks = tasks[:args.limit]
+    # Resolve all selected statement IDs before the API phase. This makes
+    # duplicate PM IDs deterministic and avoids creating the bank before the
+    # source inventory is known.
+    resolved_tasks = []
+    seen_slugs = {}
+    for entry in tasks:
+        try:
+            resolved = resolve_entry(entry)
+            if resolved is None:
+                entry["_source_error"] = "mirror has no such problem page"
+            else:
+                slug = slugify(resolved)
+                first = seen_slugs.get(slug)
+                if first is not None:
+                    entry["_source_error"] = f"duplicate archive statement id {slug} also used by Bgcoder id {first}"
+                    print(f"WARNING: duplicate slug {slug} at Bgcoder id {entry['bg_id']} (first id {first})", file=sys.stderr)
+                else:
+                    seen_slugs[slug] = entry["bg_id"]
+        except Exception as exc:  # noqa: BLE001 - report source gaps, continue other tasks
+            entry["_source_error"] = str(exc)
+        resolved_tasks.append(entry)
+    tasks = resolved_tasks
+    print(f"source pages resolved: {len(tasks) - sum(bool(e.get('_source_error')) for e in tasks)}; "
+          f"source gaps/collisions: {sum(bool(e.get('_source_error')) for e in tasks)}")
+    client = None
+    bank_id = None
+    if not args.dry_run and not args.preflight:
+        client = HsOJClient(args.base, token="")
+        if access_token:
+            client.token = access_token
+        else:
+            client.login(args.email, args.password)
+        preflight(client)
+        bank_id = ensure_topcoder_bank(client)
     print(f"tasks: {len(tasks)} (force={args.force}, dry-run={args.dry_run},"
           f" concurrency={args.concurrency})")
 
     lock = threading.Lock()
-    counters = {"ok": 0, "failed": 0, "skipped": 0, "done": 0}
+    counters = {"ok": 0, "failed": 0, "skipped": 0, "done": 0,
+                "examples": 0, "systemTests": 0, "tests": 0, "graderDisabled": 0}
 
     def worker(entry):
         try:
-            resolved = resolve_entry(entry)
-            if resolved is None:
-                outcome = {"slug": f"bg{entry['bg_id']}", "status": "skipped",
-                           "reason": "mirror has no such problem"}
+            if entry.get("_source_error"):
+                outcome = {"slug": f"bg{entry['bg_id']}", "status": "failed",
+                           "reason": entry["_source_error"]}
             else:
                 existing = state["imported"].get(entry["statement_id"])
                 if existing and not args.force:
@@ -877,11 +1138,16 @@ def main():
                 else:
                     outcome = import_problem(client, entry, bank_id,
                                              force=args.force, existing=existing,
-                                             dry_run=args.dry_run)
+                                             dry_run=(args.dry_run or args.preflight))
             key = entry.get("statement_id") or f"bg{entry['bg_id']}"
             with lock:
                 counters["done"] += 1
                 seq = counters["done"]
+                counters["examples"] += outcome.get("examples", 0)
+                counters["systemTests"] += outcome.get("systemTests", 0)
+                counters["tests"] += outcome.get("tests", 0)
+                if outcome.get("graderEnabled") is False:
+                    counters["graderDisabled"] += 1
                 print(f"[{seq}] {entry.get('name', '?')} ({entry.get('round', '') or 'no round'}): {outcome}")
                 if outcome["status"] == "dry-run":
                     # Never persisted: a dry pass must not mark problems as
@@ -893,11 +1159,25 @@ def main():
                     state["imported"][key] = outcome
                     json.dump(state, open(args.state, "w", encoding="utf-8"),
                               ensure_ascii=False, indent=1)
-                else:
+                elif outcome["status"] == "skipped" and outcome.get("reason") == "already imported":
                     counters["skipped"] += 1
+                else:
+                    # Missing pages, malformed statements and unsupported
+                    # signatures are actionable corpus gaps, never successful
+                    # skips. Leave them out of resume state so a repaired
+                    # source can be retried on the next run.
+                    counters["failed"] += 1
+                if (outcome["status"] in ("imported", "updated", "recreated")
+                        and not args.dry_run and not args.preflight):
+                    # Protect concurrent workers from lost updates and avoid
+                    # leaving a truncated file if the process exits mid-write.
                     state["imported"][key] = outcome
-                    json.dump(state, open(args.state, "w", encoding="utf-8"),
-                              ensure_ascii=False, indent=1)
+                    tmp_path = args.state + ".tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as stream:
+                        json.dump(state, stream, ensure_ascii=False, indent=1)
+                        stream.flush()
+                    import os
+                    os.replace(tmp_path, args.state)
         except Exception as exc:  # noqa: BLE001 - keep the batch alive
             with lock:
                 counters["done"] += 1
@@ -912,7 +1192,10 @@ def main():
         for _ in pool.map(worker, tasks):
             pass
 
-    print(f"done: imported={counters['ok']} skipped={counters['skipped']} failed={counters['failed']}")
+    print(f"done: imported={counters['ok']} already-imported={counters['skipped']} "
+          f"unresolved={counters['failed']} examples={counters['examples']} "
+          f"system-tests={counters['systemTests']} judge-cases={counters['tests']} "
+          f"statement-only-or-no-grader={counters['graderDisabled']}")
     return 1 if counters["failed"] else 0
 
 
