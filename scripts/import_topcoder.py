@@ -948,6 +948,24 @@ def bank_id_from_state(existing):
     return bank_id
 
 
+def save_import_state(path, state):
+    """Atomically write the TopCoder-only resume file with owner-only mode."""
+    target = pathlib.Path(path).resolve()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".topcoder-state-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=1)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
 def ensure_root_view(client, slug):
     """Add the required sitewide View grant to an existing imported problem."""
     acl = client.request("GET", f"/problems/{slug}/acl").get("data", {})
@@ -1172,12 +1190,7 @@ def main():
                     # Protect concurrent workers from lost updates and avoid
                     # leaving a truncated file if the process exits mid-write.
                     state["imported"][key] = outcome
-                    tmp_path = args.state + ".tmp"
-                    with open(tmp_path, "w", encoding="utf-8") as stream:
-                        json.dump(state, stream, ensure_ascii=False, indent=1)
-                        stream.flush()
-                    import os
-                    os.replace(tmp_path, args.state)
+                    save_import_state(args.state, state)
         except Exception as exc:  # noqa: BLE001 - keep the batch alive
             with lock:
                 counters["done"] += 1

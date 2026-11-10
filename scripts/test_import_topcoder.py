@@ -53,6 +53,20 @@ class TopCoderImporterTests(unittest.TestCase):
             "reason": "TopCoder problems are visible site-wide",
         }])
 
+    def test_statement_only_payload_disables_judging_and_keeps_source_text(self):
+        entry = {"statement_id": "10", "categories": [], "name": "Example",
+                 "round": "", "div1_level": "", "div2_level": "",
+                 "_grader_enabled": False,
+                 "grader_disabled_reason": "signature unavailable"}
+        parsed = {"definition": {}, "examples": [], "statement": "Readable source text",
+                  "notes": [], "constraints": []}
+        payload = tc.create_payload(entry, "bank-id", "tc10", parsed, [], None)
+        self.assertEqual(payload["languages"], [])
+        self.assertEqual(payload["typeConfig"], {})
+        sections = payload["branches"][0]["sections"]
+        self.assertFalse(any(section["title"] == "Judge I/O" for section in sections))
+        self.assertIn("Readable source text", sections[1]["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()
