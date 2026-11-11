@@ -31,7 +31,7 @@ type Service struct {
 func New(db *sql.DB, client *redis.Client) (*Service, error) {
 	name := ""
 	if db != nil {
-		tables := []string{"content.pastes", "content.paste_revisions", "domain.team_invitations", "domain.team_invitation_revisions", "community.chat_conversations", "community.chat_messages", "community.chat_outbox"}
+		tables := []string{"content.pastes", "content.paste_revisions", "domain.team_invitations", "domain.team_invitation_revisions", "community.chat_conversations", "community.chat_messages", "community.chat_outbox", "community.favorites", "community.favorite_revisions"}
 		var count int
 		if err := db.QueryRow(`SELECT current_database(),(SELECT count(*) FROM unnest($1::text[]) AS t(name) WHERE to_regclass(t.name) IS NOT NULL)`, tables).Scan(&name, &count); err != nil {
 			return nil, err

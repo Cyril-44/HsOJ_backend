@@ -1291,6 +1291,60 @@ paths:
           schema: {type: string}
       responses:
         "200": {description: Translation namespace}
+  /favorites:
+    get:
+      summary: List the authenticated user's private saved pages
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - name: category
+          in: query
+          schema: {type: string, enum: [problem, blog, discussion, contest, team, user, submission, other]}
+        - name: sort
+          in: query
+          schema: {type: string, enum: [title, time], default: time}
+        - name: order
+          in: query
+          schema: {type: string, enum: [asc, desc], default: desc}
+        - $ref: '#/components/parameters/DirectoryPage'
+        - $ref: '#/components/parameters/DirectoryPageSize'
+      responses:
+        "200": {description: Server-paged private favorites, ordered in SQL, content: {application/json: {schema: {$ref: '#/components/schemas/FavoritesPageEnvelope'}}}}
+        "400": {description: Invalid filter or pagination input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "401": {description: Authentication required}
+        "403": {description: Active account required}
+        "503": {description: Favorites storage unavailable}
+    put:
+      summary: Save or hide a private favorite
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FavoriteInput'}
+      responses:
+        "200": {description: Current saved state; item is present when saved, content: {application/json: {schema: {$ref: '#/components/schemas/FavoriteWriteEnvelope'}}}}
+        "400": {description: Invalid path, title, or category, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "401": {description: Authentication required}
+        "403": {description: Active account required}
+        "503": {description: Favorites storage unavailable}
+  /favorites/status:
+    get:
+      summary: Check whether one same-site route is saved by the current user
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Root-relative in-app route with optional query and fragment; capability routes and credential-bearing URLs are rejected.
+          schema: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200": {description: Private saved status, content: {application/json: {schema: {$ref: '#/components/schemas/FavoriteStatusEnvelope'}}}}
+        "400": {description: Unsafe or invalid path, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "401": {description: Authentication required}
+        "403": {description: Active account required}
+        "503": {description: Favorites storage unavailable}
   /auth/me:
     get:
       security: [{bearerAuth: []}]
@@ -2495,6 +2549,68 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LanguageCatalogEnvelope'}
+  /problem-sets:
+    get:
+      summary: List visible problem sets
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: teamId, in: query, schema: {type: string, format: uuid}}
+      - {name: scope, in: query, schema: {type: string, enum: [public, mine]}}
+      - {name: page, in: query, schema: {type: integer}}
+      - {name: pageSize, in: query, schema: {type: integer}}
+      responses: {"200": {description: Problem set page, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetListEnvelope'}}}}}
+    post:
+      summary: Create a problem set
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [name], properties: {name: {type: string}, description: {type: string}, isPublic: {type: boolean}, teamId: {type: string, format: uuid}}}
+      responses: {"201": {description: Created problem set, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetEnvelope'}}}}}
+  /problem-sets/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      summary: Read problem set metadata
+      security: [{bearerAuth: []}]
+      responses: {"200": {description: Problem set metadata, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetEnvelope'}}}}}
+    patch:
+      summary: Update a problem set and append a revision
+      security: [{bearerAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [expectedVersion], properties: {expectedVersion: {type: integer}, name: {type: string}, description: {type: string}, isPublic: {type: boolean}, addProblemId: {type: string, format: uuid}, removeProblemId: {type: string, format: uuid}}}}}}
+      responses: {"200": {description: Updated problem set, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetEnvelope'}}}}, "409": {description: Version conflict}}
+  /problem-sets/{id}/problems:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      summary: List current visible problems in a set
+      security: [{bearerAuth: []}]
+      responses: {"200": {description: Problem summary page, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetProblemPageEnvelope'}}}}}
+  /problem-sets/{id}/scores:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      summary: Read a team problem set scoreboard
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: page, in: query, schema: {type: integer}}
+      - {name: pageSize, in: query, schema: {type: integer}}
+      - {name: problemPage, in: query, schema: {type: integer}}
+      - {name: problemPageSize, in: query, schema: {type: integer}}
+      responses: {"200": {description: Scoreboard page, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetScorePageEnvelope'}}}}}
+  /problem-sets/{id}/history:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      summary: List problem set revisions
+      security: [{bearerAuth: []}]
+      responses: {"200": {description: Revision page, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetHistoryPageEnvelope'}}}}}
+  /problem-sets/{id}/history/{version}/restore:
+    parameters:
+    - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    - {name: version, in: path, required: true, schema: {type: integer}}
+    post:
+      summary: Restore set metadata and ordered entries into a new revision
+      security: [{bearerAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [expectedVersion], properties: {expectedVersion: {type: integer}}}}}}
+      responses: {"200": {description: Restored set, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetEnvelope'}}}}}
   /problems:
     get:
       summary: List visible problems with domain/owner filters
@@ -5539,6 +5655,113 @@ components:
       name: X-Recaptcha-Token
       description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+    ProblemSet:
+      type: object
+      required: [id, name, description, isPublic, version, canEdit, canViewScores, createdAt, updatedAt]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string}
+        ownerId: {type: string, format: uuid, nullable: true}
+        teamId: {type: string, format: uuid, nullable: true}
+        teamName: {type: string}
+        isPublic: {type: boolean}
+        version: {type: integer}
+        canEdit: {type: boolean}
+        canViewScores: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    ProblemSetEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ProblemSet'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemSetListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ProblemSet'}}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemSetProblemPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ProblemSummary'}}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemSetScorePageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize, problems, problemTotal, problemPage, problemPageSize]
+          properties:
+            items:
+              type: array
+              items:
+                type: object
+                required: [userId, displayName, scores]
+                properties:
+                  userId: {type: string, format: uuid}
+                  displayName: {type: string}
+                  scores:
+                    type: array
+                    items:
+                      type: object
+                      required: [problemId, score]
+                      properties:
+                        problemId: {type: string, format: uuid}
+                        score: {type: number}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+            problems: {type: array, items: {$ref: '#/components/schemas/ProblemSummary'}}
+            problemTotal: {type: integer}
+            problemPage: {type: integer}
+            problemPageSize: {type: integer}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ProblemSetHistoryPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items:
+              type: array
+              items:
+                type: object
+                required: [version, name, isPublic, createdAt]
+                properties:
+                  version: {type: integer}
+                  name: {type: string}
+                  isPublic: {type: boolean}
+                  createdAt: {type: string, format: date-time}
+            total: {type: integer}
+            page: {type: integer}
+            pageSize: {type: integer}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     UploadProgress:
       type: object
       required: [phase]
@@ -6031,6 +6254,63 @@ components:
         data: {$ref: '#/components/schemas/PublicUserList'}
         meta:
           $ref: '#/components/schemas/RequestMeta'
+        error: {nullable: true}
+    FavoriteInput:
+      type: object
+      required: [path, title, category, saved]
+      additionalProperties: false
+      properties:
+        path: {type: string, minLength: 1, maxLength: 2048, description: Root-relative same-site Vue route. External URLs, credential-bearing query or fragment keys and capability routes are rejected.}
+        title: {type: string, minLength: 1, maxLength: 512, description: Trimmed before storage.}
+        category: {type: string, enum: [problem, blog, discussion, contest, team, user, submission, other]}
+        saved: {type: boolean, description: False hides the current row and retains its immutable snapshots; true restores it.}
+    Favorite:
+      type: object
+      required: [path, title, category, savedAt]
+      properties:
+        path: {type: string}
+        title: {type: string}
+        category: {type: string, enum: [problem, blog, discussion, contest, team, user, submission, other]}
+        savedAt: {type: string, format: date-time}
+    FavoritesPage:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Favorite'}}
+        total: {type: integer, minimum: 0}
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
+    FavoritesPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/FavoritesPage'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    FavoriteStatus:
+      type: object
+      required: [saved]
+      properties:
+        saved: {type: boolean}
+    FavoriteStatusEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/FavoriteStatus'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    FavoriteWriteResult:
+      type: object
+      required: [saved]
+      properties:
+        saved: {type: boolean}
+        item: {$ref: '#/components/schemas/Favorite'}
+    FavoriteWriteEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/FavoriteWriteResult'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     ProfileUpdate:
       type: object

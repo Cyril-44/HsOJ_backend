@@ -90,6 +90,15 @@ func (q *directoryQuery) param(v any) string {
 }
 func directoryCandidates(f ListFilter, slug string) directoryQuery {
 	q := directoryQuery{where: []string{"p.deleted_at IS NULL"}}
+	if len(f.ProblemIDs) > 0 {
+		ids := make([]string, len(f.ProblemIDs))
+		for i := range f.ProblemIDs {
+			ids[i] = f.ProblemIDs[i].String()
+		}
+		q.where = append(q.where, "p.id=ANY("+q.param(ids)+"::uuid[])")
+	} else if f.ProblemIDs != nil {
+		q.where = append(q.where, "false")
+	}
 	if slug != "" {
 		q.where = append(q.where, "p.slug="+q.param(strings.ToLower(strings.TrimSpace(slug))))
 	}
@@ -217,26 +226,55 @@ func summaryDocument(d contentDocument) contentDocument {
 	return d
 }
 func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	items, total, err := s.databaseProblemPageTx(context.Background(), tx, actor, f, page, pageSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func (s *Service) databaseProblemPageTx(ctx context.Context, tx *sql.Tx, actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
 	prefix, args, err := s.directoryVisible(actor, f, "")
 	if err != nil {
 		return nil, 0, err
 	}
 	q := directoryQuery{args: args}
 	limit, offset := q.param(pageSize), q.param((page-1)*pageSize)
-	statement := prefix + `, matches AS MATERIALIZED(SELECT * FROM visible), page AS(SELECT * FROM matches ORDER BY slug COLLATE "C" LIMIT NULLIF(` + limit + `,0) OFFSET ` + offset + `)
+	order := `slug COLLATE "C"`
+	if len(f.ProblemIDs) > 0 {
+		ids := make([]string, len(f.ProblemIDs))
+		for i := range f.ProblemIDs {
+			ids[i] = f.ProblemIDs[i].String()
+		}
+		order = `array_position(` + q.param(ids) + `::uuid[],id)`
+	}
+	outerOrder := `record.slug COLLATE "C"`
+	if len(f.ProblemIDs) > 0 {
+		outerOrder = `array_position(` + q.param(func() []string {
+			out := make([]string, len(f.ProblemIDs))
+			for i := range f.ProblemIDs {
+				out[i] = f.ProblemIDs[i].String()
+			}
+			return out
+		}()) + `::uuid[],record.problem_id)`
+	}
+	statement := prefix + `, matches AS MATERIALIZED(SELECT * FROM visible), page AS(SELECT * FROM matches ORDER BY ` + order + ` LIMIT NULLIF(` + limit + `,0) OFFSET ` + offset + `)
  SELECT total.n,record.problem,record.revision,record.bank,record.access FROM (SELECT count(*) n FROM matches)total LEFT JOIN LATERAL(
- SELECT p.slug,jsonb_build_object('id',p.id,'slug',p.slug,'ownerId',p.owner_id,'bankId',p.bank_id,'currentRevisionId',r.id,'publishedRevisionId',p.published_revision_id,'createdAt',p.created_at,'updatedAt',p.updated_at) problem,
+	 SELECT p.slug,p.id problem_id,jsonb_build_object('id',p.id,'slug',p.slug,'ownerId',p.owner_id,'bankId',p.bank_id,'currentRevisionId',r.id,'publishedRevisionId',p.published_revision_id,'createdAt',p.created_at,'updatedAt',p.updated_at) problem,
  c.summary||jsonb_build_object('id',r.id,'problemId',p.id,'revisionNo',r.revision_no,'state',r.state,'createdBy',r.created_by,'createdAt',r.created_at,'publishedAt',r.published_at) revision,b.data bank,
  CASE WHEN p.admin THEN jsonb_build_object('sitewide',p.sitewide,'domains',CASE WHEN p.site_denied THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(DISTINCT domain_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.domain_id<>'` + zeroID + `' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)),'[]') END,
  'userCount',CASE WHEN p.site_denied THEN 0 ELSE (SELECT count(DISTINCT user_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.user_id<>p.owner_id AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)) END,
  'hasDenials',EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='deny' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))) ELSE NULL END access
- FROM page p JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id)record ON true ORDER BY record.slug COLLATE "C"`
-	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		return nil, 0, err
-	}
-	defer tx.Rollback()
-	rows, err := tx.Query(statement, q.args...)
+	 FROM page p JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id)record ON true ORDER BY ` + outerOrder
+	rows, err := tx.QueryContext(ctx, statement, q.args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -265,9 +303,6 @@ func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageS
 		return nil, 0, err
 	}
 	rows.Close()
-	if err := tx.Commit(); err != nil {
-		return nil, 0, err
-	}
 	return out, total, nil
 }
 func decodeSummary(problemRaw, revisionRaw, bankRaw []byte) (ProblemSummary, error) {
@@ -311,4 +346,30 @@ func (s *Service) ListProblemPage(actor uuid.UUID, f ListFilter, page, pageSize 
 	total := len(all)
 	start := min((page-1)*pageSize, total)
 	return all[start:min(start+pageSize, total)], total, nil
+}
+
+// ListProblemSetPage projects only the ordered immutable UUID membership of a set revision.
+func (s *Service) ListProblemSetPage(ctx context.Context, tx *sql.Tx, actor, setID uuid.UUID, version, page, pageSize int) ([]ProblemSummary, int, error) {
+	if s.db == nil {
+		return nil, 0, errors.New("problem set directory requires database")
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT problem_id FROM problem.set_revision_entries WHERE set_id=$1 AND version=$2 ORDER BY ordinal`, setID, version)
+	if err != nil {
+		return nil, 0, err
+	}
+	ids := make([]uuid.UUID, 0, 500)
+	for rows.Next() {
+		var id uuid.UUID
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	rows.Close()
+	return s.databaseProblemPageTx(ctx, tx, actor, ListFilter{ProblemIDs: ids, Scope: "all"}, page, pageSize)
 }

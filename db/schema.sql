@@ -320,6 +320,34 @@ CREATE INDEX problem_acl_history ON problem.acl_revisions(problem_id,revision_no
 CREATE INDEX domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
 
+-- Problem sets keep immutable metadata snapshots and ordered immutable entries.
+CREATE TABLE problem.sets (
+ id uuid PRIMARY KEY, owner_id uuid REFERENCES auth.users(id), team_id text REFERENCES domain.domains(id),
+ current_version integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+ CHECK((owner_id IS NULL)<>(team_id IS NULL)), CHECK(team_id IS NULL OR team_id::uuid IS NOT NULL)
+);
+CREATE TABLE problem.set_revisions (
+ set_id uuid NOT NULL REFERENCES problem.sets(id), version integer NOT NULL CHECK(version>0),
+ name text NOT NULL, description text NOT NULL, is_public boolean NOT NULL,
+ created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL,
+ PRIMARY KEY(set_id,version)
+);
+CREATE TABLE problem.set_revision_entries (
+ set_id uuid NOT NULL, version integer NOT NULL, ordinal integer NOT NULL CHECK(ordinal>=0),
+ problem_id uuid NOT NULL REFERENCES problem.problems(id),
+ PRIMARY KEY(set_id,version,ordinal), UNIQUE(set_id,version,problem_id),
+ FOREIGN KEY(set_id,version) REFERENCES problem.set_revisions(set_id,version)
+);
+ALTER TABLE problem.sets ADD CONSTRAINT problem_set_current_revision FOREIGN KEY(id,current_version) REFERENCES problem.set_revisions(set_id,version) DEFERRABLE INITIALLY DEFERRED;
+CREATE FUNCTION problem.reject_set_subject_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id OR NEW.team_id IS DISTINCT FROM OLD.team_id THEN RAISE EXCEPTION 'problem set subject is immutable'; END IF; RETURN NEW; END $$;
+CREATE TRIGGER immutable_problem_set_subject BEFORE UPDATE ON problem.sets FOR EACH ROW EXECUTE FUNCTION problem.reject_set_subject_change();
+CREATE TRIGGER no_physical_problem_set_delete BEFORE DELETE ON problem.sets FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE INDEX problem_set_owner_page ON problem.sets(owner_id,updated_at DESC,id);
+CREATE INDEX problem_set_team_page ON problem.sets(team_id,updated_at DESC,id);
+CREATE TRIGGER immutable_problem_set_revision BEFORE UPDATE OR DELETE ON problem.set_revisions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE TRIGGER immutable_problem_set_entries BEFORE UPDATE OR DELETE ON problem.set_revision_entries FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
 CREATE INDEX judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;
 
 -- Current contest authorization is an immutable ACL revision, independent of rules.
@@ -383,6 +411,37 @@ CREATE OR REPLACE TRIGGER immutable_invitation_attempts BEFORE UPDATE OR DELETE 
 
 -- Social modules: immutable Markdown documents, team invitations and direct chat.
 CREATE SCHEMA IF NOT EXISTS community;
+CREATE TABLE IF NOT EXISTS community.favorites (
+ owner_id uuid NOT NULL REFERENCES auth.users(id), path text NOT NULL CHECK(octet_length(path) BETWEEN 1 AND 2048),
+ title text NOT NULL CHECK(octet_length(title) BETWEEN 1 AND 512),
+ category text NOT NULL CHECK(category IN ('problem','blog','discussion','contest','team','user','submission','other')),
+ saved boolean NOT NULL, saved_at timestamptz, revision_no integer NOT NULL CHECK(revision_no > 0),
+ updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner_id,path),
+ CHECK((saved AND saved_at IS NOT NULL) OR (NOT saved AND saved_at IS NULL))
+);
+CREATE INDEX IF NOT EXISTS favorites_saved_owner_time ON community.favorites(owner_id,saved_at DESC,path) WHERE saved;
+CREATE INDEX IF NOT EXISTS favorites_saved_owner_title ON community.favorites(owner_id,lower(title),path) WHERE saved;
+CREATE TABLE IF NOT EXISTS community.favorite_revisions (
+ owner_id uuid NOT NULL REFERENCES auth.users(id), path text NOT NULL CHECK(octet_length(path) BETWEEN 1 AND 2048),
+ revision_no integer NOT NULL CHECK(revision_no > 0), title text NOT NULL CHECK(octet_length(title) BETWEEN 1 AND 512),
+ category text NOT NULL CHECK(category IN ('problem','blog','discussion','contest','team','user','submission','other')),
+ saved boolean NOT NULL, saved_at timestamptz, changed_at timestamptz NOT NULL,
+ PRIMARY KEY(owner_id,path,revision_no), FOREIGN KEY(owner_id,path) REFERENCES community.favorites(owner_id,path),
+ CHECK((saved AND saved_at IS NOT NULL) OR (NOT saved AND saved_at IS NULL))
+);
+DO $$ BEGIN
+ ALTER TABLE community.favorites ADD CONSTRAINT favorite_current_revision
+ FOREIGN KEY(owner_id,path,revision_no) REFERENCES community.favorite_revisions(owner_id,path,revision_no)
+ DEFERRABLE INITIALLY DEFERRED;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE OR REPLACE TRIGGER immutable_favorite_revisions BEFORE UPDATE OR DELETE ON community.favorite_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE FUNCTION community.keep_favorite_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id OR NEW.path IS DISTINCT FROM OLD.path THEN RAISE EXCEPTION 'favorite identity is immutable'; END IF; RETURN NEW; END $$;
+CREATE OR REPLACE TRIGGER favorite_identity BEFORE UPDATE ON community.favorites
+ FOR EACH ROW EXECUTE FUNCTION community.keep_favorite_owner();
+CREATE OR REPLACE TRIGGER retain_favorites BEFORE DELETE ON community.favorites
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS content.pastes (
  id uuid PRIMARY KEY, owner_id uuid NOT NULL REFERENCES auth.users(id),
  revision_no integer NOT NULL CHECK (revision_no > 0),

@@ -38,4 +38,5 @@ REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
  domain.contest_acl_revisions,domain.contest_acl_entries,
  domain.contest_invitation_revisions,domain.contest_invitation_acceptances,
  domain.contest_invitation_attempts,content.paste_revisions,
- domain.team_invitation_revisions,community.chat_messages FROM hsoj_api;
+ domain.team_invitation_revisions,community.chat_messages,community.favorite_revisions FROM hsoj_api;
+REVOKE UPDATE ON problem.set_revisions,problem.set_revision_entries FROM hsoj_api;

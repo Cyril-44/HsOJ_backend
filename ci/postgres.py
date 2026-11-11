@@ -42,7 +42,7 @@ try:
     if result.returncode:
         raise SystemExit(result.returncode)
     result = subprocess.run(['go', 'test', '-race', './internal/api', '-run',
-                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI|CSPSubmissionHistoryAccess|ContentHistoryAndReplyReads|SocialModules|UnifiedTrashLifecycle|AdminPasswordReset|TeamMemberDirectory|AuthAuditLogs|AuthAuditFailuresRollbackIssuance|TemporarySubmissionRejectsRememberedJudgeArtifacts)$', '-count=1'],
+                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI|CSPSubmissionHistoryAccess|ContentHistoryAndReplyReads|SocialModules|FavoritesPersistenceAndPagination|ProblemSetMutations|ProblemSetScores|UnifiedTrashLifecycle|AdminPasswordReset|TeamMemberDirectory|AuthAuditLogs|AuthAuditFailuresRollbackIssuance|TemporarySubmissionRejectsRememberedJudgeArtifacts)$', '-count=1'],
                             cwd=project, env=env)
     raise SystemExit(result.returncode)
 finally:

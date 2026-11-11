@@ -352,6 +352,9 @@ func (s *Server) Router() http.Handler {
 			r.Post("/security/recaptcha/{action}", s.recaptchaReadProof)
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
+			r.Get("/favorites", s.favorites)
+			r.Get("/favorites/status", s.favoriteStatus)
+			r.With(s.withIdempotency).Put("/favorites", s.favorites)
 			r.Get("/auth/profile/revisions", s.profileRevisions)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -385,6 +388,16 @@ func (s *Server) Router() http.Handler {
 			// including the user directory and domain profiles — requires
 			// login.
 			r.Get("/problems", s.problems)
+			r.Group(func(r chi.Router) {
+				r.Get("/problem-sets", s.problemSets)
+				r.Get("/problem-sets/{id}", s.problemSetDetail)
+				r.Get("/problem-sets/{id}/problems", s.problemSetProblems)
+				r.Get("/problem-sets/{id}/scores", s.problemSetScores)
+				r.Get("/problem-sets/{id}/history", s.problemSetHistory)
+				r.With(s.withIdempotency).Post("/problem-sets", s.problemSetCreate)
+				r.With(s.withIdempotency).Patch("/problem-sets/{id}", s.problemSetPatch)
+				r.With(s.withIdempotency).Post("/problem-sets/{id}/history/{version}/restore", s.problemSetRestore)
+			})
 			r.Get("/problems/{slug}", s.problem)
 			r.Get("/problems/{slug}/editor", s.problemEditor)
 			r.Get("/problems/{slug}/editor/testdata", s.problemEditorTestdata)

@@ -616,10 +616,11 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 // ListFilter selects ACL-visible problems. DomainID filters ACL recipients;
 // OwnerID filters the immutable individual author.
 type ListFilter struct {
-	Scope    string
-	DomainID *uuid.UUID
-	OwnerID  uuid.UUID
-	BankID   uuid.UUID
+	ProblemIDs []uuid.UUID
+	Scope      string
+	DomainID   *uuid.UUID
+	OwnerID    uuid.UUID
+	BankID     uuid.UUID
 	// BankIDs is the multi-bank form of BankID (a problem matches when it
 	// belongs to ANY of the listed banks); both compose with an OR.
 	BankIDs []uuid.UUID

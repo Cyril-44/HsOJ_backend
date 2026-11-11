@@ -37,6 +37,69 @@ func (s *Server) socialError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 	httpx.Fail(w, r, status, code, code, nil)
 }
+
+func (s *Server) favorites(w http.ResponseWriter, r *http.Request) {
+	if !s.socialReady(w, r) {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	if !actor.IsActive {
+		httpx.Fail(w, r, http.StatusForbidden, "account_inactive", "active account required", nil)
+		return
+	}
+	if r.Method == http.MethodGet {
+		page, size := socialPage(r)
+		out, err := s.socialService.Favorites(r.Context(), actor.ID, social.FavoriteOptions{
+			Category: r.URL.Query().Get("category"), Sort: r.URL.Query().Get("sort"),
+			Order: r.URL.Query().Get("order"), Page: page, PageSize: size,
+		})
+		if err != nil {
+			s.socialError(w, r, err)
+			return
+		}
+		httpx.Write(w, r, http.StatusOK, out)
+		return
+	}
+	var body struct {
+		Path     string `json:"path"`
+		Title    string `json:"title"`
+		Category string `json:"category"`
+		Saved    *bool  `json:"saved"`
+	}
+	if decode(r, &body) != nil || body.Saved == nil {
+		s.socialError(w, r, social.ErrInvalid)
+		return
+	}
+	input := social.FavoriteInput{Path: body.Path, Title: body.Title, Category: body.Category, Saved: *body.Saved}
+	item, saved, err := s.socialService.SetFavorite(r.Context(), actor.ID, input)
+	if err != nil {
+		s.socialError(w, r, err)
+		return
+	}
+	out := map[string]any{"saved": saved}
+	if saved {
+		out["item"] = item
+	}
+	httpx.Write(w, r, http.StatusOK, out)
+}
+
+func (s *Server) favoriteStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.socialReady(w, r) {
+		return
+	}
+	actor, _ := s.auth.ContextUser(r.Context())
+	if !actor.IsActive {
+		httpx.Fail(w, r, http.StatusForbidden, "account_inactive", "active account required", nil)
+		return
+	}
+	saved, err := s.socialService.FavoriteStatus(r.Context(), actor.ID, r.URL.Query().Get("path"))
+	if err != nil {
+		s.socialError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]bool{"saved": saved})
+}
+
 func socialID(r *http.Request, key string) uuid.UUID {
 	id, _ := uuid.Parse(chi.URLParam(r, key))
 	return id
