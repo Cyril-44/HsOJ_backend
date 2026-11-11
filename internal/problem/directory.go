@@ -58,12 +58,12 @@ func (s *Service) databaseTypes() ([]TypeDefinition, error) {
 	}
 	return out, rows.Err()
 }
-func (s *Service) databaseTags(query string, limit int) ([]Tag, error) {
+func (s *Service) databaseTags(query string, limit, offset int) ([]Tag, error) {
 	rows, err := s.db.Query(`WITH usage AS (
  SELECT lower(tag) name,count(*) uses FROM problem.problems p JOIN problem.revisions r ON r.id=p.published_revision_id JOIN problem.content_versions c ON c.id=r.content_id,
  jsonb_array_elements_text(COALESCE(NULLIF(c.summary->'metadata'->'meta'->'tagNames','null'::jsonb),'[]'::jsonb)) tag WHERE p.deleted_at IS NULL GROUP BY lower(tag))
  SELECT t.data->>'id',t.data->>'name',COALESCE(u.uses,0) FROM problem.tags t LEFT JOIN usage u ON u.name=t.id
- WHERE t.deleted_at IS NULL AND strpos(lower(t.data->>'name'),$1)>0 ORDER BY COALESCE(u.uses,0) DESC,t.data->>'name' COLLATE "C" LIMIT NULLIF($2,0)`, strings.ToLower(strings.TrimSpace(query)), limit)
+ WHERE t.deleted_at IS NULL AND strpos(lower(t.data->>'name'),$1)>0 ORDER BY COALESCE(u.uses,0) DESC,t.data->>'name' COLLATE "C" LIMIT NULLIF($2,0) OFFSET $3`, strings.ToLower(strings.TrimSpace(query)), limit, offset)
 	if err != nil {
 		return nil, err
 	}

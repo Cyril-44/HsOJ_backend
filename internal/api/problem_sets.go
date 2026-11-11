@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type setMeta struct {
@@ -49,11 +50,26 @@ const problemSetAuthorizedCTE = `WITH authorized_sets AS (
  SELECT * FROM authorized_sets WHERE owned OR team_member OR is_public
 ) `
 
-func problemSetPageParams(r *http.Request, defaultSize int) (int,int,bool) {
-	page,size:=1,defaultSize
-	if raw:=r.URL.Query().Get("page");raw!=""{v,e:=strconv.Atoi(raw);if e!=nil||v<1||v>10000{return 0,0,false};page=v}
-	if raw:=r.URL.Query().Get("pageSize");raw!=""{v,e:=strconv.Atoi(raw);if e!=nil||v<1{return 0,0,false};if v>100{v=100};size=v}
-	return page,size,true
+func problemSetPageParams(r *http.Request, defaultSize int) (int, int, bool) {
+	page, size := 1, defaultSize
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		v, e := strconv.Atoi(raw)
+		if e != nil || v < 1 || v > 10000 {
+			return 0, 0, false
+		}
+		page = v
+	}
+	if raw := r.URL.Query().Get("pageSize"); raw != "" {
+		v, e := strconv.Atoi(raw)
+		if e != nil || v < 1 {
+			return 0, 0, false
+		}
+		if v > 100 {
+			v = 100
+		}
+		size = v
+	}
+	return page, size, true
 }
 
 func problemSetMetadata(ctx context.Context, q setRowQuery, id, actor uuid.UUID) (setMeta, error) {
@@ -81,7 +97,11 @@ func (s *Server) problemSetProblemPage(ctx context.Context, tx *sql.Tx, actor, i
 }
 func (s *Server) problemSets(w http.ResponseWriter, r *http.Request) {
 	a, _ := s.auth.ContextUser(r.Context())
-	page, size, ok := problemSetPageParams(r,20);if !ok{httpx.Fail(w,r,400,"invalid_input","invalid pagination",nil);return}
+	page, size, ok := problemSetPageParams(r, 20)
+	if !ok {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid pagination", nil)
+		return
+	}
 	var team any
 	if raw := strings.TrimSpace(r.URL.Query().Get("teamId")); raw != "" {
 		id, e := uuid.Parse(raw)
@@ -96,20 +116,25 @@ func (s *Server) problemSets(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid problem set scope", nil)
 		return
 	}
+	search := strings.TrimSpace(r.URL.Query().Get("q"))
+	if !utf8.ValidString(search) || strings.ContainsRune(search, 0) || utf8.RuneCountInString(search) > 200 {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid search query", nil)
+		return
+	}
 	tx, e := s.stateStore.DB.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if e != nil {
 		httpx.Fail(w, r, 500, "database_error", "problem sets unavailable", nil)
 		return
 	}
 	defer tx.Rollback()
+	const listFilter = ` WHERE ($1::uuid IS NULL OR team_id=$1::text)
+   AND ($3='' OR ($3='public' AND is_public) OR ($3='mine' AND owner_id=$2))
+   AND ($4='' OR strpos(lower(name),lower($4))>0 OR strpos(lower(description),lower($4))>0)`
 	listQuery := problemSetAuthorizedCTE + `
  SELECT id,name,description,owner_id,team_id,team_name,is_public,current_version,
         owned OR team_member,team_member,created_at,updated_at,count(*) OVER()
- FROM visible_sets
- WHERE ($1::uuid IS NULL OR team_id=$1::text)
-   AND ($3='' OR ($3='public' AND is_public) OR ($3='mine' AND owner_id=$2))
- ORDER BY updated_at DESC,id LIMIT $4 OFFSET $5`
-	rows, e := tx.QueryContext(r.Context(), listQuery, team, a.ID, scope, size, (page-1)*size)
+ FROM visible_sets` + listFilter + ` ORDER BY updated_at DESC,id LIMIT $5 OFFSET $6`
+	rows, e := tx.QueryContext(r.Context(), listQuery, team, a.ID, scope, search, size, (page-1)*size)
 	if e != nil {
 		httpx.Fail(w, r, 500, "database_error", "problem sets unavailable", nil)
 		return
@@ -143,10 +168,8 @@ func (s *Server) problemSets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(items) == 0 {
-		countQuery := problemSetAuthorizedCTE + ` SELECT count(*) FROM visible_sets
- WHERE ($1::uuid IS NULL OR team_id=$1::text)
-   AND ($3='' OR ($3='public' AND is_public) OR ($3='mine' AND owner_id=$2))`
-		if e = tx.QueryRowContext(r.Context(), countQuery, team, a.ID, scope).Scan(&total); e != nil {
+		countQuery := problemSetAuthorizedCTE + ` SELECT count(*) FROM visible_sets` + listFilter
+		if e = tx.QueryRowContext(r.Context(), countQuery, team, a.ID, scope, search).Scan(&total); e != nil {
 			httpx.Fail(w, r, 500, "database_error", "problem sets unavailable", nil)
 			return
 		}
@@ -181,7 +204,11 @@ func (s *Server) problemSetHistory(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 404, "not_found", "problem set not found", nil)
 		return
 	}
-	page, size, ok := problemSetPageParams(r,20);if !ok{httpx.Fail(w,r,400,"invalid_input","invalid pagination",nil);return}
+	page, size, ok := problemSetPageParams(r, 20)
+	if !ok {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid pagination", nil)
+		return
+	}
 	rows, err := tx.QueryContext(r.Context(), `SELECT version,name,is_public,created_at,count(*) OVER() FROM problem.set_revisions WHERE set_id=$1 ORDER BY version DESC LIMIT $2 OFFSET $3`, id, size, (page-1)*size)
 	if err != nil {
 		httpx.Fail(w, r, 500, "database_error", "history unavailable", nil)
@@ -224,7 +251,11 @@ func (s *Server) problemSetProblems(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 404, "not_found", "problem set not found", nil)
 		return
 	}
-	page, size, ok := problemSetPageParams(r,20);if !ok{httpx.Fail(w,r,400,"invalid_input","invalid pagination",nil);return}
+	page, size, ok := problemSetPageParams(r, 20)
+	if !ok {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid pagination", nil)
+		return
+	}
 	tx, err := s.stateStore.DB.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		httpx.Fail(w, r, 500, "database_error", "problem list unavailable", nil)

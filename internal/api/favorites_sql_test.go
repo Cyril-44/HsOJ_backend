@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +92,22 @@ func TestSQLFavoritesPersistenceAndPagination(t *testing.T) {
 	if len(list.Items) != 1 || list.Items[0].Title != "Alpha" || list.Total != 2 {
 		t.Fatalf("server title pagination: %+v total=%d", list.Items, list.Total)
 	}
+	filtered := req("GET", "/favorites?q=%20ZEB%20&page=1&pageSize=1", token, "", 200)
+	if err := json.Unmarshal(filtered["items"], &list.Items); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(filtered["total"], &list.Total); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Title != "Zebra" || list.Total != 1 {
+		t.Fatalf("case-insensitive favorite search: %+v total=%d", list.Items, list.Total)
+	}
+	filtered = req("GET", "/favorites?q=%2Fblogs%2F&page=1&pageSize=1", token, "", 200)
+	if err := json.Unmarshal(filtered["total"], &list.Total); err != nil || list.Total != 1 {
+		t.Fatalf("favorite path search total: %d %v", list.Total, err)
+	}
+	tooLong := strings.Repeat("a", 201)
+	req("GET", "/favorites?q="+url.QueryEscape(tooLong), token, "", 400)
 	foreign := req("GET", "/favorites", otherToken, "", 200)
 	var foreignItems []json.RawMessage
 	if err := json.Unmarshal(foreign["items"], &foreignItems); err != nil || len(foreignItems) != 0 {

@@ -1299,6 +1299,10 @@ paths:
         - name: category
           in: query
           schema: {type: string, enum: [problem, blog, discussion, contest, team, user, submission, other]}
+        - name: q
+          in: query
+          description: Searches favorite titles and saved paths with a case-insensitive literal substring. Leading and trailing whitespace is trimmed. Maximum length is 200 Unicode characters.
+          schema: {type: string, maxLength: 200}
         - name: sort
           in: query
           schema: {type: string, enum: [title, time], default: time}
@@ -2529,6 +2533,7 @@ paths:
         - {name: kind, in: query, schema: {type: string, enum: [problem], default: problem}, description: Reserved for future object kinds (blogs, discussions); only problem is enumerable today.}
         - {name: q, in: query, schema: {type: string, maxLength: 32}, description: Case-insensitive substring filter; omit to list the most used tags.}
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 10}}
+        - {name: page, in: query, description: One-based result page. Defaults to 1 and must be between 1 and 10000., schema: {type: integer, minimum: 1, maximum: 10000, default: 1}}
       responses:
         "200":
           description: Tag dictionary entries ordered by usage descending
@@ -2556,6 +2561,7 @@ paths:
       parameters:
       - {name: teamId, in: query, schema: {type: string, format: uuid}}
       - {name: scope, in: query, schema: {type: string, enum: [public, mine]}}
+      - {name: q, in: query, description: Searches problem-set names and descriptions with a case-insensitive literal substring. Leading and trailing whitespace is trimmed. Maximum length is 200 Unicode characters., schema: {type: string, maxLength: 200}}
       - {name: page, in: query, schema: {type: integer}}
       - {name: pageSize, in: query, schema: {type: integer}}
       responses: {"200": {description: Problem set page, content: {application/json: {schema: {$ref: '#/components/schemas/ProblemSetListEnvelope'}}}}}
@@ -7102,11 +7108,12 @@ components:
         error: {nullable: true}
     TagList:
       type: object
-      required: [items]
+      required: [items, hasMore]
       properties:
         items:
           type: array
           items: {$ref: '#/components/schemas/Tag'}
+        hasMore: {type: boolean}
     TagListEnvelope:
       type: object
       required: [data, meta]

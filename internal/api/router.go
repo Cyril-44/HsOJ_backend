@@ -1575,6 +1575,15 @@ func (s *Server) fillProblemStats(actor uuid.UUID, summaries []problem.ProblemSu
 // tags serves GET /tags: login required, no captcha; q filters
 // case-insensitively, empty q returns the most used tags.
 func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 10000 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "page must be an integer between 1 and 10000", map[string]any{"field": "page", "reason": "range"})
+			return
+		}
+		page = parsed
+	}
 	limit := 10
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -1584,8 +1593,12 @@ func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	items := s.problemService.ListTags(r.URL.Query().Get("q"), limit)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	items := s.problemService.ListTagsPage(r.URL.Query().Get("q"), limit, (page-1)*limit)
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "hasMore": hasMore})
 }
 
 // problemMetaPatch serves PATCH /problems/{slug}/meta: tags/difficulty are

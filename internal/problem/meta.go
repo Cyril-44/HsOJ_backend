@@ -189,8 +189,21 @@ func (s *Service) canonicalTagName(name string) (string, bool) {
 // ListTags serves GET /tags: q filters by case-insensitive substring
 // (empty q returns the most used tags), ordered by usageCount descending.
 func (s *Service) ListTags(q string, limit int) []Tag {
+	tags := s.ListTagsPage(q, limit, 0)
+	if limit > 0 && len(tags) > limit {
+		return tags[:limit]
+	}
+	return tags
+}
+
+// ListTagsPage returns one stable popularity-ordered page and a lookahead row.
+func (s *Service) ListTagsPage(q string, limit, offset int) []Tag {
 	if s.db != nil {
-		tags, err := s.databaseTags(q, limit)
+		fetchLimit := 0
+		if limit > 0 {
+			fetchLimit = limit + 1
+		}
+		tags, err := s.databaseTags(q, fetchLimit, offset)
 		if err != nil {
 			panic(err)
 		}
@@ -223,8 +236,14 @@ func (s *Service) ListTags(q string, limit int) []Tag {
 		}
 		return out[i].Name < out[j].Name
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if offset > 0 {
+		if offset >= len(out) {
+			return []Tag{}
+		}
+		out = out[offset:]
+	}
+	if limit > 0 && len(out) > limit+1 {
+		out = out[:limit+1]
 	}
 	return out
 }

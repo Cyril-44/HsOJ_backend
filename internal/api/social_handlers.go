@@ -51,7 +51,7 @@ func (s *Server) favorites(w http.ResponseWriter, r *http.Request) {
 		page, size := socialPage(r)
 		out, err := s.socialService.Favorites(r.Context(), actor.ID, social.FavoriteOptions{
 			Category: r.URL.Query().Get("category"), Sort: r.URL.Query().Get("sort"),
-			Order: r.URL.Query().Get("order"), Page: page, PageSize: size,
+			Order: r.URL.Query().Get("order"), Query: r.URL.Query().Get("q"), Page: page, PageSize: size,
 		})
 		if err != nil {
 			s.socialError(w, r, err)

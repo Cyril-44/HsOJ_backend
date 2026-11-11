@@ -45,6 +45,54 @@ func TestSQLProblemSetMutations(t *testing.T) {
 		}
 		return created.ID
 	}
+	// Seed enough matching dictionary entries to exercise the server page
+	// boundary and verify that q applies before pagination.
+	tagSlug := "tag-page-" + uuid.NewString()[:8]
+	makeProblem(ownerID, tagSlug, false)
+	tagPrefix := "rare-" + uuid.NewString()[:8]
+	tagNames := make([]string, 11)
+	for i := range tagNames {
+		tagNames[i] = fmt.Sprintf("%s-%02d", tagPrefix, i)
+	}
+	if _, err := s.problemService.ProblemMetaUpdateRequest(ownerID, tagSlug, problem.ProblemMetaUpdate{Tags: &tagNames}); err != nil {
+		t.Fatalf("seed paged tags: %v", err)
+	}
+	tagPage := func(page int) (items []problem.Tag, hasMore bool) {
+		t.Helper()
+		response := doJSON(t, s, http.MethodGet, fmt.Sprintf("/tags?q=%s&limit=5&page=%d", tagPrefix, page), ownerToken, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("tag page %d: %d %s", page, response.Code, response.Body.String())
+		}
+		var envelope struct {
+			Data struct {
+				Items   []problem.Tag `json:"items"`
+				HasMore bool          `json:"hasMore"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return envelope.Data.Items, envelope.Data.HasMore
+	}
+	firstTags, firstHasMore := tagPage(1)
+	secondTags, secondHasMore := tagPage(2)
+	if len(firstTags) != 5 || !firstHasMore || len(secondTags) != 5 || !secondHasMore {
+		t.Fatalf("tag pagination: page1=%d more=%v page2=%d more=%v", len(firstTags), firstHasMore, len(secondTags), secondHasMore)
+	}
+	seenTags := map[uuid.UUID]bool{}
+	for _, tag := range append(firstTags, secondTags...) {
+		if !strings.Contains(strings.ToLower(tag.Name), tagPrefix) || seenTags[tag.ID] {
+			t.Fatalf("tag search leaked or duplicated entry: %+v", tag)
+		}
+		seenTags[tag.ID] = true
+	}
+	if len(seenTags) != 10 {
+		t.Fatalf("tag pages returned %d unique matches", len(seenTags))
+	}
+	thirdTags, thirdHasMore := tagPage(3)
+	if len(thirdTags) != 1 || thirdHasMore || seenTags[thirdTags[0].ID] {
+		t.Fatalf("tag final page: %+v hasMore=%v", thirdTags, thirdHasMore)
+	}
 	invalidGlobalTeam := doJSON(t, s, http.MethodPost, "/problem-sets", ownerToken,
 		`{"name":"Invalid global subject","description":"","isPublic":false,"teamId":"00000000-0000-0000-0000-000000000000"}`)
 	if invalidGlobalTeam.Code != http.StatusForbidden {
@@ -202,6 +250,17 @@ func TestSQLProblemSetMutations(t *testing.T) {
 	publicList := doJSON(t, s, http.MethodGet, "/problem-sets?scope=public&page=1&pageSize=100", outsiderToken, "")
 	if publicList.Code != http.StatusOK || !strings.Contains(publicList.Body.String(), publicSetID.String()) || !strings.Contains(publicList.Body.String(), `"teamName":"`) {
 		t.Fatalf("public team directory: %d %s", publicList.Code, publicList.Body.String())
+	}
+	searchList := doJSON(t, s, http.MethodGet, "/problem-sets?scope=public&q=%20TEAM%20&page=1&pageSize=100", outsiderToken, "")
+	if searchList.Code != http.StatusOK || !strings.Contains(searchList.Body.String(), publicSetID.String()) {
+		t.Fatalf("case-insensitive problem-set search: %d %s", searchList.Code, searchList.Body.String())
+	}
+	isolatedSearch := doJSON(t, s, http.MethodGet, "/problem-sets?scope=mine&q=TEAM&page=1&pageSize=100", outsiderToken, "")
+	if isolatedSearch.Code != http.StatusOK || strings.Contains(isolatedSearch.Body.String(), publicSetID.String()) {
+		t.Fatalf("problem-set search escaped scope: %d %s", isolatedSearch.Code, isolatedSearch.Body.String())
+	}
+	if badSearch := doJSON(t, s, http.MethodGet, "/problem-sets?q="+strings.Repeat("a", 201), outsiderToken, ""); badSearch.Code != http.StatusBadRequest {
+		t.Fatalf("oversized problem-set search accepted: %d %s", badSearch.Code, badSearch.Body.String())
 	}
 	mineList := doJSON(t, s, http.MethodGet, "/problem-sets?scope=mine&page=1&pageSize=100", outsiderToken, "")
 	if mineList.Code != http.StatusOK || strings.Contains(mineList.Body.String(), publicSetID.String()) {

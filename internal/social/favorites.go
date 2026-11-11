@@ -33,6 +33,7 @@ type FavoriteInput struct {
 
 type FavoriteOptions struct {
 	Category string
+	Query    string
 	Sort     string
 	Order    string
 	Page     int
@@ -201,7 +202,8 @@ func (s *Service) Favorites(ctx context.Context, actor uuid.UUID, options Favori
 	if options.Order == "" {
 		options.Order = "desc"
 	}
-	if (options.Sort != "title" && options.Sort != "time") || (options.Order != "asc" && options.Order != "desc") || (options.Category != "" && !favoriteCategories[options.Category]) {
+	options.Query = strings.TrimSpace(options.Query)
+	if !utf8.ValidString(options.Query) || strings.ContainsRune(options.Query, 0) || utf8.RuneCountInString(options.Query) > 200 || (options.Sort != "title" && options.Sort != "time") || (options.Order != "asc" && options.Order != "desc") || (options.Category != "" && !favoriteCategories[options.Category]) {
 		return Page[Favorite]{}, ErrInvalid
 	}
 	out := Page[Favorite]{Items: []Favorite{}, Page: page, PageSize: size}
@@ -210,8 +212,8 @@ func (s *Service) Favorites(ctx context.Context, actor uuid.UUID, options Favori
 		return out, err
 	}
 	defer tx.Rollback()
-	where := `owner_id=$1 AND saved AND ($2='' OR category=$2)`
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM community.favorites WHERE `+where, actor, options.Category).Scan(&out.Total); err != nil {
+	where := `owner_id=$1 AND saved AND ($2='' OR category=$2) AND ($3='' OR strpos(lower(title),lower($3))>0 OR strpos(lower(path),lower($3))>0)`
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM community.favorites WHERE `+where, actor, options.Category, options.Query).Scan(&out.Total); err != nil {
 		return out, err
 	}
 	order := `saved_at DESC,path ASC`
@@ -224,7 +226,7 @@ func (s *Service) Favorites(ctx context.Context, actor uuid.UUID, options Favori
 	if options.Sort == "title" && options.Order == "desc" {
 		order = `lower(title) DESC,path ASC`
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT path,title,category,saved_at FROM community.favorites WHERE `+where+` ORDER BY `+order+` LIMIT $3 OFFSET $4`, actor, options.Category, size, (page-1)*size)
+	rows, err := tx.QueryContext(ctx, `SELECT path,title,category,saved_at FROM community.favorites WHERE `+where+` ORDER BY `+order+` LIMIT $4 OFFSET $5`, actor, options.Category, options.Query, size, (page-1)*size)
 	if err != nil {
 		return out, err
 	}
