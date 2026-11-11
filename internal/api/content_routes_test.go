@@ -256,6 +256,46 @@ func postComment(t *testing.T, s *Server, path, token, body string) commentPaylo
 	return payload
 }
 
+func TestBlogSettingsHTTPAndLockedComments(t *testing.T) {
+	s := contentTestServer(t)
+	owner, ownerToken := registerContentUser(t, s, "settings-owner@example.com")
+	reader, readerToken := registerContentUser(t, s, "settings-reader@example.com")
+	admin, adminToken := registerContentUser(t, s, "settings-admin@example.com")
+	if err := s.auth.SetRole(admin, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if record := doJSON(t, s, http.MethodPost, "/posts", ownerToken,
+		`{"slug":"settings-post","title":"Settings","body":"body","visibility":"public"}`); record.Code != http.StatusCreated {
+		t.Fatalf("create post: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodPatch, "/posts/settings-post/settings", readerToken,
+		`{"pinned":true,"reason":"unauthorized"}`); record.Code != http.StatusForbidden {
+		t.Fatalf("non-admin settings: %d %s", record.Code, record.Body.String())
+	}
+	root := postComment(t, s, "/posts/settings-post/comments", ownerToken, `{"body":"existing root"}`)
+	if record := doJSON(t, s, http.MethodPatch, "/posts/settings-post/settings", adminToken,
+		`{"pinned":true,"commentsLocked":true,"reason":"feature and freeze"}`); record.Code != http.StatusOK ||
+		!strings.Contains(record.Body.String(), `"isPinned":true`) || !strings.Contains(record.Body.String(), `"commentsLocked":true`) || strings.Contains(record.Body.String(), `"body"`) {
+		t.Fatalf("admin settings: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/comments/"+root.Data.ID, readerToken, ""); record.Code != http.StatusOK {
+		t.Fatalf("existing comment remains readable: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodPost, "/posts/settings-post/comments", readerToken,
+		`{"body":"new comment"}`); record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "blog_comments_locked") {
+		t.Fatalf("locked new comment: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodPost, "/posts/settings-post/comments", readerToken,
+		`{"parentId":"`+root.Data.ID+`","body":"new reply"}`); record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "blog_comments_locked") {
+		t.Fatalf("locked new reply: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/posts", readerToken, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"slug":"settings-post"`) {
+		t.Fatalf("settings blog remains visible: %d %s", record.Code, record.Body.String())
+	}
+	_ = owner
+	_ = reader
+}
+
 func TestDiscussionTiebaHTTP(t *testing.T) {
 	s := contentTestServer(t)
 	ownerID, ownerToken := registerContentUser(t, s, "tieba-owner@example.com")

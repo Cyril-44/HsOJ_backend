@@ -420,7 +420,7 @@ func (s *Service) IsAdmin(id uuid.UUID) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	x := s.accountByIDLocked(id)
-	return x != nil && x.user.Role == "admin"
+	return x != nil && x.user.IsActive && x.user.Role == "admin"
 }
 
 // IsActiveUser reports whether the account exists and is usable; the domain

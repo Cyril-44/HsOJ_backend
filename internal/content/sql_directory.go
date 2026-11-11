@@ -82,6 +82,9 @@ func (s *Service) listPostsSQL(actor uuid.UUID, query PostQuery) (Page, error) {
 	}
 	// SQL and in-memory comparators use the same ordering and deterministic ID tie-break.
 	sort.Slice(items, func(i, j int) bool {
+		if items[i].IsPinned != items[j].IsPinned {
+			return items[i].IsPinned
+		}
 		cmp := comparePosts(items[i], items[j], query.Sort)
 		if query.Order == "desc" {
 			return cmp > 0

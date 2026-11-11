@@ -24,11 +24,13 @@ import (
 )
 
 var (
-	ErrInvalidInput = errors.New("invalid content input")
-	ErrNotFound     = errors.New("content resource not found")
-	ErrForbidden    = errors.New("permission denied")
-	ErrSlugExists   = errors.New("slug already exists")
-	ErrLocked       = errors.New("discussion is locked")
+	ErrInvalidInput         = errors.New("invalid content input")
+	ErrNotFound             = errors.New("content resource not found")
+	ErrForbidden            = errors.New("permission denied")
+	ErrSlugExists           = errors.New("slug already exists")
+	ErrLocked               = errors.New("discussion is locked")
+	ErrCommentsLocked       = errors.New("blog comments are locked")
+	errNoPostSettingsChange = errors.New("no blog settings changed")
 )
 
 // Permissions is the domain evaluation surface; *domain.Service satisfies it.
@@ -201,6 +203,8 @@ type Post struct {
 	Visibility        Visibility      `json:"visibility"`
 	ModerationState   ModerationState `json:"moderationState"`
 	IsGloballyExposed bool            `json:"isGloballyExposed"`
+	IsPinned          bool            `json:"isPinned"`
+	CommentsLocked    bool            `json:"commentsLocked"`
 	CurrentRevisionID uuid.UUID       `json:"currentRevisionId"`
 	RevisionNo        int             `json:"revisionNo"`
 	CommentCount      int             `json:"commentCount"`
@@ -278,6 +282,12 @@ type PostUpdate struct {
 	Body       *string
 	Visibility *Visibility
 	Reason     string
+}
+
+type PostSettings struct {
+	Pinned         *bool
+	CommentsLocked *bool
+	Reason         string
 }
 
 type PostQuery struct {
@@ -661,6 +671,66 @@ func (s *Service) SetPostExposure(actor uuid.UUID, slug string, exposed bool, re
 	return stored.Post, nil
 }
 
+// SetPostSettings changes independently controlled, platform-admin-only blog settings.
+func (s *Service) SetPostSettings(actor uuid.UUID, slug string, settings PostSettings) (Post, error) {
+	if s.db != nil {
+		var post Post
+		err := s.runDatabase(slug, actor, true, "SetPostSettings", settings.Reason, func(rows *Service) error {
+			var changed bool
+			var err error
+			post, changed, err = rows.applyPostSettings(actor, slug, settings)
+			if err == nil && !changed {
+				return errNoPostSettingsChange
+			}
+			return err
+		})
+		if errors.Is(err, errNoPostSettingsChange) {
+			return post, nil
+		}
+		return post, err
+	}
+	post, _, err := s.applyPostSettings(actor, slug, settings)
+	return post, err
+}
+
+func (s *Service) applyPostSettings(actor uuid.UUID, slug string, settings PostSettings) (Post, bool, error) {
+	if (settings.Pinned == nil && settings.CommentsLocked == nil) || !validReason(settings.Reason) {
+		return Post{}, false, ErrInvalidInput
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.permissions == nil || !s.permissions.IsPlatformAdmin(actor) {
+		return Post{}, false, ErrForbidden
+	}
+	stored, err := s.postBySlugLocked(slug)
+	if err != nil {
+		return Post{}, false, err
+	}
+	changed := false
+	if settings.Pinned != nil && stored.IsPinned != *settings.Pinned {
+		stored.IsPinned = *settings.Pinned
+		action := ActionPin
+		if !*settings.Pinned {
+			action = ActionUnpin
+		}
+		s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, action, actor, settings.Reason, nil)
+		changed = true
+	}
+	if settings.CommentsLocked != nil && stored.CommentsLocked != *settings.CommentsLocked {
+		stored.CommentsLocked = *settings.CommentsLocked
+		action := ActionLock
+		if !*settings.CommentsLocked {
+			action = ActionUnlock
+		}
+		s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, action, actor, settings.Reason, nil)
+		changed = true
+	}
+	if changed {
+		stored.UpdatedAt = time.Now().UTC()
+	}
+	return stored.Post, changed, nil
+}
+
 type PostListItem struct {
 	Post
 	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
@@ -692,6 +762,9 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 	}
 	s.mu.RUnlock()
 	sort.Slice(items, func(i, j int) bool {
+		if items[i].IsPinned != items[j].IsPinned {
+			return items[i].IsPinned
+		}
 		cmp := comparePosts(items[i], items[j], query.Sort)
 		if query.Order == "desc" {
 			return cmp > 0

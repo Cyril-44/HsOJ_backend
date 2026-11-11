@@ -801,6 +801,7 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 	domainID, authorID := stored.DomainID, stored.AuthorID
 	retracted := stored.DeletedAt != nil
 	moderated := stored.ModerationState != ModerationPublished
+	commentsLocked := stored.CommentsLocked
 	readable := s.canReadPostLocked(actor, stored)
 	s.mu.RUnlock()
 	if !readable && actor != authorID {
@@ -809,6 +810,9 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 	if retracted || moderated {
 		return ReplyView{}, ErrForbidden
 	}
+	if commentsLocked {
+		return ReplyView{}, ErrCommentsLocked
+	}
 	if domainID == domain.GlobalDomainID {
 		if !s.permissions.AllowedByDefault(actor, domainID, domain.PermBlogComment) {
 			return ReplyView{}, ErrForbidden
@@ -816,16 +820,29 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 	} else if !s.permissions.Authorized(actor, domainID, domain.PermBlogComment) {
 		return ReplyView{}, ErrForbidden
 	}
-	view, err := s.createReply(&s.commentStore, actor, domainID, stored.ID, parentID, body)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Recheck visibility and lock state under the same mutex used to insert the
+	// comment, so a concurrent settings write cannot slip between check and save.
+	stored, err = s.postBySlugLocked(slug)
 	if err != nil {
 		return ReplyView{}, err
 	}
-	s.mu.Lock()
-	if post, ok := s.posts[stored.ID]; ok {
-		post.CommentCount = s.commentStore.counts[stored.ID]
-		post.UpdatedAt = time.Now().UTC()
+	if !s.canReadPostLocked(actor, stored) && actor != stored.AuthorID {
+		return ReplyView{}, ErrNotFound
 	}
-	s.mu.Unlock()
+	if stored.DeletedAt != nil || stored.ModerationState != ModerationPublished {
+		return ReplyView{}, ErrForbidden
+	}
+	if stored.CommentsLocked {
+		return ReplyView{}, ErrCommentsLocked
+	}
+	view, err := s.createReplyLocked(&s.commentStore, actor, domainID, stored.ID, parentID, body)
+	if err != nil {
+		return ReplyView{}, err
+	}
+	stored.CommentCount = s.commentStore.counts[stored.ID]
+	stored.UpdatedAt = time.Now().UTC()
 	return view, nil
 }
 

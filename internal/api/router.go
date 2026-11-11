@@ -342,6 +342,7 @@ func (s *Server) Router() http.Handler {
 		})
 		// Public site bootstrap and the root homepage.
 		r.Get("/security/recaptcha-policy", s.recaptchaPolicy)
+		r.Get("/site-pages/{page}", s.sitePage)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
 		// Only the root homepage is public; other domain profiles require login.
@@ -647,6 +648,7 @@ func (s *Server) Router() http.Handler {
 				r.Use(s.requireRecaptcha("content_publish", true))
 				r.Post("/posts", s.createPost)
 				r.Patch("/posts/{slug}", s.updatePost)
+				r.With(s.requirePlatformAdmin, s.requireReason).Patch("/posts/{slug}/settings", s.updatePostSettings)
 				r.Post("/posts/{slug}/moderate", s.moderatePost)
 				r.Post("/posts/{slug}/expose", s.exposePost)
 				r.Group(func(r chi.Router) {

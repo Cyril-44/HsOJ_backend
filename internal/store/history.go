@@ -110,7 +110,7 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 		return err
 	}
 	defer u.Tx.Rollback()
-	rows, err := u.Tx.QueryContext(ctx, `SELECT table_name,parent_id,entity_id,before_data,after_data,restorable FROM audit.row_history WHERE change_id=$1 ORDER BY id`, id)
+	rows, err := u.Tx.QueryContext(ctx, `SELECT table_name,parent_id,entity_id,before_data,after_data,restorable,action FROM audit.row_history WHERE change_id=$1 ORDER BY id`, id)
 	if err != nil {
 		return err
 	}
@@ -118,11 +118,12 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 		row           Row
 		before, after []byte
 		restorable    bool
+		action        string
 	}
 	changes := []reversal{}
 	for rows.Next() {
 		var c reversal
-		if err := rows.Scan(&c.row.Table, &c.row.Parent, &c.row.ID, &c.before, &c.after, &c.restorable); err != nil {
+		if err := rows.Scan(&c.row.Table, &c.row.Parent, &c.row.ID, &c.before, &c.after, &c.restorable, &c.action); err != nil {
 			rows.Close()
 			return err
 		}
@@ -133,6 +134,11 @@ func (s *Store) RollbackChange(ctx context.Context, id, actor uuid.UUID, reason 
 		if source := businessTables[c.row.Table]; source != "team" && source != "permissions" && source != "problem" && source != "blog" && source != "contest" {
 			rows.Close()
 			return ErrHistoryConflict
+		}
+		// The post row carries reversible pin/lock state. Keep the associated
+		// operation rows as immutable moderation evidence when rolling it back.
+		if c.row.Table == "content.operations" && c.action == "SetPostSettings" {
+			continue
 		}
 		merged := false
 		if c.row.Table == "problem.problems" {

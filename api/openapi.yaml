@@ -79,6 +79,32 @@ paths:
       responses:
         "200": {description: Public policy, content: {application/json: {schema: {$ref: '#/components/schemas/PublicRecaptchaEnvelope'}}}}
         "503": {description: Policy database unavailable, never treated as a verification exemption}
+  /site-pages/{page}:
+    get:
+      summary: Read a published public site page
+      security: []
+      parameters:
+        - {name: page, in: path, required: true, schema: {type: string, enum: [about, terms-of-service, privacy-policy, disclaimer]}}
+        - {name: locale, in: query, required: true, schema: {type: string, enum: [zh-CN, en-US]}}
+      responses:
+        "200":
+          description: Page localized to the required locale
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [title, body]
+                    properties:
+                      title: {type: string}
+                      body: {type: string}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        "400": {description: Invalid or missing locale, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Invalid page or no eligible published document, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /admin/recaptcha:
     get:
       summary: Read verification policy and nine-group operation catalog
@@ -4075,6 +4101,47 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/PostDetailEnvelope'}
+  /posts/{slug}/settings:
+    patch:
+      summary: Independently pin a blog and lock new comments (platform administrators only)
+      description: Each supplied setting changes independently. Existing comments remain readable and moderatable. A non-empty reason is required and only actual changes are audited.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              minProperties: 2
+              properties:
+                pinned: {type: boolean}
+                commentsLocked: {type: boolean}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "200":
+          description: Updated setting values only; the response does not disclose blog content
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [isPinned, commentsLocked]
+                    properties:
+                      isPinned: {type: boolean}
+                      commentsLocked: {type: boolean}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        "400": {description: No setting supplied or invalid reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Blog not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /posts/{slug}/revisions:
     get:
       summary: Author-only paged blog revision metadata
@@ -4217,6 +4284,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ReplyEnvelope'}
         "403": {description: Comment permission denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: New comments and replies are disabled for this blog, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /comments/{id}:
     parameters:
       - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
@@ -8337,7 +8405,7 @@ components:
       enum: [published, hidden, removed]
     Post:
       type: object
-      required: [id, domainId, authorId, slug, title, body, visibility, moderationState, revisionNo, commentCount, createdAt, updatedAt]
+      required: [id, domainId, authorId, slug, title, body, visibility, moderationState, isPinned, commentsLocked, revisionNo, commentCount, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
         domainId: {type: string, format: uuid}
@@ -8348,6 +8416,8 @@ components:
         visibility: {$ref: '#/components/schemas/PostVisibility'}
         moderationState: {$ref: '#/components/schemas/ModerationState'}
         isGloballyExposed: {type: boolean, description: Set by platform admins to lift the blog into the all-site list}
+        isPinned: {type: boolean, description: Platform-admin pin state; pinned blogs sort before unpinned blogs}
+        commentsLocked: {type: boolean, description: Platform-admin lock on creating comments or replies}
         currentRevisionId: {type: string, format: uuid}
         revisionNo: {type: integer}
         commentCount: {type: integer}
@@ -8356,7 +8426,7 @@ components:
         updatedAt: {type: string, format: date-time}
     PostListItem:
       type: object
-      required: [id, domainId, authorId, slug, title, visibility, moderationState, createdAt, updatedAt]
+      required: [id, domainId, authorId, slug, title, visibility, moderationState, isPinned, commentsLocked, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
         domainId: {type: string, format: uuid}
@@ -8366,6 +8436,8 @@ components:
         title: {type: string}
         visibility: {$ref: '#/components/schemas/PostVisibility'}
         moderationState: {$ref: '#/components/schemas/ModerationState'}
+        isPinned: {type: boolean}
+        commentsLocked: {type: boolean}
         commentCount: {type: integer}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}

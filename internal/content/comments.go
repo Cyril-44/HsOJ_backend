@@ -84,11 +84,18 @@ func newReplyStore(moderatePermission domain.Permission, entityType string) repl
 }
 
 func (s *Service) createReply(store *replyStore, actor, domainID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createReplyLocked(store, actor, domainID, targetID, parentID, body)
+}
+
+// createReplyLocked appends a reply while the caller holds s.mu. Keeping this
+// primitive separate lets blog lock checks and comment creation serialize in
+// the in-memory service just as they do in the SQL write unit.
+func (s *Service) createReplyLocked(store *replyStore, actor, domainID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
 	if !validBody(body) {
 		return ReplyView{}, ErrInvalidInput
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if parentID != uuid.Nil {
 		parent, ok := store.items[parentID]
 		if !ok || parent.TargetOf() != targetID || parent.State != StateActive {

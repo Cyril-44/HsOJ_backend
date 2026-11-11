@@ -20,6 +20,8 @@ func (s *Server) writeContentError(w http.ResponseWriter, r *http.Request, err e
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "content resource not found", nil)
 	case content.ErrLocked:
 		httpx.Fail(w, r, http.StatusConflict, "discussion_locked", "discussion is locked; floors are frozen", nil)
+	case content.ErrCommentsLocked:
+		httpx.Fail(w, r, http.StatusConflict, "blog_comments_locked", "new blog comments are disabled", nil)
 	case content.ErrForbidden:
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
 	default:
@@ -260,6 +262,29 @@ func (s *Server) restorePostRevision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post, "revisions": blogRevisionResponse(u.ID, post, revisions)})
+}
+
+func (s *Server) updatePostSettings(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Pinned         *bool  `json:"pinned"`
+		CommentsLocked *bool  `json:"commentsLocked"`
+		Reason         string `json:"reason"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid blog settings", nil)
+		return
+	}
+	post, err := s.contentService.SetPostSettings(u.ID, chi.URLParam(r, "slug"), content.PostSettings{
+		Pinned: input.Pinned, CommentsLocked: input.CommentsLocked, Reason: input.Reason,
+	})
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"isPinned": post.IsPinned, "commentsLocked": post.CommentsLocked,
+	})
 }
 
 func (s *Server) moderatePost(w http.ResponseWriter, r *http.Request) {

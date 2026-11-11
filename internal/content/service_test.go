@@ -359,6 +359,92 @@ func TestSharedCommentComponentOnBlogs(t *testing.T) {
 	}
 }
 
+func TestPostSettingsAreAdminOnlyIndependentAndPinnedFirst(t *testing.T) {
+	service, domains, identities, team, owner, member, _ := newFixture(t)
+	admin := uuid.Nil
+	for id := range identities.admins {
+		admin = id
+	}
+	first, _, err := service.CreatePost(owner, PostInput{Slug: "ordinary", Title: "A", Body: "body", Visibility: VisibilityPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := service.CreatePost(owner, PostInput{Slug: "featured", Title: "Z", Body: "body", Visibility: VisibilityPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetPostSettings(owner, first.Slug, PostSettings{Pinned: boolPtr(true), Reason: "feature"}); err != ErrForbidden {
+		t.Fatalf("owner must not pin: %v", err)
+	}
+	if _, _, err := service.CreatePost(member, PostInput{DomainID: team.ID, Slug: "team-post", Title: "Team", Body: "body", Visibility: VisibilityDomain}); err != nil {
+		t.Fatal(err)
+	}
+	if !domains.Authorized(owner, team.ID, domain.PermBlogModerate) {
+		t.Fatal("fixture actor must hold ordinary blog moderation permission")
+	}
+	if _, err := service.SetPostSettings(owner, "team-post", PostSettings{Pinned: boolPtr(true), Reason: "moderate"}); err != ErrForbidden {
+		t.Fatalf("domain moderator must not change platform settings: %v", err)
+	}
+	if _, err := service.SetPostSettings(admin, second.Slug, PostSettings{Pinned: boolPtr(true), CommentsLocked: boolPtr(true), Reason: "feature and freeze"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := service.ListPosts(owner, PostQuery{ListQuery: ListQuery{Sort: "title", Order: "asc", Limit: 1}})
+	items := page.Items.([]PostListItem)
+	if err != nil || len(items) != 1 || items[0].Slug != second.Slug || !items[0].IsPinned {
+		t.Fatalf("pin must precede requested sort and paging: %+v %v", page, err)
+	}
+	if _, err := service.CreateComment(owner, second.Slug, uuid.Nil, "new top-level"); err != ErrCommentsLocked {
+		t.Fatalf("locked top-level comment: %v", err)
+	}
+	// Existing comments remain readable while the lock prevents new replies.
+	if _, err := service.SetPostSettings(admin, second.Slug, PostSettings{CommentsLocked: boolPtr(false), Reason: "unlock"}); err != nil {
+		t.Fatal(err)
+	}
+	comment, err := service.CreateComment(owner, second.Slug, uuid.Nil, "existing root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetPostSettings(admin, second.Slug, PostSettings{CommentsLocked: boolPtr(true), Reason: "freeze"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateComment(owner, second.Slug, comment.ID, "reply"); err != ErrCommentsLocked {
+		t.Fatalf("locked reply: %v", err)
+	}
+	if got, err := service.Comment(owner, comment.ID); err != nil || got.ID != comment.ID {
+		t.Fatalf("existing comment read: %+v %v", got, err)
+	}
+	if _, err := service.SetPostSettings(admin, second.Slug, PostSettings{Pinned: boolPtr(false), Reason: "unpin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetPostSettings(admin, second.Slug, PostSettings{Pinned: boolPtr(false), Reason: "no-op"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err = service.ListPosts(owner, PostQuery{ListQuery: ListQuery{Sort: "title", Order: "asc", Limit: 2, AuthorID: owner}})
+	items = page.Items.([]PostListItem)
+	if err != nil || len(items) != 2 || items[0].Slug != first.Slug || items[1].Slug != second.Slug {
+		t.Fatalf("unpin restores requested order: %+v %v", items, err)
+	}
+	ops, err := service.PostOperations(admin, second.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actions []string
+	for _, op := range ops {
+		actions = append(actions, op.Action)
+	}
+	want := []string{ActionCreate, ActionPin, ActionLock, ActionUnlock, ActionLock, ActionUnpin}
+	if len(actions) != len(want) {
+		t.Fatalf("no-op settings must not be audited; got %v", actions)
+	}
+	for i := range want {
+		if actions[i] != want[i] {
+			t.Fatalf("audit actions = %v, want %v", actions, want)
+		}
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
 func TestDiscussionTiebaFlow(t *testing.T) {
 	service, domains, identities, team, owner, member, outsider := newFixture(t)
 
