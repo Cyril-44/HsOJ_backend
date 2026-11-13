@@ -239,6 +239,37 @@ func TestImportFromTempHostErrors(t *testing.T) {
 		t.Fatalf("testdata record: %#v", record)
 	}
 
+	// Problem-file tree imports accept the queued operationId and keep a
+	// root-level name in the canonical file tree.
+	operationID := uuid.New()
+	problemImport := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/problems/import-task/files/import", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+ownerToken)
+		r.Header.Set("X-Recaptcha-Token", "problem_write")
+		rec := httptest.NewRecorder()
+		withTestEditorVersion(s, r)
+		s.Router().ServeHTTP(rec, r)
+		return rec
+	}
+	beforeCalls := len(stub.calls)
+	invalid := problemImport(`{"url":"https://s.ee/direct.bin","name":"root.in","operationId":"not-a-uuid"}`)
+	if invalid.Code != http.StatusBadRequest || len(stub.calls) != beforeCalls {
+		t.Fatalf("invalid operationId should fail before fetching: %d calls=%d body=%s", invalid.Code, len(stub.calls)-beforeCalls, invalid.Body.String())
+	}
+	imported := problemImport(fmt.Sprintf(`{"url":"https://s.ee/direct.bin","name":"root.in","operationId":%q}`, operationID.String()))
+	if imported.Code != http.StatusCreated {
+		t.Fatalf("problem root import: %d %s", imported.Code, imported.Body.String())
+	}
+	var result struct {
+		Data struct {
+			Items []map[string]any `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(imported.Body.Bytes(), &result); err != nil || len(result.Data.Items) != 1 || result.Data.Items[0]["path"] != "root.in" {
+		t.Fatalf("problem root import response: err=%v body=%s", err, imported.Body.String())
+	}
+
 	// Anonymous callers are rejected by the auth middleware like every other
 	// file write.
 	if w := importRequest(t, s, "", "", `{"category":"assets","url":"https://s.ee/direct.bin"}`); w.Code != 401 {

@@ -153,12 +153,20 @@ const (
 // Validate and stage the whole multipart batch before publishing any records.
 // Each request uses one V3 check, regardless of its number of files.
 func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	slug, ok := s.problemFileSpace(w, r)
 	if !ok {
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
 	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
+	var progressBody *receivingBody
+	if progress {
+		progressBody = s.trackUploadReceiving(r, actor.ID, uploadID)
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "expected multipart/form-data", nil)
@@ -187,6 +195,9 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 	for parts := 0; ; parts++ {
 		part, err := reader.NextRawPart()
 		if err == io.EOF {
+			if progressBody != nil {
+				progressBody.finish()
+			}
 			break
 		}
 		if err != nil {
@@ -269,6 +280,16 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "a file part is required", nil)
 		return
 	}
+	if progress {
+		p := uploadProgress{Phase: "saving", FileCount: len(staged)}
+		if progressBody != nil {
+			p.Bytes = progressInt(progressBody.read)
+			if progressBody.total > 0 {
+				p.TotalBytes = progressInt(progressBody.total)
+			}
+		}
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, p)
+	}
 	uploaded := make([]storage.FileRecord, 0, len(staged))
 	for _, staged := range staged {
 		content, err := os.ReadFile(staged.temporary)
@@ -292,6 +313,16 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if progress {
+		p := uploadProgress{Phase: "committing", FileCount: len(uploaded)}
+		if progressBody != nil {
+			p.Bytes = progressInt(progressBody.read)
+			if progressBody.total > 0 {
+				p.TotalBytes = progressInt(progressBody.total)
+			}
+		}
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, p)
+	}
 	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, operationID, "upload", "批量上传题目文件", uploaded, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
 		s.writeStorageError(w, r, err)
 		return
@@ -313,12 +344,18 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		URL  string `json:"url"`
-		Name string `json:"name"`
-		Dir  string `json:"dir"`
+		URL         string `json:"url"`
+		Name        string `json:"name"`
+		Dir         string `json:"dir"`
+		OperationID string `json:"operationId,omitempty"`
 	}
 	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "url is required", nil)
+		return
+	}
+	operationID, err := parseDriveOperationID(input.OperationID)
+	if err != nil {
+		s.writeStorageError(w, r, err)
 		return
 	}
 	dir := ""
@@ -332,7 +369,11 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	}
 	observer := func(bytes, total int64) {
 		if progress {
-			s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "downloading", FileIndex: 1, FileCount: 1, Bytes: bytes, TotalBytes: total})
+			p := uploadProgress{Phase: "downloading", FileIndex: 1, FileCount: 1, Bytes: progressInt(bytes)}
+			if total > 0 {
+				p.TotalBytes = progressInt(total)
+			}
+			s.publishUploadProgress(r.Context(), actor.ID, uploadID, p)
 		}
 	}
 	fetched, err := s.fetchImportObserved(r.Context(), input.URL, input.Name, observer)
@@ -360,7 +401,7 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 		contentType = "application/octet-stream"
 	}
 	if progress {
-		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "saving", FileIndex: 1, FileCount: 1})
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "saving", FileIndex: 1, FileCount: 1, Bytes: progressInt(fetched.Bytes), TotalBytes: progressInt(fetched.Bytes)})
 	}
 	record, err := s.storageService.PrepareProblemFile(r.Context(), actor.ID, slug, full, fetched.Content, contentType)
 	if err != nil {
@@ -368,9 +409,9 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if progress {
-		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "committing", FileIndex: 1, FileCount: 1})
+		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "committing", FileIndex: 1, FileCount: 1, Bytes: progressInt(fetched.Bytes), TotalBytes: progressInt(fetched.Bytes)})
 	}
-	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, uuid.New(), "import", "从链接导入题目文件", []storage.FileRecord{*record}, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
+	if err := s.storageService.CommitProblemFiles(r.Context(), actor.ID, slug, operationID, "import", "从链接导入题目文件", []storage.FileRecord{*record}, s.problemFileWriteGuard(actor.ID, slug)); err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}

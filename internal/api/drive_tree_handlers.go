@@ -110,7 +110,11 @@ func (s *Server) driveEntriesJSON(w http.ResponseWriter, r *http.Request) {
 		fileIndex := len(input.Files) + i + 1
 		observer := func(bytes, total int64) {
 			if progress {
-				s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "downloading", FileIndex: fileIndex, FileCount: len(input.Files) + len(input.URLs), Bytes: bytes, TotalBytes: total})
+				p := uploadProgress{Phase: "downloading", FileIndex: fileIndex, FileCount: len(input.Files) + len(input.URLs), Bytes: progressInt(bytes)}
+				if total > 0 {
+					p.TotalBytes = progressInt(total)
+				}
+				s.publishUploadProgress(r.Context(), actor.ID, uploadID, p)
 			}
 		}
 		fetched, fetchErr := s.fetchImportObserved(r.Context(), link.URL, link.Name, observer)
@@ -137,11 +141,20 @@ func (s *Server) driveEntriesJSON(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) driveEntriesMultipart(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	if r.ContentLength > maxMultipartBytes {
 		httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "multipart request exceeds the limit", nil)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
+	var progressBody *receivingBody
+	if progress {
+		progressBody = s.trackUploadReceiving(r, actor.ID, uploadID)
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "expected multipart/form-data", nil)
@@ -164,6 +177,9 @@ func (s *Server) driveEntriesMultipart(w http.ResponseWriter, r *http.Request) {
 	for {
 		part, nextErr := reader.NextRawPart()
 		if nextErr == io.EOF {
+			if progressBody != nil {
+				progressBody.finish()
+			}
 			break
 		}
 		if nextErr != nil {
@@ -258,7 +274,7 @@ func (s *Server) driveEntriesMultipart(w http.ResponseWriter, r *http.Request) {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	s.commitDriveUploads(w, r, expected, opID, directory, files)
+	s.commitDriveUploadsProgress(w, r, expected, opID, directory, files, uploadID, progress)
 }
 
 func (s *Server) commitDriveUploads(w http.ResponseWriter, r *http.Request, expected int64, opID uuid.UUID, directory string, files []driveStagedContent) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -17,8 +18,66 @@ type uploadProgress struct {
 	Phase      string `json:"phase"`
 	FileIndex  int    `json:"fileIndex,omitempty"`
 	FileCount  int    `json:"fileCount,omitempty"`
-	Bytes      int64  `json:"bytes,omitempty"`
-	TotalBytes int64  `json:"totalBytes,omitempty"`
+	Bytes      *int64 `json:"bytes,omitempty"`
+	TotalBytes *int64 `json:"totalBytes,omitempty"`
+}
+
+func progressInt(value int64) *int64 { return &value }
+
+// receivingBody measures bytes read from the inbound HTTP body (including
+// multipart framing and metadata). Progress is coalesced so a fast or highly
+// fragmented client cannot turn each underlying read into a Redis publish.
+type receivingBody struct {
+	io.ReadCloser
+	read     int64
+	lastSent int64
+	lastAt   time.Time
+	sentData bool
+	finished bool
+	total    int64
+	emit     func(int64, int64)
+}
+
+func (b *receivingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if b.emit != nil && b.read != b.lastSent && (!b.sentData || time.Since(b.lastAt) >= 250*time.Millisecond) {
+		b.emit(b.read, b.total)
+		b.lastSent, b.lastAt, b.sentData = b.read, time.Now(), true
+	}
+	return n, err
+}
+
+func (b *receivingBody) finish() {
+	if b.emit != nil && !b.finished {
+		b.emit(b.read, b.total)
+		b.lastSent, b.finished = b.read, true
+	}
+}
+
+func (s *Server) trackUploadReceiving(r *http.Request, actorID, uploadID uuid.UUID) *receivingBody {
+	if s.redis == nil || uploadID == uuid.Nil {
+		return nil
+	}
+	total := int64(0)
+	if r.ContentLength > 0 {
+		total = r.ContentLength
+	}
+	body := &receivingBody{ReadCloser: r.Body, total: total, lastAt: time.Now()}
+	body.emit = func(read, total int64) {
+		p := uploadProgress{Phase: "receiving", Bytes: progressInt(read)}
+		if total > 0 {
+			p.TotalBytes = progressInt(total)
+		}
+		s.publishUploadProgress(r.Context(), actorID, uploadID, p)
+	}
+	initial := uploadProgress{Phase: "receiving", Bytes: progressInt(0)}
+	if total > 0 {
+		initial.TotalBytes = progressInt(total)
+	}
+	s.publishUploadProgress(r.Context(), actorID, uploadID, initial)
+	r.Body = body
+	return body
 }
 
 func uploadProgressID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {

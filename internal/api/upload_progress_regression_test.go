@@ -107,6 +107,26 @@ func TestFetchImportObservedRejectsOversizedContentLength(t *testing.T) {
 	}
 }
 
+func TestReceivingBodyCoalescesAndFinishesWithExactCount(t *testing.T) {
+	var got [][2]int64
+	body := &receivingBody{ReadCloser: io.NopCloser(strings.NewReader(strings.Repeat("x", 600<<10))), total: 600 << 10}
+	body.emit = func(n, total int64) { got = append(got, [2]int64{n, total}) }
+	buf := make([]byte, 64<<10)
+	for {
+		_, err := body.Read(buf)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	body.finish()
+	if len(got) != 2 || got[0] != [2]int64{64 << 10, 600 << 10} || got[1] != [2]int64{600 << 10, 600 << 10} {
+		t.Fatalf("receiving updates = %v; expected first nonzero and final exact updates", got)
+	}
+}
+
 func TestUploadProgressStreamSubscribesToActorUploadAndCancels(t *testing.T) {
 	binary, err := exec.LookPath("redis-server")
 	if err != nil {
@@ -181,7 +201,7 @@ func TestUploadProgressStreamSubscribesToActorUploadAndCancels(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := uploadProgress{Phase: "downloading", Bytes: 12, TotalBytes: 30}
+	want := uploadProgress{Phase: "downloading", Bytes: progressInt(12), TotalBytes: progressInt(30)}
 	wantJSON, err := json.Marshal(want)
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +221,86 @@ func TestUploadProgressStreamSubscribesToActorUploadAndCancels(t *testing.T) {
 	}
 	if scanner.Err() != nil {
 		t.Fatal(scanner.Err())
+	}
+	// Hold a real multipart drive upload midway through its file part and make
+	// sure the actor-scoped SSE stream reports bytes before the request ends.
+	reader, writer := io.Pipe()
+	requestUpload, err := http.NewRequest(http.MethodPost, server.URL+"/drives/me/entries?uploadId="+uploadID.String(), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestUpload.Header.Set("Authorization", "Bearer "+token)
+	requestUpload.Header.Set("Content-Type", "multipart/form-data; boundary=upload-progress")
+	finishedUpload := make(chan error, 1)
+	go func() {
+		response, err := server.Client().Do(requestUpload)
+		if err == nil {
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusCreated {
+				payload, _ := io.ReadAll(response.Body)
+				err = fmt.Errorf("multipart upload status %d: %s", response.StatusCode, payload)
+			}
+		}
+		finishedUpload <- err
+	}()
+	prefix := "--upload-progress\r\nContent-Disposition: form-data; name=\"expectedRevision\"\r\n\r\n0\r\n" +
+		"--upload-progress\r\nContent-Disposition: form-data; name=\"directory\"\r\n\r\n\r\n" +
+		"--upload-progress\r\nContent-Disposition: form-data; name=\"relativePath\"\r\n\r\na.txt\r\n" +
+		"--upload-progress\r\nContent-Disposition: form-data; name=\"files\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nabc"
+	if _, err := io.WriteString(writer, prefix); err != nil {
+		t.Fatal(err)
+	}
+	receivedBytes := false
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var progress uploadProgress
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &progress); err != nil {
+			t.Fatal(err)
+		}
+		if progress.Phase == "receiving" && progress.Bytes != nil && *progress.Bytes > 0 {
+			receivedBytes = true
+			break
+		}
+	}
+	if !receivedBytes {
+		t.Fatalf("multipart body progress was not delivered before EOF: %v", scanner.Err())
+	}
+	select {
+	case err := <-finishedUpload:
+		t.Fatalf("multipart upload completed before body EOF: %v", err)
+	default:
+	}
+	if _, err := io.WriteString(writer, "\r\n--upload-progress--\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finishedUpload:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("multipart upload did not finish after body EOF")
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var progress uploadProgress
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &progress); err != nil {
+			t.Fatal(err)
+		}
+		if progress.Phase == "committing" {
+			break
+		}
+	}
+	for scanner.Scan() && scanner.Text() != "" {
 	}
 	cancel()
 	if scanner.Scan() {

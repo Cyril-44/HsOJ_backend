@@ -437,8 +437,12 @@ paths:
         required: true
         schema:
           type: string
-        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed
-          draft.
+        description: Quoted current global editor version. Success returns X-HsOJ-Revision for the exact committed draft.
+      - name: uploadId
+        in: query
+        required: false
+        schema: {type: string, format: uuid}
+        description: Optional identifier for transient receiving, saving and committing upload progress.
   /problems/{slug}/files/{fileId}:
     parameters:
     - name: slug
@@ -911,7 +915,7 @@ paths:
     post:
       summary: Stage and atomically upload multiple personal drive files
       parameters:
-        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events.}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events, including multipart receiving bytes.}
       description: |
         One operation and one whole-drive snapshot. JSON requests are limited to a 2 MiB body,
         whether or not an Idempotency-Key is supplied. Multipart requests use repeated `relativePath`
@@ -3019,6 +3023,10 @@ paths:
                 dir:
                   type: string
                   description: Target directory ('' = root).
+                operationId:
+                  type: string
+                  format: uuid
+                  description: Optional operation identity for retrying the same import.
       responses:
         '201':
           description: Created entries (single-item items array carrying path + UUID)
@@ -5840,10 +5848,10 @@ components:
       type: object
       required: [phase]
       properties:
-        phase: {type: string, enum: [downloading, saving, committing]}
+        phase: {type: string, enum: [receiving, downloading, saving, committing]}
         fileIndex: {type: integer, minimum: 1}
         fileCount: {type: integer, minimum: 1}
-        bytes: {type: integer, format: int64, minimum: 0}
+        bytes: {type: integer, format: int64, minimum: 0, description: Inbound HTTP body bytes for receiving; remote response bytes for downloading.}
         totalBytes: {type: integer, format: int64, minimum: 0, description: Omitted when the upstream content length is unknown.}
     "Paste":
       "type": "object"
