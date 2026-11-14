@@ -377,6 +377,15 @@ paths:
         listing before retrying. No automatic retry or idempotency body cache.
 
         Old bytes, versions and history are retained when replacing a path.
+        If-Match must be a positive revision no newer than the current head;
+        stale revisions are rebased against the latest head when the save slot is acquired.
+        Success returns X-HsOJ-Revision for the committed revision and
+        X-HsOJ-Base-Revision for the actual previous revision.
+
+        Requests may receive and validate concurrently. Saves for one problem
+        are queued FIFO within this API process; other problems save independently.
+        The process accepts at most four upload requests at once, including requests
+        receiving, fetching or waiting to save. A waiting request emits queued progress.
 
         '
       security:
@@ -417,6 +426,13 @@ paths:
         '201':
           description: Standard data envelope with items of stored file records including id and path
           in input order: null
+          headers:
+            X-HsOJ-Revision:
+              schema: {type: string}
+              description: Exact committed problem editor revision.
+            X-HsOJ-Base-Revision:
+              schema: {type: string}
+              description: Actual previous editor revision used as the base for this commit.
         '400':
           description: Invalid/duplicate paths or incomplete multipart body; no files stored
         '401':
@@ -425,8 +441,10 @@ paths:
           description: Problem edit permission or verification required
         '413':
           description: Batch exceeds file-byte or request limit; no files stored
+        '409':
+          description: If-Match is newer than the current editor head, or a later chunk reuses this operationId with overlapping paths; no files from this chunk are committed
         '503':
-          description: Storage failure; no files from this request were published
+          description: Storage failure, process upload capacity full, or canceled destination wait; no files from this request were published
           content:
             application/json:
               schema:
@@ -924,6 +942,14 @@ paths:
         multipart framing may add up to 4 MiB. JSON supports
         UTF-8 content, base64 content or vetted temporary-host URLs. Objects are staged first;
         no file registry row or tree prefix is published if any validation/commit fails.
+        Requests may receive and validate concurrently. Saves for one drive owner are queued FIFO
+        within this API process; other owners save independently. At most four upload requests
+        are accepted at once, including requests receiving, fetching or waiting to save. A waiting
+        request emits queued progress.
+        Upload expectedRevision may be stale but cannot be newer than the drive head; uploads rebase
+        on the latest head after acquiring the owner's save slot. Other drive operations keep exact
+        revision checks. Success returns X-HsOJ-Revision for the committed revision and
+        X-HsOJ-Base-Revision for the actual previous revision used as the base.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       requestBody:
@@ -942,10 +968,16 @@ paths:
                 relativePath: {type: array, minItems: 1, maxItems: 500, items: {type: string}}
                 files: {type: array, minItems: 1, maxItems: 500, items: {type: string, format: binary}}
       responses:
-        '201': {description: One committed upload operation, content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}}
+        '201':
+          description: One committed upload operation.
+          headers:
+            X-HsOJ-Revision: {schema: {type: string}, description: Exact committed drive revision.}
+            X-HsOJ-Base-Revision: {schema: {type: string}, description: Actual previous drive revision used as the commit base.}
+          content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}
         '400': {description: Invalid path or metadata; nothing published}
         '409': {description: drive_revision_conflict, path_exists, or operation_id_conflict}
         '413': {description: Request or aggregate file bytes exceed the limit}
+        '503': {description: Process upload capacity is full or the client canceled its destination wait; no files were published. Retry-After is set.}
   /drives/me/operations:
     post:
       summary: Apply one atomic personal drive tree operation
@@ -2982,6 +3014,11 @@ paths:
 
         rejected). Same-path replace semantics apply.
 
+        External fetching and validation complete before joining the problem''s
+        FIFO save queue. A positive If-Match revision no newer than the head is
+        accepted; stale uploads are rebased at commit time. The response reports
+        the exact committed revision and the previous revision used as its base.
+
         '
       security:
       - bearerAuth: []
@@ -3030,10 +3067,21 @@ paths:
       responses:
         '201':
           description: Created entries (single-item items array carrying path + UUID)
+          headers:
+            X-HsOJ-Revision:
+              schema: {type: string}
+              description: Exact committed problem editor revision.
+            X-HsOJ-Base-Revision:
+              schema: {type: string}
+              description: Actual previous editor revision used as the commit base.
         '400':
           description: Invalid URL/name or disallowed host
         '404':
           description: Problem not found
+        '409':
+          description: If-Match is newer than the current editor head, or a later chunk reuses this operationId with overlapping paths; no files from this import are committed
+        '503':
+          description: Storage failure, process upload capacity full, or canceled destination wait; no files from this request were published
   /problems/{slug}/files/{fileId}/extract:
     post:
       summary: Extract an archive into the problem file space
@@ -5848,7 +5896,7 @@ components:
       type: object
       required: [phase]
       properties:
-        phase: {type: string, enum: [receiving, downloading, saving, committing]}
+        phase: {type: string, enum: [receiving, downloading, queued, saving, committing], description: queued means the receive or fetch completed and this upload is waiting for its destination's save slot.}
         fileIndex: {type: integer, minimum: 1}
         fileCount: {type: integer, minimum: 1}
         bytes: {type: integer, format: int64, minimum: 0, description: Inbound HTTP body bytes for receiving; remote response bytes for downloading.}

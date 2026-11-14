@@ -35,6 +35,11 @@ type driveStagedContent struct {
 }
 
 func (s *Server) driveEntriesRequest(w http.ResponseWriter, r *http.Request) {
+	releaseIngress, ok := s.acquireUploadIngress(w, r)
+	if !ok {
+		return
+	}
+	defer releaseIngress()
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mediaType == "multipart/form-data" {
 		s.driveEntriesMultipart(w, r)
@@ -283,6 +288,11 @@ func (s *Server) commitDriveUploads(w http.ResponseWriter, r *http.Request, expe
 
 func (s *Server) commitDriveUploadsProgress(w http.ResponseWriter, r *http.Request, expected int64, opID uuid.UUID, directory string, files []driveStagedContent, uploadID uuid.UUID, progress bool) {
 	actor, _ := s.auth.ContextUser(r.Context())
+	release, queueErr := s.acquireUploadDestination(w, r, actor.ID, uploadID, "drive:"+actor.ID.String(), progress)
+	if queueErr != nil {
+		return
+	}
+	defer release()
 	staged := make([]storage.FileRecord, 0, len(files))
 	additions := make([]storage.TreeEntry, 0, len(files))
 	if progress {
@@ -305,6 +315,10 @@ func (s *Server) commitDriveUploadsProgress(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
+	}
+	if result.Revision > 0 {
+		w.Header().Set("X-HsOJ-Revision", strconv.FormatInt(result.Revision, 10))
+		w.Header().Set("X-HsOJ-Base-Revision", strconv.FormatInt(result.Revision-1, 10))
 	}
 	httpx.Write(w, r, http.StatusCreated, result)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"hsoj/internal/platform/httpx"
+	"hsoj/internal/storage"
 )
 
 const maxIdempotentRequestBody = 2 * 1024 * 1024
@@ -85,6 +86,10 @@ func (s *Server) withIdempotency(next http.Handler) http.Handler {
 
 		recorder := &idempotencyResponseWriter{header: http.Header{}}
 		next.ServeHTTP(recorder, r)
+		// Problem upload revision middleware wraps this recorder and updates its
+		// receipt after storage commits. Copy that receipt into the cached response
+		// while keeping If-Match validation ahead of idempotency replay.
+		setEditorRevisionHeaders(recorder.header, storage.ProblemWriteReceiptFromContext(r.Context()))
 		now := time.Now().UTC()
 		s.idempotency.mu.Lock()
 		if recorder.status >= 200 && recorder.status < 500 {

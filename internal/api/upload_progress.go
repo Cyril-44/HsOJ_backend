@@ -22,7 +22,31 @@ type uploadProgress struct {
 	TotalBytes *int64 `json:"totalBytes,omitempty"`
 }
 
+func (s *Server) acquireUploadDestination(w http.ResponseWriter, r *http.Request, actorID, uploadID uuid.UUID, key string, progress bool) (func(), error) {
+	release, err := s.uploadQueue.acquire(r.Context(), key, func() {
+		if progress {
+			s.publishUploadProgress(r.Context(), actorID, uploadID, uploadProgress{Phase: "queued"})
+		}
+	})
+	if err != nil {
+		w.Header().Set("Retry-After", "1")
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "upload_queue_canceled", "upload stopped while waiting for its destination", nil)
+		return nil, err
+	}
+	return release, nil
+}
+
 func progressInt(value int64) *int64 { return &value }
+
+func (s *Server) acquireUploadIngress(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	release, ok := s.uploadQueue.acquireIngress()
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "upload_capacity_full", "upload service is at capacity; retry after an upload completes", nil)
+		return nil, false
+	}
+	return release, true
+}
 
 // receivingBody measures bytes read from the inbound HTTP body (including
 // multipart framing and metadata). Progress is coalesced so a fast or highly

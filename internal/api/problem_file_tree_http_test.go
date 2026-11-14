@@ -14,6 +14,84 @@ import (
 	"hsoj/internal/storage"
 )
 
+func TestProblemUploadHistoryChangesStayWithinGroupedOperation(t *testing.T) {
+	s := fixServer(t)
+	owner, token := fixUser(t, s, "interleaved-upload-history@files.local")
+	slug := mustCreateProblem(t, s, owner, "interleaved-upload-history", uuid.Nil, false, false)
+	groupedOperation := uuid.New()
+	commit := func(operation uuid.UUID, name, content string) {
+		t.Helper()
+		file, err := s.storageService.PrepareProblemFile(context.Background(), owner, slug, name, content, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.storageService.CommitProblemFiles(context.Background(), owner, slug, operation, "upload", "interleaved history fixture", []storage.FileRecord{*file}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(groupedOperation, "a-one.in", "a1")
+	commit(uuid.New(), "middle.in", "b")
+	commit(groupedOperation, "a-two.in", "a2")
+
+	revisions, err := s.problemService.Revisions(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grouped []problem.Revision
+	for _, revision := range revisions {
+		if revision.OperationID == groupedOperation {
+			grouped = append(grouped, revision)
+		}
+	}
+	if len(grouped) != 2 {
+		t.Fatalf("expected two immutable chunks in one operation, got %d", len(grouped))
+	}
+	firstRevisionNo := grouped[0].RevisionNo
+	for _, part := range grouped[1:] {
+		if part.RevisionNo < firstRevisionNo {
+			firstRevisionNo = part.RevisionNo
+		}
+	}
+	for _, revision := range grouped {
+		response := doJSON(t, s, http.MethodGet, "/problems/"+slug+"/history/"+revision.ID.String()+"/files", token, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("history files: %d %s", response.Code, response.Body.String())
+		}
+		var result struct {
+			Data struct {
+				Items   []storage.FileRecord        `json:"items"`
+				Changes []storage.ProblemFileChange `json:"changes"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"a-one.in"}
+		wantItems := 1
+		if revision.RevisionNo > firstRevisionNo {
+			want = []string{"a-one.in", "a-two.in"}
+			wantItems = 3
+		}
+		if len(result.Data.Items) != wantItems {
+			t.Fatalf("manifest snapshot size for revision %d: got %d want %d", revision.RevisionNo, len(result.Data.Items), wantItems)
+		}
+		got := make([]string, 0, len(result.Data.Changes))
+		for _, change := range result.Data.Changes {
+			if change.After != nil {
+				got = append(got, change.After.Path)
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("operation changes at revision %d: got %v want %v", revision.RevisionNo, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("operation changes at revision %d: got %v want %v", revision.RevisionNo, got, want)
+			}
+		}
+	}
+}
+
 func problemTreeHTTPWrite(
 	t *testing.T,
 	s *Server,

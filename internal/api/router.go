@@ -65,7 +65,8 @@ type Server struct {
 	// in tests; the allowlist-enforcing redirect policy always stays.
 	importTransport http.RoundTripper
 	// Database repositories commit mutations and history together.
-	stateStore *store.Store
+	stateStore  *store.Store
+	uploadQueue uploadQueue
 }
 
 // objectStoreAdapter bridges *storage.Service to the judge ObjectStore
@@ -419,7 +420,8 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
-			r.With(s.requireEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
+			r.With(s.requireUploadEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
+			r.With(s.requireUploadEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files/import", s.problemFileImport)
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
@@ -432,7 +434,6 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems/{slug}/files/delete-batch", s.problemFileDeleteBatch)
 				r.Post("/problems/{slug}/files/move-batch", s.problemFileMoveBatch)
 				r.Post("/problems/{slug}/files/{fileId}/extract", s.problemFileExtract)
-				r.Post("/problems/{slug}/files/import", s.problemFileImport)
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency, s.requireRecaptcha("problem_write", true))

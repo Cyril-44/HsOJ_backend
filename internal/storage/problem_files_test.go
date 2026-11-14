@@ -92,6 +92,97 @@ func TestWholeProblemFileHistory(t *testing.T) {
 	}
 }
 
+func TestProblemUploadReceiptRebasesStaleManifestAndReportsPredecessor(t *testing.T) {
+	ctx := context.Background()
+	owner := uuid.New()
+	s, _ := New("", "", "", "", false, nil)
+	slug := "rebase-files"
+	p := wireProblemWorkspace(t, s, nil, owner, slug)
+	prepare := func(name string) FileRecord {
+		f, err := s.PrepareProblemFile(ctx, owner, slug, name, name, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *f
+	}
+	first := &ProblemWriteReceipt{ExpectedRevision: 1}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, first), owner, slug, uuid.New(), "upload", "first", []FileRecord{prepare("a.txt")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if first.Version != 2 || first.BaseVersion != 1 {
+		t.Fatalf("first receipt predecessor: %+v", first)
+	}
+	second := &ProblemWriteReceipt{ExpectedRevision: 1, AllowRebase: true}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, second), owner, slug, uuid.New(), "upload", "stale upload", []FileRecord{prepare("b.txt")}, nil); err != nil {
+		t.Fatalf("stale upload should rebase: %v", err)
+	}
+	if second.Version != 3 || second.BaseVersion != 2 {
+		t.Fatalf("rebased receipt predecessor: %+v", second)
+	}
+	if got := s.ProblemFiles(slug); len(got) != 2 {
+		t.Fatalf("rebased manifest lost unrelated file: %+v", got)
+	}
+	importReceipt := &ProblemWriteReceipt{ExpectedRevision: 1, AllowRebase: true}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, importReceipt), owner, slug, uuid.New(), "import", "stale external link", []FileRecord{prepare("linked.txt")}, nil); err != nil {
+		t.Fatalf("stale import should rebase: %v", err)
+	}
+	if importReceipt.Version != 4 || importReceipt.BaseVersion != 3 {
+		t.Fatalf("rebased import receipt predecessor: %+v", importReceipt)
+	}
+	strict := &ProblemWriteReceipt{ExpectedRevision: 1}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, strict), owner, slug, uuid.New(), "extract", "strict stale", []FileRecord{prepare("c.txt")}, nil); !errors.Is(err, ErrEditorRevisionConflict) {
+		t.Fatalf("stale non-upload operation should remain strict, got %v", err)
+	}
+	if _, err := p.Editor(owner, slug); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProblemUploadReceiptRejectsStaleReplayOfChangedPath(t *testing.T) {
+	ctx := context.Background()
+	owner := uuid.New()
+	s, _ := New("", "", "", "", false, nil)
+	slug := "replay-files"
+	wireProblemWorkspace(t, s, nil, owner, slug)
+	prepare := func(name, contents string) FileRecord {
+		f, err := s.PrepareProblemFile(ctx, owner, slug, name, contents, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *f
+	}
+
+	original := prepare("same.txt", "original")
+	replay := &ProblemWriteReceipt{ExpectedRevision: 1}
+	operation := uuid.New()
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, replay), owner, slug, operation, "upload", "multipart chunk", []FileRecord{original}, nil); err != nil {
+		t.Fatal(err)
+	}
+	staleVersion := replay.BaseVersion
+	if err := s.CommitProblemFiles(ctx, owner, slug, uuid.New(), "upload", "collaborator replacement", []FileRecord{prepare("same.txt", "newer")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	staleReplay := &ProblemWriteReceipt{ExpectedRevision: staleVersion, AllowRebase: true}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, staleReplay), owner, slug, operation, "upload", "replayed multipart chunk", []FileRecord{prepare("same.txt", "original")}, nil); !errors.Is(err, ErrEditorRevisionConflict) {
+		t.Fatalf("stale replay should not overwrite a newer same-path file, got %v", err)
+	}
+
+	// A later chunk under the same operation may still add a distinct path
+	// after an intervening write.
+	disjointOperation := uuid.New()
+	chunkReceipt := &ProblemWriteReceipt{ExpectedRevision: replay.Version + 1}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, chunkReceipt), owner, slug, disjointOperation, "upload", "first chunk", []FileRecord{prepare("chunk-a.txt", "a")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitProblemFiles(ctx, owner, slug, uuid.New(), "upload", "intervening write", []FileRecord{prepare("other.txt", "other")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	disjoint := &ProblemWriteReceipt{ExpectedRevision: chunkReceipt.Version, AllowRebase: true}
+	if err := s.CommitProblemFiles(WithProblemWrite(ctx, disjoint), owner, slug, disjointOperation, "upload", "second chunk", []FileRecord{prepare("chunk-b.txt", "b")}, nil); err != nil {
+		t.Fatalf("disjoint same-operation chunk should rebase: %v", err)
+	}
+}
+
 func TestLiveWholeProblemFileConcurrentSnapshots(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
@@ -137,5 +228,38 @@ func TestLiveWholeProblemFileConcurrentSnapshots(t *testing.T) {
 	}
 	if editor, err := p.Editor(owner, slug); err != nil || editor.Version != 9 {
 		t.Fatal("global head lost operations", err)
+	}
+	// Model two API instances whose uploads both began at the same editor
+	// version. The second must rebase its additions after the first commits.
+	s2 := open()
+	s2.SetProblemFileRevisionHook(p.RecordFileRevision)
+	head, err := p.Editor(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeFile := func(service *Service, name string) FileRecord {
+		f, err := service.PrepareProblemFile(context.Background(), owner, slug, name, name, "text/plain")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *f
+	}
+	firstReceipt := &ProblemWriteReceipt{ExpectedRevision: head.Version}
+	if err := s.CommitProblemFiles(WithProblemWrite(context.Background(), firstReceipt), owner, slug, uuid.New(), "upload", "first SQL upload", []FileRecord{makeFile(s, "sql-a.in")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	staleReceipt := &ProblemWriteReceipt{ExpectedRevision: head.Version, AllowRebase: true}
+	if err := s2.CommitProblemFiles(WithProblemWrite(context.Background(), staleReceipt), owner, slug, uuid.New(), "upload", "rebased SQL upload", []FileRecord{makeFile(s2, "sql-b.in")}, nil); err != nil {
+		t.Fatalf("cross-instance stale upload should rebase: %v", err)
+	}
+	if staleReceipt.Version != head.Version+2 || staleReceipt.BaseVersion != staleReceipt.Version-1 {
+		t.Fatalf("rebased SQL receipt did not report actual predecessor: %+v", staleReceipt)
+	}
+	futureReceipt := &ProblemWriteReceipt{ExpectedRevision: staleReceipt.Version + 1, AllowRebase: true}
+	if err := s2.CommitProblemFiles(WithProblemWrite(context.Background(), futureReceipt), owner, slug, uuid.New(), "upload", "future SQL upload", []FileRecord{makeFile(s2, "sql-future.in")}, nil); !errors.Is(err, ErrEditorRevisionConflict) {
+		t.Fatalf("future expected revision should conflict: %v", err)
+	}
+	if len(open().ProblemFiles(slug)) != 10 {
+		t.Fatal("cross-instance rebase lost file additions")
 	}
 }

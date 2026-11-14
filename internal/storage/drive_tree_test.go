@@ -90,6 +90,36 @@ func TestDriveOperationIdempotencyFingerprint(t *testing.T) {
 	}
 }
 
+func TestDriveStaleUploadRebasesButRenameRemainsStrict(t *testing.T) {
+	ctx := context.Background()
+	service, err := New("", "", "", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uuid.New()
+	put := func(name string) (DriveMutationResult, error) {
+		record, err := service.PrepareUserData(ctx, owner, name, name, "text/plain")
+		if err != nil {
+			return DriveMutationResult{}, err
+		}
+		entry := TreeEntry{ID: record.ID, Path: name, Name: name, Kind: TreeFile, FileID: record.ID, Size: record.Size, CreatedAt: record.CreatedAt, ContentType: record.ContentType, Checksum: record.Checksum}
+		return service.ApplyDriveOperation(ctx, owner, "Owner", 0, uuid.New(), "upload", "", TreeOperation{Action: "upload", Additions: []TreeEntry{entry}}, []FileRecord{*record})
+	}
+	if _, err := put("a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := put("b.txt"); err != nil || got.Revision != 2 {
+		t.Fatalf("stale upload did not rebase: result=%+v err=%v", got, err)
+	}
+	page, err := service.ListDriveEntries(ctx, owner, "Owner", "", "", 1, 50)
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("stale upload lost current entries: page=%+v err=%v", page, err)
+	}
+	if _, err := service.ApplyDriveOperation(ctx, owner, "Owner", 0, uuid.New(), "rename", "stale rename", TreeOperation{Action: "rename", EntryIDs: []string{page.Items[0].ID}, Name: "renamed.txt"}, nil); !errors.Is(err, ErrDriveRevisionConflict) {
+		t.Fatalf("stale rename should remain strict, got %v", err)
+	}
+}
+
 func TestPersonalDriveFoldersPersistAfterLastFileAndKeepIdentityOnMove(t *testing.T) {
 	ctx := context.Background()
 	service, err := New("", "", "", "", false, nil)

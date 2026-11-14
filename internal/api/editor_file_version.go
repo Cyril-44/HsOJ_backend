@@ -14,27 +14,43 @@ type editorVersionWriter struct {
 	receipt *storage.ProblemWriteReceipt
 }
 
-func (w *editorVersionWriter) WriteHeader(status int) {
-	if w.receipt.Version > 0 {
-		w.Header().Set("X-HsOJ-Revision", strconv.Itoa(w.receipt.Version))
+func setEditorRevisionHeaders(header http.Header, receipt *storage.ProblemWriteReceipt) {
+	if receipt == nil {
+		return
 	}
+	if receipt.Version > 0 {
+		header.Set("X-HsOJ-Revision", strconv.Itoa(receipt.Version))
+	}
+	if receipt.BaseVersion > 0 {
+		header.Set("X-HsOJ-Base-Revision", strconv.Itoa(receipt.BaseVersion))
+	}
+}
+
+func (w *editorVersionWriter) WriteHeader(status int) {
+	setEditorRevisionHeaders(w.Header(), w.receipt)
 	w.ResponseWriter.WriteHeader(status)
 }
 func (w *editorVersionWriter) Write(p []byte) (int, error) {
-	if w.receipt.Version > 0 {
-		w.Header().Set("X-HsOJ-Revision", strconv.Itoa(w.receipt.Version))
-	}
+	setEditorRevisionHeaders(w.Header(), w.receipt)
 	return w.ResponseWriter.Write(p)
 }
 func (w *editorVersionWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (s *Server) requireEditorVersion(next http.Handler) http.Handler {
+	return s.requireEditorVersionMode(next, false)
+}
+
+func (s *Server) requireUploadEditorVersion(next http.Handler) http.Handler {
+	return s.requireEditorVersionMode(next, true)
+}
+
+func (s *Server) requireEditorVersionMode(next http.Handler, allowRebase bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		version, err := strconv.Atoi(strings.Trim(r.Header.Get("If-Match"), `"`))
 		if err != nil || version < 1 {
 			httpx.Fail(w, r, 400, "invalid_input", "If-Match must name the current editor revision", nil)
 			return
 		}
-		receipt := &storage.ProblemWriteReceipt{ExpectedRevision: version}
+		receipt := &storage.ProblemWriteReceipt{ExpectedRevision: version, AllowRebase: allowRebase}
 		next.ServeHTTP(&editorVersionWriter{w, receipt}, r.WithContext(storage.WithProblemWrite(r.Context(), receipt)))
 	})
 }

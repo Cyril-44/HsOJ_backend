@@ -248,7 +248,8 @@ func (s *Service) ApplyDriveOperation(ctx context.Context, owner uuid.UUID, disp
 		return plan, err
 	}
 	requestHash := driveOperationFingerprint(expectedRevision, action, reason, op, staged)
-	return s.commitDriveSnapshot(ctx, owner, drive, expectedRevision, operationID, action, reason, requestHash, nil, staged, build)
+	allowRebase := action == "upload" && op.Action == "upload" && len(staged) > 0 && len(op.Additions) > 0
+	return s.commitDriveSnapshot(ctx, owner, drive, expectedRevision, operationID, action, reason, requestHash, nil, staged, allowRebase, build)
 }
 
 func driveOperationFingerprint(expectedRevision int64, action, reason string, op TreeOperation, staged []FileRecord) string {
@@ -316,9 +317,9 @@ func validDriveAction(action string) bool {
 	}
 }
 
-func (s *Service) commitDriveSnapshot(ctx context.Context, owner uuid.UUID, drive Drive, expectedRevision int64, operationID uuid.UUID, action, reason, requestHash string, restoredFrom *uuid.UUID, staged []FileRecord, build drivePlan) (DriveMutationResult, error) {
+func (s *Service) commitDriveSnapshot(ctx context.Context, owner uuid.UUID, drive Drive, expectedRevision int64, operationID uuid.UUID, action, reason, requestHash string, restoredFrom *uuid.UUID, staged []FileRecord, allowRebase bool, build drivePlan) (DriveMutationResult, error) {
 	if s.db == nil {
-		return s.commitDriveSnapshotMemory(owner, drive, expectedRevision, operationID, action, reason, requestHash, restoredFrom, staged, build)
+		return s.commitDriveSnapshotMemory(owner, drive, expectedRevision, operationID, action, reason, requestHash, restoredFrom, staged, allowRebase, build)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -340,7 +341,7 @@ func (s *Service) commitDriveSnapshot(ctx context.Context, owner uuid.UUID, driv
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return DriveMutationResult{}, err
 	}
-	if head != expectedRevision {
+	if expectedRevision > head || head != expectedRevision && !allowRebase {
 		return DriveMutationResult{}, ErrDriveRevisionConflict
 	}
 	current, err := s.driveSnapshot(ctx, tx, uuid.MustParse(drive.ID), head)
@@ -489,7 +490,7 @@ func insertDriveSnapshot(ctx context.Context, tx *sql.Tx, operationID uuid.UUID,
 	return nil
 }
 
-func (s *Service) commitDriveSnapshotMemory(owner uuid.UUID, drive Drive, expected int64, operationID uuid.UUID, action, reason, requestHash string, restoredFrom *uuid.UUID, staged []FileRecord, build drivePlan) (DriveMutationResult, error) {
+func (s *Service) commitDriveSnapshotMemory(owner uuid.UUID, drive Drive, expected int64, operationID uuid.UUID, action, reason, requestHash string, restoredFrom *uuid.UUID, staged []FileRecord, allowRebase bool, build drivePlan) (DriveMutationResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	currentDrive := s.drives[drive.ID]
@@ -504,15 +505,19 @@ func (s *Service) commitDriveSnapshotMemory(owner uuid.UUID, drive Drive, expect
 			return DriveMutationResult{Revision: item.Revision, Items: changedAfterEntries(item.changes)}, nil
 		}
 	}
-	if currentDrive.RevisionNo != expected {
+	if expected > currentDrive.RevisionNo || currentDrive.RevisionNo != expected && !allowRebase {
 		return DriveMutationResult{}, ErrDriveRevisionConflict
 	}
-	plan, err := build(cloneTree(s.driveSnapshots[drive.ID][expected]))
+	base := expected
+	if allowRebase {
+		base = currentDrive.RevisionNo
+	}
+	plan, err := build(cloneTree(s.driveSnapshots[drive.ID][base]))
 	if err != nil {
 		return DriveMutationResult{}, err
 	}
 	if len(plan.Changes) == 0 {
-		return DriveMutationResult{Revision: expected}, nil
+		return DriveMutationResult{Revision: base}, nil
 	}
 	stagedByID := make(map[string]*FileRecord, len(staged))
 	for i := range staged {
@@ -537,7 +542,7 @@ func (s *Service) commitDriveSnapshotMemory(owner uuid.UUID, drive Drive, expect
 	for id, record := range stagedByID {
 		s.files[id] = record
 	}
-	next := expected + 1
+	next := base + 1
 	currentDrive.RevisionNo = next
 	changes := append([]TreeChange{}, plan.Changes...)
 	s.driveSnapshots[drive.ID][next] = cloneTree(plan.Entries)
@@ -617,7 +622,7 @@ func (s *Service) RestoreDriveEntries(ctx context.Context, owner uuid.UUID, disp
 			}
 			return plan, err
 		}
-		return s.commitDriveSnapshotMemory(owner, drive, expectedRevision, operationID, "restore", reason, requestHash, &sourcePointer, nil, build)
+		return s.commitDriveSnapshotMemory(owner, drive, expectedRevision, operationID, "restore", reason, requestHash, &sourcePointer, nil, false, build)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

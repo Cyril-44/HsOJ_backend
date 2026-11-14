@@ -160,12 +160,23 @@ func fileChanges(before, after map[string]FileRecord) []ProblemFileChange {
 	return changes
 }
 
+func operationChangedPaths(changes []ProblemFileChange, paths map[string]bool) bool {
+	for _, change := range changes {
+		if change.Before != nil && paths[change.Before.Path] || change.After != nil && paths[change.After.Path] {
+			return true
+		}
+	}
+	return false
+}
+
 // All live file-space mutations, snapshots and audit events commit together.
 // Immutable object upload is staged first; failures never publish a prefix.
 func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug string, operation uuid.UUID, action, reason string, source *uuid.UUID, staged []FileRecord, guard func(*sql.Tx) error, edit func(map[string]FileRecord, int64, fileQuery) error) error {
 	if actor == uuid.Nil || slug == "" || len(reason) > 2048 || operation == uuid.Nil {
 		return ErrInvalid
 	}
+	receipt := problemReceipt(ctx)
+	allowRebase := receipt != nil && receipt.AllowRebase && (action == "upload" || action == "import") && len(staged) > 0
 	var tx *sql.Tx
 	var before []FileRecord
 	var number int64
@@ -186,8 +197,10 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 			if err != nil {
 				return err
 			}
-			if receipt := problemReceipt(ctx); receipt != nil && receipt.ExpectedRevision != version {
-				return ErrEditorRevisionConflict
+			if receipt != nil {
+				if receipt.ExpectedRevision > version || receipt.ExpectedRevision != version && !allowRebase {
+					return ErrEditorRevisionConflict
+				}
 			}
 		}
 		if guard != nil {
@@ -211,6 +224,37 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		}
 		if err == nil && (priorActor != actor || priorAction != action) {
 			return ErrInvalid
+		}
+		if err == nil {
+			incoming := map[string]bool{}
+			for _, f := range staged {
+				incoming[f.Path] = true
+			}
+			rows, queryErr := tx.QueryContext(ctx, `SELECT changes FROM storage.problem_file_revisions WHERE problem_slug=$1 AND operation_id=$2`, slug, operation)
+			if queryErr != nil {
+				return queryErr
+			}
+			for rows.Next() {
+				var raw []byte
+				if err = rows.Scan(&raw); err != nil {
+					rows.Close()
+					return err
+				}
+				var changes []ProblemFileChange
+				if err = json.Unmarshal(raw, &changes); err != nil {
+					rows.Close()
+					return err
+				}
+				if operationChangedPaths(changes, incoming) {
+					rows.Close()
+					return ErrEditorRevisionConflict
+				}
+			}
+			if err = rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
 		}
 	} else {
 		if guard != nil {
@@ -238,6 +282,15 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		for _, v := range h {
 			if v.Entry.ID == operation && (v.Entry.ActorID != actor || v.Entry.Action != action) {
 				return ErrInvalid
+			}
+		}
+		incoming := map[string]bool{}
+		for _, f := range staged {
+			incoming[f.Path] = true
+		}
+		for _, v := range h {
+			if v.Entry.ID == operation && operationChangedPaths(v.Changes, incoming) {
+				return ErrEditorRevisionConflict
 			}
 		}
 	}
@@ -279,8 +332,11 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		manifest := uuid.New()
 		if s.problemRevisionHook != nil {
 			expected := 0
-			if receipt := problemReceipt(ctx); receipt != nil {
+			if receipt != nil {
 				expected = receipt.ExpectedRevision
+				if allowRebase {
+					expected = 0
+				}
 			}
 			version, conflict, err := s.problemRevisionHook(ctx, nil, actor, slug, manifest, operation, action, reason, expected)
 			if conflict {
@@ -291,6 +347,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 			}
 			if receipt := problemReceipt(ctx); receipt != nil {
 				receipt.Version = version
+				receipt.BaseVersion = version - 1
 			}
 		}
 		for _, f := range staged {
@@ -332,8 +389,11 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	version := 0
 	if s.problemRevisionHook != nil {
 		expected := 0
-		if receipt := problemReceipt(ctx); receipt != nil {
+		if receipt != nil {
 			expected = receipt.ExpectedRevision
+			if allowRebase {
+				expected = 0
+			}
 		}
 		var conflict bool
 		version, conflict, err = s.problemRevisionHook(ctx, tx, actor, slug, revisionID, operation, action, reason, expected)
@@ -349,6 +409,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	}
 	if receipt := problemReceipt(ctx); receipt != nil {
 		receipt.Version = version
+		receipt.BaseVersion = version - 1
 	}
 	return nil
 }

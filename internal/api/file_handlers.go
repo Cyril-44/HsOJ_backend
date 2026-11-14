@@ -153,6 +153,11 @@ const (
 // Validate and stage the whole multipart batch before publishing any records.
 // Each request uses one V3 check, regardless of its number of files.
 func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
+	releaseIngress, ok := s.acquireUploadIngress(w, r)
+	if !ok {
+		return
+	}
+	defer releaseIngress()
 	uploadID, progress := uploadProgressID(w, r)
 	if r.URL.Query().Has("uploadId") && !progress {
 		return
@@ -280,6 +285,15 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "a file part is required", nil)
 		return
 	}
+	release, queueErr := s.acquireUploadDestination(w, r, actor.ID, uploadID, "problem:"+strings.ToLower(slug), progress)
+	if queueErr != nil {
+		return
+	}
+	defer release()
+	if !s.problemService.Can(actor.ID, slug, problem.PermissionEdit) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "problem edit permission required", nil)
+		return
+	}
 	if progress {
 		p := uploadProgress{Phase: "saving", FileCount: len(staged)}
 		if progressBody != nil {
@@ -334,6 +348,11 @@ func (s *Server) problemFileUpload(w http.ResponseWriter, r *http.Request) {
 // (题目文件树的「输入链接」上传)：存为 uploadDir 指定目录下的文件，
 // 名称取 body.name 或 URL basename，路径经 SanitizeRelPath。
 func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
+	releaseIngress, ok := s.acquireUploadIngress(w, r)
+	if !ok {
+		return
+	}
+	defer releaseIngress()
 	uploadID, progress := uploadProgressID(w, r)
 	if r.URL.Query().Has("uploadId") && !progress {
 		return
@@ -399,6 +418,15 @@ func (s *Server) problemFileImport(w http.ResponseWriter, r *http.Request) {
 	contentType := fetched.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
+	}
+	release, queueErr := s.acquireUploadDestination(w, r, actor.ID, uploadID, "problem:"+strings.ToLower(slug), progress)
+	if queueErr != nil {
+		return
+	}
+	defer release()
+	if !s.problemService.Can(actor.ID, slug, problem.PermissionEdit) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "problem edit permission required", nil)
+		return
 	}
 	if progress {
 		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "saving", FileIndex: 1, FileCount: 1, Bytes: progressInt(fetched.Bytes), TotalBytes: progressInt(fetched.Bytes)})

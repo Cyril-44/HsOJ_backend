@@ -132,15 +132,27 @@ func (s *Server) problemHistoryFiles(w http.ResponseWriter, r *http.Request) {
 		s.writeStorageError(w, r, err)
 		return
 	}
-	after, err := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), revision.FileManifestID)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
+	var changes []storage.ProblemFileChange
+	if revision.Action == "files_upload" {
+		changes, err = s.storageService.ProblemFileOperationChanges(r.Context(), chi.URLParam(r, "slug"), revision.OperationID, revision.FileManifestID)
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
+	} else if source == "after" {
+		before, readErr := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), prior)
+		if readErr != nil {
+			s.writeStorageError(w, r, readErr)
+			return
+		}
+		changes = storage.ProblemFileChanges(before, files)
+	} else {
+		after, readErr := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), revision.FileManifestID)
+		if readErr != nil {
+			s.writeStorageError(w, r, readErr)
+			return
+		}
+		changes = storage.ProblemFileChanges(files, after)
 	}
-	before, err := s.storageService.ProblemFilesAt(r.Context(), chi.URLParam(r, "slug"), prior)
-	if err != nil {
-		s.writeStorageError(w, r, err)
-		return
-	}
-	httpx.Write(w, r, 200, map[string]any{"items": files, "changes": storage.ProblemFileChanges(before, after), "revision": revision.RevisionNo, "source": source})
+	httpx.Write(w, r, 200, map[string]any{"items": files, "changes": changes, "revision": revision.RevisionNo, "source": source})
 }
