@@ -185,6 +185,7 @@ func TestSQLAuthAuditLogs(t *testing.T) {
 	}
 
 	events := authEventsSince(t, s, started)
+	requireAuthEvent(t, events, "register_success", "register", "", userID)
 	requireAuthEvent(t, events, "access_token_issued", "register", "", userID)
 	requireAuthEvent(t, events, "login_success", "login", "", userID)
 	requireAuthEvent(t, events, "access_token_issued", "login", "", userID)
@@ -193,6 +194,7 @@ func TestSQLAuthAuditLogs(t *testing.T) {
 	requireAuthEvent(t, events, "login_failure", "login", "", uuid.Nil)
 	requireAuthEvent(t, events, "access_token_issued", "email_change", "", userID)
 	requireAuthEvent(t, events, "access_token_issued", "password_change", "", userID)
+	requireAuthEventIP(t, events, "register_success", "register", "", userID, "203.0.113.9")
 	requireAuthEventIP(t, events, "access_token_issued", "register", "", userID, "203.0.113.9")
 	requireAuthEventIP(t, events, "login_success", "login", "", userID, "203.0.113.10")
 	requireAuthEventIP(t, events, "access_token_issued", "login", "", userID, "203.0.113.10")
@@ -203,6 +205,9 @@ func TestSQLAuthAuditLogs(t *testing.T) {
 	requireAuthEventIP(t, events, "access_token_issued", "email_change", "", userID, "192.0.2.22")
 	requireAuthEventIP(t, events, "access_token_issued", "password_change", "", userID, "192.0.2.23")
 	for _, event := range events {
+		if event.Action == "register_success" && (event.TargetType != "user" || event.TargetID != userID.String() || event.Summary != "用户注册成功") {
+			t.Fatalf("registration event row fields mismatch: %#v", event)
+		}
 		if event.Action == "login_failure" && event.ActorID != uuid.Nil {
 			t.Fatalf("failed login identified an actor: %#v", event)
 		}
@@ -241,7 +246,7 @@ func TestSQLAuthAuditLogs(t *testing.T) {
 	if err := json.Unmarshal(logResponse.Body.Bytes(), &authLog); err != nil {
 		t.Fatal(err)
 	}
-	if !containsString(authLog.Data.AvailableSources, "auth") || !containsAction(authLog.Data.AvailableActions, "auth", "login_success") || !containsAction(authLog.Data.AvailableActions, "user", "email_change") || !containsAction(authLog.Data.AvailableActions, "user", "password_change") || len(authLog.Data.Items) == 0 {
+	if !containsString(authLog.Data.AvailableSources, "auth") || !containsAction(authLog.Data.AvailableActions, "auth", "register_success") || !containsAction(authLog.Data.AvailableActions, "auth", "login_success") || !containsAction(authLog.Data.AvailableActions, "user", "email_change") || !containsAction(authLog.Data.AvailableActions, "user", "password_change") || len(authLog.Data.Items) == 0 {
 		t.Fatalf("auth log catalog/filter missing: %#v", authLog.Data)
 	}
 	plainID, plainToken := fixUser(t, s, uuid.NewString()+"@auth-audit.test")

@@ -82,10 +82,16 @@ func (s *Server) recordMemoryAuthEvent(action string, actor uuid.UUID, ip, flow,
 		detail["rotation"] = rotation
 	}
 	summary := "已签发访问令牌"
-	if action == "login_success" {
+	if action == "register_success" {
+		summary = "用户注册成功"
+	} else if action == "login_success" {
 		summary = "用户登录成功"
 	} else if action == "login_failure" {
 		summary = "用户登录失败"
 	}
-	s.auditLog.Record(audit.SourceAuth, action, actor, "", "", summary, "", detail)
+	targetType, targetID := "", ""
+	if actor != uuid.Nil {
+		targetType, targetID = "user", actor.String()
+	}
+	s.auditLog.Record(audit.SourceAuth, action, actor, targetType, targetID, summary, "", detail)
 }

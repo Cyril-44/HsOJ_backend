@@ -1234,8 +1234,10 @@ paths:
         enabled for direct TLS or a single X-Forwarded-Proto=https value from
         an immediate peer in auth.trusted_proxy_cidrs; plain HTTP is supported
         in every application environment. Registration and access-token
-        issuance are audited transactionally with the new session. Auth audit
-        details contain the resolved IP and the `register` flow only.
+        issuance are audited transactionally with the new session. Successful
+        registration records `register_success` and `access_token_issued` auth
+        events against the new user. Auth audit details contain only the
+        resolved IP and the `register` flow.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -1276,7 +1278,9 @@ paths:
         normal API restarts with unchanged secrets preserve them. Successful
         and failed login checks are audited without the submitted email
         or credential material; session creation and success events commit
-        together.
+        together. Successful and failed checks use `login_success` and
+        `login_failure` auth events; successful login also records
+        `access_token_issued`.
       security: [{recaptchaToken: []}, {}]
       requestBody:
         required: true
@@ -8898,6 +8902,7 @@ components:
                   isActive: {type: boolean}
                   allowPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}}
                   denyPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}}
+                  defaultPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}, description: Allowed bits after clearing this team's explicit overrides. Returned only to permission managers.}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DomainMe:
@@ -9137,6 +9142,7 @@ components:
       properties:
         allowPermissions: {type: array, items: {type: string}, description: Current root-domain explicit allow overrides.}
         denyPermissions: {type: array, items: {type: string}, description: Current root-domain explicit deny overrides.}
+        defaultPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}, description: Allowed bits after clearing root-domain explicit overrides.}
         id: {type: string, format: uuid}
         email: {type: string, format: email}
         displayName: {type: string}

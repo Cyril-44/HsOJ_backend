@@ -744,7 +744,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "email, password and displayName are required", map[string]any{"fields": []string{"email", "password", "displayName"}, "reason": "format"})
 		return
 	}
-	issued, e := s.auth.RegisterSession(r.Context(), auth.AuthRequest{IP: s.auditClientIP(r)}, x.Email, x.Password, x.DisplayName)
+	ip := s.auditClientIP(r)
+	issued, e := s.auth.RegisterSession(r.Context(), auth.AuthRequest{IP: ip}, x.Email, x.Password, x.DisplayName)
 	if errors.Is(e, auth.ErrRegistrationClosed) {
 		httpx.Fail(w, r, 403, "registration_closed", "registration is closed", nil)
 		return
@@ -761,7 +762,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, s.auditClientIP(r), authFlowRegister, "")
+	s.recordMemoryAuthEvent("register_success", issued.User.ID, ip, authFlowRegister, "")
+	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowRegister, "")
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, 201, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }

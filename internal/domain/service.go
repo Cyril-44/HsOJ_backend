@@ -1091,21 +1091,28 @@ func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) De
 			return allow("domain_allow_override")
 		}
 	}
-	if override, ok := s.globalOverrides[actor]; ok { // global override
-		if override.Deny&permission != 0 {
-			return deny("global_deny_override")
-		}
-		if override.Allow&permission != 0 {
-			return allow("global_allow_override")
-		}
+	return resolveDefaultFacts(s.globalOverrides[actor], s.members[domainID][actor], s.hasMember(domainID, actor), func() bool { return s.identities.IsAdmin(actor) }, permission)
+}
+
+func (s *Service) hasMember(domainID, actor uuid.UUID) bool {
+	_, ok := s.members[domainID][actor]
+	return ok
+}
+
+func resolveDefaultFacts(global Override, role Role, member bool, isAdmin func() bool, permission Permission) Decision {
+	if global.Deny&permission != 0 {
+		return deny("global_deny_override")
 	}
-	if role, ok := s.members[domainID][actor]; ok { // domain role baseline
+	if global.Allow&permission != 0 {
+		return allow("global_allow_override")
+	}
+	if member {
 		if roleBaselines[role]&permission != 0 {
 			return allow("domain_role:" + string(role))
 		}
 		return deny("domain_role_missing")
 	}
-	if s.identities.IsAdmin(actor) { // global baseline
+	if isAdmin() {
 		return allow("global_role:admin")
 	}
 	return deny("no_matching_rule")

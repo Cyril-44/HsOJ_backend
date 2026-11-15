@@ -11,12 +11,13 @@ import (
 )
 
 type MemberRow struct {
-	UserID           uuid.UUID `json:"userId"`
-	Role             Role      `json:"role"`
-	DisplayName      string    `json:"displayName"`
-	IsActive         bool      `json:"isActive"`
-	AllowPermissions []string  `json:"allowPermissions"`
-	DenyPermissions  []string  `json:"denyPermissions"`
+	UserID             uuid.UUID `json:"userId"`
+	Role               Role      `json:"role"`
+	DisplayName        string    `json:"displayName"`
+	IsActive           bool      `json:"isActive"`
+	AllowPermissions   []string  `json:"allowPermissions"`
+	DenyPermissions    []string  `json:"denyPermissions"`
+	DefaultPermissions *[]string `json:"defaultPermissions,omitempty"`
 }
 type MemberPage struct {
 	Items    []MemberRow `json:"items"`
@@ -49,7 +50,7 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 				continue
 			}
 			o := overrides[id]
-			result.Items = append(result.Items, MemberRow{id, memberRole, name, s.identities.IsActiveUser(id), o.AllowPermissions, o.DenyPermissions})
+			result.Items = append(result.Items, MemberRow{UserID: id, Role: memberRole, DisplayName: name, IsActive: s.identities.IsActiveUser(id), AllowPermissions: o.AllowPermissions, DenyPermissions: o.DenyPermissions})
 		}
 		sort.Slice(result.Items, func(i, j int) bool {
 			a, b := result.Items[i], result.Items[j]
@@ -61,6 +62,20 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 		result.Total = len(result.Items)
 		start := min((page-1)*size, len(result.Items))
 		result.Items = result.Items[start:min(start+size, len(result.Items))]
+		if s.identities.IsActiveUser(actor) && (s.identities.IsAdmin(actor) || s.IsDomainAdmin(team, actor)) {
+			ids := make([]uuid.UUID, 0, len(result.Items))
+			for _, item := range result.Items {
+				ids = append(ids, item.UserID)
+			}
+			_, effective, err := s.PermissionSettingsForUsers(ctx, team, ids)
+			if err != nil {
+				return result, err
+			}
+			for i := range result.Items {
+				permissions := effective[result.Items[i].UserID]
+				result.Items[i].DefaultPermissions = &permissions
+			}
+		}
 		return result, nil
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
@@ -68,11 +83,14 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 		return result, err
 	}
 	defer tx.Rollback()
-	var exists, allowed bool
+	var exists, allowed, canManage bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM domain.domains WHERE parent_id='' AND id=$1 AND deleted_at IS NULL AND data->>'kind'='team'),
  EXISTS(SELECT 1 FROM auth.users u WHERE u.id=$2 AND u.is_active AND (u.role='admin' OR EXISTS(
  SELECT 1 FROM domain.members m WHERE m.parent_id=$1 AND m.id=u.id::text AND m.deleted_at IS NULL AND NOT EXISTS(
- SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL))))`, team.String(), actor).Scan(&exists, &allowed)
+ SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)))),
+ EXISTS(SELECT 1 FROM auth.users u WHERE u.id=$2 AND u.is_active AND (u.role='admin' OR EXISTS(
+ SELECT 1 FROM domain.members m WHERE m.parent_id=$1 AND m.id=u.id::text AND m.deleted_at IS NULL AND m.data#>>'{}' IN ('admin','super_admin','owner') AND NOT EXISTS(
+ SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL))))`, team.String(), actor).Scan(&exists, &allowed, &canManage)
 	if err != nil {
 		return result, err
 	}
@@ -115,6 +133,20 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 	}
 	if err = rows.Close(); err != nil {
 		return result, err
+	}
+	if canManage {
+		ids := make([]uuid.UUID, 0, len(result.Items))
+		for _, item := range result.Items {
+			ids = append(ids, item.UserID)
+		}
+		_, effective, err := s.permissionSettingsForUsers(ctx, tx, team, ids)
+		if err != nil {
+			return result, err
+		}
+		for i := range result.Items {
+			permissions := effective[result.Items[i].UserID]
+			result.Items[i].DefaultPermissions = &permissions
+		}
 	}
 	return result, tx.Commit()
 }

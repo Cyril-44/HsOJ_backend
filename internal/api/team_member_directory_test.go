@@ -33,8 +33,10 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var ordinaryID uuid.UUID
+	var ordinaryToken string
 	for i := 0; i < 7; i++ {
-		u, _, err := s.auth.Register(uuid.NewString()+"@example.test", "password1234", fmt.Sprintf("Member %d", i))
+		u, accessToken, err := s.auth.Register(uuid.NewString()+"@example.test", "password1234", fmt.Sprintf("Member %d", i))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,6 +47,16 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 		if err = s.domainService.ChangeMemberRole(owner, team.ID, u.ID, role); err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			ordinaryID = u.ID
+			ordinaryToken = accessToken
+		}
+	}
+	if _, err := s.domainService.BatchUpdatePermissions(owner, team.ID, "domain", []domain.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"problem.create"}}}, "local deny"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.domainService.BatchUpdatePermissions(admin, team.ID, "global", []domain.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"blog.create"}}}, "global deny"); err != nil {
+		t.Fatal(err)
 	}
 	path := "/teams/" + team.ID.String() + "/members"
 	read := func(query, credential string, want int) domain.MemberPage {
@@ -70,6 +82,21 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 	admins := read("?role=admin&q=Member", token, 200)
 	if admins.Total != 1 || admins.Items[0].Role != domain.RoleAdmin {
 		t.Fatal("role filter mismatch", admins)
+	}
+	managerPage := read("?q="+ordinaryID.String(), token, 200)
+	if len(managerPage.Items) != 1 || managerPage.Items[0].DefaultPermissions == nil {
+		t.Fatal("manager response omitted defaults")
+	}
+	defaultSet := map[string]bool{}
+	for _, code := range *managerPage.Items[0].DefaultPermissions {
+		defaultSet[code] = true
+	}
+	if !defaultSet["problem.create"] || defaultSet["blog.create"] {
+		t.Fatal("reset defaults did not preserve role/global precedence", defaultSet)
+	}
+	normalMember := read("?q="+ordinaryID.String(), ordinaryToken, 200)
+	if len(normalMember.Items) != 1 || normalMember.Items[0].DefaultPermissions != nil {
+		t.Fatal("ordinary member received manager-only defaults")
 	}
 	empty := read("?page=100", token, 200)
 	if empty.Total != 8 || len(empty.Items) != 0 {

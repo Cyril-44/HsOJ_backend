@@ -42,16 +42,22 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	for _, user := range users {
 		ids = append(ids, user.ID)
 	}
-	overrides := s.domainService.OverridesForUsers(domain.GlobalDomainID, ids)
+	overrides, defaults, err := s.domainService.PermissionSettingsForUsers(r.Context(), domain.GlobalDomainID, ids)
+	if err != nil {
+		slog.Error("admin effective permission projection failed", "error", err)
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "user list could not be loaded", nil)
+		return
+	}
 	type adminUserView struct {
 		auth.AdminUser
-		AllowPermissions []string `json:"allowPermissions"`
-		DenyPermissions  []string `json:"denyPermissions"`
+		AllowPermissions   []string `json:"allowPermissions"`
+		DenyPermissions    []string `json:"denyPermissions"`
+		DefaultPermissions []string `json:"defaultPermissions"`
 	}
 	items := make([]adminUserView, 0, len(users))
 	for _, user := range users {
 		value := overrides[user.ID]
-		items = append(items, adminUserView{user, value.AllowPermissions, value.DenyPermissions})
+		items = append(items, adminUserView{user, value.AllowPermissions, value.DenyPermissions, defaults[user.ID]})
 	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"items": items, "total": total, "page": page, "pageSize": pageSize,

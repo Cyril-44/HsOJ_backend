@@ -100,6 +100,9 @@ func (s *Service) sqlRegisterRequest(ctx context.Context, req AuthRequest, email
 		if err != nil {
 			return IssuedSession{}, err
 		}
+		if err := insertAuthEvent(ctx, tx, "register_success", u.ID, req, "register", ""); err != nil {
+			return IssuedSession{}, err
+		}
 		if err := insertAuthEvent(ctx, tx, "access_token_issued", u.ID, req, "register", ""); err != nil {
 			return IssuedSession{}, err
 		}
@@ -260,6 +263,8 @@ func insertAuthEvent(ctx context.Context, tx *sql.Tx, action string, actor uuid.
 
 func authEventSummary(action string) string {
 	switch action {
+	case "register_success":
+		return "用户注册成功"
 	case "login_success":
 		return "用户登录成功"
 	case "login_failure":

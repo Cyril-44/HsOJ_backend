@@ -106,6 +106,32 @@ func TestAuthorizePrecedence(t *testing.T) {
 	}
 }
 
+func TestDefaultPermissionsIgnoreLocalOverridesAndKeepGlobalGates(t *testing.T) {
+	service, identities, team, owner, _, _, member := newTeamFixture(t)
+	if _, err := service.BatchUpdatePermissions(owner, team.ID, "domain", []BatchPermissionUpdate{{UserID: member, Deny: []string{"problem.create"}}}, "local deny"); err != nil {
+		t.Fatal(err)
+	}
+	platformAdmin := identities.add("platform")
+	identities.admins[platformAdmin] = true
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "global", []BatchPermissionUpdate{{UserID: member, Deny: []string{"blog.create"}}}, "global deny"); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := service.PermissionSettingsForUsers(t.Context(), team.ID, []uuid.UUID{member})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]bool{}
+	for _, code := range got[member] {
+		set[code] = true
+	}
+	if !set["problem.create"] {
+		t.Fatal("local deny must be ignored when calculating reset defaults")
+	}
+	if set["blog.create"] {
+		t.Fatal("global deny must remain after local overrides are cleared")
+	}
+}
+
 func TestJoinByUUIDFlows(t *testing.T) {
 	service, identities, _, owner, _, _, _ := newTeamFixture(t)
 
