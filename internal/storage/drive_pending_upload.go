@@ -214,7 +214,7 @@ func (s *Service) StageDriveUpload(ctx context.Context, owner, operationID uuid.
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		key := owner.String() + ":" + operationID.String()
-		if prev, ok := s.drivePendingUploads[key]; ok && prev.Expires.After(time.Now()) {
+		if prev, ok := s.drivePendingUploads[key]; ok && (prev.Expires.After(time.Now()) || prev.TerminalHash != "") {
 			if prev.Fingerprint != fingerprint {
 				return ErrDriveOperationConflict
 			}
@@ -247,7 +247,7 @@ func (s *Service) StageDriveUpload(ctx context.Context, owner, operationID uuid.
 	if err = tx.QueryRowContext(ctx, `SELECT id FROM storage.drives WHERE owner_id=$1 FOR UPDATE`, owner).Scan(&driveID); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM storage.drive_pending_uploads WHERE expires_at<=now() AND terminal_hash IS NULL`); err != nil {
+	if _, err = tx.ExecContext(ctx, `DELETE FROM storage.drive_pending_uploads WHERE owner_id=$1 AND expires_at<=now() AND terminal_hash IS NULL`, owner); err != nil {
 		return err
 	}
 	var pendingOwner uuid.UUID
