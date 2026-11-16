@@ -455,6 +455,10 @@ paths:
         stale revisions are rebased against the latest head when the save slot is acquired.
         Success returns X-HsOJ-Revision for the committed revision and
         X-HsOJ-Base-Revision for the actual previous revision.
+        The API allows up to 24 hours per upload request, shared by body receipt,
+        outbound URL downloads, destination queue waits and storage. Upstream/CDN
+        limits are independent; this does not guarantee a single Cloudflare Pages
+        connection remains open for 24 hours.
 
         Requests may receive and validate concurrently. Saves for one problem
         are queued FIFO within this API process; other problems save independently.
@@ -1024,6 +1028,10 @@ paths:
         on the latest head after acquiring the owner's save slot. Other drive operations keep exact
         revision checks. Success returns X-HsOJ-Revision for the committed revision and
         X-HsOJ-Base-Revision for the actual previous revision used as the base.
+        The API allows up to 24 hours per upload request, shared by body receipt,
+        outbound URL downloads, destination queue waits and storage. Upstream/CDN
+        limits are independent; this does not guarantee a single Cloudflare Pages
+        connection remains open for 24 hours.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       requestBody:
@@ -3096,6 +3104,10 @@ paths:
         FIFO save queue. A positive If-Match revision no newer than the head is
         accepted; stale uploads are rebased at commit time. The response reports
         the exact committed revision and the previous revision used as its base.
+        The API allows up to 24 hours per request, shared by outbound download,
+        destination queue waits and storage. Upstream/CDN limits are independent;
+        this does not guarantee a single Cloudflare Pages connection remains open
+        for 24 hours.
 
         '
       security:
@@ -3506,6 +3518,8 @@ paths:
       description: |
         Requires login. The server assigns the UUID and owner from the bearer token.
         Object keys are plain UUIDs. Assets are exempt from CAPTCHA.
+        Each direct JSON upload request has a shared budget of up to 24 hours
+        for body receipt and storage. Upstream/CDN request limits are independent.
         Upload testdata through /files/upload with problem edit permission and
         reCAPTCHA v3 action file_write. Provide exactly one of content (UTF-8) or
         contentBase64 (binary). Use /drives/me/entries for personal userdata files.
@@ -3553,6 +3567,9 @@ paths:
         category and problemSlug must precede the file. Permissions and CAPTCHA
         are checked before reading file bytes, so slow uploads do not expire
         a token while the server waits for the file.
+        The API allows up to 24 hours for the complete request. Upstream/CDN
+        connection limits are independent; this does not guarantee a single
+        Cloudflare Pages connection remains open for 24 hours.
         Not idempotency-cached (bodies exceed the idempotency body cap);
         do not send Idempotency-Key.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
@@ -3584,13 +3601,19 @@ paths:
         Hosts are the current platform-admin-managed root-domain set. Each root
         permits itself and dot-delimited subdomains; an empty set disables imports.
         HTTPS initial URLs, rewrites and redirects are checked against that set.
-        DNS is resolved by the API and transports connect or tunnel only to
-        validated public IP literals, including through SOCKS5H; TLS identity
-        remains the original hostname. Import proxy errors never fall back to
+        DNS is resolved by the API and private or mixed answers are rejected.
+        Direct, HTTP(S) CONNECT and SOCKS5 routes connect or tunnel only to
+        validated public IP literals. SOCKS5H sends the checked hostname to the
+        configured proxy for resolution and connection; the proxy must block
+        private destinations. TLS identity remains the original hostname.
+        Import proxy errors never fall back to
         direct access. Content is stored exactly like POST /files (same categories,
         registry record, MinIO bucket and testdata policy). Same CAPTCHA rules as
         POST /files: testdata requires v3 file_write, assets are exempt. Supports
-        Idempotency-Key; errors never expose proxy configuration.
+        Idempotency-Key; errors never expose proxy configuration. The API allows
+        up to 24 hours per request, shared by the download and destination save.
+        Upstream/CDN limits are independent; this does not guarantee a single
+        Cloudflare Pages connection remains open for 24 hours.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
       parameters:
@@ -3631,6 +3654,10 @@ paths:
   /uploads/{uploadId}/events:
     get:
       summary: Stream transient upload progress
+      description: |
+        Streams transient progress for a separately authenticated upload request.
+        The upload request may run for up to 24 hours; this SSE connection has its
+        own lifetime and may reconnect while the upload continues.
       security: [{bearerAuth: []}]
       parameters:
         - {name: uploadId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -3790,6 +3817,10 @@ paths:
         file <=64 MiB, total <=128 MiB, at most 1064 files. The response contains
         at most 1 KiB of UTF-8 preview per file; execution always uses full bytes.
         No problem, statement, cloud-drive node or catalog entry is created.
+        The API allows up to 24 hours per request, shared by body receipt,
+        outbound URL downloads and storage. Upstream/CDN limits are independent;
+        this does not guarantee a single Cloudflare Pages connection remains
+        open for 24 hours.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: submission, operation: temporary_files, minScore: 0.50}
       requestBody:

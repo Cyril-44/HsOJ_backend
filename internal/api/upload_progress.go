@@ -177,7 +177,7 @@ func (s *Server) uploadEvents(w http.ResponseWriter, r *http.Request) {
 	writeEvent(w, flusher, "stream.open", map[string]any{})
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
-	lifetime := time.NewTimer(10 * time.Minute)
+	lifetime := time.NewTimer(uploadTimeout)
 	defer lifetime.Stop()
 	messages := sub.Channel()
 	for {

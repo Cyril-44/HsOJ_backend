@@ -24,7 +24,7 @@ const (
 	importUserAgent    = "Mozilla/5.0 (compatible; HsOJ-importer/1.0)"
 	importMaxBytes     = 200 << 20 // 200 MiB
 	importMaxRedirects = 4
-	importTimeout      = 5 * time.Minute
+	uploadTimeout      = 24 * time.Hour
 )
 
 func hostAllowed(host string, allowedDomains []string) bool {
@@ -78,7 +78,7 @@ func importClientWith(transport http.RoundTripper, allowedDomains []string) *htt
 		transport = rejectImportTransport{}
 	}
 	return &http.Client{
-		Timeout:   importTimeout,
+		Timeout:   uploadTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			req.Header.Del("Referer")

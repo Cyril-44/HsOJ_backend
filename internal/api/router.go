@@ -438,8 +438,8 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
-			r.With(s.requireUploadEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
-			r.With(s.requireUploadEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files/import", s.problemFileImport)
+			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
+			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files/import", s.problemFileImport)
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
@@ -497,11 +497,11 @@ func (s *Server) Router() http.Handler {
 			// Streaming multipart upload: same rules as POST /files but without
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
 			// it deliberately sits outside the withIdempotency group.
-			r.Post("/files/upload", s.uploadFileMultipart)
-			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
+			r.With(withUploadTimeout(uploadTimeout)).Post("/files/upload", s.uploadFileMultipart)
+			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("submission", true)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
 			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary", s.createTemporarySubmission)
 			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
+				r.Use(withUploadTimeout(uploadTimeout), s.withIdempotency)
 				r.Post("/files", s.uploadFile)
 				r.Post("/files/import", s.importFile)
 			})
@@ -512,7 +512,7 @@ func (s *Server) Router() http.Handler {
 			// snapshot; multipart uploads stage bytes before their single commit.
 			r.Get("/drives/me", s.driveMe)
 			r.Get("/drives/me/entries", s.driveEntriesList)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/entries", s.driveEntriesRequest)
+			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("file_write", true)).Post("/drives/me/entries", s.driveEntriesRequest)
 			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/operations", s.driveOperation)
 			r.Get("/drives/me/history", s.driveHistory)
 			r.Get("/drives/me/history/{operationId}", s.driveHistoryDetail)
@@ -591,7 +591,7 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("submission", true))
-				r.Post("/submissions", s.createSubmission)
+				r.With(withMultipartUploadTimeout(uploadTimeout)).Post("/submissions", s.createSubmission)
 				r.Post("/submissions/{submissionId}/fork", s.forkTemporarySubmission)
 				r.Patch("/submissions/{submissionId}/sharing", s.submissionSharing)
 				r.Group(func(r chi.Router) {

@@ -19,9 +19,10 @@ import (
 	"hsoj/internal/platform/config"
 )
 
-// newImportTransport pins each HTTPS connection to a locally resolved public
-// address. The standard Transport still performs TLS verification against the
-// request hostname after DialContext returns the direct connection or tunnel.
+// newImportTransport validates a locally resolved public address for each
+// HTTPS connection. SOCKS5H sends the validated hostname to the trusted proxy
+// for its own resolution; other routes connect to the validated address. The
+// standard Transport still verifies TLS against the request hostname.
 func newImportTransport(cfg config.Config) (http.RoundTripper, error) {
 	proxyURL, err := cfg.FileImportProxyURL()
 	if err != nil {
@@ -32,6 +33,12 @@ func newImportTransport(cfg config.Config) (http.RoundTripper, error) {
 	base.DisableKeepAlives = true
 	base.ForceAttemptHTTP2 = false
 	base.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{}
+	} else {
+		base.TLSClientConfig = base.TLSClientConfig.Clone()
+	}
+	base.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -43,9 +50,19 @@ func newImportTransport(cfg config.Config) (http.RoundTripper, error) {
 		if err != nil || port != "443" {
 			return nil, fmt.Errorf("import destination is invalid")
 		}
-		ips, err := resolvePublicImportIPs(ctx, host)
+		normalizedHost, err := normalizeImportDomain(host)
+		if err != nil {
+			return nil, fmt.Errorf("import destination is invalid")
+		}
+		ips, err := resolvePublicImportIPs(ctx, normalizedHost)
 		if err != nil {
 			return nil, err
+		}
+		if proxyURL != nil && proxyURL.Scheme == "socks5h" {
+			// SOCKS5H resolves and connects once inside the trusted proxy. Local
+			// answers are still checked above, but repeating this same hostname
+			// request for every answer would not select those individual peers.
+			return dialImportProxy(ctx, network, proxyURL, net.JoinHostPort(normalizedHost, port))
 		}
 		var last error
 		for i, ip := range ips {
@@ -64,7 +81,7 @@ func newImportTransport(cfg config.Config) (http.RoundTripper, error) {
 			if proxyURL == nil {
 				conn, err = dialIP(attemptCtx, network, ip, port)
 			} else {
-				conn, err = dialImportProxy(attemptCtx, network, proxyURL, ip, port)
+				conn, err = dialImportProxy(attemptCtx, network, proxyURL, net.JoinHostPort(ip.String(), port))
 			}
 			attemptCancel()
 			if err == nil {
@@ -132,7 +149,7 @@ func dialIP(ctx context.Context, network string, ip net.IP, port string) (net.Co
 	return (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 }
 
-func dialImportProxy(ctx context.Context, network string, u *url.URL, ip net.IP, port string) (net.Conn, error) {
+func dialImportProxy(ctx context.Context, network string, u *url.URL, destination string) (net.Conn, error) {
 	proxyHost := u.Hostname()
 	proxyPort := u.Port()
 	if proxyPort == "" {
@@ -158,7 +175,7 @@ func dialImportProxy(ctx context.Context, network string, u *url.URL, ip net.IP,
 		if !ok {
 			return nil, fmt.Errorf("import proxy does not support cancellation")
 		}
-		return cd.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		return cd.DialContext(ctx, network, destination)
 	}
 	conn, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(proxyHost, proxyPort))
 	if err != nil {
@@ -186,7 +203,7 @@ func dialImportProxy(ctx context.Context, network string, u *url.URL, ip net.IP,
 		stopDeadline = context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 		defer stopDeadline()
 	}
-	connect := net.JoinHostPort(ip.String(), port)
+	connect := destination
 	if _, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", connect, connect); err != nil {
 		return nil, fmt.Errorf("import proxy negotiation failed")
 	}
