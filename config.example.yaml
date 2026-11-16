@@ -85,3 +85,9 @@ recaptcha:
   proxy: ""                     # 留空直连；RECAPTCHA_PROXY，可用 http/https/socks5/socks5h URL
   verify_url: https://www.google.com/recaptcha/api/siteverify
   v3_min_score: 0.5             # v3 最低分数阈值（0~1）
+
+# 外链文件下载代理（仅影响外链导入，不影响 reCAPTCHA 或其他 HTTP 请求）
+# FILE_IMPORT_PROXY 环境变量覆盖此值；显式空值表示直连。
+file_import:
+  proxy: ""
+  # proxy: http://127.0.0.1:7890 # 示例；凭据请放在环境变量/Secret 中

@@ -74,6 +74,9 @@ func importFixture(t *testing.T, stub *importStub, captcha bool) (*Server, strin
 		cfg.RecaptchaV3MinScore = 0.5
 	}
 	s := New(cfg)
+	s.importDomainSource = func(context.Context) ([]string, error) {
+		return []string{"0x0.st", "pixeldrain.com", "file.io", "s.ee", "tmpfile.link", "tempfilestorage.link", "tfdl.net"}, nil
+	}
 	if stub != nil {
 		s.importTransport = stub
 	}
@@ -278,16 +281,17 @@ func TestImportFromTempHostErrors(t *testing.T) {
 }
 
 func TestImportHostAllowlist(t *testing.T) {
+	allowed := []string{"0x0.st", "pixeldrain.com", "file.io", "s.ee", "tmpfile.link", "tfdl.net"}
 	for _, host := range []string{
 		"0x0.st", "pixeldrain.com", "www.pixeldrain.com", "file.io", "www.file.io",
 		"s.ee", "www.s.ee", "tmpfile.link", "d.tmpfile.link", "d1.tfdl.net", "d10.tfdl.net",
 	} {
-		if !hostAllowed(host) {
+		if !hostAllowed(host, allowed) {
 			t.Fatalf("host %q must be allowed", host)
 		}
 	}
 	for _, host := range []string{"example.com", "evil-0x0.st", "0x0.st.evil.com", "pixeldrain.com.evil.com", "tfdl.net.evil.com", "localhost", "127.0.0.1"} {
-		if hostAllowed(host) {
+		if hostAllowed(host, allowed) {
 			t.Fatalf("host %q must be rejected", host)
 		}
 	}

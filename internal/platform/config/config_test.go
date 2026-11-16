@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -352,5 +353,37 @@ func TestRecaptchaProxyURL(t *testing.T) {
 		if _, err := (Config{RecaptchaProxy: proxy}).RecaptchaProxyURL(); err == nil {
 			t.Error("invalid proxy accepted")
 		}
+	}
+}
+
+func TestFileImportProxyOverrideCanClearYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("file_import:\n  proxy: 'http://user:secret@proxy.example:8080'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	t.Setenv("FILE_IMPORT_PROXY", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FileImportProxy != "" {
+		t.Fatalf("empty environment override did not clear YAML: %q", cfg.FileImportProxy)
+	}
+}
+
+func TestFileImportProxyURLValidation(t *testing.T) {
+	for _, raw := range []string{"", "http://proxy.example", "https://user:pass@proxy.example:443", "socks5://proxy.example:1080", "socks5h://proxy.example:1080"} {
+		if _, err := (Config{FileImportProxy: raw}).FileImportProxyURL(); err != nil {
+			t.Errorf("valid proxy rejected: %v", err)
+		}
+	}
+	for _, raw := range []string{"proxy.example:80", "ftp://proxy.example", "http://proxy.example:0", "http://proxy.example/path", "http://proxy.example?x=y"} {
+		if _, err := (Config{FileImportProxy: raw}).FileImportProxyURL(); err == nil {
+			t.Errorf("invalid proxy accepted: %q", raw)
+		}
+	}
+	if _, err := (Config{FileImportProxy: "http://u:secret@proxy.example:0"}).FileImportProxyURL(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatal("invalid proxy error exposed credentials")
 	}
 }

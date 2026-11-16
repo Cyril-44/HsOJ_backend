@@ -29,6 +29,7 @@ type Config struct {
 	RecaptchaV2SiteKey, RecaptchaV2SecretKey                   string
 	RecaptchaV3SiteKey, RecaptchaV3SecretKey                   string
 	RecaptchaProxy                                             string
+	FileImportProxy                                            string
 	RecaptchaV3MinScore                                        float64
 }
 
@@ -57,6 +58,9 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("RECAPTCHA_V2_SECRET_KEY and RECAPTCHA_V3_SECRET_KEY are required when reCAPTCHA is enabled")
 	}
 	if _, err := cfg.RecaptchaProxyURL(); err != nil {
+		return Config{}, err
+	}
+	if _, err := cfg.FileImportProxyURL(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -115,6 +119,9 @@ type fileConfig struct {
 		VerifyURL        string   `yaml:"verify_url"`
 		V3MinScore       float64  `yaml:"v3_min_score"`
 	} `yaml:"recaptcha"`
+	FileImport struct {
+		Proxy string `yaml:"proxy"`
+	} `yaml:"file_import"`
 }
 
 func applyFile(cfg *Config, path string) error {
@@ -201,6 +208,7 @@ func applyFile(cfg *Config, path string) error {
 	cfg.RecaptchaV3SiteKey = f.Recaptcha.V3SiteKey
 	cfg.RecaptchaV3SecretKey = f.Recaptcha.V3SecretKey
 	cfg.RecaptchaProxy = f.Recaptcha.Proxy
+	cfg.FileImportProxy = f.FileImport.Proxy
 	if f.Recaptcha.VerifyURL != "" {
 		cfg.RecaptchaVerifyURL = f.Recaptcha.VerifyURL
 	}
@@ -252,6 +260,9 @@ func applyEnv(cfg *Config) {
 	}
 	if proxy, ok := os.LookupEnv("RECAPTCHA_PROXY"); ok {
 		cfg.RecaptchaProxy = proxy
+	}
+	if proxy, ok := os.LookupEnv("FILE_IMPORT_PROXY"); ok {
+		cfg.FileImportProxy = proxy
 	}
 	cfg.RecaptchaEnabled = envBool("RECAPTCHA_ENABLED", cfg.RecaptchaEnabled)
 	cfg.RecaptchaVerifyURL = env("RECAPTCHA_VERIFY_URL", cfg.RecaptchaVerifyURL)
@@ -425,4 +436,36 @@ func (cfg Config) RecaptchaProxyURL() (*url.URL, error) {
 	default:
 		return nil, fmt.Errorf("recaptcha.proxy scheme must be http, https, socks5 or socks5h")
 	}
+}
+
+// FileImportProxyURL returns nil for direct connections. Errors never include
+// the configured URL because it may contain proxy credentials.
+func (cfg Config) FileImportProxyURL() (*url.URL, error) {
+	return parseProxyURL("file_import.proxy", cfg.FileImportProxy)
+}
+
+func parseProxyURL(field, raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Hostname() == "" || u.Opaque != "" || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("%s must be an absolute proxy URL with a host and optional port", field)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("%s scheme must be http, https, socks5 or socks5h", field)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Port() != "" {
+		p, err := strconv.Atoi(u.Port())
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("%s has an invalid port", field)
+		}
+	}
+	if strings.Contains(u.Host, "\\") {
+		return nil, fmt.Errorf("%s has an invalid authority", field)
+	}
+	return u, nil
 }

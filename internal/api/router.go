@@ -64,6 +64,8 @@ type Server struct {
 	// importTransport overrides the external temp-host fetcher's transport
 	// in tests; the allowlist-enforcing redirect policy always stays.
 	importTransport http.RoundTripper
+	// importDomainSource is a test-only seam; production reads the latest SQL revision.
+	importDomainSource func(context.Context) ([]string, error)
 	// Database repositories commit mutations and history together.
 	stateStore  *store.Store
 	uploadQueue uploadQueue
@@ -111,6 +113,10 @@ func NewWithError(cfg config.Config) (*Server, error) {
 }
 
 func newServer(cfg config.Config) (server *Server, err error) {
+	importTransport, err := newImportTransport(cfg)
+	if err != nil {
+		return nil, err
+	}
 	client, err := redisconn.New(cfg.RedisURL)
 	if err != nil {
 		return nil, err
@@ -265,6 +271,16 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	if _, err := captchaSettings.Current(context.Background()); err != nil {
 		return nil, fmt.Errorf("initialize recaptcha settings: %w", err)
 	}
+	if businessDB != nil {
+		var importDomainsJSON string
+		if err := businessDB.QueryRowContext(context.Background(), `SELECT to_json(domains)::text FROM storage.file_import_domain_revisions ORDER BY revision_no DESC LIMIT 1`).Scan(&importDomainsJSON); err != nil {
+			return nil, fmt.Errorf("initialize file import domains: %w", err)
+		}
+		var importDomains []string
+		if err := json.Unmarshal([]byte(importDomainsJSON), &importDomains); err != nil || importDomains == nil {
+			return nil, fmt.Errorf("initialize file import domains: invalid current revision")
+		}
+	}
 	translator := translate.NewDatabase(businessDB, 3,
 		func(ctx context.Context, job translate.Job) error {
 			content := job.Content
@@ -306,7 +322,8 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
 		ipLocations: ipLocations,
 		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
-		stateStore: stateStore,
+		stateStore:      stateStore,
+		importTransport: importTransport,
 	}
 	if stateStore != nil {
 		service, err := social.New(stateStore.DB, client)
@@ -351,6 +368,7 @@ func (s *Server) Router() http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
 			r.Use(s.protectApiRecaptcha)
+			r.Get("/files/import/domains", s.fileImportDomainsPublic)
 			r.Post("/security/recaptcha/{action}", s.recaptchaReadProof)
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
@@ -505,6 +523,10 @@ func (s *Server) Router() http.Handler {
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
+				r.Get("/admin/file-import-domains/revisions", s.adminFileImportDomainsHistory)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Put("/admin/file-import-domains", s.updateFileImportDomains)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/file-import-domains/revisions/{revisionNo}/restore", s.restoreFileImportDomains)
 				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
 				r.Get("/admin/users", s.adminListUsers)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)

@@ -93,6 +93,7 @@ var Catalog = []Operation{
 	op("user_manage", "admin", "admin", "PATCH", "/admin/users/.*", true),
 	op("login_settings", "admin", "admin", "PATCH,POST", "/admin/auth/settings(/.*)?", true),
 	op("recaptcha_settings", "admin", "admin", "PUT,POST", "/admin/recaptcha(/.*)?", true),
+	op("file_import_domains_settings", "admin", "admin", "PUT,POST", "/admin/file-import-domains(/.*)?", true),
 	op("operation_rollback", "admin", "admin", "POST", "/admin/operations/[^/]+/rollback", true),
 	op("llm_settings", "admin", "admin", "POST,PUT", "/admin/llm(/.*)?", false),
 	op("translation_manage", "admin", "admin", "POST,PUT", "/admin/translate/.*", false),

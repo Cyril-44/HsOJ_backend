@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"hsoj/internal/problem"
 	"net/http"
@@ -19,6 +20,9 @@ import (
 func fixServer(t *testing.T) *Server {
 	t.Helper()
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
+	s.importDomainSource = func(context.Context) ([]string, error) {
+		return []string{"0x0.st", "pixeldrain.com", "file.io", "s.ee", "tmpfile.link", "tempfilestorage.link", "tfdl.net"}, nil
+	}
 	closeFixture(t, s)
 	sinkBootstrapAdmin(t, s)
 	return s

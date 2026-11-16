@@ -7,6 +7,7 @@ CREATE SCHEMA IF NOT EXISTS auth;
 CREATE SCHEMA IF NOT EXISTS storage;
 CREATE SCHEMA IF NOT EXISTS audit;
 
+
 CREATE TABLE IF NOT EXISTS audit.events (
  id uuid PRIMARY KEY, source text NOT NULL, action text NOT NULL, actor_id uuid NOT NULL,
  target_type text NOT NULL DEFAULT '', target_id text NOT NULL DEFAULT '',
@@ -60,6 +61,21 @@ CREATE INDEX IF NOT EXISTS content_floor_revisions_page ON content.floor_revisio
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS storage.file_import_domain_revisions (
+ revision_no integer PRIMARY KEY CHECK (revision_no > 0),
+ domains text[] NOT NULL CHECK (cardinality(domains) <= 128),
+ changed_by uuid NOT NULL,
+ reason text NOT NULL DEFAULT '',
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE TRIGGER immutable_file_import_domain_revisions
+ BEFORE UPDATE OR DELETE ON storage.file_import_domain_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+INSERT INTO storage.file_import_domain_revisions(revision_no,domains,changed_by,reason)
+ VALUES (1, ARRAY['0x0.st','file.io','pixeldrain.com','s.ee','tempfilestorage.link','tfdl.net','tmpfile.link'],
+ '00000000-0000-0000-0000-000000000000','Initial external file import host allowlist')
+ ON CONFLICT (revision_no) DO NOTHING;
 
 -- Accounts, sessions and profile revisions are queried directly.
 CREATE TABLE IF NOT EXISTS auth.users (

@@ -21,11 +21,11 @@
   "expectedRevision": 4,
   "directory": "",
   "files": [{"name": "资料/说明.txt", "content": "文本", "contentType": "text/plain"}],
-  "urls": [{"url": "https://approved-temp-host.example/file", "name": "资料/附件.pdf"}]
+  "urls": [{"url": "https://configured-import-domain.example/file", "name": "资料/附件.pdf"}]
 }
 ```
 
-`files` 和 `urls` 可单独或同时提供。直接文件的 `name` 是相对路径；`content` 和 `contentBase64` 必须且只能提供一个。链接导入沿用临时文件主机 allowlist。每批最多 500 个文件、累计 200 MiB。JSON 请求体上限为 2 MiB；大文件批次改用 multipart，文件内容总量仍限 200 MiB，multipart 封装额外允许最多 4 MiB。
+`files` 和 `urls` 可单独或同时提供。直接文件的 `name` 是相对路径；`content` 和 `contentBase64` 必须且只能提供一个。链接导入必须匹配服务端当前管理员维护的外链导入域名；前端不得硬编码域名列表，可请求 `GET /files/import/domains` 显示当前根域名（根域名也匹配点分隔子域名，空列表代表禁用）。每批最多 500 个文件、累计 200 MiB。JSON 请求体上限为 2 MiB；大文件批次改用 multipart，文件内容总量仍限 200 MiB，multipart 封装额外允许最多 4 MiB。
 
 文件夹拖放使用 multipart：发送 `expectedRevision`，然后对每个文件按顺序发送一个 `relativePath` 文本字段和紧随其后的 `files` 文件字段。`relativePath` 可包含文件夹路径，`files` 的文件名应等于该路径的 basename。整批在一个快照事务中提交。
 

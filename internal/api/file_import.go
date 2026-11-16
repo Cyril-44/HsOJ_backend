@@ -17,24 +17,8 @@ import (
 	"hsoj/internal/storage"
 )
 
-// External temp-host imports: the user uploads a file to a free host, hands
-// the backend the link, and the server pulls the bytes and re-stores them
-// through the normal registry path (same records, policies and MinIO bucket
-// as a direct upload).  Only https links to the vetted hosts below are ever
-// fetched — the allowlist is the SSRF boundary, and redirects must stay
-// inside it.
-
-// importHostAllowlist lists registrable domains; any subdomain is allowed.
-// Extend here (plus docs + tests) when a provider grows a new CDN host.
-var importHostAllowlist = []string{
-	"0x0.st",
-	"pixeldrain.com",
-	"file.io",
-	"s.ee",
-	"tmpfile.link",
-	"tempfilestorage.link", // tmpfile archive CDN (zip*.tempfilestorage.link)
-	"tfdl.net",             // d1..d10.tfdl.net — tmpfile.link's per-filetype CDN
-}
+// External imports are authorized by a PostgreSQL-backed, versioned domain
+// catalog. Each fetch takes one snapshot and applies it to all redirects.
 
 const (
 	importUserAgent    = "Mozilla/5.0 (compatible; HsOJ-importer/1.0)"
@@ -43,10 +27,14 @@ const (
 	importTimeout      = 5 * time.Minute
 )
 
-func hostAllowed(host string) bool {
-	host = strings.ToLower(host)
-	for _, allowed := range importHostAllowlist {
-		if host == allowed || strings.HasSuffix(host, "."+allowed) {
+func hostAllowed(host string, allowedDomains []string) bool {
+	normalized, err := normalizeImportDomain(host)
+	if err != nil {
+		return false
+	}
+	for _, allowed := range allowedDomains {
+		allowed, err := normalizeImportDomain(allowed)
+		if err == nil && (normalized == allowed || strings.HasSuffix(normalized, "."+allowed)) {
 			return true
 		}
 	}
@@ -85,26 +73,40 @@ func (e *importError) Error() string { return e.message }
 // importClientWith builds the fetcher.  The allowlist-enforcing redirect
 // policy is part of the client itself — callers may only swap the underlying
 // transport (tests), never the redirect rules.
-func importClientWith(transport http.RoundTripper) *http.Client {
+func importClientWith(transport http.RoundTripper, allowedDomains []string) *http.Client {
+	if transport == nil {
+		transport = rejectImportTransport{}
+	}
 	return &http.Client{
 		Timeout:   importTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			req.Header.Del("Referer")
 			if len(via) >= importMaxRedirects {
 				return fmt.Errorf("more than %d redirects", importMaxRedirects)
 			}
-			if req.URL.Scheme != "https" || req.URL.User != nil || (req.URL.Port() != "" && req.URL.Port() != "443") || !hostAllowed(req.URL.Hostname()) {
+			if req.URL.Scheme != "https" || req.URL.User != nil || (req.URL.Port() != "" && req.URL.Port() != "443") || !hostAllowed(req.URL.Hostname(), allowedDomains) {
 				return &importError{400, "import_invalid_url",
-					fmt.Sprintf("provider redirects to host %q which is not on the import allowlist", req.URL.Hostname()),
-					map[string]any{"field": "url", "host": req.URL.Hostname(), "reason": "redirect"}}
+					"provider redirect is not allowed",
+					map[string]any{"field": "url", "reason": "redirect"}}
 			}
 			return nil
 		},
 	}
 }
 
-func (s *Server) importHTTPClient() *http.Client {
-	return importClientWith(s.importTransport)
+type rejectImportTransport struct{}
+
+func (rejectImportTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("guarded import transport is unavailable")
+}
+
+type importRequestContextKey struct{}
+type importContextTransport struct{ next http.RoundTripper }
+
+func (t importContextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := context.WithValue(req.Context(), importRequestContextKey{}, req.Context())
+	return t.next.RoundTrip(req.Clone(ctx))
 }
 
 type importFetch struct {
@@ -122,22 +124,36 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 }
 
 func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
+	domains, err := s.currentImportDomains(ctx)
+	if err != nil {
+		return nil, &importError{503, "database_error", "unable to load import policy", nil}
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, &importError{400, "import_invalid_url", "url does not parse", map[string]any{"field": "url", "reason": "format"}}
 	}
-	if parsed.Scheme != "https" || parsed.User != nil || (parsed.Port() != "" && parsed.Port() != "443") || !hostAllowed(parsed.Hostname()) {
+	if parsed.Scheme != "https" || parsed.User != nil || (parsed.Port() != "" && parsed.Port() != "443") || !hostAllowed(parsed.Hostname(), domains) {
 		return nil, &importError{400, "import_invalid_url",
-			"url must be an https link to one of the supported temp-file hosts: " + strings.Join(importHostAllowlist, ", "),
-			map[string]any{"field": "url", "reason": "host", "host": parsed.Hostname()}}
+			"url must be an https link to an enabled download host",
+			map[string]any{"field": "url", "reason": "host"}}
 	}
 	target := resolveImportURL(parsed)
+	if target.Scheme != "https" || target.User != nil || (target.Port() != "" && target.Port() != "443") || !hostAllowed(target.Hostname(), domains) {
+		return nil, &importError{400, "import_invalid_url", "rewritten download destination is not allowed", map[string]any{"field": "url", "reason": "host"}}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, &importError{400, "import_invalid_url", "url does not build", map[string]any{"field": "url", "reason": "format"}}
 	}
 	req.Header.Set("User-Agent", importUserAgent)
-	resp, err := s.importHTTPClient().Do(req)
+	transport := s.importTransport
+	if transport == nil {
+		transport, err = newImportTransport(s.cfg)
+		if err != nil {
+			return nil, &importError{502, "import_unreachable", "download transport is unavailable", map[string]any{"field": "url"}}
+		}
+	}
+	resp, err := importClientWith(importContextTransport{next: transport}, domains).Do(req)
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
@@ -148,9 +164,9 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 			if errors.Is(uerr.Err, context.DeadlineExceeded) || errors.Is(uerr.Err, context.Canceled) {
 				return nil, &importError{502, "import_unreachable", "provider download timed out", map[string]any{"field": "url", "host": target.Hostname()}}
 			}
-			return nil, &importError{502, "import_unreachable", "provider unreachable: " + uerr.Err.Error(), map[string]any{"field": "url", "host": target.Hostname()}}
+			return nil, &importError{502, "import_unreachable", "provider unreachable", map[string]any{"field": "url"}}
 		}
-		return nil, &importError{502, "import_unreachable", "provider unreachable: " + err.Error(), map[string]any{"field": "url"}}
+		return nil, &importError{502, "import_unreachable", "provider unreachable", map[string]any{"field": "url"}}
 	}
 	defer resp.Body.Close()
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -186,7 +202,7 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 	}
 	content, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, &importError{502, "import_unreachable", "download interrupted: " + err.Error(), map[string]any{"field": "url", "host": host}}
+		return nil, &importError{502, "import_unreachable", "download interrupted", map[string]any{"field": "url"}}
 	}
 	if int64(len(content)) > importMaxBytes {
 		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes}}

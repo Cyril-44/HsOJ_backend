@@ -29,6 +29,7 @@ real configuration file to its operating-system owner (`0600`).
 | Judge | `judge.jobs_stream`, `judge.results_stream` | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
 | reCAPTCHA | enabled flag, exact `allowed_hostnames`, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY`, `RECAPTCHA_ALLOWED_HOSTNAMES` |
+| File import | `file_import.proxy` (download requests only) | `FILE_IMPORT_PROXY` |
 | Audit GeoIP | `audit.geoip_ipv4_path`, `audit.geoip_ipv6_path` | `AUDIT_GEOIP_IPV4_PATH`, `AUDIT_GEOIP_IPV6_PATH` |
 
 ## Login persistence and proxy protocol
@@ -85,6 +86,18 @@ accepts HTTP, HTTPS, SOCKS5 and SOCKS5H proxy URLs. Empty means direct, ignoring
 system HTTP proxy variables; an explicitly empty `RECAPTCHA_PROXY` also clears
 the YAML proxy. Invalid proxy URLs stop startup, and proxy/request failures
 reject the protected request without retrying directly.
+
+`file_import.proxy` (`FILE_IMPORT_PROXY`) applies only to external file downloads. It accepts `http`, `https`, `socks5` and `socks5h` proxy URLs, matching the reCAPTCHA proxy protocol support. The environment variable overrides YAML; an explicitly empty value selects direct connections and ignores `HTTP_PROXY`/`HTTPS_PROXY` globally for these downloads. Invalid proxy configuration stops API startup, and a proxy error never falls back to direct access. Put proxy credentials in an environment variable or secret store, not YAML. The proxy address is never returned to the administrator/browser or included in error text.
+
+Each fetch snapshots the current administrator-managed import domains once and applies that set to the initial URL, any URL rewrite and every redirect. Targets must use HTTPS on port 443 and match a configured ASCII DNS/ACE root or its dot-delimited subdomain. DNS resolution happens in the API; transports connect or tunnel only to validated public IP literals, including with SOCKS5H, while TLS verifies the original hostname. The proxy may be trusted private infrastructure. Link imports require local DNS and public egress; API startup and direct uploads do not require Internet access.
+
+The initial domain list is seeded by `db/migrations/file-import-domains.sql` as SQL data (seven default roots); it is not a YAML option. Fresh installs already include these roots in `db/schema.sql`. For an existing installation, stop the API and apply that additive migration as the database owner before replacing the live API; it changes no business data beyond seeding this scoped setting. No runtime compatibility reader is provided. `GET /admin/file-import-domains` and its revisions endpoint use the dynamic `/admin` `admin_read` policy (action `read`); `GET /files/import/domains` is bearer-authenticated and explicitly uncatalogued/no CAPTCHA. To configure an outbound proxy, the sample YAML may use either an empty/direct value or an example local proxy URL:
+
+```yaml
+file_import:
+  proxy: "" # direct; FILE_IMPORT_PROXY overrides this value
+  # proxy: http://127.0.0.1:7890 # example only; keep credentials in a secret
+```
 
 `RECAPTCHA_V3_MIN_SCORE` must be between 0 and 1. The middleware uses this
 threshold with the expected route action for v3 verification. Route policy

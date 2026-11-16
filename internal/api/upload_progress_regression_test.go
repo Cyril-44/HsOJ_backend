@@ -56,6 +56,7 @@ func TestFetchImportObservedReportsBytesBeforeEOF(t *testing.T) {
 			s := &Server{importTransport: importResponseTransport{response: &http.Response{
 				StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: tc.length,
 			}}}
+			s.importDomainSource = func(context.Context) ([]string, error) { return []string{"0x0.st"}, nil }
 			updates := make(chan [2]int64, 8)
 			done := make(chan error, 1)
 			go func() {
@@ -100,6 +101,7 @@ func TestFetchImportObservedRejectsOversizedContentLength(t *testing.T) {
 	s := &Server{importTransport: importResponseTransport{response: &http.Response{
 		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), ContentLength: importMaxBytes + 1,
 	}}}
+	s.importDomainSource = func(context.Context) ([]string, error) { return []string{"0x0.st"}, nil }
 	_, err := s.fetchImportObserved(context.Background(), "https://0x0.st/file", "", nil)
 	var importErr *importError
 	if err == nil || !errors.As(err, &importErr) || importErr.code != "import_too_large" || importErr.status != http.StatusRequestEntityTooLarge {

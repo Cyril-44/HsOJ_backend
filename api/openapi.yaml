@@ -187,6 +187,80 @@ paths:
         "403": {description: Administrator or verification required}
         "404": {description: Revision not found}
         "409": {description: history_conflict — current revision changed}
+  /admin/file-import-domains:
+    get:
+      summary: Read the current external file import domain settings
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: read, operation: admin_read}
+      responses:
+        '200': {description: Current settings revision, content: {application/json: {schema: {$ref: '#/components/schemas/FileImportDomainsRevisionEnvelope'}}}}
+        '401': {description: Bearer token required}
+        '403': {description: Platform administrator required}
+        '503': {description: Database unavailable}
+    put:
+      summary: Update the external file import domains
+      description: Domains are canonical ASCII DNS/ACE names; each grants the root and dot-delimited subdomains. Empty disables external imports. If the canonical submitted set is unchanged, the current revision is returned without adding history. A stale base revision returns history_conflict.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: admin, operation: file_import_domains_settings}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FileImportDomainsUpdateRequest'}
+      responses:
+        '200': {description: Current revision (unchanged canonical domains) or newly appended revision, content: {application/json: {schema: {$ref: '#/components/schemas/FileImportDomainsRevisionEnvelope'}}}}
+        '400': {description: Invalid domains or missing reason}
+        '401': {description: Bearer token required}
+        '403': {description: Platform administrator or CAPTCHA verification required}
+        '409': {description: history_conflict — current revision changed}
+        '503': {description: Database unavailable}
+  /admin/file-import-domains/revisions:
+    get:
+      summary: Page immutable external file import domain history
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: read, operation: admin_read}
+      parameters:
+        - {name: before, in: query, required: false, description: Exclusive revision number cursor, schema: {type: integer, minimum: 1}}
+      responses:
+        '200': {description: Newest first, at most 20 revisions, content: {application/json: {schema: {$ref: '#/components/schemas/FileImportDomainsHistoryEnvelope'}}}}
+        '401': {description: Bearer token required}
+        '403': {description: Platform administrator required}
+        '503': {description: Database unavailable}
+  /admin/file-import-domains/revisions/{revisionNo}/restore:
+    post:
+      summary: Restore domains by appending a new settings revision
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: admin, operation: file_import_domains_settings}
+      parameters:
+        - {name: revisionNo, in: path, required: true, schema: {type: integer, minimum: 1}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FileImportDomainsRestoreRequest'}
+      responses:
+        '200': {description: Newly appended restored revision, content: {application/json: {schema: {$ref: '#/components/schemas/FileImportDomainsRevisionEnvelope'}}}}
+        '400': {description: Missing reason or invalid base revision}
+        '401': {description: Bearer token required}
+        '403': {description: Platform administrator or CAPTCHA verification required}
+        '404': {description: Revision not found}
+        '409': {description: history_conflict — current revision changed}
+        '503': {description: Database unavailable}
+  /files/import/domains:
+    get:
+      summary: Read domains currently allowed for external file imports
+      description: Authenticated, no CAPTCHA. The response is not cacheable. Includes only root domains; each also permits its dot-delimited subdomains.
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Current effective import roots
+          headers:
+            Cache-Control: {schema: {type: string, example: no-store}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/FileImportDomainsPublicEnvelope'}}}
+        '401': {description: Bearer token required}
+        '503': {description: Database unavailable}
   /security/recaptcha/{action}:
     post:
       summary: Exchange one verified V3 token for a short-lived read proof
@@ -940,7 +1014,7 @@ paths:
         text fields immediately before the matching `files` part; the path is canonical and may
         include folders. Each request is limited to 500 files and 200 MiB total file content;
         multipart framing may add up to 4 MiB. JSON supports
-        UTF-8 content, base64 content or vetted temporary-host URLs. Objects are staged first;
+        UTF-8 content, base64 content or URLs matching the current server-managed import domains. Objects are staged first;
         no file registry row or tree prefix is published if any validation/commit fails.
         Requests may receive and validate concurrently. Saves for one drive owner are queued FIFO
         within this API process; other owners save independently. At most four upload requests
@@ -3009,8 +3083,8 @@ paths:
               $ref: '#/components/schemas/ProblemPublishRequest'
   /problems/{slug}/files/import:
     post:
-      summary: Import an allowlisted URL into the problem file space
-      description: 'Server-side fetch of a temp-host link (same allowlist/SSRF boundary as
+      summary: Import an external URL into the problem file space
+      description: 'Server-side fetch of a URL matching the administrator-managed import domains (same SSRF boundary as
 
         POST /files/import) stored into the file tree at `{dir}/{name}`
 
@@ -3507,20 +3581,16 @@ paths:
       summary: Import a file from a supported free temp-file host by link
       description: |
         Requires login.  The caller uploads the file to one of the supported
-        hosts (0x0.st, pixeldrain.com, file.io, s.ee, tmpfile.link — including
-        their download CDNs, including *.tempfilestorage.link and *.tfdl.net)
-        and hands the backend the https link; the server
-        downloads it and stores it exactly like POST /files would (same
-        categories, registry record, MinIO bucket, testdata download policy).
-        Pixeldrain viewer links (/u/{id}, /l/{id}) are resolved to the direct
-        API URL automatically; other links must already be direct downloads —
-        a link that answers with an HTML page is rejected with
-        import_html_page.  Only https links to the allowlisted hosts are
-        fetched and redirects must stay inside the allowlist; every download
-        failure is surfaced with a dedicated import_* error code (see
-        docs/error-codes.md).  Same CAPTCHA rules as POST /files: testdata
-        requires reCAPTCHA v3 file_write, assets are exempt.  Supports the
-        Idempotency-Key header.
+        Hosts are the current platform-admin-managed root-domain set. Each root
+        permits itself and dot-delimited subdomains; an empty set disables imports.
+        HTTPS initial URLs, rewrites and redirects are checked against that set.
+        DNS is resolved by the API and transports connect or tunnel only to
+        validated public IP literals, including through SOCKS5H; TLS identity
+        remains the original hostname. Import proxy errors never fall back to
+        direct access. Content is stored exactly like POST /files (same categories,
+        registry record, MinIO bucket and testdata policy). Same CAPTCHA rules as
+        POST /files: testdata requires v3 file_write, assets are exempt. Supports
+        Idempotency-Key; errors never expose proxy configuration.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
       parameters:
@@ -3539,7 +3609,7 @@ paths:
                 url:
                   type: string
                   format: uri
-                  description: https direct link on an allowlisted host (max size 200 MiB; one-time-download hosts like file.io are consumed by this import).
+                  description: HTTPS URL whose host matches the current configured import roots (max size 200 MiB).
                 name:
                   type: string
                   maxLength: 200
@@ -3714,8 +3784,8 @@ paths:
       description: |
         Requires global submission.create. One verification covers all files,
         optional URL imports, and ZIP expansion. UUIDs belong only to the actor
-        (userdata category). Supports direct HTTPS links from the existing import
-        allowlist, including tempfilestorage.link. ZIP entries must be regular
+        (userdata category). Supports direct HTTPS links matching the current
+        server-managed import domains. ZIP entries must be regular
         files with plain names (no directories, paths or links). Each expanded
         file <=64 MiB, total <=128 MiB, at most 1064 files. The response contains
         at most 1 KiB of UTF-8 preview per file; execution always uses full bytes.
@@ -5789,6 +5859,60 @@ components:
       name: X-Recaptcha-Token
       description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+    FileImportDomainsRevision:
+      type: object
+      required: [revisionNo, domains, changedBy, reason, createdAt]
+      properties:
+        revisionNo: {type: integer, minimum: 1}
+        domains: {type: array, maxItems: 128, items: {type: string}}
+        changedBy: {type: string, format: uuid}
+        reason: {type: string}
+        createdAt: {type: string, format: date-time}
+    FileImportDomainsRevisionEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/FileImportDomainsRevision'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    FileImportDomainsPublicEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [domains]
+          properties:
+            domains: {type: array, items: {type: string}}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    FileImportDomainsHistoryEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items: {type: array, maxItems: 20, items: {$ref: '#/components/schemas/FileImportDomainsRevision'}}
+            nextBefore: {type: integer, minimum: 1}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    FileImportDomainsUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [domains, baseRevisionNo, reason]
+      properties:
+        domains: {type: array, maxItems: 128, items: {type: string}}
+        baseRevisionNo: {type: integer, minimum: 1}
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    FileImportDomainsRestoreRequest:
+      type: object
+      additionalProperties: false
+      required: [baseRevisionNo, reason]
+      properties:
+        baseRevisionNo: {type: integer, minimum: 1}
+        reason: {type: string, minLength: 1, maxLength: 2048}
     ProblemSet:
       type: object
       required: [id, name, description, isPublic, version, canEdit, canViewScores, createdAt, updatedAt]
