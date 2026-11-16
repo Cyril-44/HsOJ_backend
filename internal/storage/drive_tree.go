@@ -348,6 +348,15 @@ func (s *Service) commitDriveSnapshot(ctx context.Context, owner uuid.UUID, driv
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return DriveMutationResult{}, err
 	}
+	if action == "upload" {
+		var pending bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM storage.drive_pending_uploads WHERE owner_id=$1 AND operation_id=$2)`, owner, operationID).Scan(&pending); err != nil {
+			return DriveMutationResult{}, err
+		}
+		if pending {
+			return DriveMutationResult{}, ErrDrivePendingUpload
+		}
+	}
 	if expectedRevision > head || head != expectedRevision && !allowRebase {
 		return DriveMutationResult{}, ErrDriveRevisionConflict
 	}
@@ -510,6 +519,11 @@ func (s *Service) commitDriveSnapshotMemory(owner uuid.UUID, drive Drive, expect
 				return DriveMutationResult{}, ErrDriveOperationConflict
 			}
 			return DriveMutationResult{Revision: item.Revision, Items: changedAfterEntries(item.changes)}, nil
+		}
+	}
+	if action == "upload" {
+		if _, exists := s.drivePendingUploads[owner.String()+":"+operationID.String()]; exists {
+			return DriveMutationResult{}, ErrDrivePendingUpload
 		}
 	}
 	if expected > currentDrive.RevisionNo || currentDrive.RevisionNo != expected && !allowRebase {

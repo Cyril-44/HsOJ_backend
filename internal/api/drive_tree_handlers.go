@@ -311,7 +311,50 @@ func (s *Server) commitDriveUploadsProgress(w http.ResponseWriter, r *http.Reque
 	if progress {
 		s.publishUploadProgress(r.Context(), actor.ID, uploadID, uploadProgress{Phase: "committing", FileCount: len(files)})
 	}
-	result, err := s.storageService.ApplyDriveOperation(r.Context(), actor.ID, actor.DisplayName, expected, opID, "upload", "", storage.TreeOperation{Action: "upload", DestinationPath: directory, Additions: additions}, staged)
+	var result storage.DriveMutationResult
+	var err error
+	_, pendingErr := s.storageService.PendingDriveUpload(r.Context(), actor.ID, opID)
+	if pendingErr == nil {
+		if stageErr := s.storageService.StageDriveUpload(r.Context(), actor.ID, opID, expected, directory, additions, staged); stageErr != nil {
+			s.writeStorageError(w, r, stageErr)
+			return
+		}
+		var conflict *storage.DriveUploadConflict
+		result, conflict, err = s.storageService.ApplyPendingDriveUpload(r.Context(), actor.ID, actor.DisplayName, opID, nil)
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
+		if conflict != nil {
+			writeDriveUploadConflict(w, r, opID, conflict)
+			return
+		}
+	} else if !errors.Is(pendingErr, storage.ErrNotFound) {
+		s.writeStorageError(w, r, pendingErr)
+		return
+	} else {
+		result, err = s.storageService.ApplyDriveOperation(r.Context(), actor.ID, actor.DisplayName, expected, opID, "upload", "", storage.TreeOperation{Action: "upload", DestinationPath: directory, Additions: additions}, staged)
+	}
+	if err != nil {
+		if !errors.Is(err, storage.ErrTreeCollision) && !errors.Is(err, storage.ErrDrivePendingUpload) {
+			s.writeStorageError(w, r, err)
+			return
+		}
+		if stageErr := s.storageService.StageDriveUpload(r.Context(), actor.ID, opID, expected, directory, additions, staged); stageErr != nil {
+			s.writeStorageError(w, r, stageErr)
+			return
+		}
+		var conflict *storage.DriveUploadConflict
+		result, conflict, err = s.storageService.ApplyPendingDriveUpload(r.Context(), actor.ID, actor.DisplayName, opID, nil)
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return
+		}
+		if conflict != nil {
+			writeDriveUploadConflict(w, r, opID, conflict)
+			return
+		}
+	}
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
@@ -319,6 +362,62 @@ func (s *Server) commitDriveUploadsProgress(w http.ResponseWriter, r *http.Reque
 	if result.Revision > 0 {
 		w.Header().Set("X-HsOJ-Revision", strconv.FormatInt(result.Revision, 10))
 		w.Header().Set("X-HsOJ-Base-Revision", strconv.FormatInt(result.Revision-1, 10))
+	}
+	httpx.Write(w, r, http.StatusCreated, result)
+}
+
+func writeDriveUploadConflict(w http.ResponseWriter, r *http.Request, operationID uuid.UUID, conflict *storage.DriveUploadConflict) {
+	httpx.Fail(w, r, http.StatusConflict, "drive_upload_conflict", "one upload path conflicts with the current drive; choose replace, rename, or discard", map[string]any{
+		"operationId": operationID.String(), "choiceIndex": conflict.ChoiceIndex, "conflict": conflict.Conflict,
+	})
+}
+
+func (s *Server) driveUploadResolve(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxIdempotentRequestBody)
+	actor, _ := s.auth.ContextUser(r.Context())
+	opID, err := uuid.Parse(chi.URLParam(r, "operationId"))
+	if err != nil || opID == uuid.Nil {
+		s.writeStorageError(w, r, storage.ErrInvalid)
+		return
+	}
+	var input struct {
+		Choices []storage.DriveUploadChoice `json:"choices"`
+	}
+	if decodeErr := decode(r, &input); decodeErr != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(decodeErr, &tooLarge) {
+			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "drive upload choices exceed the 2 MiB request body limit", map[string]any{"limit": maxIdempotentRequestBody})
+			return
+		}
+		s.writeStorageError(w, r, storage.ErrInvalid)
+		return
+	}
+	if len(input.Choices) > storage.MaxDriveUploadFiles {
+		s.writeStorageError(w, r, storage.ErrInvalid)
+		return
+	}
+	for _, choice := range input.Choices {
+		if choice.Action != "replace" && choice.Action != "rename" && choice.Action != "discard" {
+			s.writeStorageError(w, r, storage.ErrInvalid)
+			return
+		}
+	}
+	release, queueErr := s.acquireUploadDestination(w, r, actor.ID, uuid.Nil, "drive:"+actor.ID.String(), false)
+	if queueErr != nil {
+		return
+	}
+	defer release()
+	result, conflict, err := s.storageService.ApplyPendingDriveUpload(r.Context(), actor.ID, actor.DisplayName, opID, input.Choices)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	if conflict != nil {
+		writeDriveUploadConflict(w, r, opID, conflict)
+		return
+	}
+	if result.Revision > 0 {
+		w.Header().Set("X-HsOJ-Revision", strconv.FormatInt(result.Revision, 10))
 	}
 	httpx.Write(w, r, http.StatusCreated, result)
 }

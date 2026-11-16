@@ -513,6 +513,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/drives/me", s.driveMe)
 			r.Get("/drives/me/entries", s.driveEntriesList)
 			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("file_write", true)).Post("/drives/me/entries", s.driveEntriesRequest)
+			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/uploads/{operationId}/resolve", s.driveUploadResolve)
 			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/operations", s.driveOperation)
 			r.Get("/drives/me/history", s.driveHistory)
 			r.Get("/drives/me/history/{operationId}", s.driveHistoryDetail)

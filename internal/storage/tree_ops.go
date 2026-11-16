@@ -19,6 +19,7 @@ var (
 	ErrTreeCycle              error = treePlanningError("directory destination is inside itself")
 	ErrDriveRevisionConflict        = errors.New("personal drive revision changed")
 	ErrDriveOperationConflict       = errors.New("drive operation identifier was reused")
+	ErrDrivePendingUpload           = errors.New("drive operation has unresolved upload conflicts")
 )
 
 // TreeEntryKind distinguishes a persistent directory from a file reference.

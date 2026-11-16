@@ -186,7 +186,7 @@ func TestDriveJSONUploadBodyLimitWithoutIdempotencyKey(t *testing.T) {
 	}
 }
 
-func TestDriveMultipartDuplicatePathsAreRejectedAsOneBatch(t *testing.T) {
+func TestDriveMultipartDuplicatePathsReturnResolvableConflict(t *testing.T) {
 	s, token := importFixture(t, nil, true)
 	r := driveMultipartRequest(t, token, "0", func(form *multipart.Writer) {
 		writeDriveMultipartFile(t, form, "same.txt", "one")
@@ -194,7 +194,7 @@ func TestDriveMultipartDuplicatePathsAreRejectedAsOneBatch(t *testing.T) {
 	})
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
-	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"path_exists"`) {
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"drive_upload_conflict"`) || !strings.Contains(w.Body.String(), `"choiceIndex":0`) {
 		t.Fatalf("duplicate destination: %d %s", w.Code, w.Body.String())
 	}
 }

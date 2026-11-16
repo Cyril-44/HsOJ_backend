@@ -155,6 +155,23 @@ CREATE TABLE IF NOT EXISTS storage.drive_operations (
  created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(drive_id,revision_no)
 );
 CREATE INDEX IF NOT EXISTS drive_operations_head ON storage.drive_operations(drive_id,revision_no DESC);
+-- Pending uploads retain metadata for immutable objects already written to
+-- MinIO while the owner resolves explicit path conflicts. They expire after
+-- 24 hours and are not part of the visible drive tree until commit.
+CREATE TABLE IF NOT EXISTS storage.drive_pending_uploads (
+ operation_id uuid PRIMARY KEY,
+ owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+ expected_revision bigint NOT NULL CHECK(expected_revision >= 0),
+ fingerprint text NOT NULL CHECK(length(fingerprint)=64),
+ directory_path text NOT NULL DEFAULT '',
+ entries jsonb NOT NULL CHECK(jsonb_typeof(entries)='array'),
+ files jsonb NOT NULL CHECK(jsonb_typeof(files)='array'),
+ expires_at timestamptz NOT NULL,
+ terminal_hash text,
+ terminal_result jsonb,
+ CHECK ((terminal_hash IS NULL) = (terminal_result IS NULL))
+);
+CREATE INDEX IF NOT EXISTS drive_pending_uploads_expiry ON storage.drive_pending_uploads(expires_at);
 CREATE TABLE IF NOT EXISTS storage.drive_operation_entries (
  operation_id uuid NOT NULL REFERENCES storage.drive_operations(id) ON DELETE RESTRICT,
  entry_id text NOT NULL, path text NOT NULL, name text NOT NULL,

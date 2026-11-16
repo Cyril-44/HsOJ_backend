@@ -41,3 +41,4 @@ REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
  domain.contest_invitation_attempts,content.paste_revisions,
  domain.team_invitation_revisions,community.chat_messages,community.favorite_revisions FROM hsoj_api;
 REVOKE UPDATE ON problem.set_revisions,problem.set_revision_entries FROM hsoj_api;
+GRANT DELETE ON storage.drive_pending_uploads TO hsoj_api;

@@ -1019,7 +1019,9 @@ paths:
         include folders. Each request is limited to 500 files and 200 MiB total file content;
         multipart framing may add up to 4 MiB. JSON supports
         UTF-8 content, base64 content or URLs matching the current server-managed import domains. Objects are staged first;
-        no file registry row or tree prefix is published if any validation/commit fails.
+        no file registry row or tree prefix is published if any validation/commit fails. A real path collision
+        returns `drive_upload_conflict` and retains only metadata for the already uploaded immutable objects
+        for 24 hours. Resolve those choices at `/drives/me/uploads/{operationId}/resolve`.
         Requests may receive and validate concurrently. Saves for one drive owner are queued FIFO
         within this API process; other owners save independently. At most four upload requests
         are accepted at once, including requests receiving, fetching or waiting to save. A waiting
@@ -1057,9 +1059,50 @@ paths:
             X-HsOJ-Base-Revision: {schema: {type: string}, description: Actual previous drive revision used as the commit base.}
           content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}
         '400': {description: Invalid path or metadata; nothing published}
-        '409': {description: drive_revision_conflict, path_exists, or operation_id_conflict}
+        '409': {description: drive_upload_conflict with owner-scoped operationId/choiceIndex/conflict details, drive_revision_conflict, path_exists, or operation_id_conflict}
         '413': {description: Request or aggregate file bytes exceed the limit}
         '503': {description: Process upload capacity is full or the client canceled its destination wait; no files were published. Retry-After is set.}
+  /drives/me/uploads/{operationId}/resolve:
+    post:
+      summary: Resolve collisions in one staged personal drive upload
+      description: |
+        Choices are applied in order against a fresh locked tree snapshot. `index` is the zero-based incoming
+        file index, `path` is the conflicting existing path, and `existingId` is a 64-character opaque identity verifier
+        echoed from the conflict response. Rename must provide both final names (`existingName` and `incomingName`);
+        either name may remain unchanged. Each must be a single valid entry name. All selected changes commit as one upload history revision.
+        Staged object metadata expires after 24 hours. Repeating the same choices replays the committed result;
+        a terminal all-discarded result cannot be reused.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      parameters:
+        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [choices]
+              properties:
+                choices:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: object
+                    required: [index, path, existingId, action]
+                    properties:
+                      index: {type: integer, minimum: 0}
+                      path: {type: string}
+                      existingId: {type: string, minLength: 64, maxLength: 64}
+                      action: {type: string, enum: [replace, rename, discard]}
+                      existingName: {type: string, maxLength: 255}
+                      incomingName: {type: string, maxLength: 255}
+      responses:
+        '201': {description: One committed atomic upload (or all-discarded no-op), content: {application/json: {schema: {$ref: '#/components/schemas/DriveMutationEnvelope'}}}}
+        '400': {description: Invalid action, path, or rename name}
+        '404': {description: Operation does not exist, is expired, or belongs to another owner}
+        '409': {description: drive_upload_conflict (new or stale choice), path_exists, or operation_id_conflict}
+
   /drives/me/operations:
     post:
       summary: Apply one atomic personal drive tree operation
