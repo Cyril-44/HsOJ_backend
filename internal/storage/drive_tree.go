@@ -58,6 +58,13 @@ type DriveHistoryDetail struct {
 	PageSize  int          `json:"pageSize"`
 }
 
+type DriveHistoryChangesPage struct {
+	Items    []TreeChange `json:"items"`
+	Total    int          `json:"total"`
+	Page     int          `json:"page"`
+	PageSize int          `json:"pageSize"`
+}
+
 type DriveMutationResult struct {
 	Revision int64       `json:"revision"`
 	Items    []TreeEntry `json:"items,omitempty"`
@@ -768,6 +775,53 @@ func (s *Service) DriveHistory(ctx context.Context, owner uuid.UUID, displayName
 	}
 	rows.Close()
 	return out, tx.Commit()
+}
+
+// DriveHistoryChanges returns the complete ordered change list for one owned operation.
+func (s *Service) DriveHistoryChanges(ctx context.Context, owner uuid.UUID, operationID uuid.UUID, page, pageSize int) (DriveHistoryChangesPage, error) {
+	out := DriveHistoryChangesPage{Items: []TreeChange{}, Page: page, PageSize: pageSize}
+	if owner == uuid.Nil || operationID == uuid.Nil || page < 1 || pageSize < 1 || pageSize > 100 {
+		return out, ErrInvalid
+	}
+	maxInt := int(^uint(0) >> 1)
+	if page > maxInt/pageSize {
+		return out, ErrInvalid
+	}
+	offset := (page - 1) * pageSize
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		driveID, exists := s.ownerDrives[owner.String()]
+		if !exists {
+			return out, ErrNotFound
+		}
+		for _, operation := range s.driveHistory[driveID] {
+			if operation.ID != operationID {
+				continue
+			}
+			out.Total = len(operation.changes)
+			start := min(offset, out.Total)
+			out.Items = append(out.Items, operation.changes[start:min(start+pageSize, out.Total)]...)
+			return out, nil
+		}
+		return out, ErrNotFound
+	}
+	var changeBytes []byte
+	err := s.db.QueryRowContext(ctx, `SELECT jsonb_array_length(o.changes), COALESCE((
+		SELECT jsonb_agg(c.value ORDER BY c.ordinality)
+		FROM jsonb_array_elements(o.changes) WITH ORDINALITY AS c(value, ordinality)
+		WHERE c.ordinality > $3 AND c.ordinality <= $4
+	), '[]'::jsonb) FROM storage.drive_operations o JOIN storage.drives d ON d.id=o.drive_id WHERE o.id=$1 AND d.owner_id=$2`, operationID, owner, offset, offset+pageSize).Scan(&out.Total, &changeBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, ErrNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(changeBytes, &out.Items); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func (s *Service) DriveHistoryDetail(ctx context.Context, owner uuid.UUID, displayName string, operationID uuid.UUID, source, directory, query string, page, pageSize int) (DriveHistoryDetail, error) {

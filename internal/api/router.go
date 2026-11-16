@@ -516,6 +516,7 @@ func (s *Server) Router() http.Handler {
 			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/operations", s.driveOperation)
 			r.Get("/drives/me/history", s.driveHistory)
 			r.Get("/drives/me/history/{operationId}", s.driveHistoryDetail)
+			r.Get("/drives/me/history/{operationId}/changes", s.driveHistoryChanges)
 			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/history/{operationId}/restore", s.driveHistoryRestore)
 			r.Get("/drives/me/shares", s.driveSharesList)
 			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/shares", s.driveShareCreate)

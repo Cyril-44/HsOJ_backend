@@ -1099,6 +1099,19 @@ paths:
       responses:
         '200': {description: Historical snapshot page and filtered changes, content: {application/json: {schema: {$ref: '#/components/schemas/DriveHistoryDetailEnvelope'}}}}
         '404': {description: Operation or directory is unavailable}
+  /drives/me/history/{operationId}/changes:
+    get:
+      summary: Page all changes recorded by one immutable drive operation
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/DirectoryPage'}
+        - {$ref: '#/components/parameters/DirectoryPageSize'}
+      responses:
+        '200': {description: Ordered operation changes page, content: {application/json: {schema: {$ref: '#/components/schemas/DriveHistoryChangesPageEnvelope'}}}}
+        '400': {description: Invalid operation UUID or page parameters}
+        '404': {description: Operation is unavailable}
+        '401': {description: Authentication required}
   /drives/me/history/{operationId}/restore:
     post:
       summary: Restore selected historical files or folders into the latest drive
@@ -9395,7 +9408,7 @@ components:
       type: object
       required: [kind]
       properties:
-        kind: {type: string, enum: [add, remove, change]}
+        kind: {type: string, enum: [add, delete, move, replace]}
         before: {$ref: '#/components/schemas/DriveEntry'}
         after: {$ref: '#/components/schemas/DriveEntry'}
     DriveEntriesPageEnvelope:
@@ -9496,6 +9509,20 @@ components:
           required: [items, total, page, pageSize]
           properties:
             items: {type: array, items: {$ref: '#/components/schemas/DriveHistoryItem'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    DriveHistoryChangesPageEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/DriveTreeChange'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
             pageSize: {type: integer, minimum: 1, maximum: 100}

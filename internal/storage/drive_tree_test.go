@@ -90,6 +90,49 @@ func TestDriveOperationIdempotencyFingerprint(t *testing.T) {
 	}
 }
 
+func TestDriveHistoryChangesPagesWholeOperationAndHidesForeignOperations(t *testing.T) {
+	ctx := context.Background()
+	service, err := New("", "", "", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, foreign := uuid.New(), uuid.New()
+	record, err := service.PrepareUserData(ctx, owner, "folder/note.txt", "contents", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID := uuid.New()
+	_, err = service.ApplyDriveOperation(ctx, owner, "Owner", 0, opID, "upload", "", TreeOperation{
+		Action: "upload", Additions: []TreeEntry{
+			{ID: "dir:folder", Path: "folder", Name: "folder", Kind: TreeDirectory},
+			{ID: record.ID, Path: "folder/note.txt", Name: "note.txt", Kind: TreeFile, FileID: record.ID, Size: record.Size, CreatedAt: record.CreatedAt, ContentType: record.ContentType, Checksum: record.Checksum},
+		},
+	}, []FileRecord{*record})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := service.DriveHistoryChanges(ctx, owner, opID, 1, 1)
+	if err != nil || first.Total != 2 || first.Page != 1 || first.PageSize != 1 || len(first.Items) != 1 || first.Items[0].Kind != "add" || first.Items[0].After == nil {
+		t.Fatalf("first operation-wide page: %+v err=%v", first, err)
+	}
+	second, err := service.DriveHistoryChanges(ctx, owner, opID, 2, 1)
+	if err != nil || second.Total != 2 || len(second.Items) != 1 || second.Items[0].After == nil || second.Items[0].After.Path != "folder/note.txt" {
+		t.Fatalf("second operation-wide page should include inner file: %+v err=%v", second, err)
+	}
+	empty, err := service.DriveHistoryChanges(ctx, owner, opID, 3, 1)
+	if err != nil || empty.Total != 2 || len(empty.Items) != 0 {
+		t.Fatalf("past-end page: %+v err=%v", empty, err)
+	}
+	_, err = service.DriveHistoryChanges(ctx, foreign, opID, 1, 50)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign operation must look missing, got %v", err)
+	}
+	_, err = service.DriveHistoryChanges(ctx, owner, uuid.New(), 1, 50)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown operation should be missing, got %v", err)
+	}
+}
+
 func TestDriveStaleUploadRebasesButRenameRemainsStrict(t *testing.T) {
 	ctx := context.Background()
 	service, err := New("", "", "", "", false, nil)

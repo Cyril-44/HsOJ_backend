@@ -297,6 +297,45 @@ func TestSQLDriveTreeOperationsAndAtomicity(t *testing.T) {
 	}
 }
 
+func TestSQLDriveHistoryChangesPagesAndScopesOperation(t *testing.T) {
+	f := newSQLDriveFixture(t)
+	entry, _ := f.upload(f.owner, f.name, "nested/file.txt", "history payload")
+	uploadHistory, err := f.service.DriveHistory(f.ctx, f.owner, f.name, 1, 1)
+	if err != nil || len(uploadHistory.Items) != 1 {
+		t.Fatalf("upload history: %+v err=%v", uploadHistory, err)
+	}
+	uploadFirst, err := f.service.DriveHistoryChanges(f.ctx, f.owner, uploadHistory.Items[0].ID, 1, 1)
+	if err != nil || uploadFirst.Total < 2 || len(uploadFirst.Items) != 1 || uploadFirst.Items[0].Kind != "add" {
+		t.Fatalf("SQL first stored upload change: %+v err=%v", uploadFirst, err)
+	}
+	uploadSecond, err := f.service.DriveHistoryChanges(f.ctx, f.owner, uploadHistory.Items[0].ID, 2, 1)
+	if err != nil || uploadSecond.Total != uploadFirst.Total || len(uploadSecond.Items) != 1 || uploadSecond.Items[0].Kind != "add" || uploadSecond.Items[0].After == nil || uploadSecond.Items[0].After.Path != "nested/file.txt" {
+		t.Fatalf("SQL second stored upload change: first=%+v second=%+v err=%v", uploadFirst, uploadSecond, err)
+	}
+	deleteID := uuid.New()
+	deleteResult, err := f.service.ApplyDriveOperation(f.ctx, f.owner, f.name, currentDriveRevisionFor(f, f.owner, f.name), deleteID, "delete", "remove file", TreeOperation{Action: "delete", EntryIDs: []string{entry.ID}}, nil)
+	if err != nil {
+		t.Fatalf("delete operation: %+v %v", deleteResult, err)
+	}
+	first, err := f.service.DriveHistoryChanges(f.ctx, f.owner, deleteID, 1, 1)
+	if err != nil || first.Total != 1 || len(first.Items) != 1 || first.Items[0].Kind != "delete" || first.Items[0].Before == nil || first.Items[0].Before.Path != "nested/file.txt" {
+		t.Fatalf("SQL operation changes page should include deleted inner entry: %+v err=%v", first, err)
+	}
+	pastEnd, err := f.service.DriveHistoryChanges(f.ctx, f.owner, deleteID, 2, 1)
+	if err != nil || pastEnd.Total != 1 || len(pastEnd.Items) != 0 {
+		t.Fatalf("SQL empty changes page: %+v err=%v", pastEnd, err)
+	}
+	foreign := f.addOwner()
+	_, err = f.service.DriveHistoryChanges(f.ctx, foreign, deleteID, 1, 50)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign SQL operation should look missing: %v", err)
+	}
+	var foreignDriveCount int
+	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM storage.drives WHERE owner_id=$1`, foreign).Scan(&foreignDriveCount); err != nil || foreignDriveCount != 0 {
+		t.Fatalf("read for an owner without a drive must not provision one: count=%d err=%v", foreignDriveCount, err)
+	}
+}
+
 func TestSQLDriveSharesPinnedSnapshotsAndOwnerControls(t *testing.T) {
 	f := newSQLDriveFixture(t)
 	report, _ := f.upload(f.owner, f.name, "docs/report.txt", "pinned content")

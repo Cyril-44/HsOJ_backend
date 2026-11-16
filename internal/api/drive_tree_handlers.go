@@ -396,6 +396,22 @@ func (s *Server) driveHistoryDetail(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, result)
 }
 
+func (s *Server) driveHistoryChanges(w http.ResponseWriter, r *http.Request) {
+	operationID, err := uuid.Parse(chi.URLParam(r, "operationId"))
+	if err != nil {
+		s.writeStorageError(w, r, storage.ErrInvalid)
+		return
+	}
+	page, pageSize := parsePageParams(r, 50, 100)
+	actor, _ := s.auth.ContextUser(r.Context())
+	result, err := s.storageService.DriveHistoryChanges(r.Context(), actor.ID, operationID, page, pageSize)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, result)
+}
+
 func (s *Server) driveHistoryRestore(w http.ResponseWriter, r *http.Request) {
 	operationID, err := uuid.Parse(chi.URLParam(r, "operationId"))
 	if err != nil {
