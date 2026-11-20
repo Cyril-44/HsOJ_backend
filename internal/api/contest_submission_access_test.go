@@ -125,8 +125,20 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 		}
 	}
 	managerPreview := "/submissions/" + first.ID.String() + "/revisions/" + first.CurrentRevisionID.String() + "/cases/" + tests.Groups[0].Cases[0].ID.String() + "/previews"
-	if r := doJSON(t, s, "GET", managerPreview, editorToken, ""); r.Code != http.StatusOK {
-		t.Fatalf("contest editor testcase preview unavailable: %d %s", r.Code, r.Body.String())
+	previewResponse := doJSON(t, s, "GET", managerPreview, editorToken, "")
+	if previewResponse.Code != http.StatusOK {
+		t.Fatalf("contest editor testcase preview unavailable: %d %s", previewResponse.Code, previewResponse.Body.String())
+	}
+	var previewData struct {
+		Data struct {
+			Artifacts map[string]caseFilePreview `json:"artifacts"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(previewResponse.Body.Bytes(), &previewData); err != nil {
+		t.Fatal(err)
+	}
+	if previewData.Data.Artifacts["input"].Downloadable || previewData.Data.Artifacts["answer"].Downloadable {
+		t.Fatal("contest testcase preview advertised ordinary submission downloads")
 	}
 	for _, path := range []string{"/submissions/" + first.ID.String(), "/submissions/" + first.ID.String() + "/result", "/submissions/" + first.ID.String() + "/revisions"} {
 		r := doJSON(t, s, "GET", path, readerToken, "")

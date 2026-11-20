@@ -341,6 +341,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 				return err
 			}
 			p.aclHistory = []ACLRevision{acl}
+			p.testdataDownloadsEnabled = acl.TestdataDownloadsEnabled
 			p.grants = cloneGrants(acl.Items)
 			snapshot.acls[acl.ID] = true
 		}
@@ -417,7 +418,7 @@ func scanRevision(row interface{ Scan(...any) error }) (Revision, uuid.UUID, err
 func readACL(tx *sql.Tx, problemID, id uuid.UUID) (ACLRevision, error) {
 	var a ACLRevision
 	a.Items = []Grant{}
-	if err := tx.QueryRow(`SELECT id,revision_no,COALESCE(created_by,'`+zeroID+`'),reason,created_at FROM problem.acl_revisions WHERE problem_id=$1 AND id=$2`, problemID, id).Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt); err != nil {
+	if err := tx.QueryRow(`SELECT id,revision_no,COALESCE(created_by,'`+zeroID+`'),reason,created_at,testdata_downloads_enabled FROM problem.acl_revisions WHERE problem_id=$1 AND id=$2`, problemID, id).Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
 		return a, err
 	}
 	rows, err := tx.Query(`SELECT id,CASE WHEN user_id IS NULL THEN 'domain' ELSE 'user' END,COALESCE(user_id::text,domain_id),to_json(domain_roles),permission,effect,expires_at,COALESCE(created_by,'`+zeroID+`'),created_at FROM problem.acl_entries WHERE revision_id=$1 ORDER BY created_at,id`, id)
@@ -527,7 +528,7 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			if before.acls[a.ID] {
 				continue
 			}
-			if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at) VALUES($1,$2,$3,$4,$5,$6)`, a.ID, p.ID, a.RevisionNo, nullableID(a.ChangedBy), a.Reason, a.CreatedAt); err != nil {
+			if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at,testdata_downloads_enabled) VALUES($1,$2,$3,$4,$5,$6,$7)`, a.ID, p.ID, a.RevisionNo, nullableID(a.ChangedBy), a.Reason, a.CreatedAt, a.TestdataDownloadsEnabled); err != nil {
 				return err
 			}
 			for _, g := range a.Items {
@@ -555,7 +556,7 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 		newRaw, _ := json.Marshal(auditHead{p.CurrentRevisionID, p.PublishedRevisionID, p.aclRevisionID, p.DeletedAt})
 		if !had || !bytes.Equal(oldRaw, newRaw) || action == "BatchGrants" {
 			change := uuid.New()
-			detail, _ := json.Marshal(map[string]any{"from": old.CurrentRevisionID, "to": p.CurrentRevisionID, "aclRevision": p.aclVersion()})
+			detail, _ := json.Marshal(map[string]any{"from": old.CurrentRevisionID, "to": p.CurrentRevisionID, "aclRevision": p.aclVersion(), "testdataDownloadsEnabled": p.testdataDownloadsEnabled})
 			if _, err := tx.Exec(`INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'problem',$2,$3,'problem',$4,$2,$5,$6)`, change, action, actor, p.Slug, reason, detail); err != nil {
 				return err
 			}

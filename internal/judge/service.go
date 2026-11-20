@@ -610,6 +610,80 @@ func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]Submissio
 	return out[start:end], total, nil
 }
 
+// AdminListPaged returns one metadata-only page across all submission kinds.
+// Callers must authenticate the actor as an active platform administrator.
+func (s *Service) AdminListPaged(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
+	if s.db != nil {
+		return s.adminListDatabase(query)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]SubmissionView, 0, len(s.items))
+	for _, stored := range s.items {
+		v, err := s.viewLocked(actor, stored)
+		if err != nil {
+			continue
+		}
+		if !matchesAdminListQuery(v, query) {
+			continue
+		}
+		v.Source, v.Answers = nil, nil
+		v.CurrentRevision.JobID, v.CurrentRevision.RunID = uuid.Nil, ""
+		v.CurrentRevision.ProblemRevisionID, v.CurrentRevision.TestdataRevisionID = uuid.Nil, uuid.Nil
+		v.CurrentRevision.SourceSHA256, v.CurrentRevision.Reason, v.CurrentRevision.Message = "", "", ""
+		v.CurrentRevision.RequestedBy, v.CurrentRevision.IsOpenSource = uuid.Nil, false
+		v.CurrentRevision.SubtaskResults, v.CurrentRevision.CaseResults = nil, nil
+		v.CurrentRevision.CompileOutput, v.CurrentRevision.Progress = nil, nil
+		v.Revisions = []SubmissionRevision{v.CurrentRevision}
+		items = append(items, v)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID.String() > items[j].ID.String()
+		}
+		return items[i].CreatedAt.After(items[j].CreatedAt)
+	})
+	total := len(items)
+	page, size := query.Page, query.PageSize
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 50
+	}
+	if size > 100 {
+		size = 100
+	}
+	start := total
+	if page-1 <= total/size {
+		start = min((page-1)*size, total)
+	}
+	end := min(start+size, total)
+	return items[start:end], total, nil
+}
+
+func matchesAdminListQuery(v SubmissionView, q SubmissionQuery) bool {
+	if q.Q != "" {
+		needle := strings.ToLower(strings.TrimSpace(q.Q))
+		if !strings.Contains(strings.ToLower(v.ProblemSlug), needle) && !strings.Contains(strings.ToLower(v.ProblemTitle), needle) && !strings.HasPrefix(strings.ToLower(v.ID.String()), needle) {
+			return false
+		}
+	}
+	if len(q.UserIDs) > 0 {
+		found := false
+		for _, id := range q.UserIDs {
+			if v.UserID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return matchesProjectedFilters(v, q)
+}
+
 // matchesProjectedFilters deliberately runs after authorization and contest
 // projection: participant filters must not reveal a sealed final verdict.
 func matchesProjectedFilters(view SubmissionView, query SubmissionQuery) bool {

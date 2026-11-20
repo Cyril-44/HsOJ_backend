@@ -66,6 +66,7 @@ func (s *Service) RestoreAudit(ctx context.Context, tx *sql.Tx, actor uuid.UUID,
 		if aclChanged {
 			if old.ACL == uuid.Nil {
 				p.grants = []Grant{}
+				p.testdataDownloadsEnabled = false
 				p.appendACL(actor, reason)
 			} else {
 				target, err := readACL(tx, p.ID, old.ACL)
@@ -73,6 +74,7 @@ func (s *Service) RestoreAudit(ctx context.Context, tx *sql.Tx, actor uuid.UUID,
 					return err
 				}
 				p.grants = cloneGrants(target.Items)
+				p.testdataDownloadsEnabled = target.TestdataDownloadsEnabled
 				p.appendACL(actor, reason)
 			}
 		}

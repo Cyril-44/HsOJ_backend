@@ -97,8 +97,13 @@ change.
     download must authenticate at the backend, including the raw byte endpoint;
     do not expose presigned MinIO URLs or embed credentials in URLs. Userdata
     requires exact owner identity. Testdata requires an explicit, persisted
-    download policy plus problem ACL access. Policy changes append history and
-    require problem management permission and a reason. Assets require login
+    download policy plus problem ACL access. Viewer downloads default off.
+    Enabling the policy permits effective problem viewers to retrieve exact
+    inputs and answers attached to submissions they can access, so warn the
+    problem owner that hidden judge material becomes downloadable. Policy
+    changes use the shared ACL version, preserve the flag across grant edits,
+    support ACL restore, append audit history, and require management permission
+    and a non-empty reason. Assets require login
     but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
     Test input/answer bytes never appear in ordinary testcase/result JSON or progress.
     The separate testcase-preview endpoint may return at most 1 KiB per file after

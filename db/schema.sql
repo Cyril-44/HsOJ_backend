@@ -318,6 +318,7 @@ CREATE TABLE problem.revisions (
 CREATE TABLE problem.acl_revisions (
  id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id), revision_no integer NOT NULL CHECK(revision_no>0),
  created_by uuid REFERENCES auth.users(id), reason text NOT NULL, created_at timestamptz NOT NULL,
+ testdata_downloads_enabled boolean NOT NULL DEFAULT false,
  UNIQUE(problem_id,revision_no), UNIQUE(problem_id,id)
 );
 CREATE TABLE problem.acl_entries (

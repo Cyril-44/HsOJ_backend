@@ -31,12 +31,13 @@ type BatchGrantInput struct {
 }
 
 type ACLRevision struct {
-	ID         uuid.UUID `json:"id"`
-	RevisionNo int       `json:"revision"`
-	Items      []Grant   `json:"items"`
-	ChangedBy  uuid.UUID `json:"changedBy"`
-	Reason     string    `json:"reason"`
-	CreatedAt  time.Time `json:"createdAt"`
+	ID                       uuid.UUID `json:"id"`
+	RevisionNo               int       `json:"revision"`
+	Items                    []Grant   `json:"items"`
+	ChangedBy                uuid.UUID `json:"changedBy"`
+	Reason                   string    `json:"reason"`
+	CreatedAt                time.Time `json:"createdAt"`
+	TestdataDownloadsEnabled bool      `json:"testdataDownloadsEnabled"`
 }
 
 func cloneGrants(in []Grant) []Grant {
@@ -58,7 +59,40 @@ func (p *storedProblem) aclVersion() int {
 	return p.aclHistory[len(p.aclHistory)-1].RevisionNo
 }
 func (p *storedProblem) appendACL(actor uuid.UUID, reason string) {
-	p.aclHistory = append(p.aclHistory, ACLRevision{ID: uuid.New(), RevisionNo: p.aclVersion() + 1, Items: cloneGrants(p.grants), ChangedBy: actor, Reason: reason, CreatedAt: time.Now().UTC()})
+	p.aclHistory = append(p.aclHistory, ACLRevision{ID: uuid.New(), RevisionNo: p.aclVersion() + 1, Items: cloneGrants(p.grants), ChangedBy: actor, Reason: reason, CreatedAt: time.Now().UTC(), TestdataDownloadsEnabled: p.testdataDownloadsEnabled})
+}
+
+func (s *Service) SetTestdataDownloadsEnabled(actor uuid.UUID, slug string, expected int, enabled bool, reason string) (ACLRevision, error) {
+	if s.db != nil {
+		var out ACLRevision
+		err := s.runDatabase(slug, actor, true, "SetTestdataDownloadsEnabled", reason, func(rows *Service) error {
+			var err error
+			out, err = rows.SetTestdataDownloadsEnabled(actor, slug, expected, enabled, reason)
+			return err
+		})
+		return out, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionManage) {
+		return ACLRevision{}, ErrNotFound
+	}
+	if p.aclVersion() != expected {
+		return ACLRevision{}, ErrRevisionConflict
+	}
+	if strings.TrimSpace(reason) == "" || !validRevisionReason(reason) {
+		return ACLRevision{}, ErrInvalidInput
+	}
+	if p.testdataDownloadsEnabled == enabled {
+		if len(p.aclHistory) > 0 {
+			return p.aclHistory[len(p.aclHistory)-1], nil
+		}
+		return ACLRevision{Items: []Grant{}, TestdataDownloadsEnabled: enabled}, nil
+	}
+	p.testdataDownloadsEnabled = enabled
+	p.appendACL(actor, reason)
+	return p.aclHistory[len(p.aclHistory)-1], nil
 }
 
 func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInput) ([]Grant, error) {
@@ -202,7 +236,7 @@ func (s *Service) ACLHistory(actor uuid.UUID, slug string, page, size int) ([]AC
 		if err := s.db.QueryRow(`SELECT count(*) FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1`, slug).Scan(&total); err != nil {
 			return nil, 0, err
 		}
-		rows, err := s.db.Query(`SELECT a.id,a.revision_no,a.created_by,a.reason,a.created_at FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
+		rows, err := s.db.Query(`SELECT a.id,a.revision_no,a.created_by,a.reason,a.created_at,a.testdata_downloads_enabled FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -210,7 +244,7 @@ func (s *Service) ACLHistory(actor uuid.UUID, slug string, page, size int) ([]AC
 		out := []ACLRevision{}
 		for rows.Next() {
 			var a ACLRevision
-			if err := rows.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt); err != nil {
+			if err := rows.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
 				return nil, 0, err
 			}
 			out = append(out, a)
@@ -273,6 +307,7 @@ func (s *Service) RestoreACL(actor uuid.UUID, slug string, id uuid.UUID, expecte
 		return ACLRevision{}, ErrNotFound
 	}
 	p.grants = cloneGrants(target.Items)
+	p.testdataDownloadsEnabled = target.TestdataDownloadsEnabled
 	p.appendACL(actor, reason)
 	return p.aclHistory[len(p.aclHistory)-1], nil
 }

@@ -192,6 +192,16 @@ func (s *Service) databasePermission(actor uuid.UUID, slug string, permission Pe
 	}
 	return allowed
 }
+
+func (s *Service) databaseTestdataDownloadPermission(actor uuid.UUID, slug string) bool {
+	q := directoryCandidates(ListFilter{}, slug)
+	prefix, args := s.directoryRights(actor, q)
+	var allowed bool
+	err := s.db.QueryRow(prefix+` SELECT r.can_edit OR (COALESCE(a.testdata_downloads_enabled,false) AND r.can_view) FROM rights r LEFT JOIN problem.acl_revisions a ON a.id=r.acl_revision_id`, args...).Scan(&allowed)
+	if errors.Is(err, sql.ErrNoRows) { return false }
+	if err != nil { panic(err) }
+	return allowed
+}
 func (s *Service) ExplicitlyDenied(actor uuid.UUID, slug string) bool {
 	if actor == uuid.Nil {
 		return true

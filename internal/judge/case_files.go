@@ -100,6 +100,39 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 	return CaseFileContext{}, ErrSubmissionNotFound
 }
 
+// CaseFileTestdataText returns the full inline text pinned to one authorized
+// submission revision and case. SQL case contexts deliberately clip these
+// values for previews; binary download callers use this narrow projection.
+func (s *Service) CaseFileTestdataText(ctx context.Context, actor, submissionID, revisionID uuid.UUID, caseID, kind string) (string, error) {
+	if kind != "input" && kind != "answer" {
+		return "", ErrSubmissionNotFound
+	}
+	view, err := s.CaseFileContext(ctx, actor, submissionID, revisionID, caseID)
+	if err != nil {
+		return "", err
+	}
+	for _, file := range view.Files {
+		if file.Kind == kind && file.Artifact.FileID == uuid.Nil && file.Inline != nil {
+			if s.db == nil {
+				return *file.Inline, nil
+			}
+			column := "InputText"
+			if kind == "answer" {
+				column = "AnswerText"
+			}
+			var value string
+			query := `SELECT COALESCE(r.data->'scoreMeta'->'Cases'->$3->>$4,'') FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=$2 AND r.deleted_at IS NULL WHERE s.id=$1 AND s.deleted_at IS NULL`
+			// The cases schema stores inline testdata under score metadata; keep
+			// the projection tied to the exact case and named field.
+			if err := s.db.QueryRowContext(ctx, query, submissionID.String(), revisionID.String(), caseID, column).Scan(&value); err != nil {
+				return "", err
+			}
+			return value, nil
+		}
+	}
+	return "", ErrSubmissionNotFound
+}
+
 // Resolve one case and its pinned metadata. Never deserialize other testcases,
 // source, job payloads, evaluation histories or complete output artifacts.
 func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uuid.UUID, caseID string) (CaseFileContext, error) {

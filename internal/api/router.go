@@ -463,6 +463,7 @@ func (s *Server) Router() http.Handler {
 				r.With(s.requireReason).Delete("/problems/{slug}", s.deleteProblem)
 				r.With(s.requireReason).Post("/problems/{slug}/restore", s.restoreProblem)
 				r.With(s.requireReason).Post("/problems/{slug}/acl", s.batchProblemGrants)
+				r.With(s.requireReason).Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
 				r.With(s.requireReason).Post("/problems/{slug}/acl/history/{revisionId}/restore", s.restoreProblemACL)
 				r.Post("/problem-banks", s.createProblemBank)
 			})
@@ -525,6 +526,7 @@ func (s *Server) Router() http.Handler {
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/submissions", s.adminSubmissions)
 				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
 				r.Get("/admin/file-import-domains/revisions", s.adminFileImportDomainsHistory)
 				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Put("/admin/file-import-domains", s.updateFileImportDomains)
@@ -589,6 +591,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/submissions/{submissionId}/revisions", s.submissionRevisions)
 			r.Get("/submissions/{submissionId}/sharing", s.submissionSharing)
 			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/previews", s.submissionCasePreviews)
+			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/testdata/{kind}", s.submissionCaseTestdata)
 			r.Get("/submissions/{submissionId}/events", s.submissionEvents)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -1889,6 +1892,41 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 		response["nextCursor"] = nil
 	}
 	httpx.Write(w, r, http.StatusOK, response)
+}
+
+func (s *Server) adminSubmissions(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	query := judge.SubmissionQuery{Q: r.URL.Query().Get("q"), Languages: r.URL.Query()["language"]}
+	for _, status := range r.URL.Query()["status"] {
+		if !validSubmissionListStatus(status) {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission status filter", map[string]any{"field": "status"})
+			return
+		}
+		query.Statuses = append(query.Statuses, status)
+	}
+	var err error
+	query.CreatedFrom, query.CreatedBefore, err = parseDirectoryDates(r.URL.Query())
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", err.Error(), nil)
+		return
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("user")); raw != "" {
+		if id, e := uuid.Parse(raw); e == nil {
+			query.UserIDs = []uuid.UUID{id}
+		} else {
+			query.UserIDs = s.auth.SearchUserIDsByName(raw)
+			if len(query.UserIDs) == 0 {
+				query.UserIDs = []uuid.UUID{uuid.New()}
+			}
+		}
+	}
+	query.Page, query.PageSize = parsePageParams(r, 50, 100)
+	items, total, err := s.judgeService.AdminListPaged(u.ID, query)
+	if err != nil {
+		s.writeJudgeError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": query.Page, "pageSize": query.PageSize})
 }
 
 func (s *Server) submission(w http.ResponseWriter, r *http.Request) {

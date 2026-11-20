@@ -38,7 +38,7 @@ var Catalog = []Operation{
 	op("password_change", "account", "auth", "PATCH", "/auth/password", true),
 	op("file_preview", "files", "file_read", "GET", "/(problems/[^/]+/testdata/files/[^/]+/preview|submissions/[^/]+/revisions/[^/]+/cases/[^/]+/previews)", true),
 	op("file_share_download", "files", "file_download", "POST", "/file-shares/[^/]+/download", true),
-	op("file_download", "files", "file_download", "GET,POST", "/(files/[^/]+/raw|files/download-batch)", true),
+	op("file_download", "files", "file_download", "GET,POST", "/(files/[^/]+/raw|files/download-batch|submissions/[^/]+/revisions/[^/]+/cases/[^/]+/testdata/(input|answer))", true),
 	op("problem_files", "files", "problem_write", "POST,PATCH,DELETE", "/problems/[^/]+/files(/.*)?", true),
 	op("file_upload", "files", "file_write", "POST", "/files(/(upload|import))?", true),
 	op("drive_write", "files", "file_write", "POST,PATCH,PUT,DELETE", "/drives/.*", true),

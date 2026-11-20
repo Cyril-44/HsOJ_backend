@@ -76,9 +76,35 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	if len(*result["input"].Preview) != 1023 || result["input"].Bytes != int64(len(input)) || *result["answer"].Preview != strings.Repeat("a", 1024) {
 		t.Fatal("preview byte boundary or full size changed")
 	}
+	if !result["input"].Downloadable || !result["answer"].Downloadable || result["output"].Downloadable {
+		t.Fatalf("download availability was not limited to pinned testdata: %+v", result)
+	}
 	denied := read(viewerToken)
 	if denied["input"].Status != "forbidden" || denied["input"].Preview != nil || denied["answer"].Preview != nil || denied["output"].Status != "ready" {
 		t.Fatal("open-source viewing granted testdata access")
+	}
+	downloadPath := strings.TrimSuffix(path, "/previews") + "/testdata/"
+	for kind, want := range map[string]string{"input": input, "answer": answer} {
+		r := doJSON(t, s, http.MethodGet, downloadPath+kind, token, "")
+		if r.Code != http.StatusOK || r.Body.String() != want || !strings.Contains(r.Header().Get("Cache-Control"), "no-store") || !strings.Contains(r.Header().Get("Content-Disposition"), "attachment") {
+			t.Fatalf("full %s download mismatch: status=%d bytes=%d", kind, r.Code, r.Body.Len())
+		}
+	}
+	if r := doJSON(t, s, http.MethodGet, downloadPath+"input", viewerToken, ""); r.Code != http.StatusForbidden {
+		t.Fatalf("viewer downloaded testdata while policy disabled: %d", r.Code)
+	}
+	acl, err := s.problemService.ACL(owner, p.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.problemService.SetTestdataDownloadsEnabled(owner, p.Slug, acl.RevisionNo, true, "enable submission testcase downloads"); err != nil {
+		t.Fatal(err)
+	}
+	for kind, want := range map[string]string{"input": input, "answer": answer} {
+		r := doJSON(t, s, http.MethodGet, downloadPath+kind, viewerToken, "")
+		if r.Code != http.StatusOK || r.Body.String() != want {
+			t.Fatalf("policy-authorized viewer could not download full %s: status=%d bytes=%d", kind, r.Code, r.Body.Len())
+		}
 	}
 	stored, err := s.judgeService.View(owner, view.ID)
 	if err != nil || stored.CurrentRevision.CaseResults[0].Artifacts.Input.Preview != "" {
@@ -97,6 +123,9 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	}
 	if op := recaptcha.Match("GET", path); op == nil || op.Action != "file_read" {
 		t.Fatal("preview lacks reusable read verification")
+	}
+	if op := recaptcha.Match("GET", downloadPath+"input"); op == nil || op.Action != "file_download" {
+		t.Fatal("submission testcase download lacks file_download verification")
 	}
 }
 

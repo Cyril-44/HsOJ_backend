@@ -105,6 +105,34 @@ paths:
                   error: {nullable: true}
         "400": {description: Invalid or missing locale, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Invalid page or no eligible published document, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+  /admin/submissions:
+    get:
+      summary: List submissions across the platform
+      description: >-
+        Active platform administrators receive metadata-only rows across private,
+        contest, and temporary submissions. q searches problem slug/title and the
+        submission UUID prefix. Repeated status and language values are ORed within
+        each filter; different filter groups are ANDed. The creation interval is
+        inclusive at createdFrom and exclusive at createdBefore. Source, answers,
+        testcase results, diagnostics, and artifact payloads are omitted.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: user, in: query, schema: {type: string}, description: Submitter display name or UUID}
+        - {name: status, in: query, schema: {type: array, items: {type: string}}, style: form, explode: true}
+        - {name: language, in: query, schema: {type: array, items: {type: string}}, style: form, explode: true}
+        - {name: createdFrom, in: query, schema: {type: string, format: date-time}}
+        - {name: createdBefore, in: query, schema: {type: string, format: date-time}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        "200":
+          description: Metadata-only page with total count
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "400": {description: Invalid filter, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
   /admin/recaptcha:
     get:
       summary: Read verification policy and nine-group operation catalog
@@ -4087,9 +4115,10 @@ paths:
       summary: Read a bounded preview of the files from one pinned testcase
       description: |
         Requires submission visibility and file_read verification (one reusable read proof).
-        Input and answer additionally require problem edit permission, matching testdata access,
-        except that effective contest editors and platform administrators may inspect pinned
-        contest testcase files. Ordinary contest viewers cannot access testcase previews.
+        Input and answer additionally require problem edit permission or current problem
+        testdata download access. Effective contest editors and platform administrators may
+        inspect pinned contest testcase files, but contest files are not downloadable here.
+        Ordinary contest viewers cannot access testcase previews.
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.
         Old evaluations read their original file UUIDs; the stored revision is never modified.
         Empty files return preview=""; denied or missing files return an explicit status.
@@ -4121,9 +4150,42 @@ paths:
                             preview: {type: string, description: At most 1024 UTF-8 bytes, present for ready files, including empty text.}
                             bytes: {type: integer, format: int64}
                             truncated: {type: boolean}
+                            downloadable: {type: boolean, description: True only for available input or answer files on ordinary submissions; fetch bytes from the submission testdata endpoint with file_download verification.}
         "401": {description: Login required}
         "403": {description: Submission access or read verification denied}
         "404": {description: Submission, revision or testcase not found}
+  /submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/testdata/{kind}:
+    get:
+      summary: Download one input or answer pinned to a submission revision
+      description: |
+        Requires ordinary submission visibility, current problem testdata download
+        permission, and v3 file_download verification. The current problem policy
+        grants effective editors and administrators, and grants other problem viewers
+        only when testdata downloads are enabled. Contest and temporary submissions
+        are excluded; use their dedicated access paths. Only the exact input or answer
+        UUID pinned to this case and revision is returned. Responses are private and
+        non-cacheable application/octet-stream attachments. Testdata UUIDs are never
+        accepted through generic file download routes.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50}
+      parameters:
+        - {name: submissionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: revisionId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: caseId, in: path, required: true, schema: {type: string}}
+        - {name: kind, in: path, required: true, schema: {type: string, enum: [input, answer]}}
+      responses:
+        "200":
+          description: Exact pinned testcase bytes as a private attachment
+          headers:
+            Cache-Control: {schema: {type: string, example: private, no-store}}
+            Content-Disposition: {schema: {type: string, example: 'attachment; filename="case-input.in"'}}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "400": {description: Invalid UUID or kind}
+        "401": {description: Login required}
+        "403": {description: Submission visibility, current problem policy or download verification denied}
+        "404": {description: Submission, revision, testcase or requested testdata not found}
   /problems/{slug}/rejudge:
     post:
       summary: Administrator rejudges every submission of a problem
@@ -5179,6 +5241,34 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/BatchProblemGrants'
+  /problems/{slug}/acl/settings:
+    patch:
+      summary: Change the problem testdata download policy
+      description: Author or active platform administrators only. Defaults to disabled. Enabling allows every user with effective problem View access to download exact input and answer files attached to submissions they can access. This exposes hidden judge material; warn the problem owner before enabling and provide an audit reason.
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProblemACLSettingsRequest'}
+      responses:
+        '200':
+          description: Immutable ACL revision with updated policy
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemACLEnvelope'}
+        '400': {description: Invalid settings or missing reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Login required}
+        '404': {description: Missing or permission denied}
+        '409': {description: ACL revision conflict}
   /problems/{slug}/acl/history:
     get:
       summary: Page immutable authorization operations
@@ -9847,6 +9937,13 @@ components:
       required:
       - expectedRevision
       - reason
+    ProblemACLSettingsRequest:
+      type: object
+      properties:
+        expectedRevision: {type: integer, minimum: 0}
+        testdataDownloadsEnabled: {type: boolean, description: Defaults to false. Enabling permits effective problem viewers to download exact testcase inputs and answers from accessible submissions.}
+        reason: {type: string, minLength: 1, maxLength: 2048, description: Required audit reason for this policy change.}
+      required: [expectedRevision, testdataDownloadsEnabled, reason]
     ProblemACLRevision:
       type: object
       properties:
@@ -9869,12 +9966,16 @@ components:
         createdAt:
           type: string
           format: date-time
+        testdataDownloadsEnabled:
+          type: boolean
+          description: Whether viewers may download exact testcase inputs and answers from accessible submissions; false by default.
       required:
       - id
       - revision
       - changedBy
       - reason
       - createdAt
+      - testdataDownloadsEnabled
     ProblemACLEnvelope:
       type: object
       properties:

@@ -318,6 +318,7 @@ type GrantInput struct {
 
 type storedProblem struct {
 	aclRevisionID uuid.UUID
+	testdataDownloadsEnabled bool
 	Problem
 	revisions    []Revision
 	grants       []Grant
@@ -1560,6 +1561,18 @@ func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permis
 		}
 	}
 	return false
+}
+
+// CanDownloadSubmissionTestdata allows editors and management entitlements as
+// usual; viewers may download only when the current problem ACL enables it.
+func (s *Service) CanDownloadSubmissionTestdata(actor uuid.UUID, slug string) bool {
+	if s.db != nil {
+		return s.databaseTestdataDownloadPermission(actor, slug)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	return p != nil && p.DeletedAt == nil && (s.canLocked(actor, p, PermissionEdit) || p.testdataDownloadsEnabled && s.canLocked(actor, p, PermissionView))
 }
 
 // validTypeLocked parses the raw TypeConfig into the typed JudgeConfig and

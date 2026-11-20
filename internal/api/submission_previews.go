@@ -12,15 +12,15 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
-	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 )
 
 type caseFilePreview struct {
-	Status    string  `json:"status"`
-	Preview   *string `json:"preview,omitempty"`
-	Bytes     int64   `json:"bytes"`
-	Truncated bool    `json:"truncated"`
+	Status       string  `json:"status"`
+	Preview      *string `json:"preview,omitempty"`
+	Bytes        int64   `json:"bytes"`
+	Truncated    bool    `json:"truncated"`
+	Downloadable bool    `json:"downloadable,omitempty"`
 }
 
 func clipFilePreview(text string) string {
@@ -54,7 +54,7 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 	previews := map[string]caseFilePreview{}
 	canReadTests := view.Temporary && (actor.ID == view.UserID || s.auth.IsAdmin(actor.ID))
 	if !view.Temporary {
-		canReadTests = view.CaseFilesAvailable || s.problemService.Can(actor.ID, view.ProblemSlug, problem.PermissionEdit)
+		canReadTests = view.CaseFilesAvailable || s.problemService.CanDownloadSubmissionTestdata(actor.ID, view.ProblemSlug)
 	}
 	values := make([]caseFilePreview, len(files))
 	var group sync.WaitGroup
@@ -80,6 +80,7 @@ func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submi
 		value.Status = "forbidden"
 		return value
 	}
+	downloadCandidate := test && !submission.Temporary && submission.ContestID == uuid.Nil
 	var record *storage.FileRecord
 	if test && file.Artifact.FileID != uuid.Nil {
 		saved, err := s.storageService.PinnedRecord(ctx, file.Artifact.FileID.String())
@@ -91,6 +92,7 @@ func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submi
 			valid = saved.Category == storage.UserData && saved.OwnerID == submission.UserID
 		}
 		if !valid {
+			value.Downloadable = false
 			return value
 		}
 		record = &saved
@@ -115,5 +117,6 @@ func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submi
 	preview := clipFilePreview(text)
 	value.Status, value.Preview = "ready", &preview
 	value.Truncated = value.Truncated || value.Bytes > int64(len(preview))
+	value.Downloadable = downloadCandidate && (file.Inline != nil || record != nil)
 	return value
 }
