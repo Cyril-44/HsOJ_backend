@@ -11838,7 +11838,7 @@ components:
       properties:
         sitewide:
           type: boolean
-        domains:
+        teams:
           type: array
           items:
             type: string
@@ -11849,7 +11849,7 @@ components:
           type: boolean
       required:
       - sitewide
-      - domains
+      - teams
       - userCount
       - hasDenials
     ProblemEditorPatch:
