@@ -16,6 +16,15 @@ import (
 	teamModel "hsoj/internal/team"
 )
 
+func verifyHandler(s *Server, action string, v3 bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.RecaptchaEnabled && !s.verifyRecaptcha(w, r, action, v3) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func TestRecaptchaVersionCredentialsAndProxy(t *testing.T) {
 	for _, v3 := range []bool{false, true} {
 		t.Run(fmt.Sprintf("v3=%v", v3), func(t *testing.T) {
@@ -39,7 +48,7 @@ func TestRecaptchaVersionCredentialsAndProxy(t *testing.T) {
 			}))
 			defer proxy.Close()
 			s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2-secret", RecaptchaV3SecretKey: "v3-secret", RecaptchaProxy: proxy.URL, RecaptchaVerifyURL: "http://verify.invalid/siteverify", RecaptchaV3MinScore: 0.5})
-			handler := s.requireRecaptcha("submission", v3)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+			handler := verifyHandler(s, "submission", v3, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 			req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
 			req.Header.Set("X-Recaptcha-Token", "token")
 			response := httptest.NewRecorder()
@@ -79,7 +88,7 @@ func TestRecaptchaFailsClosed(t *testing.T) {
 				cfg.RecaptchaV3SecretKey = "other-version"
 			}
 			s := New(cfg)
-			handler := s.requireRecaptcha("submission", tc.v3)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("protected handler executed") }))
+			handler := verifyHandler(s, "submission", tc.v3, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("protected handler executed") }))
 			req := httptest.NewRequest(http.MethodPost, "http://example.com/", strings.NewReader("{}"))
 			req.Header.Set("X-Recaptcha-Token", "token")
 			response := httptest.NewRecorder()
@@ -99,7 +108,7 @@ func TestRecaptchaEmptyProxyConnectsDirectly(t *testing.T) {
 	}))
 	defer provider.Close()
 	s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "secret", RecaptchaVerifyURL: provider.URL})
-	handler := s.requireRecaptcha("auth", false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	handler := verifyHandler(s, "auth", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
 	req.Header.Set("X-Recaptcha-Token", "token")
 	response := httptest.NewRecorder()
@@ -134,7 +143,7 @@ func TestRecaptchaConfiguredExactHostnamesV2AndV3(t *testing.T) {
 				RecaptchaV2SecretKey: "v2", RecaptchaV3SecretKey: "v3",
 				RecaptchaVerifyURL: provider.URL, RecaptchaV3MinScore: 0.5,
 			})
-			handler := s.requireRecaptcha("submission", tc.v3)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := verifyHandler(s, "submission", tc.v3, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			req := httptest.NewRequest(http.MethodPost, "http://"+tc.requestHost+"/", nil)
@@ -169,7 +178,7 @@ func TestRecaptchaWithoutAllowlistRequiresExactRequestHostname(t *testing.T) {
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, tc.providerReply) }))
 			defer provider.Close()
 			s := New(config.Config{RecaptchaEnabled: true, RecaptchaV2SecretKey: "v2", RecaptchaVerifyURL: provider.URL})
-			handler := s.requireRecaptcha("auth", false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := verifyHandler(s, "auth", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
@@ -304,19 +313,26 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 		t.Fatalf("admin without token must fail closed: %d", bareRec.Code)
 	}
 
-	// Asset bytes remain exempt after the raw route resolves the file category.
+	// Raw downloads follow router-level reusable file_read policy uniformly across categories.
 	owner, fileOwnerToken := fixUser(t, s, "policy-file-owner@hsoj.local")
 	record, err := s.storageService.Put(context.Background(), storage.Assets, owner, "", "asset bytes", "text/plain")
 	if err != nil {
 		t.Fatal(err)
 	}
+	rawBare := httptest.NewRequest(http.MethodGet, "/personal/files/"+record.ID+"/raw", nil)
+	rawBare.Header.Set("Authorization", "Bearer "+fileOwnerToken)
+	rawBareRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rawBareRec, rawBare)
+	if rawBareRec.Code != http.StatusForbidden || !strings.Contains(rawBareRec.Body.String(), "recaptcha_required") {
+		t.Fatalf("asset raw without captcha should follow route policy: %d %s", rawBareRec.Code, rawBareRec.Body.String())
+	}
 	raw := httptest.NewRequest(http.MethodGet, "/personal/files/"+record.ID+"/raw", nil)
 	raw.Header.Set("Authorization", "Bearer "+fileOwnerToken)
+	raw.Header.Set("X-Recaptcha-Token", "file_read")
 	rawRec := httptest.NewRecorder()
-
 	s.Router().ServeHTTP(rawRec, raw)
 	if rawRec.Code != http.StatusOK || rawRec.Body.String() != "asset bytes" {
-		t.Fatalf("asset raw read should remain CAPTCHA-exempt: %d %s", rawRec.Code, rawRec.Body.String())
+		t.Fatalf("asset raw read with file_read token: %d %s", rawRec.Code, rawRec.Body.String())
 	}
 }
 

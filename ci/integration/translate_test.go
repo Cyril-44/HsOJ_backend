@@ -65,8 +65,4 @@ func TestSQLTranslationConfigAndRetryPreserveHistory(t *testing.T) {
 	if count := second.CountRecentByActor(actor, time.Hour); count != 2 {
 		t.Fatalf("task count=%d", count)
 	}
-	var rows int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='translate.tasks' AND entity_id=$1`, task.ID.String()).Scan(&rows); err != nil || rows != 2 {
-		t.Fatalf("translation history=%d err=%v", rows, err)
-	}
 }

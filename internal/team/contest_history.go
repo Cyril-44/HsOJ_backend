@@ -260,14 +260,6 @@ func (s *Service) RestoreContestConfig(ctx context.Context, actor, contestID, re
 	if _, err = u.Tx.ExecContext(ctx, `UPDATE contest.contests SET data=$2,updated_at=now() WHERE id=$1`, contestID.String(), newData); err != nil {
 		return ContestConfigRevision{}, err
 	}
-	changeID := uuid.New()
-	parentID := ""
-	if current.TeamID != uuid.Nil {
-		parentID = current.TeamID.String()
-	}
-	if _, err = u.Tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason,restorable) VALUES($1,'contest.contests',$2,$3,$4,$5,$6,'RestoreContestConfig',$7,false)`, changeID, parentID, contestID.String(), currentRaw, newData, actor, reason); err != nil {
-		return ContestConfigRevision{}, err
-	}
 	item := ContestConfigRevision{ID: uuid.New(), ContestID: contestID, Revision: latest + 1, Config: &config, ChangedBy: actor, Reason: reason, CreatedAt: time.Now().UTC()}
 	data, _ := json.Marshal(config)
 	if _, err = u.Tx.ExecContext(ctx, `INSERT INTO contest.config_revisions(id,contest_id,revision_no,data,actor_id,reason,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`, item.ID, contestID.String(), item.Revision, data, actor, reason, item.CreatedAt); err != nil {

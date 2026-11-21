@@ -52,7 +52,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	}
 	for _, id := range []string{testID, asset.ID, node.FileID} {
 		for _, suffix := range []string{"raw", "download-url"} {
-			w := request("GET", "/personal/files/"+id+"/"+suffix, "", "file_download", "")
+			w := request("GET", "/personal/files/"+id+"/"+suffix, "", "file_read", "")
 			if w.Code != 401 {
 				t.Fatalf("anonymous %s/%s: %d", id, suffix, w.Code)
 			}
@@ -61,7 +61,7 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	for _, suffix := range []string{"raw", "download-url"} {
 		path := "/personal/files/" + node.FileID + "/" + suffix
 		for _, token := range []string{otherToken, adminToken} {
-			if w := request("GET", path, token, "file_download", ""); w.Code != 403 {
+			if w := request("GET", path, token, "file_read", ""); w.Code != 403 {
 				t.Fatalf("non-owner %s: %d", suffix, w.Code)
 			}
 		}
@@ -71,16 +71,55 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		if w := request("GET", path, ownerToken, "wrong_action", ""); suffix == "raw" && w.Code != 403 {
 			t.Fatalf("wrong captcha action: %d", w.Code)
 		}
-		if w := request("GET", path, ownerToken, "file_download", ""); w.Code != 200 {
+		if w := request("GET", path, ownerToken, "file_read", ""); w.Code != 200 {
 			t.Fatalf("owner download: %d %s", w.Code, w.Body.String())
 		}
-		if w := request("GET", "/personal/files/"+asset.ID+"/"+suffix, otherToken, "", ""); w.Code != 200 {
-			t.Fatalf("asset must not require captcha: %d", w.Code)
+		// Route-level policy applies uniformly to assets on /raw (reusable file_read),
+		// while download-url defaults to disabled.
+		if suffix == "raw" {
+			if w := request("GET", "/personal/files/"+asset.ID+"/"+suffix, otherToken, "", ""); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+				t.Fatalf("asset raw must follow route captcha policy: %d %s", w.Code, w.Body.String())
+			}
+			if w := request("GET", "/personal/files/"+asset.ID+"/"+suffix, otherToken, "file_read", ""); w.Code != 200 {
+				t.Fatalf("asset raw with file_read token: %d %s", w.Code, w.Body.String())
+			}
+		} else if w := request("GET", "/personal/files/"+asset.ID+"/"+suffix, otherToken, "", ""); w.Code != 200 {
+			t.Fatalf("download-url default disabled: %d %s", w.Code, w.Body.String())
 		}
 	}
-	// Upload exemptions and action selection must match the category, too.
-	if w := request("POST", "/personal/files", ownerToken, "", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 201 {
-		t.Fatalf("asset upload captcha exemption: %d %s", w.Code, w.Body.String())
+	// Reusable file_read proof works across multiple /personal/files/{id}/raw downloads.
+	proofReq := httptest.NewRequest("POST", "/auth/recaptcha/file_read", nil)
+	proofReq.Header.Set("Authorization", "Bearer "+otherToken)
+	proofReq.Header.Set("X-Recaptcha-Token", "file_read")
+	proofRec := httptest.NewRecorder()
+	router.ServeHTTP(proofRec, proofReq)
+	if proofRec.Code != 200 {
+		t.Fatalf("file_read proof exchange: %d %s", proofRec.Code, proofRec.Body.String())
+	}
+	var proofResp struct {
+		Data struct {
+			Proof string `json:"proof"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(proofRec.Body.Bytes(), &proofResp); err != nil || proofResp.Data.Proof == "" {
+		t.Fatalf("file_read proof decode: %v %s", err, proofRec.Body.String())
+	}
+	for i := 0; i < 3; i++ {
+		r := httptest.NewRequest("GET", "/personal/files/"+asset.ID+"/raw", nil)
+		r.Header.Set("Authorization", "Bearer "+otherToken)
+		r.Header.Set("X-Recaptcha-Proof", proofResp.Data.Proof)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("asset raw with reusable file_read proof #%d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	// POST /personal/files follows route-level file_write policy uniformly.
+	if w := request("POST", "/personal/files", ownerToken, "", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+		t.Fatalf("asset upload without captcha: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/personal/files", ownerToken, "file_write", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 201 {
+		t.Fatalf("asset upload with file_write captcha: %d %s", w.Code, w.Body.String())
 	}
 	uploadBody := `{"expectedRevision":1,"files":[{"name":"binary.bin","contentBase64":"AAECA/8="}]}`
 	if w := request("POST", "/personal/drive/entries", ownerToken, "", uploadBody); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
@@ -94,24 +133,24 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	// platform admins); ordinary readers are denied outright — the per-file
 	// download-policy API is gone and readers use problem-scoped previews.
 	path := "/personal/files/" + testID
-	if w := request("GET", path+"/raw", ownerToken, "file_download", ""); w.Code != 200 {
+	if w := request("GET", path+"/raw", ownerToken, "file_read", ""); w.Code != 200 {
 		t.Fatalf("manager default download: %d", w.Code)
 	}
-	if w := request("GET", path+"/raw", otherToken, "file_download", ""); w.Code != 403 {
+	if w := request("GET", path+"/raw", otherToken, "file_read", ""); w.Code != 403 {
 		t.Fatalf("reader default deny: %d", w.Code)
 	}
-	if w := request("GET", path+"/raw", adminToken, "file_download", ""); w.Code != 200 {
+	if w := request("GET", path+"/raw", adminToken, "file_read", ""); w.Code != 200 {
 		t.Fatalf("platform admin default download: %d", w.Code)
 	}
 	// The old drive-specific download alias was removed; generic downloads
 	// continue to derive authorization from the file registry category.
-	if w := request("GET", "/personal/drive/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != http.StatusNotFound {
+	if w := request("GET", "/personal/drive/files/"+asset.ID+"/download-url", otherToken, "file_read", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("legacy drive download alias should be gone: %d", w.Code)
 	}
 	// Testdata of a private problem stays closed to non-managers.
 	private := contestProblemFixture(t, s, owner.String(), "private-file-task", false)
 	privateID := private.Groups[0].Cases[0].Input.FileID.String()
-	if w := request("GET", "/personal/files/"+privateID+"/raw", otherToken, "file_download", ""); w.Code != 403 {
+	if w := request("GET", "/personal/files/"+privateID+"/raw", otherToken, "file_read", ""); w.Code != 403 {
 		t.Fatalf("private problem testdata: %d", w.Code)
 	}
 }

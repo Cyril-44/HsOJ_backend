@@ -36,11 +36,11 @@ The report records source and destination database identities, per-table source 
 
 - The legacy root-domain row becomes the singleton `site.homepage` description/countdown data. It does not create a team. Root ACL subjects become `sitewide=true`; non-root ACL subjects retain team UUIDs and roles. Root-parent relation rows are omitted; active root memberships are omitted only when an active platform-admin account already represents the same role. Preflight blocks root-local permissions or other active root relations that cannot be mapped without changing behavior.
 - `domain.*` tables move to `team.*` or `contest.*`; global overrides move to `auth.user_overrides` with an empty parent key. Validated root-local permission overrides move to `auth.user_overrides` under `parent_id='site'`; unsupported masks or malformed rows block preflight. Team-local overrides remain under `team.user_overrides`. JSON `domainId` keys become `teamId` for non-root IDs and are omitted for the root ID.
-- User IDs, account state, password hashes in `auth.users`, active sessions, membership rows, submissions, judge jobs/outbox/results, problem revision IDs, file UUIDs, and audit evidence are retained. `auth.account_history` is intentionally excluded because it contains credential snapshots.
+- User IDs, account state, password hashes in `auth.users`, active sessions, membership rows, submissions, judge jobs/outbox/results, problem revision IDs, file UUIDs, and current audit logging switches are retained. `auth.account_history` is intentionally excluded because it contains credential snapshots.
 - Login, per-operation reCAPTCHA, external-file allowlist, team invitation, drive-share, and paste visibility settings keep only their current values. reCAPTCHA operation IDs are derived through each operation's legacy catalog ID and current defaults. Old share-password and invitation-configuration revisions are omitted.
 - Problem composite revisions remain intact. Statement, configuration, and testdata snapshots are split into independent immutable histories only when that section changed. Contest configuration starts at its current full snapshot. Team profile and user preference histories start with a current-content baseline.
 - Statement PDF UUIDs and `/assets/<uuid>` references are bound only when the exact file exists as an asset owned by the problem owner. Missing, malformed, or foreign-owner references remain in the source/audit evidence and are listed in the private report; no object IDs or bytes are fabricated.
-- Existing `audit.events` and `audit.row_history` remain available as legacy evidence. A privacy-filtered `audit.request_events` projection keeps IDs, actor/time, safe summary/reason/target metadata, and a validated IP when present. It omits raw detail and before/after snapshots, and does not invent status codes or request IDs.
+- Legacy `audit.events` and `audit.row_history` are not copied or projected into the target. Keep the immutable source backup as their evidence. Existing `audit.log_settings` enabled choices are copied unchanged; `audit.request_events` in the target contains only current request logs.
 
 The migration report is operational evidence, not a replacement for the immutable source backup. Keep it with the migration record and do not publish it.
 
@@ -94,3 +94,19 @@ systemctl --user start "$WORKER_SERVICE" "$API_SERVICE"
 ```
 
 Once the new database has committed writes, do not switch back in a way that hides or discards them; use a reviewed forward correction or a data-preserving recovery plan. Keep the archived source database and its legacy audit evidence unchanged.
+
+## Retire legacy audit tables on an existing installation
+
+For a database already running the current request logger, stop API writers and take a verified backup before applying `db/migrations/retire-legacy-audit.sql` as the database owner. The cleanup removes only legacy request-event projections whose IDs match `audit.events` and whose `request_id` and `status_code` are both NULL. It converts surviving `http_request` entries to their recorded path, then drops `audit.events` and `audit.row_history`. Invalid paths abort the transaction. The migration does not update `audit.log_settings` or any other table.
+
+Keep a rollback artifact of all three affected tables:
+
+```sh
+pg_dump "$DATABASE_URL" --format=custom \
+  --table=audit.events --table=audit.row_history --table=audit.request_events \
+  --file=legacy-audit-before-retirement.dump
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 \
+  --file=db/migrations/retire-legacy-audit.sql
+```
+
+Restore this artifact only if no new request events have been written since retirement; otherwise restoring the request table would discard current audit records. Keep the source database/backup unchanged as the durable evidence archive.

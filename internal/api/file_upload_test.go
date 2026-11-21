@@ -49,8 +49,12 @@ func multipartUpload(t *testing.T, s *Server, token, captcha, category, problemS
 func TestUploadMultipartAssetsAndTestdata(t *testing.T) {
 	s, token := importFixture(t, nil, true)
 
-	// Assets: captcha-exempt, content type sniffed from the name extension.
+	// Route-level file_write policy applies uniformly to assets and testdata.
 	w := multipartUpload(t, s, token, "", "assets", "", "logo.png", "", "png-bytes")
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+		t.Fatalf("assets upload without captcha: %d — %s", w.Code, w.Body.String())
+	}
+	w = multipartUpload(t, s, token, "file_write", "assets", "", "logo.png", "", "png-bytes")
 	if w.Code != 201 {
 		t.Fatalf("assets upload: %d — %s", w.Code, w.Body.String())
 	}
@@ -66,7 +70,7 @@ func TestUploadMultipartAssetsAndTestdata(t *testing.T) {
 	}
 
 	// Unknown category or missing file part → invalid_input.
-	w = multipartUpload(t, s, token, "", "userdata", "", "x.txt", "text/plain", "x")
+	w = multipartUpload(t, s, token, "file_write", "userdata", "", "x.txt", "text/plain", "x")
 	if w.Code != 400 {
 		t.Fatalf("userdata category rejected: %d", w.Code)
 	}
@@ -79,7 +83,7 @@ func TestDriveUploadFromExternalLink(t *testing.T) {
 	s, token := importFixture(t, stub, true)
 
 	// url + content in the same request is rejected before any fetch.
-	w := importRequest(t, s, token, "captcha", `{"name":"a.txt","url":"https://0x0.st/drive.txt","content":"x"}`)
+	w := importRequest(t, s, token, "file_write", `{"name":"a.txt","url":"https://0x0.st/drive.txt","content":"x"}`)
 	if w.Code != 400 {
 		t.Fatalf("mutual exclusion: %d — %s", w.Code, w.Body.String())
 	}

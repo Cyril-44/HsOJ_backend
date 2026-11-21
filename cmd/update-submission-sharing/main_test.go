@@ -61,9 +61,5 @@ func TestInitializeSharingDryRunAndIdempotency(t *testing.T) {
 		if sharing.Version != 1 || sharing.IsPublic != (i == 0) || sharing.IsOpenSource != (i == 0) || historyCount != 1 || source != "int main(){}" {
 			t.Fatal("privacy/source/idempotency changed", i, sharing, historyCount)
 		}
-		var changes int
-		if err = db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.submissions' AND entity_id=$1`, id.String()).Scan(&changes); err != nil || changes != 1 {
-			t.Fatal("initialization lost or duplicated audit", changes, err)
-		}
 	}
 }

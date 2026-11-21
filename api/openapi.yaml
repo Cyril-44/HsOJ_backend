@@ -364,50 +364,6 @@ paths:
           action: file_download
           defaultEnabled: true
           legacyOperation: file_download
-  /admin/operations:
-    get:
-      summary: List reversible business transactions (platform administrators)
-      security: [{bearerAuth: []}]
-      parameters:
-        - {$ref: '#/components/parameters/LogSources'}
-        - {$ref: '#/components/parameters/LogActions'}
-        - name: groups
-          in: query
-          required: false
-          description: Unsupported on restore history. Any non-empty value is rejected instead of broadening a transaction selection.
-          schema: {type: string}
-        - {$ref: '#/components/parameters/LogActors'}
-        - {$ref: '#/components/parameters/LogFrom'}
-        - {$ref: '#/components/parameters/LogTo'}
-        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
-        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
-      responses:
-        "400": {description: Invalid filter or date range}
-        "200":
-          description: Immutable operation summaries
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      availableSources: {type: array, items: {type: string}}
-                      availableActions: {type: array, items: {$ref: '#/components/schemas/LogActionOption'}}
-                      page: {type: integer}
-                      pageSize: {type: integer}
-                      total: {type: integer}
-                      items: {type: array, items: {$ref: '#/components/schemas/BusinessOperation'}}
-        "403": {description: Platform administrator required}
-      operationId: get_admin_operations
-      x-hsoj-family: admin
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: read
-          defaultEnabled: false
-          legacyOperation: admin_read
   /problems/{slug}/files:
     parameters:
     - name: slug
@@ -903,22 +859,14 @@ paths:
     get:
       summary: Site-wide audit log (platform administrators)
       description: |
-        Immutable audit rows for security-relevant mutations, newest first.
-        Sources: user (account security changes — password/email), permissions
-        (permission-override batches), admin (role changes and suspensions),
-        problem (problem lifecycle — meta/delete/restore/expose), auth (login
-        outcomes and issued access tokens). Authentication event detail records
-        a canonical IP and bounded flow/rotation codes; credential and token
-        values are never included.
-        Curated groups are ORed with raw source/action selections:
-        account_security is auth or non-drive user events; drive_operations is
-        only user actions with the literal drive_ prefix. Actor and date filters
-        always AND with that union.
+        Immutable request audit rows, newest first. Type is the canonical
+        catalog route template (including path parameters), never the concrete
+        request URL. Detail contains the method, route template, outcome,
+        HTTP status, client IP, and a supplied reason when available;
+        query values, request bodies, credentials, and tokens are not recorded.
       security: [{bearerAuth: []}]
       parameters:
-        - {$ref: '#/components/parameters/LogSources'}
-        - {$ref: '#/components/parameters/LogActions'}
-        - {$ref: '#/components/parameters/LogGroups'}
+        - {$ref: '#/components/parameters/LogOperationIds'}
         - {$ref: '#/components/parameters/LogActors'}
         - {$ref: '#/components/parameters/LogFrom'}
         - {$ref: '#/components/parameters/LogTo'}
@@ -927,7 +875,7 @@ paths:
       responses:
         "400": {description: Invalid filter or date range}
         "200":
-          description: One page of audit events and complete category/action catalog, inside the standard data envelope
+          description: One page of request audit events and the route operation catalog, inside the standard data envelope
           content:
             application/json:
               schema:
@@ -937,9 +885,7 @@ paths:
                     type: object
                     properties:
                       items: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}
-                      availableSources: {type: array, items: {type: string}}
-                      availableActions: {type: array, items: {$ref: '#/components/schemas/LogActionOption'}}
-                      availableGroups: {type: array, items: {type: string, enum: [account_security, drive_operations]}}
+                      catalog: {type: array, items: {$ref: '#/components/schemas/AuditOperation'}}
                       total: {type: integer}
                       page: {type: integer}
                       pageSize: {type: integer}
@@ -4406,7 +4352,8 @@ paths:
       summary: Upload a statement asset
       description: |
         Requires login. The server assigns the UUID and owner from the bearer token.
-        Object keys are plain UUIDs. Assets are exempt from CAPTCHA.
+        Object keys are plain UUIDs. Route-level reCAPTCHA policy uses v3 action
+        file_write when enabled.
         Each direct JSON upload request has a shared budget of up to 24 hours
         for body receipt and storage. Upstream/CDN request limits are independent.
         Upload testdata through /files/upload with problem edit permission and
@@ -4414,7 +4361,7 @@ paths:
         contentBase64 (binary). Use /drives/me/entries for personal userdata files.
         Testdata file downloads require problem edit permission.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -4443,28 +4390,32 @@ paths:
         "403": {description: Problem edit permission or CAPTCHA verification failed}
       operationId: create_personal_files
       x-hsoj-family: personal
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: file_write
+          defaultEnabled: true
   /personal/files/upload:
     post:
       summary: Stream a file upload as multipart/form-data (no 2 MiB JSON cap)
       description: |
         Requires login. Accepts testdata or assets; testdata requires problem
-        edit permission on problemSlug,
-        CAPTCHA rules (testdata: reCAPTCHA v3 file_write; assets exempt) and
-        the same registry record — but the payload arrives as
-        multipart/form-data so the browser streams the bytes directly
-        (same-origin: never a CORS problem) up to the shared 200 MiB bound.
+        edit permission on problemSlug. Route-level reCAPTCHA policy uses v3
+        action file_write when enabled before reading file bytes, so slow uploads
+        do not expire a token while the server waits for the file.
+        The payload arrives as multipart/form-data so the browser streams the
+        bytes directly (same-origin: never a CORS problem) up to the shared
+        200 MiB bound.
         Fields: category, problemSlug (testdata), name (optional filename
         hint), contentType (optional override) and exactly one required file part.
-        category and problemSlug must precede the file. Permissions and CAPTCHA
-        are checked before reading file bytes, so slow uploads do not expire
-        a token while the server waits for the file.
+        category and problemSlug must precede the file.
         The API allows up to 24 hours for the complete request. Upstream/CDN
         connection limits are independent; this does not guarantee a single
         Cloudflare Pages connection remains open for 24 hours.
         Not idempotency-cached (bodies exceed the idempotency body cap);
         do not send Idempotency-Key.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       requestBody:
         required: true
         content:
@@ -4492,7 +4443,6 @@ paths:
           action: file_write
           defaultEnabled: true
           legacyOperation: file_upload
-          availability: conditional
   /personal/files/import:
     post:
       summary: Import a file from a supported free temp-file host by link
@@ -4508,14 +4458,14 @@ paths:
         private destinations. TLS identity remains the original hostname.
         Import proxy errors never fall back to
         direct access. Content is stored exactly like POST /files (same categories,
-        registry record, MinIO bucket and testdata policy). Same CAPTCHA rules as
-        POST /files: testdata requires v3 file_write, assets are exempt. Supports
+        registry record, MinIO bucket and testdata policy). Route-level reCAPTCHA
+        policy uses v3 action file_write when enabled. Supports
         Idempotency-Key; errors never expose proxy configuration. The API allows
         up to 24 hours per request, shared by the download and destination save.
         Upstream/CDN limits are independent; this does not guarantee a single
         Cloudflare Pages connection remains open for 24 hours.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50, exemptCategory: assets}
+      x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
       requestBody:
@@ -4559,7 +4509,6 @@ paths:
           action: file_write
           defaultEnabled: true
           legacyOperation: file_upload
-          availability: conditional
   /uploads/{uploadId}/events:
     get:
       summary: Stream transient upload progress
@@ -4613,15 +4562,16 @@ paths:
     get:
       summary: Download file bytes with authentication and category-specific authorization
       description: |
-        Uses the same authorization rules as download-url. Unlike the metadata
-        lookup, fetching bytes requires v3 action file_download for non-assets.
+        Uses the same authorization rules as download-url. Route-level reCAPTCHA
+        policy uses reusable v3 action file_read when enabled (accepting either
+        a fresh X-Recaptcha-Token or a short-lived X-Recaptcha-Proof).
         This endpoint can be fetched directly with the file ID; a pointer request is
-        optional. Always send Authorization. Non-assets need a fresh X-Recaptcha-Token.
+        optional. Always send Authorization.
         Safe raster assets are inline; other files are attachments. Responses include
         private/no-store, nosniff and a sandbox CSP. Use authenticated fetch plus Blob
         URLs for images, because ordinary img tags cannot attach a bearer header.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      x-hsoj-recaptcha: {version: v3_score, action: file_download, minScore: 0.50, exemptCategory: assets}
+      x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
@@ -4639,10 +4589,9 @@ paths:
       x-hsoj-operation:
         captcha:
           version: 3
-          action: file_download
+          action: file_read
           defaultEnabled: true
           legacyOperation: file_download
-          availability: conditional
   /submissions:
     get:
       summary: List submissions (own history, public plaza, or per problem/contest/team)
@@ -5182,13 +5131,6 @@ paths:
           action: read
           defaultEnabled: false
           legacyOperation: submission_read
-  /ws:
-    get:
-      security: [{bearerAuth: []}]
-      responses:
-        "101": {description: WebSocket upgrade}
-      operationId: get_ws
-      x-hsoj-family: ws
   /blogs:
     get:
       summary: List visible blogs with markdown search, sort and cursor paging
@@ -7777,6 +7719,11 @@ paths:
               schema: {$ref: '#/components/schemas/PreferencesRevisionEnvelope'}
       operationId: create_personal_preferences_history_by_revisionId_restore
       x-hsoj-family: personal
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: auth
+          defaultEnabled: true
   /problems/{slug}/history/testdata/{revisionId}/files/restore:
     parameters:
     - name: slug
@@ -7877,25 +7824,15 @@ components:
       name: pageSize
       in: query
       schema: {type: integer, minimum: 1, maximum: 100}
-    LogSources:
-      name: sources
+    LogOperationIds:
+      name: operationIds
       in: query
-      description: Comma-separated whole categories (user, permissions, admin, problem, team, blog, contest, pastebin, auth). OR with selected actions/groups; no source, action, or group supplied means all.
+      description: Optional comma-separated route operation IDs from the current catalog. Empty means all operations.
       schema: {type: string}
-    LogActions:
-      name: actions
-      in: query
-      description: Comma-separated source:action pairs, case-sensitive. OR with whole categories/groups. Raw action codes come from availableActions, independent of current filters/page.
-      schema: {type: string}
-    LogGroups:
-      name: groups
-      in: query
-      description: Comma-separated and/or repeated curated categories, OR with raw source/action selections. account_security is auth plus user events whose action does not start with literal drive_; drive_operations is only user actions with that literal prefix.
-      schema: {type: string, pattern: '^(account_security|drive_operations)(,(account_security|drive_operations))*$'}
     LogActors:
       name: actorIds
       in: query
-      description: Comma-separated operator UUIDs. AND with category/action and date filters.
+      description: Comma-separated actor UUIDs. AND with operation and date filters.
       schema: {type: string}
     LogFrom:
       name: from
@@ -8479,26 +8416,31 @@ components:
           "description": "At most 90 days in the future; must be future when enabled"
     AuditEvent:
       type: object
-      required: [id, source, action, actorId, summary, occurredAt]
+      required: [id, operationId, type, detail, statusCode, occurredAt]
       properties:
         id: {type: string, format: uuid}
-        source: {type: string, enum: [user, permissions, admin, problem, team, blog, contest, pastebin, auth]}
-        action: {type: string, description: Untranslated code name}
-        actorId: {type: string, format: uuid, description: Zero UUID for unauthenticated login failures}
-        targetType: {type: string}
-        targetId: {type: string}
-        summary: {type: string}
-        reason: {type: string}
-        detail: {type: object, additionalProperties: true, description: Auth details may include canonical ip, flow, and refresh rotation code; no credential or token material}
+        operationId: {type: string}
+        type: {type: string, description: Canonical route path template from the operation catalog}
+        actorId: {type: string, format: uuid, nullable: true, description: Absent for unauthenticated requests}
+        statusCode: {type: integer, nullable: true}
+        requestId: {type: string, nullable: true}
+        detail:
+          type: object
+          required: [method, path, outcome, status]
+          description: Excludes query values, request bodies, credentials and tokens.
+          properties:
+            method: {type: string}
+            path: {type: string, description: Canonical route template}
+            family: {type: string}
+            summary: {type: string, description: Stable operationId}
+            outcome: {type: string, enum: [success, client_error, server_error]}
+            status: {type: integer}
+            ip: {type: string, description: Included only when resolved by trusted proxy policy}
+            reason: {type: string, description: Included only when supplied and validated by the operation}
+          additionalProperties: true
         occurredAt: {type: string, format: date-time}
         ipLocation:
           $ref: '#/components/schemas/AuditIPLocation'
-    LogActionOption:
-      type: object
-      required: [source, action]
-      properties:
-        source: {type: string}
-        action: {type: string, description: Untranslated code name}
     AuditIPLocation:
       type: object
       required: [kind]
@@ -8587,18 +8529,6 @@ components:
         path: {type: string}
         size: {type: integer, format: int64}
 
-    BusinessOperation:
-      type: object
-      required: [id, actorId, action, reason, occurredAt, rows, sources, restorable]
-      properties:
-        id: {type: string, format: uuid}
-        actorId: {type: string, format: uuid}
-        action: {type: string}
-        reason: {type: string}
-        occurredAt: {type: string, format: date-time}
-        restorable: {type: boolean, description: False for imported raw evidence; restore through converted resource histories.}
-        rows: {type: integer, minimum: 1, description: Whole transaction row count regardless of category filter}
-        sources: {type: array, items: {type: string}}
     LoginSettingsRevision:
       type: object
       required: [id, revisionNo, persistenceDays, registrationEnabled, changedBy, reason, createdAt]

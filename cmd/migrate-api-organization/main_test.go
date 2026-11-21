@@ -34,7 +34,7 @@ func TestTransformJSONPreservesScalarRolesAndRewritesDomainIDs(t *testing.T) {
 	}
 }
 
-func TestCopyProjectionPreservesAuditJSONNullsAndParent(t *testing.T) {
+func TestCopyValuesPreserveJSONNullsAndUnknownTextEnum(t *testing.T) {
 	fields := []pgconn.FieldDescription{
 		{Name: "before_data", DataTypeOID: pgtype.JSONOID},
 		{Name: "after_data", DataTypeOID: pgtype.JSONBOID},
@@ -63,26 +63,20 @@ func TestCopyProjectionPreservesAuditJSONNullsAndParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	columns := []string{"before_data", "after_data", "detail", "sql_null", "parent_id", "role"}
-	indexes := map[string]int{"before_data": 0, "after_data": 1, "detail": 2, "sql_null": 3, "parent_id": 4, "role": 5}
-	record := projectCopyRecord("audit.row_history", columns, indexes, values, nil)
-	if got := string(record["before_data"].(json.RawMessage)); got != `"owner"` {
+	if got := string(values[0].(json.RawMessage)); got != `"owner"` {
 		t.Fatalf("scalar JSON encoding changed: %s", got)
 	}
-	if got := string(record["after_data"].(json.RawMessage)); got != `123456789012345678901234567890.12345678901234567890` {
+	if got := string(values[1].(json.RawMessage)); got != `123456789012345678901234567890.12345678901234567890` {
 		t.Fatalf("high precision JSON number changed: %s", got)
 	}
-	if got := string(record["detail"].(json.RawMessage)); got != "null" {
+	if got := string(values[2].(json.RawMessage)); got != "null" {
 		t.Fatalf("JSON null changed: %s", got)
 	}
-	if record["sql_null"] != nil {
-		t.Fatalf("SQL NULL changed into JSON data: %#v", record["sql_null"])
+	if values[3] != nil {
+		t.Fatalf("SQL NULL changed into JSON data: %#v", values[3])
 	}
-	if record["parent_id"] != rootID {
-		t.Fatalf("audit parent evidence was rewritten: %v", record["parent_id"])
-	}
-	if record["role"] != "admin" {
-		t.Fatalf("unknown text enum was not preserved as its raw string: %#v", record["role"])
+	if values[5] != "admin" {
+		t.Fatalf("unknown text enum was not preserved as its raw string: %#v", values[5])
 	}
 	fields[5].Format = pgtype.BinaryFormatCode
 	if _, err := scanCopyValues(fields[5:], func(uint32) bool { return false }, func(...any) error {
@@ -93,7 +87,7 @@ func TestCopyProjectionPreservesAuditJSONNullsAndParent(t *testing.T) {
 	}
 }
 
-func TestTransformJSONVisibilityAndLegacyOperations(t *testing.T) {
+func TestTransformJSONVisibility(t *testing.T) {
 	post := transformJSON([]byte(`{"visibility":"domain"}`), "content.posts", true)
 	if string(post.([]byte)) != `{"visibility":"team"}` {
 		t.Fatalf("post visibility mapping: %s", post)
@@ -101,17 +95,6 @@ func TestTransformJSONVisibilityAndLegacyOperations(t *testing.T) {
 	revision := transformJSON([]byte(`{"visibility":"public","body":"x"}`), "content.post_revisions", true)
 	if string(revision.([]byte)) != `{"body":"x"}` {
 		t.Fatalf("legacy post revision visibility retained: %s", revision)
-	}
-	want := [][2]string{{"auth", "register_success"}, {"auth", "login_failure"}, {"user", "email_change"}, {"user", "password_change"}, {"admin", "login_settings_update"}}
-	for i, input := range want {
-		op, _ := legacyOperation(input[0], input[1])
-		if op == "legacy_event" {
-			t.Fatalf("known event %v did not map", input)
-		}
-		_ = i
-	}
-	if op, kind := legacyOperation("other", "unknown"); op != "legacy_event" || kind != "历史记录" {
-		t.Fatalf("fallback = %q, %q", op, kind)
 	}
 }
 

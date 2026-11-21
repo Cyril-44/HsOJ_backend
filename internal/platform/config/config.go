@@ -22,7 +22,6 @@ type Config struct {
 	AuditGeoIPV4Path, AuditGeoIPV6Path                         string
 	JWTAccessSecret, JWTRefreshSecret                          string
 	AccessTokenTTL, RefreshTokenTTL                            time.Duration
-	WebSocketAllowedOrigins                                    []string
 	RecaptchaEnabled                                           bool
 	RecaptchaAllowedHostnames                                  []string
 	RecaptchaVerifyURL                                         string
@@ -73,20 +72,18 @@ func defaults() Config {
 		JudgeJobsStream: "oj:judge:jobs", JudgeResultsStream: "oj:judge:results",
 		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
-		WebSocketAllowedOrigins: []string{"http://localhost:5173"},
-		RecaptchaVerifyURL:      "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
+		RecaptchaVerifyURL: "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
 		MinIOBucket: "hsoj-files",
 	}
 }
 
 type fileConfig struct {
-	AppEnv                  string   `yaml:"app_env"`
-	HTTPAddr                string   `yaml:"http_addr"`
-	HTTPPort                int      `yaml:"http_port"`
-	DatabaseURL             string   `yaml:"database_url"`
-	RedisURL                string   `yaml:"redis_url"`
-	WebSocketAllowedOrigins []string `yaml:"websocket_allowed_origins"`
-	Judge                   struct {
+	AppEnv      string `yaml:"app_env"`
+	HTTPAddr    string `yaml:"http_addr"`
+	HTTPPort    int    `yaml:"http_port"`
+	DatabaseURL string `yaml:"database_url"`
+	RedisURL    string `yaml:"redis_url"`
+	Judge       struct {
 		JobsStream    string `yaml:"jobs_stream"`
 		ResultsStream string `yaml:"results_stream"`
 	} `yaml:"judge"`
@@ -153,9 +150,6 @@ func applyFile(cfg *Config, path string) error {
 	}
 	if f.Judge.ResultsStream != "" {
 		cfg.JudgeResultsStream = f.Judge.ResultsStream
-	}
-	if len(f.WebSocketAllowedOrigins) != 0 {
-		cfg.WebSocketAllowedOrigins = f.WebSocketAllowedOrigins
 	}
 	if f.MinIO.Endpoint != "" {
 		cfg.MinIOEndpoint = f.MinIO.Endpoint
@@ -245,9 +239,6 @@ func applyEnv(cfg *Config) {
 	cfg.JWTRefreshSecret = env("JWT_REFRESH_SECRET", cfg.JWTRefreshSecret)
 	cfg.AccessTokenTTL = envDuration("ACCESS_TOKEN_TTL", cfg.AccessTokenTTL)
 	cfg.RefreshTokenTTL = envDuration("REFRESH_TOKEN_TTL", cfg.RefreshTokenTTL)
-	if v := os.Getenv("WEBSOCKET_ALLOWED_ORIGINS"); v != "" {
-		cfg.WebSocketAllowedOrigins = split(v)
-	}
 	cfg.RecaptchaV2SiteKey = env("RECAPTCHA_V2_SITE_KEY", cfg.RecaptchaV2SiteKey)
 	cfg.RecaptchaV2SecretKey = env("RECAPTCHA_V2_SECRET_KEY", cfg.RecaptchaV2SecretKey)
 	cfg.RecaptchaV3SiteKey = env("RECAPTCHA_V3_SITE_KEY", cfg.RecaptchaV3SiteKey)
@@ -313,29 +304,6 @@ func envDuration(k string, d time.Duration) time.Duration {
 		return d
 	}
 	return x
-}
-func split(v string) []string {
-	if v == "" {
-		return []string{"http://localhost:5173"}
-	}
-	var out []string
-	for _, x := range splitComma(v) {
-		if x != "" {
-			out = append(out, x)
-		}
-	}
-	return out
-}
-func splitComma(v string) []string {
-	var out []string
-	start := 0
-	for i := 0; i <= len(v); i++ {
-		if i == len(v) || v[i] == ',' {
-			out = append(out, v[start:i])
-			start = i + 1
-		}
-	}
-	return out
 }
 
 // NormalizeRecaptchaHostname validates and canonicalizes one exact hostname

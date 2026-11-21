@@ -244,15 +244,15 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			historyCount := func() int {
+			revisionCount := func() int {
 				t.Helper()
 				var count int
-				if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name IN ('problem.problems','problem.revisions') AND (entity_id=$1 OR parent_id=$1)`, before.ID.String()).Scan(&count); err != nil {
+				if err := db.DB.QueryRow(`SELECT count(*) FROM problem.revisions WHERE problem_id=$1`, before.ID).Scan(&count); err != nil {
 					t.Fatal(err)
 				}
 				return count
 			}
-			historyBefore := historyCount()
+			revisionsBefore := revisionCount()
 			responseMode.Store(mode)
 			task, err := worker.Enqueue(slug, sources[index].Branch, "zh-CN", operator.ID)
 			if err != nil {
@@ -262,12 +262,8 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 				t.Fatalf("invalid provider result must fail: %+v", finished)
 			}
 			after, err := openProblems().Problem(owner.ID, slug)
-			if err != nil || !reflect.DeepEqual(before, after) || historyCount() != historyBefore {
-				t.Fatalf("failed translation overwrote a branch or wrote problem history: %v", err)
-			}
-			var taskHistory int
-			if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='translate.tasks' AND entity_id=$1`, task.ID.String()).Scan(&taskHistory); err != nil || taskHistory != 3 {
-				t.Fatalf("failed task history missing: rows=%d err=%v", taskHistory, err)
+			if err != nil || !reflect.DeepEqual(before, after) || revisionCount() != revisionsBefore {
+				t.Fatalf("failed translation overwrote a branch or appended a problem revision: %v", err)
 			}
 		})
 	}

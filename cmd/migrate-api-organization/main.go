@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"regexp"
@@ -148,7 +147,7 @@ func run(ctx context.Context, args []string) error {
 	if err = migrateRecaptcha(ctx, src, dst); err != nil {
 		return err
 	}
-	if err = migrateRequestEvents(ctx, src, dst); err != nil {
+	if err = copyAuditLogSettings(ctx, src, dst); err != nil {
 		return err
 	}
 	if err = resetSequences(ctx, dst); err != nil {
@@ -213,7 +212,7 @@ func countSource(ctx context.Context, db interface {
 func requireSourceTables(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }) error {
-	for _, table := range []string{"auth.users", "domain.domains", "domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.global_overrides", "domain.domain_overrides", "domain.contests", "domain.participants", "problem.problems", "problem.content_versions", "problem.revisions", "problem.acl_revisions", "problem.acl_entries", "storage.files", "judge.submissions", "audit.events", "audit.row_history"} {
+	for _, table := range []string{"auth.users", "domain.domains", "domain.members", "domain.blacklists", "domain.invites", "domain.join_requests", "domain.global_overrides", "domain.domain_overrides", "domain.contests", "domain.participants", "problem.problems", "problem.content_versions", "problem.revisions", "problem.acl_revisions", "problem.acl_entries", "storage.files", "judge.submissions"} {
 		var ok bool
 		if err := db.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&ok); err != nil {
 			return err
@@ -234,7 +233,7 @@ func tablePlan() []tableSpec {
 		{"storage.drives", "storage.drives"}, {"storage.drive_operations", "storage.drive_operations"}, {"storage.drive_operation_entries", "storage.drive_operation_entries"}, {"storage.drive_pending_uploads", "storage.drive_pending_uploads"},
 		{"content.posts", "content.posts"}, {"content.post_revisions", "content.post_revisions"}, {"content.comments", "content.comments"}, {"content.comment_revisions", "content.comment_revisions"}, {"content.discussions", "content.discussions"}, {"content.discussion_revisions", "content.discussion_revisions"}, {"content.floors", "content.floors"}, {"content.floor_revisions", "content.floor_revisions"}, {"content.operations", "content.operations"}, {"content.pastes", "content.pastes"}, {"content.paste_revisions", "content.paste_revisions"},
 		{"community.favorites", "community.favorites"}, {"community.favorite_revisions", "community.favorite_revisions"}, {"community.chat_conversations", "community.chat_conversations"}, {"community.chat_messages", "community.chat_messages"}, {"community.chat_outbox", "community.chat_outbox"},
-		{"judge.submissions", "judge.submissions"}, {"judge.revisions", "judge.revisions"}, {"judge.jobs", "judge.jobs"}, {"judge.artifacts", "judge.artifacts"}, {"judge.idempotency", "judge.idempotency"}, {"judge.outbox", "judge.outbox"}, {"judge.sample_results", "judge.sample_results"}, {"translate.tasks", "translate.tasks"}, {"translate.config", "translate.config"}, {"audit.events", "audit.events"}, {"audit.row_history", "audit.row_history"},
+		{"judge.submissions", "judge.submissions"}, {"judge.revisions", "judge.revisions"}, {"judge.jobs", "judge.jobs"}, {"judge.artifacts", "judge.artifacts"}, {"judge.idempotency", "judge.idempotency"}, {"judge.outbox", "judge.outbox"}, {"judge.sample_results", "judge.sample_results"}, {"translate.tasks", "translate.tasks"}, {"translate.config", "translate.config"},
 	}
 }
 
@@ -326,6 +325,10 @@ func migrateTables(ctx context.Context, src, dst pgx.Tx, res *report) error {
 }
 
 func backfillContestDeleteMetadata(ctx context.Context, src, dst pgx.Tx) error {
+	hasHistory, err := hasTable(ctx, src, "audit.row_history")
+	if err != nil || !hasHistory {
+		return err
+	}
 	rows, err := src.Query(ctx, `SELECT c.id,c.data->>'deletedAt',h.actor_id::text,h.reason
 FROM domain.contests c
 JOIN LATERAL (
@@ -596,11 +599,10 @@ func projectCopyRecord(source string, copyCols []string, sourceIdx map[string]in
 			record[k] = v
 		}
 	}
-	auditEvidence := source == "audit.events" || source == "audit.row_history"
-	if data, ok := record["data"]; ok && !auditEvidence {
+	if data, ok := record["data"]; ok {
 		record["data"] = transformJSON(data, source, true)
 	}
-	if parent, ok := record["parent_id"].(string); ok && parent == rootID && !auditEvidence {
+	if parent, ok := record["parent_id"].(string); ok && parent == rootID {
 		record["parent_id"] = ""
 	}
 	return record
@@ -803,58 +805,31 @@ func backfillPreferences(ctx context.Context, dst pgx.Tx) error {
 	_, err := dst.Exec(ctx, `WITH rows AS (SELECT gen_random_uuid() revision_id,id user_id,preferred_locale,default_code_open,created_at FROM auth.users) INSERT INTO auth.preference_revisions(id,user_id,revision_no,data) SELECT revision_id,user_id,1,jsonb_build_object('id',revision_id,'revisionNo',1,'preferences',jsonb_build_object('preferredLocale',preferred_locale,'defaultCodeOpen',default_code_open),'changedBy',user_id,'reason','bootstrap','createdAt',created_at) FROM rows ON CONFLICT(user_id,revision_no) DO NOTHING`)
 	return err
 }
-func migrateRequestEvents(ctx context.Context, src, dst pgx.Tx) error {
-	ok, err := hasTable(ctx, src, "audit.events")
+
+func copyAuditLogSettings(ctx context.Context, src, dst pgx.Tx) error {
+	ok, err := hasTable(ctx, src, "audit.log_settings")
 	if err != nil || !ok {
 		return err
 	}
-	rows, err := src.Query(ctx, `SELECT id,source,action,actor_id,summary,reason,target_type,target_id,detail,occurred_at FROM audit.events`)
+	var enabled json.RawMessage
+	var revision int64
+	var updated time.Time
+	err = src.QueryRow(ctx, `SELECT enabled,revision_no,updated_at FROM audit.log_settings WHERE singleton=true`).Scan(&enabled, &revision, &updated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("read current audit logging settings: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var source, action, summary, reason, targetType, targetID string
-		var actor *string
-		var detail any
-		var at time.Time
-		if err = rows.Scan(&id, &source, &action, &actor, &summary, &reason, &targetType, &targetID, &detail, &at); err != nil {
-			return err
-		}
-		safe := map[string]any{"legacySource": source, "legacyAction": action, "summary": summary, "reason": reason, "targetType": targetType, "targetId": targetID}
-		if raw, ok := detail.([]byte); ok {
-			var d map[string]any
-			if json.Unmarshal(raw, &d) == nil {
-				if ip, ok := d["ip"].(string); ok && net.ParseIP(ip) != nil {
-					safe["ip"] = ip
-				}
-			}
-		}
-		encoded, _ := json.Marshal(safe)
-		opID, eventType := legacyOperation(source, action)
-		if _, err = dst.Exec(ctx, `INSERT INTO audit.request_events(id,operation_id,type,detail,actor_id,status_code,occurred_at,request_id) VALUES($1,$2,$3,$4,$5,NULL,$6,NULL)`, id, opID, eventType, encoded, actor, at); err != nil {
-			return err
-		}
+	if !json.Valid(enabled) {
+		return errors.New("source audit logging settings are invalid JSON")
 	}
-	return rows.Err()
+	if _, err = dst.Exec(ctx, `INSERT INTO audit.log_settings(singleton,enabled,revision_no,updated_at) VALUES(true,$1,$2,$3)`, enabled, revision, updated); err != nil {
+		return fmt.Errorf("copy current audit logging settings: %w", err)
+	}
+	return nil
 }
-func legacyOperation(source, action string) (string, string) {
-	switch {
-	case source == "auth" && action == "register_success":
-		return "create_auth_register", "POST /auth/register"
-	case source == "auth" && (action == "login_success" || action == "login_failure"):
-		return "create_auth_login", "POST /auth/login"
-	case source == "user" && action == "email_change":
-		return "update_auth_email", "PATCH /auth/email"
-	case source == "user" && action == "password_change":
-		return "update_auth_password", "PATCH /auth/password"
-	case source == "admin" && action == "login_settings_update":
-		return "update_admin_auth_settings", "PATCH /admin/auth/settings"
-	default:
-		return "legacy_event", "历史记录"
-	}
-}
+
 func verifyCopiedCounts(ctx context.Context, src, dst pgx.Tx, res *report) error {
 	for _, spec := range tablePlan() {
 		if _, ok := res.SourceTables[spec.source]; !ok {
@@ -891,16 +866,6 @@ func verifyCopiedCounts(ctx context.Context, src, dst pgx.Tx, res *report) error
 		if n != expected {
 			return fmt.Errorf("row count mismatch %s -> %s: expected %d, got %d", spec.source, spec.target, expected, n)
 		}
-	}
-	var srcEvents, dstEvents int64
-	if _, ok := res.SourceTables["audit.events"]; ok {
-		srcEvents = res.SourceTables["audit.events"]
-	}
-	if err := dst.QueryRow(ctx, `SELECT count(*) FROM audit.request_events`).Scan(&dstEvents); err != nil {
-		return err
-	}
-	if srcEvents != dstEvents {
-		return fmt.Errorf("legacy request-event count mismatch: expected %d got %d", srcEvents, dstEvents)
 	}
 	for _, pair := range []struct{ source, target string }{{"auth.login_settings", "auth.login_settings"}, {"auth.recaptcha_settings", "auth.recaptcha_settings"}, {"storage.file_import_domain_revisions", "storage.file_import_domain_revisions"}} {
 		if res.SourceTables[pair.source] == 0 {
@@ -1051,7 +1016,15 @@ func copyDriveShares(ctx context.Context, src, dst pgx.Tx) error {
 	return nil
 }
 func copyPastes(ctx context.Context, src, dst pgx.Tx) error {
-	rows, err := src.Query(ctx, `SELECT p.*,r.is_public,COALESCE((SELECT e.reason FROM audit.events e WHERE e.target_type='content.pastes' AND e.target_id=p.id::text ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1),'') AS deleted_reason FROM content.pastes p LEFT JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no`)
+	hasEvents, err := hasTable(ctx, src, "audit.events")
+	if err != nil {
+		return err
+	}
+	query := `SELECT p.*,r.is_public,''::text AS deleted_reason FROM content.pastes p LEFT JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no`
+	if hasEvents {
+		query = `SELECT p.*,r.is_public,COALESCE((SELECT e.reason FROM audit.events e WHERE e.target_type='content.pastes' AND e.target_id=p.id::text ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1),'') AS deleted_reason FROM content.pastes p LEFT JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no`
+	}
+	rows, err := src.Query(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -1318,7 +1291,7 @@ func homepageJSON(value any) []byte {
 }
 
 func resetSequences(ctx context.Context, tx pgx.Tx) error {
-	for _, item := range []struct{ table, column string }{{"auth.captcha_verifications", "id"}, {"audit.row_history", "id"}, {"storage.file_history", "revision"}} {
+	for _, item := range []struct{ table, column string }{{"auth.captcha_verifications", "id"}, {"storage.file_history", "revision"}} {
 		query := `SELECT setval(pg_get_serial_sequence($1,$2),GREATEST(COALESCE((SELECT max(` + pgx.Identifier{item.column}.Sanitize() + `) FROM ` + ident(item.table).Sanitize() + `),1),1),(SELECT count(*)>0 FROM ` + ident(item.table).Sanitize() + `))`
 		if _, err := tx.Exec(ctx, query, item.table, item.column); err != nil {
 			return err

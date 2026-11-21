@@ -487,13 +487,6 @@ func TestSQLDriveSharesPinnedSnapshotsAndOwnerControls(t *testing.T) {
 		t.Fatalf("SQL rate counters should equal the ten accepted failures: client=%d global=%d", clientCount, globalCount)
 	}
 
-	var auditLeaks int
-	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM audit.events WHERE actor_id=$1 AND (coalesce(summary,'')||coalesce(reason,'')||coalesce(detail::text,'')) LIKE '%'||$2||'%'`, f.owner, secret).Scan(&auditLeaks); err != nil {
-		t.Fatalf("check audit for plaintext share password: %v", err)
-	}
-	if auditLeaks != 0 {
-		t.Fatalf("share password appeared in %d audit event(s)", auditLeaks)
-	}
 	var storedHash string
 	if err := f.db.QueryRowContext(f.ctx, `SELECT password_hash FROM storage.drive_shares WHERE id=$1`, passwordShare.ID).Scan(&storedHash); err != nil {
 		t.Fatalf("read stored share credential hash: %v", err)

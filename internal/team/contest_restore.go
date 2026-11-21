@@ -72,11 +72,7 @@ func (s *Service) RestoreDeletedContest(ctx context.Context, actor, id uuid.UUID
 	if err != nil {
 		return Contest{}, err
 	}
-	changeID := uuid.New()
 	if _, err = u.Tx.ExecContext(ctx, `UPDATE contest.contests SET data=$2,deleted_at=NULL,updated_at=now() WHERE parent_id=$1 AND id=$3`, parent, after, id.String()); err != nil {
-		return Contest{}, err
-	}
-	if _, err = u.Tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason,restorable) VALUES($1,'contest.contests',$2,$3,$4,$5,$6,'RestoreDeletedContest',$7,true)`, changeID, parent, id.String(), raw, after, actor, reason); err != nil {
 		return Contest{}, err
 	}
 	if err = u.Tx.Commit(); err != nil {

@@ -1,4 +1,4 @@
-// Package store provides SQL transactions and immutable operation history.
+// Package store provides SQL transactions over persisted business rows.
 package store
 
 import (

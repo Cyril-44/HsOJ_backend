@@ -25,42 +25,36 @@ import (
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/platform/iplocation"
 	"hsoj/internal/platform/redisconn"
-	ws "hsoj/internal/platform/websocket"
 	"hsoj/internal/problem"
 	"hsoj/internal/recaptcha"
 	"hsoj/internal/social"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
 	teamModel "hsoj/internal/team"
-	"net"
 	"net/http"
 
 	"hsoj/internal/translate"
-	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 type Server struct {
-	cfg            config.Config
-	auth           *auth.Service
-	problemService *problem.Service
-	judgeService   *judge.Service
-	teamService    *teamModel.Service
-	contentService *content.Service
-	socialService  *social.Service
-	storageService *storage.Service
-	hub            *ws.Hub
-	translator     *translate.Translator
-	recaptcha      *recaptcha.Service
-	redis          *redis.Client
-	ipLocations    *iplocation.Resolver
-	idempotency    *idempotencyCache
-	captchaMu      sync.Mutex
-	captchaFailed  map[string][]time.Time
+	cfg             config.Config
+	auth            *auth.Service
+	problemService  *problem.Service
+	judgeService    *judge.Service
+	teamService     *teamModel.Service
+	contentService  *content.Service
+	socialService   *social.Service
+	storageService  *storage.Service
+	translator      *translate.Translator
+	recaptcha       *recaptcha.Service
+	captchaVerifier *recaptchaVerifier
+	redis           *redis.Client
+	ipLocations     *iplocation.Resolver
+	idempotency     *idempotencyCache
 	// importTransport overrides the external temp-host fetcher's transport
 	// in tests; the allowlist-enforcing redirect policy always stays.
 	importTransport http.RoundTripper
@@ -320,16 +314,17 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		storageService.SetProblemFileHeadReader(problemService.CurrentFileManifest)
 	}
 	server = &Server{
-		recaptcha: captchaSettings,
-		cfg:       cfg, auth: authService, problemService: problemService,
-		judgeService:   judgeService,
-		teamService:    teamService,
-		contentService: contentService,
-		storageService: storageService,
-		translator:     translator,
-		hub:            ws.New(cfg.WebSocketAllowedOrigins), redis: client,
-		ipLocations: ipLocations,
-		idempotency: newIdempotencyCache(), captchaFailed: map[string][]time.Time{},
+		recaptcha:       captchaSettings,
+		captchaVerifier: newRecaptchaVerifier(),
+		cfg:             cfg, auth: authService, problemService: problemService,
+		judgeService:    judgeService,
+		teamService:     teamService,
+		contentService:  contentService,
+		storageService:  storageService,
+		translator:      translator,
+		redis:           client,
+		ipLocations:     ipLocations,
+		idempotency:     newIdempotencyCache(),
 		stateStore:      stateStore,
 		importTransport: importTransport,
 	}
@@ -344,51 +339,48 @@ func newServer(cfg config.Config) (server *Server, err error) {
 }
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
-	r.With(s.auditOperation).Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
-	})
-	r.With(s.auditOperation).Get("/personal/shares/{token}", s.fileSharePublic)
-	r.With(s.auditOperation, s.requireRecaptcha("file_download", true)).Post("/personal/shares/{token}/download", s.fileShareDownload)
-	r.With(s.auditOperation).Get("/auth/capabilities", s.authCapabilities)
-	r.With(s.auditOperation, s.requireRegistrationOpen, s.withIdempotency, s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
 	r.Group(func(r chi.Router) {
 		r.Use(s.auditOperation)
+
+		// Public surface: registration checks closure before CAPTCHA and idempotency.
+		r.With(s.requireRegistrationOpen, s.recaptchaMiddleware, s.withIdempotency).Post("/auth/register", s.register)
 		r.Group(func(r chi.Router) {
-			r.Use(s.withIdempotency)
-			// Session management is cookie-bearer and CAPTCHA-exempt:
-			// refresh runs automatically in the background after the
-			// access-token TTL and cannot solve an interactive checkbox;
-			// logout is a harmless cookie clear.
-			r.Post("/auth/logout", s.logout)
-			r.Post("/auth/refresh", s.refresh)
+			r.Use(s.recaptchaMiddleware)
+			r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+				httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
+			})
+			r.Get("/auth/capabilities", s.authCapabilities)
+			r.Get("/auth/recaptcha-policy", s.recaptchaPolicy)
+			r.Get("/site-pages/home", s.homepageProfile)
+			r.Get("/site-pages/{page}", s.sitePage)
+			r.Get("/i18n/locales", s.locales)
+			r.Get("/i18n/translations", s.translations)
+			r.Get("/personal/shares/{token}", s.fileSharePublic)
+			r.Post("/personal/shares/{token}/download", s.fileShareDownload)
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Post("/auth/login", s.login)
+				r.Post("/auth/logout", s.logout)
+				r.Post("/auth/refresh", s.refresh)
+			})
 		})
+
+		// Authenticated surface: auth first, then the single route-level reCAPTCHA gate.
 		r.Group(func(r chi.Router) {
-			r.Use(s.withIdempotency)
-			// 注册与登录使用 V2 交互验证；其余账户写操作走 V3 静默。
-			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
-		})
-		// Public site bootstrap and the root homepage.
-		r.Get("/auth/recaptcha-policy", s.recaptchaPolicy)
-		r.Get("/site-pages/home", s.homepageProfile)
-		r.Get("/site-pages/{page}", s.sitePage)
-		r.Get("/i18n/locales", s.locales)
-		r.Get("/i18n/translations", s.translations)
-		r.Group(func(r chi.Router) {
-			r.Use(s.requireAuth)
-			r.Use(s.protectApiRecaptcha)
-			r.Get("/personal/files/import/domains", s.fileImportDomainsPublic)
+			r.Use(s.requireAuth, s.recaptchaMiddleware)
+
+			// Auth, personal account, preferences, and read-proof exchange.
 			r.Post("/auth/recaptcha/{action}", s.recaptchaReadProof)
-			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
 			r.Get("/personal/favorites", s.favorites)
 			r.Get("/personal/favorites/status", s.favoriteStatus)
-			r.With(s.withIdempotency).Put("/personal/favorites", s.favorites)
 			r.Get("/personal/profile/revisions", s.profileRevisions)
 			r.Get("/personal/preferences/history", s.preferencesHistory)
 			r.Get("/personal/preferences/history/{revisionId}", s.preferencesHistoryDetail)
+			r.Get("/personal/files/import/domains", s.fileImportDomainsPublic)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("auth", true))
+				r.Put("/personal/favorites", s.favorites)
 				r.Patch("/personal/profile", s.updateProfile)
 				r.Post("/personal/profile/revisions/{revisionId}/restore", s.restoreProfile)
 				r.Patch("/personal/preferences", s.preferences)
@@ -396,18 +388,34 @@ func (s *Server) Router() http.Handler {
 				r.Patch("/auth/email", s.changeEmail)
 				r.Patch("/auth/password", s.changePassword)
 			})
+
+			// Teams and users.
+			r.Get("/users", s.users)
+			r.Get("/users/search", s.userSearch)
+			r.Get("/users/{id}/profile", s.publicProfile)
 			r.Get("/teams", s.listTeams)
+			r.Get("/teams/{teamId}", s.teamProfile)
 			r.Get("/teams/{teamId}/blacklist", s.listBlacklist)
 			r.Get("/teams/{teamId}/me", s.teamMe)
 			r.Get("/teams/{teamId}/users", s.teamUsers)
 			r.Get("/teams/{teamId}/history", s.teamHistory)
 			r.Get("/teams/{teamId}/history/{revisionId}", s.teamHistoryDetail)
+			r.Get("/teams/{teamId}/join-requests", s.teamRequests)
+			r.Get("/teams/{teamId}/invitations", s.teamInvitations)
+			r.Get("/teams/invitations/{invitationId}", s.teamInvitation)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("team_write", true))
 				r.Post("/teams", s.createTeamDomain)
 				r.Patch("/teams/{teamId}", s.patchTeam)
 				r.Post("/teams/{teamId}/blacklist", s.addBlacklist)
+				r.Post("/teams/join-by-uuid", s.joinTeamByUUID)
+				r.Post("/teams/{teamId}/members/permissions", s.teamBatchPermissions)
+				r.Patch("/teams/{teamId}/profile", s.teamProfile)
+				r.Post("/teams/{teamId}/history/{revisionId}/restore", s.restoreTeamHistory)
+				r.Post("/teams/{teamId}/join-requests/{requestId}/decision", s.teamRequests)
+				r.Post("/teams/{teamId}/invitations", s.teamInvitations)
+				r.Patch("/teams/{teamId}/invitations/{invitationId}", s.teamInvitations)
+				r.Post("/teams/invitations/{invitationId}/accept", s.teamInvitation)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/teams/{teamId}/members", s.addTeamMember)
@@ -415,21 +423,14 @@ func (s *Server) Router() http.Handler {
 					r.Delete("/teams/{teamId}/blacklist/{userId}", s.removeBlacklist)
 				})
 			})
-			// Anonymous surface is deliberately minimal: health/ops, i18n
-			// bootstrap and the homepage problem listing. Everything else —
-			// including the user directory and domain profiles — requires
-			// login.
+
+			// Problems and problem sets.
 			r.Get("/problems", s.problems)
-			r.Group(func(r chi.Router) {
-				r.Get("/problem-sets", s.problemSets)
-				r.Get("/problem-sets/{id}", s.problemSetDetail)
-				r.Get("/problem-sets/{id}/problems", s.problemSetProblems)
-				r.Get("/problem-sets/{id}/scores", s.problemSetScores)
-				r.Get("/problem-sets/{id}/history", s.problemSetHistory)
-				r.With(s.withIdempotency).Post("/problem-sets", s.problemSetCreate)
-				r.With(s.withIdempotency).Patch("/problem-sets/{id}", s.problemSetPatch)
-				r.With(s.withIdempotency).Post("/problem-sets/{id}/history/{version}/restore", s.problemSetRestore)
-			})
+			r.Get("/problems/catalog/banks", s.problemBanks)
+			r.Get("/problems/catalog/types", s.problemTypes)
+			r.Get("/problems/catalog/tags", s.tags)
+			r.Get("/problems/catalog/languages", s.languages)
+			r.Get("/problems/translation-tasks/{taskId}", s.translateTaskStatus)
 			r.Get("/problems/{slug}", s.problem)
 			r.Get("/problems/{slug}/editor", s.problemEditor)
 			r.Get("/problems/{slug}/editor/testdata", s.problemEditorTestdata)
@@ -439,28 +440,19 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/attachments/{fileId}", s.problemStatementAttachmentDownload)
 			r.Get("/problems/{slug}/editor/attachments/{fileId}", s.editorStatementAttachmentDownload)
 			r.Get("/problems/{slug}/history/testdata/{revisionId}/files", s.problemHistoryFiles)
-			r.Get("/problems/catalog/banks", s.problemBanks)
-			r.Get("/problems/catalog/types", s.problemTypes)
-			r.Get("/problems/catalog/tags", s.tags)
-			r.Get("/problems/catalog/languages", s.languages)
-			r.Get("/users", s.users)
-			r.Get("/users/search", s.userSearch)
-			r.Get("/users/{id}/profile", s.publicProfile)
-			r.Get("/teams/{teamId}", s.teamProfile)
 			r.Get("/problems/{slug}/acl", s.problemACL)
 			r.Get("/problems/{slug}/acl/history", s.problemACLHistory)
 			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
-			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files", s.problemFileUpload)
-			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/problems/{slug}/files/import", s.problemFileImport)
+			r.Post("/problems/{slug}/ide/run", s.ideRun)
+			r.Post("/problems/{slug}/translate", s.translateProblem)
+			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion).Post("/problems/{slug}/files", s.problemFileUpload)
+			r.With(withUploadTimeout(uploadTimeout), s.requireUploadEditorVersion, s.withIdempotency).Post("/problems/{slug}/files/import", s.problemFileImport)
 			r.Group(func(r chi.Router) {
-				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
+				r.Use(s.requireEditorVersion, s.withIdempotency)
 				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
 				r.Post("/problems/{slug}/history/testdata/{revisionId}/files/restore", s.problemHistoryRestoreFiles)
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
 				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
 				r.Post("/problems/{slug}/files/delete-batch", s.problemFileDeleteBatch)
@@ -468,134 +460,62 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems/{slug}/files/{fileId}/extract", s.problemFileExtract)
 			})
 			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency, s.requireRecaptcha("problem_write", true))
+				r.Use(s.withIdempotency)
 				r.Post("/problems", s.createProblem)
 				r.Post("/problems/{slug}/fork", s.forkProblem)
 				r.Patch("/problems/{slug}/editor", s.patchProblemEditor)
 				r.Post("/problems/{slug}/publish", s.publishProblemEditor)
 				r.Post("/problems/{slug}/history/{section}/{revisionId}/restore", s.restoreProblemSection)
 				r.Post("/problems/{slug}/attachments", s.problemStatementAttachments)
-				r.With(s.requireReason).Delete("/problems/{slug}", s.deleteProblem)
-				r.With(s.requireReason).Post("/problems/{slug}/restore", s.restoreProblem)
-				r.With(s.requireReason).Post("/problems/{slug}/acl", s.batchProblemGrants)
-				r.With(s.requireReason).Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
-				r.With(s.requireReason).Post("/problems/{slug}/acl/history/{revisionId}/restore", s.restoreProblemACL)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireReason)
+					r.Delete("/problems/{slug}", s.deleteProblem)
+					r.Post("/problems/{slug}/restore", s.restoreProblem)
+					r.Post("/problems/{slug}/acl", s.batchProblemGrants)
+					r.Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
+					r.Post("/problems/{slug}/acl/history/{revisionId}/restore", s.restoreProblemACL)
+				})
 			})
-			r.Get("/pastes", s.pastes)
-			r.Get("/pastes/{id}", s.paste)
-			r.Get("/pastes/{id}/history", s.pasteHistory)
-			r.Get("/pastes/{id}/history/{version}", s.paste)
-			r.Get("/chat/conversations", s.chatConversations)
-			r.Get("/chat/conversations/with/{userId}", s.chatConversations)
-			r.Get("/chat/conversations/{id}/messages", s.chatMessages)
-			r.Get("/chat/events", s.chatEvents)
-			r.Get("/uploads/{uploadId}/events", s.uploadEvents)
-			r.Get("/teams/{teamId}/join-requests", s.teamRequests)
-			r.Get("/teams/{teamId}/invitations", s.teamInvitations)
-			r.Get("/teams/invitations/{invitationId}", s.teamInvitation)
+			r.Get("/problem-sets", s.problemSets)
+			r.Get("/problem-sets/{id}", s.problemSetDetail)
+			r.Get("/problem-sets/{id}/problems", s.problemSetProblems)
+			r.Get("/problem-sets/{id}/scores", s.problemSetScores)
+			r.Get("/problem-sets/{id}/history", s.problemSetHistory)
 			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency, s.requireRecaptcha("content_publish", true))
-				r.Post("/pastes", s.pastes)
-				r.Patch("/pastes/{id}", s.pastes)
-				r.Delete("/pastes/{id}", s.pastes)
-				r.Post("/chat/messages", s.chatMessages)
+				r.Use(s.withIdempotency)
+				r.Post("/problem-sets", s.problemSetCreate)
+				r.Patch("/problem-sets/{id}", s.problemSetPatch)
+				r.Post("/problem-sets/{id}/history/{version}/restore", s.problemSetRestore)
 			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency, s.requireRecaptcha("team_write", true))
-				r.Post("/teams/{teamId}/join-requests/{requestId}/decision", s.teamRequests)
-				r.Post("/teams/{teamId}/invitations", s.teamInvitations)
-				r.Patch("/teams/{teamId}/invitations/{invitationId}", s.teamInvitations)
-				r.Post("/teams/invitations/{invitationId}/accept", s.teamInvitation)
-			})
-			r.With(s.authorizeFileMetadata).Get("/personal/files/{id}/download-url", s.downloadURL)
-			// Streaming multipart upload: same rules as POST /files but without
-			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
-			// it deliberately sits outside the withIdempotency group.
+
+			// Personal files, drive, and upload progress stream.
+			r.With(s.authorizeFileAccess).Get("/personal/files/{id}/download-url", s.downloadURL)
+			r.With(s.authorizeFileAccess).Get("/personal/files/{id}/raw", s.fileRaw)
 			r.With(withUploadTimeout(uploadTimeout)).Post("/personal/files/upload", s.uploadFileMultipart)
-			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("submission", true)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
-			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary", s.createTemporarySubmission)
+			r.Post("/personal/files/download-batch", s.downloadFileBatch)
 			r.Group(func(r chi.Router) {
 				r.Use(withUploadTimeout(uploadTimeout), s.withIdempotency)
 				r.Post("/personal/files", s.uploadFile)
 				r.Post("/personal/files/import", s.importFile)
 			})
-
-			r.With(s.requireRecaptcha("file_download", true)).Post("/personal/files/download-batch", s.downloadFileBatch)
-			r.With(s.authorizeFileDownload).Get("/personal/files/{id}/raw", s.fileRaw)
-			// Personal file manager. Every mutation commits one complete tree
-			// snapshot; multipart uploads stage bytes before their single commit.
 			r.Get("/personal/drive", s.driveMe)
 			r.Get("/personal/drive/entries", s.driveEntriesList)
-			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("file_write", true)).Post("/personal/drive/entries", s.driveEntriesRequest)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/personal/drive/uploads/{operationId}/resolve", s.driveUploadResolve)
-			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/personal/drive/operations", s.driveOperation)
+			r.With(withUploadTimeout(uploadTimeout)).Post("/personal/drive/entries", s.driveEntriesRequest)
+			r.Post("/personal/drive/uploads/{operationId}/resolve", s.driveUploadResolve)
 			r.Get("/personal/drive/history", s.driveHistory)
 			r.Get("/personal/drive/history/{operationId}", s.driveHistoryDetail)
 			r.Get("/personal/drive/history/{operationId}/changes", s.driveHistoryChanges)
-			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/personal/drive/history/{operationId}/restore", s.driveHistoryRestore)
 			r.Get("/personal/drive/shares", s.driveSharesList)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/personal/drive/shares", s.driveShareCreate)
-			r.With(s.requireRecaptcha("file_write", true)).Patch("/personal/drive/shares/{shareId}", s.driveShareRevoke)
-			// Admin user management (platform admins; V3 silent verification).
+			r.Post("/personal/drive/shares", s.driveShareCreate)
+			r.Patch("/personal/drive/shares/{shareId}", s.driveShareRevoke)
 			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/submissions", s.adminSubmissions)
-				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Put("/admin/file-import-domains", s.updateFileImportDomains)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
-				r.Get("/admin/users", s.adminListUsers)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/users/permissions", s.siteBatchPermissions)
-				r.With(s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/admin/problem-banks", s.createProblemBank)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/site-pages/home", s.updateHomepage)
-				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)
-				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}/password", s.adminSetPassword)
+				r.Use(s.withIdempotency)
+				r.Post("/personal/drive/operations", s.driveOperation)
+				r.Post("/personal/drive/history/{operationId}/restore", s.driveHistoryRestore)
 			})
-			// Site-wide audit log viewer: platform admin read, bearer-only.
-			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/auth/settings", s.loginSettings)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason)
-					r.Patch("/admin/auth/settings", s.updateLoginSettings)
-				})
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/recaptcha", s.recaptchaPolicy)
-				r.With(s.withIdempotency, s.requireReason).Put("/admin/recaptcha", s.updateRecaptcha)
-			})
-			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
-			r.With(s.requirePlatformAdmin).Get("/admin/logs/settings", s.auditSettings)
-			r.With(s.requirePlatformAdmin, s.requireRecaptcha("admin", true), s.withIdempotency).Put("/admin/logs/settings", s.updateAuditSettings)
-			r.With(s.requirePlatformAdmin).Get("/admin/operations", s.adminOperations)
-			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
-			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
-			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
-			r.With(s.requirePlatformAdmin).Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
-			r.With(s.requirePlatformAdmin).Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
-			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/trash", s.adminTrash)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/trash/{type}/{id}/restore", s.adminTrashRestore)
-			})
-			// Problem recycle bin: platform admin read, bearer-only (no
-			// captcha, no idempotency per the OpenAPI contract).
-			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/problems/trash", s.adminProblemTrash)
-			})
-			// LLM provider configuration: platform admins only, bearer-only.
-			r.Group(func(r chi.Router) {
-				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/llm", s.adminGetLLMConfig)
-				r.Put("/admin/llm", s.adminPutLLMConfig)
-				r.Post("/admin/llm/test", s.adminTestLLMConfig)
-			})
-			// Online IDE: compile-and-run one sample input synchronously.
-			r.Post("/problems/{slug}/ide/run", s.ideRun)
-			// Translation: any logged-in user may queue; task status polling.
-			r.Post("/problems/{slug}/translate", s.translateProblem)
-			r.Get("/problems/translation-tasks/{taskId}", s.translateTaskStatus)
+			r.Get("/uploads/{uploadId}/events", s.uploadEvents)
+
+			// Submissions.
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -604,21 +524,20 @@ func (s *Server) Router() http.Handler {
 			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/previews", s.submissionCasePreviews)
 			r.Get("/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/testdata/{kind}", s.submissionCaseTestdata)
 			r.Get("/submissions/{submissionId}/events", s.submissionEvents)
+			r.With(withUploadTimeout(uploadTimeout)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
+			r.Post("/submissions/temporary", s.createTemporarySubmission)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("submission", true))
 				r.With(withMultipartUploadTimeout(uploadTimeout)).Post("/submissions", s.createSubmission)
 				r.Post("/submissions/{submissionId}/fork", s.forkTemporarySubmission)
 				r.Patch("/submissions/{submissionId}/sharing", s.submissionSharing)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireReason)
-					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
-					r.With(s.requirePlatformAdmin).Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
-				})
+				r.With(s.requireReason).Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
 			})
-			r.Get("/contests/{contestId}/scoreboard", s.contestScoreboard)
+
+			// Contests.
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
+			r.Get("/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests/{contestId}/acl", s.contestACL)
 			r.Get("/contests/{contestId}/history/{section}", s.contestHistory)
 			r.Get("/contests/{contestId}/history/{section}/{revisionId}", s.contestHistoryDetail)
@@ -631,10 +550,9 @@ func (s *Server) Router() http.Handler {
 			r.Get("/contests/invitations/{invitationId}", s.contestInvitationPreview)
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
-			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
+			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests", s.createContest)
 				r.Post("/contests/{contestId}/acl", s.contestACLChange)
 				r.Post("/contests/{contestId}/history/{section}/{revisionId}/restore", s.contestHistoryRestore)
@@ -644,35 +562,19 @@ func (s *Server) Router() http.Handler {
 				r.Post("/contests/invitations/{invitationId}/accept", s.contestInvitationAccept)
 				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireReason)
-					r.Delete("/contests/{contestId}", s.deleteContest)
-				})
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("team_join", true))
-				r.Post("/teams/join-by-uuid", s.joinTeamByUUID)
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("team_admin", true))
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("team_admin", true))
-				r.Post("/teams/{teamId}/members/permissions", s.teamBatchPermissions)
-				r.Patch("/teams/{teamId}/profile", s.teamProfile)
-				r.Post("/teams/{teamId}/history/{revisionId}/restore", s.restoreTeamHistory)
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests/{contestId}/submit", s.contestSubmit)
+				r.With(s.requireReason).Delete("/contests/{contestId}", s.deleteContest)
 			})
-			// Blogs, comments and discussions: reads are open to authorized
-			// viewers; writes inherit the v3 policies seeded for /posts,
-			// /comments, /discussions and /discussion-posts.
+
+			// Pastes, chat, blogs, comments, and discussions.
+			r.Get("/pastes", s.pastes)
+			r.Get("/pastes/{id}", s.paste)
+			r.Get("/pastes/{id}/history", s.pasteHistory)
+			r.Get("/pastes/{id}/history/{version}", s.paste)
+			r.Get("/chat/conversations", s.chatConversations)
+			r.Get("/chat/conversations/with/{userId}", s.chatConversations)
+			r.Get("/chat/conversations/{id}/messages", s.chatMessages)
+			r.Get("/chat/events", s.chatEvents)
 			r.Get("/blogs", s.listPosts)
 			r.Get("/blogs/{slug}", s.getPost)
 			r.Get("/blogs/{slug}/revisions", s.postRevisions)
@@ -695,56 +597,78 @@ func (s *Server) Router() http.Handler {
 			r.Get("/discussions/{discussionId}/replies/{id}/operations", s.floorOperations)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("content_publish", true))
+				r.Post("/pastes", s.pastes)
+				r.Patch("/pastes/{id}", s.pastes)
+				r.Delete("/pastes/{id}", s.pastes)
+				r.Post("/chat/messages", s.chatMessages)
 				r.Post("/blogs", s.createPost)
 				r.Patch("/blogs/{slug}", s.updatePost)
-				r.With(s.requirePlatformAdmin, s.requireReason).Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)
 				r.Post("/blogs/{slug}/moderate", s.moderatePost)
 				r.Post("/blogs/{slug}/expose", s.exposePost)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireReason)
-					r.Delete("/blogs/{slug}", s.deletePost)
-					r.Post("/blogs/{slug}/restore", s.restorePost)
-					r.Post("/blogs/{slug}/revisions/{revisionId}/restore", s.restorePostRevision)
-				})
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("comment_publish", true))
 				r.Post("/blogs/{slug}/comments", s.createComment)
 				r.Patch("/blogs/{slug}/comments/{id}", s.updateComment)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireReason)
-					r.Delete("/blogs/{slug}/comments/{id}", s.deleteComment)
-					r.Post("/blogs/{slug}/comments/{id}/restore", s.restoreComment)
-					r.Post("/blogs/{slug}/comments/{id}/revisions/{revisionId}/restore", s.restoreCommentRevision)
-				})
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("discussion_publish", true))
 				r.Post("/discussions", s.createDiscussion)
 				r.Patch("/discussions/{id}", s.updateDiscussion)
 				r.Post("/discussions/{id}/lock", s.lockDiscussion)
 				r.Post("/discussions/{id}/pin", s.pinDiscussion)
 				r.Post("/discussions/{id}/moderate", s.moderateDiscussion)
 				r.Post("/discussions/{id}/replies", s.createFloor)
-				r.Group(func(r chi.Router) {
-					r.Use(s.requireReason)
-					r.Delete("/discussions/{id}", s.deleteDiscussion)
-					r.Post("/discussions/{id}/restore", s.restoreDiscussion)
-					r.Post("/discussions/{id}/revisions/{revisionId}/restore", s.restoreDiscussionRevision)
-				})
-			})
-			r.Group(func(r chi.Router) {
-				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("discussion_publish", true))
 				r.Patch("/discussions/{discussionId}/replies/{id}", s.updateFloor)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
+					r.Delete("/blogs/{slug}", s.deletePost)
+					r.Post("/blogs/{slug}/restore", s.restorePost)
+					r.Post("/blogs/{slug}/revisions/{revisionId}/restore", s.restorePostRevision)
+					r.Delete("/blogs/{slug}/comments/{id}", s.deleteComment)
+					r.Post("/blogs/{slug}/comments/{id}/restore", s.restoreComment)
+					r.Post("/blogs/{slug}/comments/{id}/revisions/{revisionId}/restore", s.restoreCommentRevision)
+					r.Delete("/discussions/{id}", s.deleteDiscussion)
+					r.Post("/discussions/{id}/restore", s.restoreDiscussion)
+					r.Post("/discussions/{id}/revisions/{revisionId}/restore", s.restoreDiscussionRevision)
 					r.Delete("/discussions/{discussionId}/replies/{id}", s.deleteFloor)
 					r.Post("/discussions/{discussionId}/replies/{id}/restore", s.restoreFloor)
 					r.Post("/discussions/{discussionId}/replies/{id}/revisions/{revisionId}/restore", s.restoreFloorRevision)
+				})
+			})
+
+			// Platform administration.
+			r.Group(func(r chi.Router) {
+				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/submissions", s.adminSubmissions)
+				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
+				r.Get("/admin/users", s.adminListUsers)
+				r.Get("/admin/auth/settings", s.loginSettings)
+				r.Get("/admin/recaptcha", s.recaptchaPolicy)
+				r.Get("/admin/logs", s.adminLogs)
+				r.Get("/admin/logs/settings", s.auditSettings)
+				r.Get("/admin/translate/tasks", s.adminTranslateTasks)
+				r.Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
+				r.Get("/admin/trash", s.adminTrash)
+				r.Get("/admin/problems/trash", s.adminProblemTrash)
+				r.Get("/admin/llm", s.adminGetLLMConfig)
+				r.Patch("/admin/users/{userId}", s.adminPatchUser)
+				r.Patch("/admin/users/{userId}/password", s.adminSetPassword)
+				r.Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
+				r.Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
+				r.Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
+				r.Put("/admin/llm", s.adminPutLLMConfig)
+				r.Post("/admin/llm/test", s.adminTestLLMConfig)
+				r.Group(func(r chi.Router) {
+					r.Use(s.withIdempotency)
+					r.Post("/admin/problem-banks", s.createProblemBank)
+					r.Put("/admin/logs/settings", s.updateAuditSettings)
+					r.Group(func(r chi.Router) {
+						r.Use(s.requireReason)
+						r.Put("/admin/file-import-domains", s.updateFileImportDomains)
+						r.Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
+						r.Post("/admin/users/permissions", s.siteBatchPermissions)
+						r.Patch("/admin/site-pages/home", s.updateHomepage)
+						r.Patch("/admin/auth/settings", s.updateLoginSettings)
+						r.Put("/admin/recaptcha", s.updateRecaptcha)
+						r.Post("/admin/trash/{type}/{id}/restore", s.adminTrashRestore)
+						r.Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)
+						r.Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
+					})
 				})
 			})
 		})
@@ -892,212 +816,6 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		setOperationAuditActor(r, u.ID)
 		next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), u)))
 	})
-}
-func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) http.Handler {
-	proxyURL, proxyErr := s.cfg.RecaptchaProxyURL()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	// An empty proxy explicitly means direct, independent of HTTP(S)_PROXY.
-	transport.Proxy = nil
-	if proxyURL != nil {
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Context().Value(captchaVerifiedKey{}) == true {
-				next.ServeHTTP(w, r)
-				return
-			}
-			if !s.cfg.RecaptchaEnabled {
-				next.ServeHTTP(w, r)
-				return
-			}
-			effectiveAction, effectiveV3 := action, v3
-			operation, matched := requestOperation(r)
-			route := chi.RouteContext(r.Context())
-			if route != nil && route.RoutePattern() != "" && !matched {
-				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_policy_unavailable", "request operation is missing from the verification catalog", nil)
-				return
-			}
-			if matched && operation.OperationID != "recaptcha_proof" {
-				if operation.Captcha == nil {
-					next.ServeHTTP(w, r)
-					return
-				}
-				effectiveAction = operation.Captcha.Action
-				effectiveV3 = operation.Captcha.Version == 3
-				if s.recaptcha != nil {
-					revision, err := s.recaptcha.Current(r.Context())
-					if err != nil {
-						httpx.Fail(w, r, http.StatusServiceUnavailable, "database_error", "cannot read verification policy", nil)
-						return
-					}
-					if !revision.Enabled[operation.OperationID] {
-						next.ServeHTTP(w, r)
-						return
-					}
-				}
-			}
-			secret := s.cfg.RecaptchaSecret(effectiveV3)
-			if secret == "" || proxyErr != nil {
-				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
-				return
-			}
-			if effectiveV3 && reusableReadAction(effectiveAction) && r.Method == http.MethodGet && r.Header.Get("X-Recaptcha-Proof") != "" {
-				if s.validReadProof(r, effectiveAction) {
-					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
-					return
-				}
-				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "read proof is invalid or expired", nil)
-				return
-			}
-			ip := clientIP(r)
-			if s.captchaFailureLimited(ip) {
-				httpx.Fail(w, r, http.StatusTooManyRequests, "rate_limited", "too many reCAPTCHA failures; retry later", nil)
-				return
-			}
-			token := r.Header.Get("X-Recaptcha-Token")
-			if token == "" {
-				s.recordCaptchaFailure(ip)
-				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_required", "reCAPTCHA token is required", nil)
-				return
-			}
-			form := url.Values{"secret": {secret}, "response": {token}}
-			if ip != "" {
-				form.Set("remoteip", ip)
-			}
-			// 站点到 Google 的出网偶发抖动（超时/连接重置）不应把整个操作判成
-			// 503：同一 token 静默重试一次（siteverify 是幂等只读校验）。
-			var response *http.Response
-			for attempt := 0; ; attempt++ {
-				request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.cfg.RecaptchaVerifyURL, strings.NewReader(form.Encode()))
-				if err != nil {
-					httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
-					return
-				}
-				request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				response, err = client.Do(request)
-				if err == nil {
-					break
-				}
-				if attempt == 0 && r.Context().Err() == nil {
-					slog.Warn("recaptcha verify transport error; retrying",
-						"requestId", httpx.RequestID(r), "action", effectiveAction, "error", err)
-					continue
-				}
-				slog.Warn("recaptcha verify unreachable",
-					"requestId", httpx.RequestID(r), "action", effectiveAction, "error", err)
-				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
-				return
-			}
-			defer response.Body.Close()
-			var result struct {
-				Success  bool    `json:"success"`
-				Action   string  `json:"action,omitempty"`
-				Score    float64 `json:"score,omitempty"`
-				Hostname string  `json:"hostname,omitempty"`
-			}
-			if response.StatusCode/100 != 2 || json.NewDecoder(response.Body).Decode(&result) != nil || !result.Success {
-				s.recordCaptchaFailure(ip)
-				providerHost, hostErr := config.NormalizeRecaptchaHostname(result.Hostname)
-				if hostErr != nil {
-					providerHost = ""
-				}
-				slog.Warn("recaptcha verify rejected by provider",
-					"requestId", httpx.RequestID(r), "action", effectiveAction, "v3", effectiveV3,
-					"host", providerHost, "requestHost", r.Host, "status", response.StatusCode)
-				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA verification failed", nil)
-				return
-			}
-			requestHost := strings.ToLower(hostOnly(r.Host))
-			responseHost, hostnameMatches := s.recaptchaHostnameMatch(result.Hostname, r.Host)
-			if !hostnameMatches {
-				s.recordCaptchaFailure(ip)
-				slog.Warn("recaptcha hostname mismatch",
-					"requestId", httpx.RequestID(r), "action", effectiveAction,
-					"tokenHost", responseHost, "requestHost", requestHost)
-				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA hostname did not match", nil)
-				return
-			}
-			if effectiveV3 && (result.Action != effectiveAction || result.Score < s.cfg.RecaptchaV3MinScore) {
-				s.recordCaptchaFailure(ip)
-				slog.Warn("recaptcha action or score below threshold",
-					"requestId", httpx.RequestID(r), "action", effectiveAction, "tokenAction", result.Action,
-					"score", result.Score, "threshold", s.cfg.RecaptchaV3MinScore, "host", responseHost)
-				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA action or score did not match", nil)
-				return
-			}
-			slog.Info("recaptcha verified",
-				"requestId", httpx.RequestID(r), "action", effectiveAction, "score", result.Score, "host", responseHost)
-			if err := s.auth.RecordCaptchaVerification(r.Context(), auth.CaptchaVerification{
-				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
-			}); err != nil {
-				httpx.Fail(w, r, 503, "database_error", "cannot record verification", nil)
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
-		})
-	}
-}
-
-func clientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-func hostOnly(host string) string {
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		return parsedHost
-	}
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	}
-	return host
-}
-
-// recaptchaHostnameMatch checks Google's browser hostname against an exact
-// configured set when present. With no configured set, it falls back to the
-// canonical hostname in the API request authority. Origin and forwarded-host
-// headers are deliberately not consulted.
-func (s *Server) recaptchaHostnameMatch(providerHostname, requestHost string) (string, bool) {
-	providerHostname, err := config.NormalizeRecaptchaHostname(providerHostname)
-	if err != nil {
-		return "", false
-	}
-	if len(s.cfg.RecaptchaAllowedHostnames) == 0 {
-		requestHostname, err := config.NormalizeRecaptchaHostname(hostOnly(requestHost))
-		return providerHostname, err == nil && requestHostname == providerHostname
-	}
-	for _, allowed := range s.cfg.RecaptchaAllowedHostnames {
-		allowed, err := config.NormalizeRecaptchaHostname(allowed)
-		if err == nil && allowed == providerHostname {
-			return providerHostname, true
-		}
-	}
-	return providerHostname, false
-}
-
-func (s *Server) captchaFailureLimited(ip string) bool {
-	now := time.Now().UTC()
-	s.captchaMu.Lock()
-	defer s.captchaMu.Unlock()
-	failures := s.captchaFailed[ip][:0]
-	for _, at := range s.captchaFailed[ip] {
-		if now.Sub(at) < time.Minute {
-			failures = append(failures, at)
-		}
-	}
-	s.captchaFailed[ip] = failures
-	return len(failures) >= 10
-}
-
-func (s *Server) recordCaptchaFailure(ip string) {
-	now := time.Now().UTC()
-	s.captchaMu.Lock()
-	defer s.captchaMu.Unlock()
-	s.captchaFailed[ip] = append(s.captchaFailed[ip], now)
 }
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {

@@ -170,10 +170,6 @@ func testSQLTemporarySubmission(t *testing.T, inline bool) {
 	if err != nil || len(reloaded.Revisions) != 2 || reloaded.Revisions[0].MaxTimeMS != 17 {
 		t.Fatal("rejudge overwrote history", err)
 	}
-	var history int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.submissions' AND entity_id=$1`, first.ID.String()).Scan(&history); err != nil || history < 2 {
-		t.Fatal("missing immutable history", err)
-	}
 }
 
 func TestSQLProblemSubmissionMetricPagesUseCurrentRevision(t *testing.T) {

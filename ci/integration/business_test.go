@@ -62,6 +62,10 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var profileRevisionBaseline int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM team.profile_revisions WHERE team_id=$1`, team.ID.String()).Scan(&profileRevisionBaseline); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := second.JoinByUUID(member.ID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -74,15 +78,15 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if second.IsMember(team.ID, member.ID) {
 		t.Fatal("removed membership remains cached")
 	}
-	var membershipHistory int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='team.members' AND parent_id=$1 AND entity_id=$2`, team.ID.String(), member.ID.String()).Scan(&membershipHistory); err != nil || membershipHistory != 0 {
-		t.Fatalf("membership changes must not create restorable history rows: count=%d err=%v", membershipHistory, err)
-	}
 	if second.IsMember(team.ID, member.ID) {
 		t.Fatal("read-only membership check changed membership")
 	}
 	if _, err := second.JoinByUUID(member.ID, team.ID, "", ""); err != nil || !first.IsMember(team.ID, member.ID) {
 		t.Fatalf("member could not rejoin after removal: %v", err)
+	}
+	var profileRevisionCount int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM team.profile_revisions WHERE team_id=$1`, team.ID.String()).Scan(&profileRevisionCount); err != nil || profileRevisionCount != profileRevisionBaseline {
+		t.Fatalf("membership changes created team profile history: before=%d after=%d err=%v", profileRevisionBaseline, profileRevisionCount, err)
 	}
 
 	openProblem := func() *problem.Service {
@@ -102,7 +106,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	problemHistoryCount := func() int {
 		t.Helper()
 		var count int
-		if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name IN ('problem.problems','problem.revisions') AND (entity_id=$1 OR parent_id=$1)`, created.ID.String()).Scan(&count); err != nil {
+		if err := db.DB.QueryRow(`SELECT count(*) FROM problem.revisions WHERE problem_id=$1`, created.ID).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		return count
@@ -208,14 +212,6 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := p2.BatchGrants(member.ID, slug, batch); err == nil {
 		t.Fatal("SQL editor assigned grants")
 	}
-	var changeID uuid.UUID
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='BatchGrants' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&changeID); err != nil {
-		t.Fatal(err)
-	}
-	var historyCount int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE change_id=$1 AND table_name='problem.problems'`, changeID).Scan(&historyCount); err != nil || historyCount != 1 {
-		t.Fatalf("incomplete batch history: %d %v", historyCount, err)
-	}
 	invalid := batch
 	invalid.Subjects = append(append([]problem.GrantSubject{}, batch.Subjects...), problem.GrantSubject{Kind: problem.SubjectUser, ID: uuid.Nil})
 	if _, err := p2.BatchGrants(owner.ID, slug, invalid); err == nil {
@@ -257,18 +253,18 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	}
 
 	// A history write failure must roll back both the content and its revision.
-	_, err = db.DB.Exec(`CREATE FUNCTION audit.test_reject_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.reason='force history failure' THEN RAISE EXCEPTION 'test history failure'; END IF;RETURN NEW;END $$; CREATE TRIGGER test_reject_history BEFORE INSERT ON audit.row_history FOR EACH ROW EXECUTE FUNCTION audit.test_reject_insert()`)
+	_, err = db.DB.Exec(`CREATE FUNCTION content.test_reject_operation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.data->>'reason'='force history failure' THEN RAISE EXCEPTION 'test operation failure'; END IF;RETURN NEW;END $$; CREATE TRIGGER test_reject_operation BEFORE INSERT ON content.operations FOR EACH ROW EXECUTE FUNCTION content.test_reject_operation()`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.DB.Exec(`DROP TRIGGER test_reject_history ON audit.row_history;DROP FUNCTION audit.test_reject_insert()`)
+	defer db.DB.Exec(`DROP TRIGGER test_reject_operation ON content.operations;DROP FUNCTION content.test_reject_operation()`)
 	changedBody := "must not commit"
 	if _, _, err := c1.UpdatePost(owner.ID, blogSlug, content.PostUpdate{Body: &changedBody, Reason: "force history failure"}); err == nil {
-		t.Fatal("content succeeded without history")
+		t.Fatal("content succeeded without its operation record")
 	}
 	beforeFailure, revisionsAfterFailure, err := c2.Post(owner.ID, blogSlug)
 	if err != nil || beforeFailure.Body != "original" || len(revisionsAfterFailure) != 1 {
-		t.Fatal("history failure partially committed content")
+		t.Fatal("operation record failure partially committed content")
 	}
 	reply, err := c2.CreateComment(member.ID, blogSlug, uuid.Nil, "comment")
 	if err != nil {
@@ -351,10 +347,6 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	restored, _ := second.Contest(contest.ID)
 	if restored.Name != contest.Name || restored.Description != "" || restored.PenaltyMinutes != 0 {
 		t.Fatalf("contest rule restore failed: %+v", restored)
-	}
-	var contestHistory int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='contest.contests' AND entity_id=$1 AND action='UpdateContest'`, contest.ID.String()).Scan(&contestHistory); err != nil || contestHistory != 0 {
-		t.Fatalf("contest edits must use immutable config history: generic update rows=%d err=%v", contestHistory, err)
 	}
 	var contestConfigHistory int
 	if err := db.DB.QueryRow(`SELECT count(*) FROM contest.config_revisions WHERE contest_id=$1`, contest.ID.String()).Scan(&contestConfigHistory); err != nil || contestConfigHistory != 3 {

@@ -25,7 +25,7 @@ real configuration file to its operating-system owner (`0600`).
 
 | Feature | YAML (safe defaults) | Environment/secret (required in production) |
 | --- | --- | --- |
-| API | `app_env`, `http_port`, `http_addr`, CORS/WebSocket origins | `DATABASE_URL`, production JWT secrets |
+| API | `app_env`, `http_port`, `http_addr` | `DATABASE_URL`, production JWT secrets |
 | Judge | `judge.jobs_stream`, `judge.results_stream` | Redis credentials in `REDIS_URL`; worker/sandbox credentials |
 | MinIO | endpoint and TLS preference | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` |
 | reCAPTCHA | enabled flag, exact `allowed_hostnames`, verification URL and v3 default score | `RECAPTCHA_V2_SECRET_KEY`, `RECAPTCHA_V3_SECRET_KEY`, `RECAPTCHA_ALLOWED_HOSTNAMES` |

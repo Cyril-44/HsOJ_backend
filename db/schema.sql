@@ -9,18 +9,8 @@ CREATE SCHEMA IF NOT EXISTS audit;
 CREATE SCHEMA IF NOT EXISTS site;
 
 
-CREATE TABLE IF NOT EXISTS audit.events (
- id uuid PRIMARY KEY, source text NOT NULL, action text NOT NULL, actor_id uuid NOT NULL,
- target_type text NOT NULL DEFAULT '', target_id text NOT NULL DEFAULT '',
- summary text NOT NULL, reason text NOT NULL DEFAULT '', detail jsonb,
- occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS audit_events_source_time ON audit.events(source,occurred_at DESC,id DESC);
-CREATE INDEX IF NOT EXISTS audit_events_actor_time ON audit.events(actor_id,occurred_at DESC,id DESC);
-CREATE INDEX IF NOT EXISTS audit_events_action_time ON audit.events(source,action,occurred_at DESC,id DESC);
-CREATE INDEX IF NOT EXISTS audit_events_target ON audit.events(target_type,target_id,occurred_at DESC);
 CREATE TABLE IF NOT EXISTS audit.request_events (
- id uuid PRIMARY KEY, operation_id text NOT NULL, type text NOT NULL,
+ id uuid PRIMARY KEY, operation_id text NOT NULL, type text NOT NULL CHECK (type LIKE '/%'),
  detail jsonb NOT NULL DEFAULT '{}'::jsonb, actor_id uuid,
  status_code integer, occurred_at timestamptz NOT NULL DEFAULT now(), request_id text
 );
@@ -39,18 +29,6 @@ BEGIN
  RETURN host(raw::inet);
 EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER immutable_audit_events BEFORE UPDATE OR DELETE ON audit.events
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE TABLE IF NOT EXISTS audit.row_history (
- id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, change_id uuid NOT NULL,
- table_name text NOT NULL, parent_id text NOT NULL, entity_id text NOT NULL,
- before_data jsonb, after_data jsonb, restorable boolean NOT NULL DEFAULT true, actor_id uuid NOT NULL, action text NOT NULL,
- reason text NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS row_history_entity ON audit.row_history(table_name,parent_id,entity_id,id DESC);
-CREATE INDEX IF NOT EXISTS row_history_change ON audit.row_history(change_id,id);
-CREATE OR REPLACE TRIGGER immutable_row_history BEFORE UPDATE OR DELETE ON audit.row_history
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_request_events BEFORE UPDATE OR DELETE ON audit.request_events
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
@@ -416,7 +394,6 @@ CREATE TRIGGER immutable_problem_set_entries BEFORE UPDATE OR DELETE ON problem.
 CREATE INDEX judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;
 
 -- Current contest authorization is an immutable ACL revision, independent of rules.
-ALTER TABLE audit.row_history ADD COLUMN IF NOT EXISTS restorable boolean NOT NULL DEFAULT true;
 CREATE UNIQUE INDEX IF NOT EXISTS team_identity ON team.teams(id);
 CREATE UNIQUE INDEX IF NOT EXISTS contest_identity ON contest.contests(id);
 CREATE TABLE contest.config_revisions (

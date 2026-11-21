@@ -54,10 +54,6 @@ func TestSQLPostSettingsRemainCurrentStateInReadOnlyHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var change uuid.UUID
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='content.posts' AND entity_id=$1 AND action='SetPostSettings' ORDER BY id DESC LIMIT 1`, post.ID.String()).Scan(&change); err != nil {
-		t.Fatal(err)
-	}
 	var operations int
 	if err := db.DB.QueryRow(`SELECT count(*) FROM content.operations WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'action' IN ('pin','lock')`, post.ID.String()).Scan(&operations); err != nil || operations != 0 {
 		t.Fatalf("current-state flags unexpectedly created content revisions: %d, %v", operations, err)
@@ -68,10 +64,6 @@ func TestSQLPostSettingsRemainCurrentStateInReadOnlyHistory(t *testing.T) {
 	}
 	if !pinned || !locked {
 		t.Fatalf("current-state flags changed without a resource restore: pinned=%v locked=%v", pinned, locked)
-	}
-	var historyReason string
-	if err := db.DB.QueryRow(`SELECT reason FROM audit.row_history WHERE change_id=$1 AND table_name='content.posts' AND action='SetPostSettings'`, change).Scan(&historyReason); err != nil || historyReason != "pin and lock for history regression" {
-		t.Fatalf("read-only settings history missing: reason=%q err=%v", historyReason, err)
 	}
 }
 

@@ -31,8 +31,7 @@ func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error 
 		return err
 	}
 	var id, actor, head, published uuid.UUID
-	var before []byte
-	err = tx.QueryRowContext(ctx, `SELECT id,owner_id,current_revision_id,COALESCE(published_revision_id,'00000000-0000-0000-0000-000000000000'),to_jsonb(p) FROM problem.problems p WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, from).Scan(&id, &actor, &head, &published, &before)
+	err = tx.QueryRowContext(ctx, `SELECT id,owner_id,current_revision_id,COALESCE(published_revision_id,'00000000-0000-0000-0000-000000000000') FROM problem.problems p WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, from).Scan(&id, &actor, &head, &published)
 	if err != nil {
 		return err
 	}
@@ -93,21 +92,7 @@ func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error 
 	if err != nil {
 		return err
 	}
-	var after []byte
-	if err = tx.QueryRowContext(ctx, `SELECT to_jsonb(p) FROM problem.problems p WHERE id=$1`, id).Scan(&after); err != nil {
-		return err
-	}
-	detail, _ := json.Marshal(map[string]any{"problemId": id, "from": from, "to": to, "fileBindings": count})
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail)VALUES($1,'problem','rename',$2,'problem',$3,'rename problem identifier',$4,$5)`, operation, actor, to, reason, detail)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,'problem.problems','',$2,$3,$4,$5,'rename',$6)`, operation, id.String(), before, after, actor, reason)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `WITH previous AS MATERIALIZED(SELECT id,to_jsonb(f) data FROM storage.files f WHERE problem_slug=$1),changed AS(UPDATE storage.files f SET problem_slug=$2,updated_at=now() FROM previous p WHERE f.id=p.id RETURNING f.id,to_jsonb(f) data)
- INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)SELECT $3,'storage.files','',p.id::text,p.data,c.data,$4,'rename_problem',$5 FROM previous p JOIN changed c ON c.id=p.id`, from, to, operation, actor, reason)
+	_, err = tx.ExecContext(ctx, `UPDATE storage.files SET problem_slug=$2,updated_at=now() WHERE problem_slug=$1`, from, to)
 	if err != nil {
 		return err
 	}
@@ -148,9 +133,6 @@ func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error 
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE contest.contests SET data=$3,updated_at=now() WHERE parent_id=$1 AND id=$2`, c.parent, c.id, raw); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,'contest.contests',$2,$3,$4,$5,$6,'rename_problem',$7)`, operation, c.parent, c.id, c.raw, raw, actor, reason); err != nil {
 			return err
 		}
 		var previousRevision int

@@ -66,8 +66,6 @@ func TestSQLDirectoriesFilterBeforePagingAndPreserveACLAndPinnedOrder(t *testing
 			_, _ = db.DB.Exec(`DELETE FROM `+table+` WHERE id=ANY($1::text[])`, []string{ids[0].String(), ids[1].String(), ids[2].String(), ids[3].String()})
 		}
 		_, _ = db.DB.Exec(`DELETE FROM content.operations WHERE parent_id=ANY($1::text[])`, []string{ids[0].String(), ids[1].String(), ids[2].String(), ids[3].String()})
-		_, _ = db.DB.Exec(`DELETE FROM audit.events WHERE actor_id=$1`, admin.String())
-		_, _ = db.DB.Exec(`DELETE FROM audit.row_history WHERE actor_id=$1`, admin.String())
 	}()
 	posts := []Post{
 		{ID: ids[0], AuthorID: owner, Slug: oldSlug, Title: "Old", Body: "search phrase", Visibility: VisibilityPublic, ModerationState: ModerationPublished, CreatedAt: base, UpdatedAt: base},

@@ -1,7 +1,6 @@
 package problem
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -482,9 +481,6 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 		if _, err := tx.Exec(`INSERT INTO problem.banks(parent_id,id,data) VALUES('',$1,$2)`, id.String(), raw); err != nil {
 			return err
 		}
-		if err := recordCatalogCreation(tx, actor, "problem.banks", id.String(), "CreateBank", reason, raw); err != nil {
-			return err
-		}
 	}
 	for key, t := range next.tagsByKey {
 		raw, _ := json.Marshal(t)
@@ -495,9 +491,6 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 		if n, err := result.RowsAffected(); err != nil {
 			return err
 		} else if n > 0 {
-			if err := recordCatalogCreation(tx, actor, "problem.tags", key, "CreateTag", reason, raw); err != nil {
-				return err
-			}
 		}
 	}
 	for _, p := range next.problems {
@@ -603,29 +596,8 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 		if _, err := tx.Exec(`UPDATE problem.problems SET current_revision_id=$2,published_revision_id=$3,acl_revision_id=$4,updated_at=$5,deleted_at=$6 WHERE id=$1`, p.ID, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt); err != nil {
 			return err
 		}
-		old, had := before.before[p.ID]
-		oldRaw, _ := json.Marshal(auditHead{old.CurrentRevisionID, old.PublishedRevisionID, before.aclHeads[p.ID], old.DeletedAt})
-		newRaw, _ := json.Marshal(auditHead{p.CurrentRevisionID, p.PublishedRevisionID, p.aclRevisionID, p.DeletedAt})
-		if !had || !bytes.Equal(oldRaw, newRaw) || action == "BatchGrants" {
-			change := uuid.New()
-			var previous any
-			if had {
-				previous = oldRaw
-			}
-			if _, err := tx.Exec(`INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,'problem.problems','',$2,$3,$4,$5,$6,$7)`, change, p.ID.String(), previous, newRaw, actor, action, reason); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
 
 func summaryJSON(r Revision) []byte { b, _ := json.Marshal(summaryDocument(documentOf(r))); return b }
-
-func recordCatalogCreation(tx *sql.Tx, actor uuid.UUID, table, id, action, reason string, raw []byte) error {
-	change := uuid.New()
-	if _, err := tx.Exec(`INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,$2,'',$3,NULL,$4,$5,$6,$7)`, change, table, id, raw, actor, action, reason); err != nil {
-		return err
-	}
-	return nil
-}

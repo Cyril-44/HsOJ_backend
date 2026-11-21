@@ -336,13 +336,6 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return
 	}
-	if input.Category == storage.TestData {
-		verified := false
-		s.requireRecaptcha("file_write", true)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { verified = true })).ServeHTTP(w, r)
-		if !verified {
-			return
-		}
-	}
 	fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
 	if err != nil {
 		var imp *importError

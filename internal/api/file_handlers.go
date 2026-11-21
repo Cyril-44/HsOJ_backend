@@ -29,14 +29,7 @@ func fileParam(r *http.Request) string {
 
 // Every URL and byte request goes through this gate. No MinIO capability URL
 // or inline preview is exposed, so downloading never bypasses authentication.
-func (s *Server) authorizeFileMetadata(next http.Handler) http.Handler {
-	return s.fileDownloadGate(next, false)
-}
-func (s *Server) authorizeFileDownload(next http.Handler) http.Handler {
-	return s.fileDownloadGate(next, true)
-}
-func (s *Server) fileDownloadGate(next http.Handler, verify bool) http.Handler {
-	protected := s.requireRecaptcha("file_download", true)(next)
+func (s *Server) authorizeFileAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := s.auth.ContextUser(r.Context())
 		if !ok {
@@ -60,12 +53,7 @@ func (s *Server) fileDownloadGate(next http.Handler, verify bool) http.Handler {
 			}
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
-		r = r.WithContext(context.WithValue(r.Context(), downloadRecordKey{}, record))
-		if !verify || record.Category == storage.Assets {
-			next.ServeHTTP(w, r)
-		} else {
-			protected.ServeHTTP(w, r)
-		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), downloadRecordKey{}, record)))
 	})
 }
 
@@ -543,11 +531,6 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 		if category == storage.TestData {
 			if problemSlug == "" || !s.problemService.Can(actor.ID, problemSlug, problem.PermissionEdit) {
 				s.writeStorageError(w, r, storage.ErrForbidden)
-				return
-			}
-			verified := false
-			s.requireRecaptcha("file_write", true)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { verified = true })).ServeHTTP(w, r)
-			if !verified {
 				return
 			}
 		}

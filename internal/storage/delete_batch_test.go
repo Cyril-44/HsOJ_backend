@@ -48,19 +48,18 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	if err := st.DB.QueryRow(`SELECT count(*) FROM problem.section_revisions sr JOIN problem.problems p ON p.id=sr.problem_id WHERE p.slug=$1 AND sr.section='testdata'`, slug).Scan(&baselineTestdataRevisions); err != nil {
 		t.Fatal(err)
 	}
-	assertCounts := func(active, manifests, testdataRevisions, events int) {
+	assertCounts := func(active, manifests, testdataRevisions int) {
 		t.Helper()
-		var a, h, revisions, e int
+		var a, h, revisions int
 		err := st.DB.QueryRow(`SELECT
 		 (SELECT f.file_count FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1),
 		 (SELECT count(*) FROM storage.problem_file_revisions WHERE problem_slug=$1),
-		 (SELECT count(*) FROM problem.section_revisions sr JOIN problem.problems p ON p.id=sr.problem_id WHERE p.slug=$1 AND sr.section='testdata'),
-		 (SELECT count(*) FROM audit.events WHERE target_id=$1 AND action='file_delete')`, slug).Scan(&a, &h, &revisions, &e)
-		if err != nil || a != active || h != manifests || revisions != testdataRevisions || e != events {
-			t.Fatalf("active/manifests/testdata-revisions/audit=%d/%d/%d/%d want %d/%d/%d/%d: %v", a, h, revisions, e, active, manifests, testdataRevisions, events, err)
+		 (SELECT count(*) FROM problem.section_revisions sr JOIN problem.problems p ON p.id=sr.problem_id WHERE p.slug=$1 AND sr.section='testdata')`, slug).Scan(&a, &h, &revisions)
+		if err != nil || a != active || h != manifests || revisions != testdataRevisions {
+			t.Fatalf("active/manifests/testdata-revisions=%d/%d/%d want %d/%d/%d: %v", a, h, revisions, active, manifests, testdataRevisions, err)
 		}
 	}
-	assertCounts(60, 60, baselineTestdataRevisions, 0)
+	assertCounts(60, 60, baselineTestdataRevisions)
 	if err := s.DeleteProblemFiles(ctx, owner, slug, append(append([]string{}, ids...), uuid.NewString()), "missing", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing ID: %v", err)
 	}
@@ -68,7 +67,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "guard", func(*sql.Tx) error { return guardError }); !errors.Is(err, guardError) {
 		t.Fatal(err)
 	}
-	assertCounts(60, 60, baselineTestdataRevisions, 0)
+	assertCounts(60, 60, baselineTestdataRevisions)
 	// Fail the required immutable manifest insert after the file rows have been
 	// staged. The deletion and its problem testdata revision must roll back.
 	_, err = st.DB.Exec(`CREATE FUNCTION storage.batch_delete_fixture_reject() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -85,7 +84,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "fixture rollback", nil); err == nil {
 		t.Fatal("manifest history failure reported success")
 	}
-	assertCounts(60, 60, baselineTestdataRevisions, 0)
+	assertCounts(60, 60, baselineTestdataRevisions)
 	checks := 0
 	guard := func(*sql.Tx) error {
 		checks++
@@ -106,7 +105,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "selection", guard); err != nil || checks != 1 {
 		t.Fatalf("delete/checks=%d: %v", checks, err)
 	}
-	assertCounts(0, 61, baselineTestdataRevisions+1, 0)
+	assertCounts(0, 61, baselineTestdataRevisions+1)
 	// Guards reuse the write transaction, even when competing batches fill
 	// the small connection pool.
 	st.DB.SetMaxOpenConns(2)
@@ -132,11 +131,11 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 			t.Fatalf("concurrent deletion stalled: %v", err)
 		}
 	}
-	assertCounts(0, 61, baselineTestdataRevisions+1, 0)
+	assertCounts(0, 61, baselineTestdataRevisions+1)
 	if err := s.DeleteProblemFiles(ctx, owner, slug, ids, "repeat", nil); err != nil {
 		t.Fatal(err)
 	}
-	assertCounts(0, 61, baselineTestdataRevisions+1, 0)
+	assertCounts(0, 61, baselineTestdataRevisions+1)
 	history, err := workspace.History(owner, slug, "files", 1, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +150,7 @@ func TestLiveDeleteBatchAtomicHistory(t *testing.T) {
 	}(); err != nil {
 		t.Fatal(err)
 	}
-	assertCounts(60, 61, baselineTestdataRevisions+2, 0)
+	assertCounts(60, 61, baselineTestdataRevisions+2)
 	if raw, err := s.Get(ctx, ids[0]); err != nil || raw != "immutable" {
 		t.Fatalf("restored bytes=%q: %v", raw, err)
 	}

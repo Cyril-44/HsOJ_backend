@@ -111,9 +111,8 @@ func requestEventIP(event audit.RequestEvent) string {
 	return ip
 }
 
-// adminLogs serves the site-wide audit log: one random-access page plus the
-// total, optionally filtered to comma-separated source, action, and curated
-// group lists. IP locations are derived only for the returned page.
+// adminLogs serves one page of request audit events and the operation catalog.
+// IP locations are derived only for the returned page.
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
 	filter, err := parseRequestLogFilter(r)
 	if err != nil {
@@ -135,10 +134,9 @@ func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
 		dto := adminLogItem{RequestEvent: item, IPLocation: s.ipLocations.Locate(requestEventIP(item))}
 		dtoItems = append(dtoItems, dto)
 	}
-	logCatalog := append(contract.Catalog(), contract.Operation{OperationID: "legacy_event", Family: "legacy"})
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"items": dtoItems, "total": total, "page": page, "pageSize": pageSize,
-		"catalog": logCatalog,
+		"catalog": contract.Catalog(),
 	})
 }
 

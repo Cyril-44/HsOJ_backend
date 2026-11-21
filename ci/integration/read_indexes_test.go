@@ -23,10 +23,6 @@ func TestReadIndexesInstallWithOwnerAndCheckWithoutDDL(t *testing.T) {
 	defer db.DB.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var historyBefore int
-	if err := db.DB.QueryRowContext(ctx, `SELECT count(*) FROM audit.row_history`).Scan(&historyBefore); err != nil {
-		t.Fatal(err)
-	}
 	if err := store.CheckReadIndexes(ctx, db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +82,4 @@ func TestReadIndexesInstallWithOwnerAndCheckWithoutDDL(t *testing.T) {
 			t.Fatal("installer readiness check must work without table ownership", err)
 		}
 	})
-	var historyAfter int
-	if err := db.DB.QueryRowContext(ctx, `SELECT count(*) FROM audit.row_history`).Scan(&historyAfter); err != nil || historyAfter != historyBefore {
-		t.Fatal("read-index maintenance changed business history", err)
-	}
 }

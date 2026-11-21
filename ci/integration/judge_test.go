@@ -173,10 +173,6 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err != nil || snapshot.CurrentRevision.Score != 200 || snapshot.CurrentRevision.Progress.Completed != 1 {
 		t.Fatal("live scoring did not persist")
 	}
-	var progressHistory int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.revisions' AND entity_id=$1 AND action='ApplyProgress'`, view.CurrentRevision.ID.String()).Scan(&progressHistory); err != nil || progressHistory != 4 {
-		t.Fatalf("missing immutable progress history: %d %v", progressHistory, err)
-	}
 	results := judge.JobResult{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseCount: 1, Verdict: "accepted", Score: 100, CaseResults: []judge.CaseResult{{JobID: sent.JobID, RunID: sent.RunID, CaseID: sent.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
 	results.CaseResults[0].Output = strings.Repeat("x", 2<<20) + "END"
 	bad := results
@@ -316,14 +312,6 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	var submissions int
 	if err := db.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'problemSlug'=$1`, slug).Scan(&submissions); err != nil || submissions != 2 {
 		t.Fatalf("rejected submissions changed SQL rows: %d %v", submissions, err)
-	}
-	var change uuid.UUID
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='ProblemMetaUpdateRequest' ORDER BY id DESC LIMIT 1`, detail.ID.String()).Scan(&change); err != nil {
-		t.Fatal(err)
-	}
-	var historyAction string
-	if err := db.DB.QueryRow(`SELECT action FROM audit.row_history WHERE change_id=$1 AND table_name='problem.problems'`, change).Scan(&historyAction); err != nil || historyAction != "ProblemMetaUpdateRequest" {
-		t.Fatalf("read-only operation history missing: action=%q err=%v", historyAction, err)
 	}
 	editorBeforeRestore, err := reloaded.Editor(owner.ID, slug)
 	if err != nil {

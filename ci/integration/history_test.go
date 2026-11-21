@@ -1,54 +1,75 @@
 package integration
 
 import (
+	"context"
 	"os"
 	"testing"
 
 	"github.com/google/uuid"
+	contract "hsoj/api"
 	"hsoj/internal/audit"
 	"hsoj/internal/store"
 )
 
-func TestAuditIsSharedCompleteAndImmutable(t *testing.T) {
+func TestRequestAuditHistoryIsSharedCompleteAndImmutable(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("run with ci/postgres.sh")
+		t.Skip("run with an isolated LIVE_DATABASE_URL")
 	}
-	db, err := store.Open(dsn)
+	first, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.DB.Close()
-	first := audit.NewWithDB(db.DB)
-	second := audit.NewWithDB(db.DB)
+	defer first.DB.Close()
+	second, err := store.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.DB.Close()
+	operation, ok := contract.Match("POST", "/auth/register")
+	if !ok {
+		t.Fatal("register route missing from operation catalog")
+	}
 	actor := uuid.New()
-	baseline := map[string]int{}
-	for _, source := range []string{audit.SourceProblem, audit.SourcePermissions, audit.SourceTeam, audit.SourceBlog, audit.SourceContest} {
-		_, baseline[source] = second.Query([]string{source}, 1, 20)
-	}
-	for _, source := range []string{audit.SourcePermissions, audit.SourceProblem, audit.SourceTeam, audit.SourceBlog, audit.SourceContest} {
-		first.Record(source, "update", actor, "test", actor.String(), "integration update", "verify history", map[string]any{"before": 1, "after": 2})
-	}
-	// Write beyond the former 20,000 cap in SQL to exercise the real table,
-	// indexes and query path without 20,001 network round trips.
-	_, err = db.DB.Exec(`INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) SELECT gen_random_uuid(),'problem','edit',$1,'test',$2,'history','test','{}'::jsonb FROM generate_series(1,20001)`, actor, actor.String())
+	actorID := &actor
+	filter := audit.RequestFilter{OperationIDs: []string{operation.OperationID}, ActorIDs: []string{actor.String()}}
+	_, baseline, err := audit.QueryRequestEvents(context.Background(), second.DB, filter, 1, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	items, total := second.Query([]string{"problem"}, 1, 20)
-	if total != baseline[audit.SourceProblem]+20002 || len(items) != 20 {
-		t.Fatalf("history truncated: total=%d page=%d", total, len(items))
-	}
-	for _, source := range []string{audit.SourcePermissions, audit.SourceTeam, audit.SourceBlog, audit.SourceContest} {
-		items, total := second.Query([]string{source}, 1, 20)
-		if total != baseline[source]+1 || len(items) < 1 || items[0].ActorID != actor || items[0].Detail["before"] != float64(1) {
-			t.Fatalf("%s log lost: %+v total=%d", source, items, total)
+	for i := 0; i < 5; i++ {
+		if err := audit.InsertRequestEvent(context.Background(), first.DB, audit.RequestEvent{
+			OperationID: operation.OperationID,
+			Type:        operation.Path,
+			Detail:      map[string]any{"reason": "verify history", "sequence": i},
+			ActorID:     actorID,
+			RequestID:   ptr(uuid.NewString()),
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if _, err := db.DB.Exec(`UPDATE audit.events SET summary='rewrite' WHERE id=$1`, items[0].ID); err == nil {
-		t.Fatal("database allowed audit rewrite")
+	// Exercise the SQL query path well beyond the former in-memory cap without
+	// making thousands of individual network round trips.
+	if _, err := first.DB.Exec(`INSERT INTO audit.request_events(id,operation_id,type,actor_id,status_code,detail,occurred_at)
+		SELECT gen_random_uuid(),$1,$2,$3,200,'{}'::jsonb,now() FROM generate_series(1,20001)`, operation.OperationID, operation.Path, actor); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := db.DB.Exec(`DELETE FROM audit.events WHERE id=$1`, items[0].ID); err == nil {
-		t.Fatal("database allowed audit deletion")
+	items, total, err := audit.QueryRequestEvents(context.Background(), second.DB, filter, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != baseline+20006 || len(items) != 20 {
+		t.Fatalf("request history truncated or not shared: total=%d page=%d baseline=%d", total, len(items), baseline)
+	}
+	if items[0].Type != operation.Path || items[0].ActorID == nil || *items[0].ActorID != actor {
+		t.Fatalf("request event projection: %+v", items[0])
+	}
+	if _, err := first.DB.Exec(`UPDATE audit.request_events SET type=type WHERE id=$1`, items[0].ID); err == nil {
+		t.Fatal("database allowed request audit rewrite")
+	}
+	if _, err := first.DB.Exec(`DELETE FROM audit.request_events WHERE id=$1`, items[0].ID); err == nil {
+		t.Fatal("database allowed request audit deletion")
 	}
 }
+
+func ptr[T any](value T) *T { return &value }

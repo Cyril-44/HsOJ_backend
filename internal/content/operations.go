@@ -8,8 +8,7 @@ import (
 
 // Operation is one immutable audit record for a content mutation — every
 // create/edit/retract/restore/moderation/lock/pin/exposure change writes
-// exactly one row.  Mirrors audit.events in the SQL contract; rides the
-// independent SQL rows for durability.
+// exactly one row to the independent SQL business history.
 type Operation struct {
 	ID         uuid.UUID      `json:"id"`
 	EntityType string         `json:"entityType"` // post | comment | discussion | discussion_post

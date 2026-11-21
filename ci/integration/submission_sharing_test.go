@@ -136,8 +136,4 @@ func TestSQLSubmissionSharingCrossInstanceConflictAndRestore(t *testing.T) {
 	if err != nil || view.Sharing.ID != restored.ID || view.CurrentRevision.RevisionNo != 2 {
 		t.Fatal("rejudge rewrote sharing", err)
 	}
-	var changes int
-	if err = db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='judge.submissions' AND entity_id=$1 AND action='submission.sharing'`, created.ID.String()).Scan(&changes); err != nil || changes != 4 {
-		t.Fatal("sharing audit evidence missing", changes, err)
-	}
 }

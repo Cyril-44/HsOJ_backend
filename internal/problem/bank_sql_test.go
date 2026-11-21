@@ -50,20 +50,17 @@ func TestSQLUpdateBankAuditAndNoop(t *testing.T) {
 	if _, err := service.UpdateBank(admin.ID, created.ID, BankUpdateInput{DisplayName: &newName, IsEnabled: &disabled, Reason: "retire audit bank"}); err != nil {
 		t.Fatal(err)
 	}
-	var beforeRaw, afterRaw []byte
-	var reason string
-	if err := database.DB.QueryRow(`SELECT before_data,after_data,reason FROM audit.row_history WHERE table_name='problem.banks' AND entity_id=$1 AND action='UpdateBank' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&beforeRaw, &afterRaw, &reason); err != nil {
+	var updatedRaw []byte
+	var updatedAt time.Time
+	if err := database.DB.QueryRow(`SELECT data,updated_at FROM problem.banks WHERE id=$1 AND deleted_at IS NULL`, created.ID.String()).Scan(&updatedRaw, &updatedAt); err != nil {
 		t.Fatal(err)
 	}
-	var before, after Bank
-	if err := json.Unmarshal(beforeRaw, &before); err != nil {
+	var updated Bank
+	if err := json.Unmarshal(updatedRaw, &updated); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(afterRaw, &after); err != nil {
-		t.Fatal(err)
-	}
-	if before.DisplayName != "Audit bank" || after.DisplayName != newName || after.IsEnabled || reason != "retire audit bank" {
-		t.Fatalf("unexpected audit row: before=%#v after=%#v reason=%q", before, after, reason)
+	if updated.DisplayName != newName || updated.IsEnabled {
+		t.Fatalf("unexpected current bank state: %#v", updated)
 	}
 	var linked string
 	if err := database.DB.QueryRow(`SELECT bank_id FROM problem.problems WHERE id=$1`, problem.ID).Scan(&linked); err != nil {
@@ -72,18 +69,14 @@ func TestSQLUpdateBankAuditAndNoop(t *testing.T) {
 	if linked != created.ID.String() {
 		t.Fatalf("bank update changed problem linkage: %s", linked)
 	}
-	var countBefore int
-	if err := database.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='problem.banks' AND entity_id=$1 AND action='UpdateBank'`, created.ID.String()).Scan(&countBefore); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := service.UpdateBank(admin.ID, created.ID, BankUpdateInput{DisplayName: &newName, IsEnabled: &disabled, Reason: "repeat unchanged values"}); err != nil {
 		t.Fatal(err)
 	}
-	var countAfter int
-	if err := database.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='problem.banks' AND entity_id=$1 AND action='UpdateBank'`, created.ID.String()).Scan(&countAfter); err != nil {
+	var unchangedAt time.Time
+	if err := database.DB.QueryRow(`SELECT updated_at FROM problem.banks WHERE id=$1 AND deleted_at IS NULL`, created.ID.String()).Scan(&unchangedAt); err != nil {
 		t.Fatal(err)
 	}
-	if countAfter != countBefore {
-		t.Fatalf("no-op update appended history: before=%d after=%d", countBefore, countAfter)
+	if !unchangedAt.Equal(updatedAt) {
+		t.Fatalf("no-op update rewrote current state timestamp: before=%s after=%s", updatedAt, unchangedAt)
 	}
 }

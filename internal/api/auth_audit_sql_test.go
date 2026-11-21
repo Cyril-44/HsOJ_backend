@@ -103,6 +103,12 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	if registered == nil {
 		t.Fatalf("register request ID missing from logs: %#v", events)
 	}
+	if registered.Type != "/auth/register" {
+		t.Fatalf("request type = %q, want canonical route path", registered.Type)
+	}
+	if registered.Detail["path"] != "/auth/register" || registered.Detail["status"] != float64(http.StatusCreated) {
+		t.Fatalf("request detail did not preserve canonical path and HTTP status: %#v", registered.Detail)
+	}
 	if registered.ActorID == nil || *registered.ActorID != userID {
 		t.Fatalf("register actor = %v, want %s", registered.ActorID, userID)
 	}
@@ -115,6 +121,39 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	encoded, _ := json.Marshal(registered)
 	if strings.Contains(string(encoded), email) || strings.Contains(string(encoded), password) {
 		t.Fatalf("request log leaked credentials: %s", encoded)
+	}
+
+	userPath := "/admin/users/" + userID.String() + "/password"
+	passwordOperation, ok := contract.Match(http.MethodPatch, "/admin/users/{userId}/password")
+	if !ok {
+		t.Fatal("admin password route missing from operation catalog")
+	}
+	passwordResponse := authHTTP(t, s, http.MethodPatch, userPath+"?token=private-query-token", `{"newPassword":"private-new-password","reason":"fixture password rotation"}`, adminToken, nil, "127.0.0.1:1004", "")
+	if passwordResponse.Code != http.StatusForbidden {
+		t.Fatalf("password route without CAPTCHA: %d %s", passwordResponse.Code, passwordResponse.Body.String())
+	}
+	passwordEvents, _, err := audit.QueryRequestEvents(t.Context(), s.stateStore.DB, audit.RequestFilter{OperationIDs: []string{passwordOperation.OperationID}}, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var passwordEvent *audit.RequestEvent
+	for i := range passwordEvents {
+		if passwordEvents[i].RequestID != nil && *passwordEvents[i].RequestID == passwordResponse.Header().Get("X-Request-ID") {
+			passwordEvent = &passwordEvents[i]
+			break
+		}
+	}
+	if passwordEvent == nil {
+		t.Fatal("password operation failure was not audited")
+	}
+	if passwordEvent.Type != "/admin/users/{userId}/password" || passwordEvent.Detail["path"] != "/admin/users/{userId}/password" {
+		t.Fatalf("templated request path was not canonicalized: %+v", passwordEvent)
+	}
+	encoded, _ = json.Marshal(passwordEvent)
+	for _, secret := range []string{userID.String(), "private-query-token", "private-new-password"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("request audit leaked route values or payload: %s", encoded)
+		}
 	}
 
 	failed := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"wrong-password"}`, email), "", nil, "127.0.0.1:1001", "")

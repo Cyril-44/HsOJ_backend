@@ -136,7 +136,7 @@ func (s *Server) auditOperation(next http.Handler) http.Handler {
 				}
 			}
 		}
-		detail := map[string]any{"method": strings.ToUpper(r.Method), "path": op.Path, "family": op.Family, "summary": op.OperationID, "outcome": operationOutcome(rw.status)}
+		detail := map[string]any{"method": strings.ToUpper(r.Method), "path": op.Path, "family": op.Family, "summary": op.OperationID, "outcome": operationOutcome(rw.status), "status": rw.status}
 		if metadata.Reason != "" {
 			detail["reason"] = metadata.Reason
 		}
@@ -147,7 +147,7 @@ func (s *Server) auditOperation(next http.Handler) http.Handler {
 		if requestID == "" {
 			requestID = httpx.RequestID(r)
 		}
-		event := audit.RequestEvent{OperationID: op.OperationID, Type: "http_request", Detail: detail, ActorID: actorID, StatusCode: &statusCode, RequestID: &requestID}
+		event := audit.RequestEvent{OperationID: op.OperationID, Type: op.Path, Detail: detail, ActorID: actorID, StatusCode: &statusCode, RequestID: &requestID}
 		if err := audit.InsertRequestEvent(context.WithoutCancel(r.Context()), s.stateStore.DB, event); err != nil {
 			slog.Error("request audit insert failed", "requestId", *event.RequestID, "operationId", event.OperationID, "error", err)
 		}

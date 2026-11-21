@@ -1,6 +1,10 @@
 # HsOJ 当前架构
 
-项目分为三个独立仓库：Vue 前端 `web`、Go API `backend`、Go 评测进程 `judger`。PostgreSQL 是业务状态的唯一来源；MinIO 保存不可变文件内容；Redis Streams 传递评测任务和结果。生产启动要求 PostgreSQL 和 MinIO 可用。
+项目分为三个独立仓库：Vue 前端
+
+
+
+
 
 ```mermaid
 flowchart LR
@@ -16,7 +20,7 @@ flowchart LR
     Sandbox --> Worker
     Worker -->|judge.job_result| Redis
     Redis -->|保存成功后 ACK| API
-    API -->|SSE / WebSocket / 查询| Browser
+    API -->|SSE / 查询| Browser
 ```
 
 ## 模块和表

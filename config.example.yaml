@@ -11,10 +11,6 @@ app_env: development            # development | production（Cookie 安全属性
 # http_addr: 0.0.0.0:8080       # 完整监听地址；设置后优先于 http_port
 http_port: 8080                 # API 对外端口
 
-# WebSocket 允许的前端来源（CORS）；生产环境写实际前端域名
-websocket_allowed_origins:
-  - http://localhost:5173
-
 # ---------------------------------------------------------------------------
 # 持久化（PostgreSQL + MinIO）——生产必配
 # ---------------------------------------------------------------------------

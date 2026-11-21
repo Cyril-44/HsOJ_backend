@@ -23,7 +23,4 @@ func TestRequestLogFilterRejectsUnknownOperationsAndNormalizesActors(t *testing.
 			t.Fatalf("invalid filter accepted: %s", query)
 		}
 	}
-	if _, err := parseLogFilterOptions(httptest.NewRequest(http.MethodGet, "/admin/operations?groups=account_security", nil), false); err == nil {
-		t.Fatal("operation history accepted groups filter")
-	}
 }

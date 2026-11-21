@@ -120,11 +120,6 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 	if _, err := tx.ExecContext(ctx, `INSERT INTO problem.section_revisions(id,problem_id,section,revision_no,source_revision_id,created_by,reason,created_at,data) VALUES($1,$2,'testdata',$3,$4,$5,$6,$7,$8)`, uuid.New(), problemID, sectionVersion, r.ID, actor, reason, r.CreatedAt, payload); err != nil {
 		return 0, false, err
 	}
-	before, _ := json.Marshal(map[string]any{"currentRevisionId": head})
-	after, _ := json.Marshal(map[string]any{"currentRevisionId": r.ID})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,'problem.problems','',$2,$3,$4,$5,$6,$7)`, operation, problemID.String(), before, after, actor, r.Action, reason); err != nil {
-		return 0, false, err
-	}
 	return sectionVersion, false, nil
 }
 

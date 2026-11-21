@@ -204,7 +204,7 @@ func TestImportFromTempHostErrors(t *testing.T) {
 		if tc.url == "" {
 			continue
 		}
-		w := importRequest(t, s, token, "", fmt.Sprintf(`{"category":"assets","url":%q}`, tc.url))
+		w := importRequest(t, s, token, "file_write", fmt.Sprintf(`{"category":"assets","url":%q}`, tc.url))
 		if w.Code != tc.status {
 			t.Fatalf("%s: status %d, want %d — %s", tc.name, w.Code, tc.status, w.Body.String())
 		}
@@ -225,8 +225,12 @@ func TestImportFromTempHostErrors(t *testing.T) {
 		}
 	}
 
+	// Route-level CAPTCHA applies uniformly to assets imports as well.
+	if w := importRequest(t, s, token, "", `{"category":"assets","url":"https://s.ee/direct.bin"}`); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+		t.Fatalf("asset import without captcha: %d %s", w.Code, w.Body.String())
+	}
 	// The allowlisted direct link still succeeds after all the failures.
-	if w := importRequest(t, s, token, "", `{"category":"assets","url":"https://s.ee/direct.bin"}`); w.Code != 201 {
+	if w := importRequest(t, s, token, "file_write", `{"category":"assets","url":"https://s.ee/direct.bin"}`); w.Code != 201 {
 		t.Fatalf("s.ee direct import: %d %s", w.Code, w.Body.String())
 	}
 

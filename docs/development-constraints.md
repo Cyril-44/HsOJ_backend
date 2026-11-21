@@ -11,16 +11,19 @@ change.
    support restore by creating a new revision: problems and test data,
    submission rejudges, user profile changes, blogs/comments, discussions and
    clipboard documents.
-3. API reCAPTCHA verification is selected per operation in nine administrator
-   categories; the server-owned ordered catalog is shared with browser transports.
-   PostgreSQL stores immutable policy revisions; restore appends a new revision,
-   and stale settings writes conflict instead of overwriting newer selections.
-   Existing defaults are preserved. Enabled login/register use reCAPTCHA v2;
-   other enabled operations use v3. Disabling verification never disables
-   authentication or resource permissions. Session/public bootstrap, live event
-   streams and asset file gates remain exempt. Concurrent reads exchange a Google token
-   once for a short-lived, action/user/IP/host-bound GET-only proof.
-   Verification must never fail open.
+3. API reCAPTCHA verification is enforced uniformly at the router layer by a
+   single middleware driven by the server-owned OpenAPI operation catalog shared
+   with browser transports. PostgreSQL stores the current policy revision with
+   optimistic CAS conflict checks; stale settings writes conflict instead of
+   overwriting newer selections. Enabled login and register use reCAPTCHA v2;
+   all other configurable operations use v3. Disabling verification never disables
+   authentication or resource permissions. Only the five system-reserved endpoints
+   (`GET /healthz`, `GET /auth/recaptcha-policy`, `POST /auth/recaptcha/{action}`,
+   `POST /auth/refresh`, `POST /auth/logout`) remain permanently exempt from
+   toggling; every other routed endpoint is configurable in `/admin/recaptcha`.
+   Concurrent reads exchange a Google token once for a short-lived,
+   action/user/IP/host-bound GET-only proof (unauthenticated GET callers send a
+   fresh single-use V3 token directly). Verification must never fail open.
 4. Problems support localized content, extensible types (traditional,
    interactive, communication and output-only at minimum), and resource-level
    permissions for users, teams and administrators.
@@ -103,8 +106,9 @@ change.
     problem owner that hidden judge material becomes downloadable. Policy
     changes use the shared ACL version, preserve the flag across grant edits,
     support ACL restore, append audit history, and require management permission
-    and a non-empty reason. Assets require login
-    but are exempt from CAPTCHA; other file downloads require v3 `file_download`.
+    and a non-empty reason. File upload, import, and raw download endpoints are
+    governed uniformly by router-level reCAPTCHA policy (with `GET /personal/files/{id}/raw`
+    using reusable v3 `file_read`), without category-based handler bypasses.
     Test input/answer bytes never appear in ordinary testcase/result JSON or progress.
     The separate testcase-preview endpoint may return at most 1 KiB per file after
     checking submission visibility and problem edit permission, using bounded object
@@ -278,24 +282,19 @@ change.
     operation's declared action/version/default, and are updated with a
     monotonic revision CAS in one current settings row. A missing catalog match
     or settings read failure on a protected route fails closed. Login and
-    registration retain V2; other enabled operations use V3. File-category
-    exemptions run only after authentication, authorization and category
-    resolution. Session refresh/logout, public bootstrap, health and SSE remain
-    exempt. A GET proof is reusable for at most 60 seconds and is bound to the
+    registration retain V2; all other configurable operations use V3. Policy
+    enforcement happens solely at the router layer with no handler-embedded
+    category bypasses; only the five system-reserved operations (`GET /healthz`,
+    `GET /auth/recaptcha-policy`, `POST /auth/recaptcha/{action}`,
+    `POST /auth/refresh`, `POST /auth/logout`) remain permanently exempt. A GET
+    proof is reusable for at most 60 seconds and is bound to the
     same authenticated user, action, client IP and API Host; it cannot authorize
     mutations or downloads.
 
-28. Audit-log grouping must use the literal `drive_` prefix when distinguishing
-    personal-drive operations from account-security `user` events; SQL must not
-    use an unescaped `LIKE 'drive_%'` pattern. `/admin/logs` unions curated
-    groups with raw source/action selections before ANDing actor/date filters,
-    while `/admin/operations` rejects any non-empty group because grouped
-    restore selection could split or broaden a transaction. Authentication and
-    account events retain the canonical client IP only in audit
-    `event.detail.ip`; any location is derived offline from configured ip2region
-    data solely for the returned `/admin/logs` page and must never be persisted
-    in a top-level event field or audit history. Private addresses are labeled
-    locally, and absent/failing lookups are unknown rather than fabricated.
+28. Request audit logs are filtered by operation ID, actor, and date. The event
+    `type` is the OpenAPI path template; a validated client IP appears only in
+    `detail`, and recording follows the API logging switch. Business resource
+    history remains in its independent revision/history tables.
 
 29. Blog body history is author-only, including against administrators and
     editors who are not the author. Discussion OP/floor and blog comment history

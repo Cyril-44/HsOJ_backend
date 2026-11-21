@@ -11,16 +11,12 @@ import (
 	"github.com/google/uuid"
 )
 
-// A unit reads entity rows for one business operation and commits changed rows
-// and their history together. It never keeps business rows between operations.
+// A unit reads and writes entity rows for one business operation. It never
+// keeps business rows between operations.
 type Unit struct {
-	EvidenceOnly   bool
-	Tx             *sql.Tx
-	ctx            context.Context
-	changeID       uuid.UUID
-	actor          uuid.UUID
-	action, reason string
-	before         map[string]Row
+	Tx     *sql.Tx
+	ctx    context.Context
+	before map[string]Row
 }
 
 type Row struct {
@@ -37,12 +33,6 @@ var businessTables = map[string]string{
 	"problem.banks": "problem", "problem.types": "problem", "problem.tags": "problem", "problem.problems": "problem",
 	"content.posts": "blog", "content.post_revisions": "blog", "content.comments": "blog", "content.comment_revisions": "blog", "content.discussions": "blog", "content.discussion_revisions": "blog", "content.floors": "blog", "content.floor_revisions": "blog", "content.operations": "blog",
 	"judge.submissions": "submission", "judge.revisions": "submission", "judge.jobs": "submission", "judge.artifacts": "submission", "judge.idempotency": "submission", "judge.outbox": "submission", "judge.sample_results": "submission",
-}
-
-var noGenericHistory = map[string]bool{
-	"team.teams": true, "team.members": true, "team.blacklists": true,
-	"team.invites": true, "team.join_requests": true, "team.user_overrides": true,
-	"auth.user_overrides": true, "contest.contests": true, "contest.participants": true,
 }
 
 func tableName(table string) string {
@@ -75,7 +65,7 @@ func BeginUnit(db *sql.DB, ctx context.Context, write bool, actor uuid.UUID, act
 			}
 		}
 		if locked {
-			return &Unit{Tx: tx, ctx: ctx, changeID: uuid.New(), actor: actor, action: action, reason: reason, before: map[string]Row{}}, nil
+			return &Unit{Tx: tx, ctx: ctx, before: map[string]Row{}}, nil
 		}
 		tx.Rollback()
 		select {
@@ -155,9 +145,8 @@ func (u *Unit) Save(rows []Row) error {
 	return u.Tx.Commit()
 }
 
-// SaveWithinTransaction writes current rows and generic history without
-// committing. Callers with dedicated immutable history can insert that
-// history in the same transaction before committing it.
+// SaveWithinTransaction writes current rows without committing. Callers with
+// dedicated immutable history can insert that history in the same transaction.
 func (u *Unit) SaveWithinTransaction(rows []Row) error {
 	after := map[string]Row{}
 	for _, r := range rows {
@@ -171,11 +160,6 @@ func (u *Unit) SaveWithinTransaction(rows []Row) error {
 		if _, err := u.Tx.ExecContext(u.ctx, `INSERT INTO `+tableName(r.Table)+`(parent_id,id,data) VALUES($1,$2,$3) ON CONFLICT(parent_id,id) DO UPDATE SET data=EXCLUDED.data,deleted_at=NULL,updated_at=now()`, r.Parent, r.ID, r.Raw); err != nil {
 			return err
 		}
-		if !noGenericHistory[r.Table] {
-			if err := u.record(old, r, !exists, false); err != nil {
-				return err
-			}
-		}
 	}
 	for key, r := range u.before {
 		if _, exists := after[key]; exists {
@@ -184,26 +168,6 @@ func (u *Unit) SaveWithinTransaction(rows []Row) error {
 		if _, err := u.Tx.ExecContext(u.ctx, `UPDATE `+tableName(r.Table)+` SET deleted_at=now(),updated_at=now() WHERE parent_id=$1 AND id=$2`, r.Parent, r.ID); err != nil {
 			return err
 		}
-		if !noGenericHistory[r.Table] {
-			if err := u.record(r, Row{Table: r.Table, Parent: r.Parent, ID: r.ID}, false, true); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (u *Unit) record(before, after Row, created, hidden bool) error {
-	var old, newData any
-	if !created {
-		old = json.RawMessage(before.Raw)
-	}
-	if !hidden {
-		newData = json.RawMessage(after.Raw)
-	}
-	_, err := u.Tx.ExecContext(u.ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason,restorable) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, u.changeID, after.Table, after.Parent, after.ID, old, newData, u.actor, u.action, u.reason, !u.EvidenceOnly)
-	if err != nil {
-		return err
 	}
 	return nil
 }

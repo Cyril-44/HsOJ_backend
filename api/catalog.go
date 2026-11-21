@@ -21,7 +21,6 @@ type CaptchaMetadata struct {
 	Version        int    `json:"version" yaml:"version"`
 	Action         string `json:"action" yaml:"action"`
 	DefaultEnabled bool   `json:"defaultEnabled" yaml:"defaultEnabled"`
-	Availability   string `json:"availability,omitempty" yaml:"availability,omitempty"`
 }
 
 // Operation is one HTTP method and canonical route template in the API.
@@ -32,6 +31,23 @@ type Operation struct {
 	Family          string           `json:"family" yaml:"family"`
 	Captcha         *CaptchaMetadata `json:"captcha" yaml:"captcha,omitempty"`
 	LegacyCaptchaID string           `json:"-" yaml:"-"`
+}
+
+// systemRecaptchaExempt lists the only operations permanently excluded from
+// configurable reCAPTCHA toggling: health probe, policy bootstrap, proof
+// exchange itself (which always verifies V3 directly), and session refresh/logout.
+var systemRecaptchaExempt = map[string]bool{
+	operationKey(http.MethodGet, "/healthz"):                  true,
+	operationKey(http.MethodGet, "/auth/recaptcha-policy"):    true,
+	operationKey(http.MethodPost, "/auth/recaptcha/{action}"): true,
+	operationKey(http.MethodPost, "/auth/refresh"):            true,
+	operationKey(http.MethodPost, "/auth/logout"):             true,
+}
+
+// IsSystemRecaptchaExempt reports whether a route is permanently exempt from
+// configurable reCAPTCHA toggling.
+func IsSystemRecaptchaExempt(method, path string) bool {
+	return systemRecaptchaExempt[operationKey(method, path)]
 }
 
 type document struct {
@@ -122,7 +138,7 @@ func loadCatalog() {
 					catalogErr = fmt.Errorf("OpenAPI operation %s %s needs operationId and x-hsoj-family", method, path)
 					return
 				}
-				captcha, legacyID, err := captchaMetadata(opDoc)
+				captcha, legacyID, err := captchaMetadata(method, path, opDoc)
 				if err != nil {
 					catalogErr = fmt.Errorf("OpenAPI operation %s %s: %w", method, path, err)
 					return
@@ -151,11 +167,24 @@ func loadCatalog() {
 	})
 }
 
-func captchaMetadata(op operationDocument) (*CaptchaMetadata, string, error) {
-	if op.Captcha == nil || op.Captcha.Captcha == nil {
+func captchaMetadata(method, path string, op operationDocument) (*CaptchaMetadata, string, error) {
+	if IsSystemRecaptchaExempt(method, path) {
+		if op.Captcha != nil && op.Captcha.Captcha != nil {
+			return nil, "", fmt.Errorf("system-exempt operation must not declare captcha metadata")
+		}
 		return nil, "", nil
 	}
+	if op.Captcha == nil || op.Captcha.Captcha == nil {
+		return &CaptchaMetadata{
+			Version:        3,
+			Action:         defaultCaptchaAction(method, op.Family),
+			DefaultEnabled: false,
+		}, "", nil
+	}
 	raw := op.Captcha.Captcha
+	if raw.Availability == "conditional" {
+		return nil, "", fmt.Errorf("conditional captcha availability is unsupported; enforce policy at the router layer")
+	}
 	version, err := parseVersion(raw.Version)
 	if err != nil {
 		return nil, "", err
@@ -163,7 +192,36 @@ func captchaMetadata(op operationDocument) (*CaptchaMetadata, string, error) {
 	if raw.Action == "" {
 		return nil, "", fmt.Errorf("captcha action is required")
 	}
-	return &CaptchaMetadata{Version: version, Action: raw.Action, DefaultEnabled: raw.DefaultEnabled, Availability: raw.Availability}, raw.LegacyID, nil
+	return &CaptchaMetadata{Version: version, Action: raw.Action, DefaultEnabled: raw.DefaultEnabled}, raw.LegacyID, nil
+}
+
+func defaultCaptchaAction(method, family string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return "read"
+	}
+	switch family {
+	case "auth":
+		return "auth"
+	case "admin":
+		return "admin"
+	case "problems":
+		return "problem_write"
+	case "files", "personal":
+		return "file_write"
+	case "teams":
+		return "team_write"
+	case "submissions":
+		return "submission"
+	case "contests":
+		return "contest_submission"
+	case "blogs":
+		return "content_publish"
+	case "discussions":
+		return "discussion_publish"
+	default:
+		return "write"
+	}
 }
 
 func parseVersion(v any) (int, error) {
