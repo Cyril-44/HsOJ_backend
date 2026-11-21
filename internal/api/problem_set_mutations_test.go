@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLProblemSetMutations(t *testing.T) {
@@ -59,7 +59,7 @@ func TestSQLProblemSetMutations(t *testing.T) {
 	}
 	tagPage := func(page int) (items []problem.Tag, hasMore bool) {
 		t.Helper()
-		response := doJSON(t, s, http.MethodGet, fmt.Sprintf("/tags?q=%s&limit=5&page=%d", tagPrefix, page), ownerToken, "")
+		response := doJSON(t, s, http.MethodGet, fmt.Sprintf("/problems/catalog/tags?q=%s&limit=5&page=%d", tagPrefix, page), ownerToken, "")
 		if response.Code != http.StatusOK {
 			t.Fatalf("tag page %d: %d %s", page, response.Code, response.Body.String())
 		}
@@ -200,11 +200,11 @@ func TestSQLProblemSetMutations(t *testing.T) {
 
 	// Team members can edit the team's collection. Problem visibility remains
 	// independently checked and does not reveal whether a hidden UUID is present.
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Set team " + uuid.NewString(), JoinType: domain.JoinClosed})
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "Set team " + uuid.NewString(), JoinType: teamModel.JoinClosed})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, viewerID, domain.RoleMember); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, viewerID, teamModel.RoleMember); err != nil {
 		t.Fatal(err)
 	}
 	teamSet := doJSON(t, s, http.MethodPost, "/problem-sets", ownerToken,

@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 // Acceptance suite for GET /submissions filters (scope=public plaza,
@@ -20,8 +20,8 @@ type subFilterFixture struct {
 	s                              *Server
 	authorToken, viewerToken       string
 	authorID, viewerID, teamUserID uuid.UUID
-	team                           domain.Domain
-	openContest, frozenContest     domain.Contest
+	team                           teamModel.Team
+	openContest, frozenContest     teamModel.Contest
 }
 
 func newSubFilterFixture(t *testing.T) *subFilterFixture {
@@ -32,11 +32,11 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	viewerID, viewerToken := fixUser(t, s, "sf-viewer@hsoj.local")
 	teamUserID, _ := fixUser(t, s, "sf-teamuser@hsoj.local")
 
-	team, err := s.domainService.CreateTeam(authorID, domain.TeamInput{Name: "SF Team", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(authorID, teamModel.TeamInput{Name: "SF Team", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.domainService.JoinByUUID(teamUserID, team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(teamUserID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -53,16 +53,16 @@ func newSubFilterFixture(t *testing.T) *subFilterFixture {
 	// Contests: fully_open+global (public feed), acm+global (frozen board
 	// while running → excluded from the plaza).
 	now := time.Now().UTC()
-	openContest, err := s.domainService.CreateContest(authorID, domain.ContestInput{
-		DomainID: domain.GlobalDomainID, Name: "SF Open", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootA, Points: 100}},
+	openContest, err := s.teamService.CreateContest(authorID, teamModel.ContestInput{
+		Name: "SF Open", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+		Format: teamModel.FormatFullyOpen, Grants: []teamModel.ContestGrant{{SubjectKind: "sitewide", Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: rootA, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	frozenContest, err := s.domainService.CreateContest(authorID, domain.ContestInput{
-		DomainID: domain.GlobalDomainID, Name: "SF ACM", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatACM, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: rootB, Points: 100}},
+	frozenContest, err := s.teamService.CreateContest(authorID, teamModel.ContestInput{
+		Name: "SF ACM", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+		Format: teamModel.FormatACM, Grants: []teamModel.ContestGrant{{SubjectKind: "sitewide", Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: rootB, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +273,7 @@ func TestSubmissionsTeamScope(t *testing.T) {
 	// stream. The fixture already created a team-subject submission on
 	// sf-root-a for SF Team; add another team's record.
 	otherOwner, _ := fixUser(t, s, "sf-other-owner@hsoj.local")
-	otherTeam, err := s.domainService.CreateTeam(otherOwner, domain.TeamInput{Name: "SF Other", JoinType: domain.JoinOpen})
+	otherTeam, err := s.teamService.CreateTeam(otherOwner, teamModel.TeamInput{Name: "SF Other", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}

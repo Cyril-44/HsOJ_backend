@@ -230,7 +230,7 @@ func seedUsersAndDrive(t *testing.T, ctx context.Context, dbURL string, owner, d
 	if _, err := db.ExecContext(ctx, `INSERT INTO auth.users(id,email,password_hash) VALUES($1,$2,'hash')`, owner, owner.String()+"@fixture.test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO storage.drives(id,name,bucket,owner_id,created_at) VALUES($1,'fixture','hsoj-files',$2,now()-interval '1 day')`, driveID, owner); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO storage.drives(id,name,bucket,owner_id,revision_no,tree_format_version,created_at) VALUES($1,'fixture','hsoj-files',$2,0,0,now()-interval '1 day')`, driveID, owner); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -251,19 +251,19 @@ func makeFixtureDB(t *testing.T, ctx context.Context, admin *sql.DB, adminURL st
 	parsed.Path = "/" + name
 	dbURL := parsed.String()
 	fixture := openFixture(t, dbURL)
-	legacyDDL, err := os.ReadFile(filepath.Join("..", "rebuild-problem-model", "testdata", "source-schema.sql"))
+	currentDDL, err := os.ReadFile(filepath.Join("..", "..", "db", "schema.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.ExecContext(ctx, string(currentDDL)); err != nil {
+		t.Fatal("apply current runtime schema:", err)
+	}
+	legacyDDL, err := os.ReadFile(filepath.Join("testdata", "source-schema.sql"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixture.ExecContext(ctx, string(legacyDDL)); err != nil {
-		t.Fatal("apply isolated legacy schema:", err)
-	}
-	fileManagerDDL, err := os.ReadFile(filepath.Join("..", "..", "db", "migrations", "file-manager.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.ExecContext(ctx, string(fileManagerDDL)); err != nil {
-		t.Fatal("apply additive file-manager schema:", err)
+		t.Fatal("apply minimal legacy drive evidence schema:", err)
 	}
 	return dbURL
 }

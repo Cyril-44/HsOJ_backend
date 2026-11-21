@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 func TestPublicSitePageRequiresReservedPublicPublishedRootPostAndAdminAuthor(t *testing.T) {
@@ -13,9 +13,9 @@ func TestPublicSitePageRequiresReservedPublicPublishedRootPostAndAdminAuthor(t *
 	admin := identities.add("admin")
 	identities.admins[admin] = true
 	ordinary := identities.add("ordinary")
-	domains := domain.NewService(identities)
+	domains := teamModel.NewService(identities)
 	service := NewService(domains, identities)
-	base := Post{ID: uuid.New(), DomainID: uuid.Nil, AuthorID: admin, Slug: "about-en", Title: "Terms", Body: "Current text", Visibility: VisibilityPublic, ModerationState: ModerationPublished}
+	base := Post{ID: uuid.New(), TeamID: uuid.Nil, AuthorID: admin, Slug: "about-en", Title: "Terms", Body: "Current text", Visibility: VisibilityPublic, ModerationState: ModerationPublished}
 	service.posts[base.ID] = &storedPost{Post: base}
 	service.postBySlug[base.Slug] = base.ID
 
@@ -35,9 +35,9 @@ func TestPublicSitePageRequiresReservedPublicPublishedRootPostAndAdminAuthor(t *
 		edit func(*Post)
 	}{
 		{"ordinary author", func(p *Post) { p.AuthorID = ordinary }},
-		{"non-root domain", func(p *Post) { p.DomainID = uuid.New() }},
+		{"non-root domain", func(p *Post) { p.TeamID = uuid.New() }},
 		{"private", func(p *Post) { p.Visibility = VisibilityPrivate }},
-		{"team visibility", func(p *Post) { p.Visibility = VisibilityDomain }},
+		{"team visibility", func(p *Post) { p.Visibility = VisibilityTeam }},
 		{"hidden", func(p *Post) { p.ModerationState = ModerationHidden }},
 		{"removed", func(p *Post) { p.ModerationState = ModerationRemoved }},
 		{"deleted", func(p *Post) { now := time.Now(); p.DeletedAt = &now }},

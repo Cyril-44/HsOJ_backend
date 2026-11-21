@@ -11,10 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 // Only immutable objects use a fixture; business rows use the isolated DB.
@@ -55,7 +55,7 @@ func TestSQLOutputAnswersPersistAndRejudgeOriginalObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestSQLOutputAnswersPersistAndRejudgeOriginalObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "answers-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Answers"}}, Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Answers"}}, Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}

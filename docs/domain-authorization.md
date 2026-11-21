@@ -28,7 +28,7 @@ Blogs retain public/domain/private visibility and their separate moderation/expo
 
 ## Contest authorization
 
-A contest has an immutable individual author and an independent immutable ACL head. Active platform administrators and the author have full access; only they administer ACLs and invitations. Everyone else uses explicit `view`/`edit` allow/deny rules for users, domains or domain role sets, with optional expiry. View denial blocks editing and invitation access; edit denial blocks editing only. Editing includes viewing. Root recipients represent all active logged-in users. There is no visibility, exposure or participation-mode scalar and no domain role that implicitly grants contest access.
+A contest has an immutable individual author and an independent immutable ACL head. Active platform administrators and the author have full access; only they administer ACLs and invitations. Everyone else uses explicit `view`/`edit` allow/deny rules for users, teams or team role sets, with optional expiry. View denial blocks editing and invitation access; edit denial blocks editing only. Editing includes viewing. Root recipients represent all active logged-in users. There is no visibility, exposure or participation-mode scalar and no team role that implicitly grants contest access.
 
 Team creation writes explicit team view and staff-role edit rules. They may be removed or changed. The origin domain is creation/navigation context; it cannot replace the author. Sitewide publication adds a root view grant; withdrawal removes root allow rules and preserves other recipients. List authorization, filters, sorting, counting and paging execute in PostgreSQL before decoding page data.
 
@@ -36,7 +36,7 @@ Invitations contain a public UUID and a separately shared 8–72-byte password, 
 
 Attendance is separate from authority. Authorized users may register explicitly or on first submission. Withdrawal records attendance only; registered users lose access immediately when their ACL or invitation is revoked. No observer/manager participation role is retained. Only ACL editors manage rules and receive the management scoreboard projection.
 
-ACL changes require an expected revision and reason, append one immutable snapshot, and return 409 on stale writes. Invitation configuration changes and restoration append immutable revisions. Administrative content restoration preserves the latest ACL; ACL restoration appends a new ACL revision while retaining current rules. See [contest-access-deployment.md](contest-access-deployment.md) for the one-time conversion and rollback.
+ACL changes require an expected revision and reason, append one immutable snapshot, and return 409 on stale writes. Invitation configuration changes and restoration append immutable revisions. Administrative content restoration preserves the latest ACL; ACL restoration appends a new ACL revision while retaining current rules. See [migrate-api-organization.md](migrate-api-organization.md) for the one-time conversion and rollback.
 
 ## Contest problem access
 
@@ -59,4 +59,4 @@ Freeze and penalty zeroes are meaningful. Score penalties add to elapsed time; s
 
 Domain membership, role, override, blog and contest operations commit state and immutable audit rows together. Restore appends a new operation and checks for later conflicting changes. Problem content and ACL restore through their independent typed histories. Imported raw audit evidence is read-only and cannot reintroduce source database formats through generic rollback.
 
-HTTP methods, request schemas and response/security contracts are in [OpenAPI](../api/openapi.yaml). Offline transition, backup, cutover and rollback commands are in [rebuild-problem-model.md](rebuild-problem-model.md).
+HTTP methods, request schemas and response/security contracts are in [OpenAPI](../api/openapi.yaml). Offline transition, backup, cutover and rollback commands are in [migrate-api-organization.md](migrate-api-organization.md).

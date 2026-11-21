@@ -9,17 +9,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 func teamAccess(ctx context.Context, tx *sql.Tx, actor, team uuid.UUID, manage bool) error {
-	var kind, role string
+	var role string
 	var active, admin bool
-	if err := tx.QueryRowContext(ctx, `SELECT data->>'kind' FROM domain.domains WHERE parent_id='' AND id=$1 AND deleted_at IS NULL`, team.String()).Scan(&kind); err != nil {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM team.teams WHERE parent_id='' AND id=$1 AND deleted_at IS NULL)`, team.String()).Scan(&exists); err != nil {
 		return missing(err)
 	}
-	if kind != "team" {
+	if !exists {
 		return ErrNotFound
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT is_active,role='admin' FROM auth.users WHERE id=$1`, actor).Scan(&active, &admin); err != nil {
@@ -31,7 +32,7 @@ func teamAccess(ctx context.Context, tx *sql.Tx, actor, team uuid.UUID, manage b
 	if admin {
 		return nil
 	}
-	err := tx.QueryRowContext(ctx, `SELECT data#>>'{}' FROM domain.members m WHERE parent_id=$1 AND id=$2 AND deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`, team.String(), actor.String()).Scan(&role)
+	err := tx.QueryRowContext(ctx, `SELECT data#>>'{}' FROM team.members m WHERE parent_id=$1 AND id=$2 AND deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`, team.String(), actor.String()).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrForbidden
 	}
@@ -45,8 +46,34 @@ func teamAccess(ctx context.Context, tx *sql.Tx, actor, team uuid.UUID, manage b
 }
 
 type Request struct {
-	domain.JoinRequest
-	DisplayName string `json:"displayName"`
+	ID          uuid.UUID  `json:"id"`
+	TeamID      uuid.UUID  `json:"teamId"`
+	UserID      uuid.UUID  `json:"userId"`
+	Status      string     `json:"status"`
+	Message     string     `json:"message,omitempty"`
+	DecidedBy   uuid.UUID  `json:"decidedBy,omitempty"`
+	DecidedAt   *time.Time `json:"decidedAt,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	DisplayName string     `json:"displayName"`
+}
+
+type joinRequestData struct {
+	ID        uuid.UUID  `json:"id"`
+	TeamID    uuid.UUID  `json:"teamId"`
+	UserID    uuid.UUID  `json:"userId"`
+	Status    string     `json:"status"`
+	Message   string     `json:"message,omitempty"`
+	DecidedBy uuid.UUID  `json:"decidedBy,omitempty"`
+	DecidedAt *time.Time `json:"decidedAt,omitempty"`
+	CreatedAt time.Time  `json:"createdAt"`
+}
+
+type teamBlacklistEntry struct {
+	TeamID    uuid.UUID `json:"teamId"`
+	UserID    uuid.UUID `json:"userId"`
+	Reason    string    `json:"reason"`
+	AddedBy   uuid.UUID `json:"addedBy"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 func (s *Service) Requests(ctx context.Context, actor, team uuid.UUID, status string, page, size int) (Page[Request], error) {
@@ -63,11 +90,11 @@ func (s *Service) Requests(ctx context.Context, actor, team uuid.UUID, status st
 	if err = teamAccess(ctx, tx, actor, team, false); err != nil {
 		return out, err
 	}
-	where := ` FROM domain.join_requests r WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'status'=$2`
+	where := ` FROM team.join_requests r WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'status'=$2`
 	if err = tx.QueryRowContext(ctx, `SELECT count(*)`+where, team.String(), status).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT r.data,COALESCE(u.display_name,'') FROM domain.join_requests r LEFT JOIN auth.users u ON u.id=(r.data->>'userId')::uuid WHERE r.parent_id=$1 AND r.deleted_at IS NULL AND r.data->>'status'=$2 ORDER BY r.data->>'createdAt',r.id LIMIT $3 OFFSET $4`, team.String(), status, size, (page-1)*size)
+	rows, err := tx.QueryContext(ctx, `SELECT r.data,COALESCE(u.display_name,'') FROM team.join_requests r LEFT JOIN auth.users u ON u.id=(r.data->>'userId')::uuid WHERE r.parent_id=$1 AND r.deleted_at IS NULL AND r.data->>'status'=$2 ORDER BY r.data->>'createdAt',r.id LIMIT $3 OFFSET $4`, team.String(), status, size, (page-1)*size)
 	if err != nil {
 		return out, err
 	}
@@ -75,12 +102,15 @@ func (s *Service) Requests(ctx context.Context, actor, team uuid.UUID, status st
 	for rows.Next() {
 		var raw []byte
 		var item Request
-		if err = rows.Scan(&raw, &item.DisplayName); err != nil {
+		var displayName string
+		if err = rows.Scan(&raw, &displayName); err != nil {
 			return out, err
 		}
-		if err = json.Unmarshal(raw, &item.JoinRequest); err != nil {
+		if err = json.Unmarshal(raw, &item); err != nil {
 			return out, err
 		}
+		item.TeamID = team
+		item.DisplayName = displayName
 		out.Items = append(out.Items, item)
 	}
 	return out, rows.Err()
@@ -98,14 +128,14 @@ func (s *Service) Decide(ctx context.Context, actor, team, request uuid.UUID, de
 		return err
 	}
 	var user uuid.UUID
-	if err = u.Tx.QueryRowContext(ctx, `SELECT id::uuid FROM domain.join_requests WHERE parent_id=$1 AND data->>'id'=$2 AND deleted_at IS NULL`, team.String(), request.String()).Scan(&user); err != nil {
+	if err = u.Tx.QueryRowContext(ctx, `SELECT id::uuid FROM team.join_requests WHERE parent_id=$1 AND data->>'id'=$2 AND deleted_at IS NULL`, team.String(), request.String()).Scan(&user); err != nil {
 		return missing(err)
 	}
-	row, err := u.LoadOne("domain.join_requests", team.String(), user.String())
+	row, err := u.LoadOne("team.join_requests", team.String(), user.String())
 	if err != nil {
 		return err
 	}
-	item, err := store.DecodeRow[domain.JoinRequest](row)
+	item, err := store.DecodeRow[joinRequestData](row)
 	if err != nil {
 		return err
 	}
@@ -113,13 +143,13 @@ func (s *Service) Decide(ctx context.Context, actor, team, request uuid.UUID, de
 		return ErrConflict
 	}
 	var active, admin, blacklisted bool
-	if err = u.Tx.QueryRowContext(ctx, `SELECT is_active,role='admin',EXISTS(SELECT 1 FROM domain.blacklists WHERE parent_id=$2 AND id=$3 AND deleted_at IS NULL) FROM auth.users WHERE id=$1`, user, team.String(), user.String()).Scan(&active, &admin, &blacklisted); err != nil {
+	if err = u.Tx.QueryRowContext(ctx, `SELECT is_active,role='admin',EXISTS(SELECT 1 FROM team.blacklists WHERE parent_id=$2 AND id=$3 AND deleted_at IS NULL) FROM auth.users WHERE id=$1`, user, team.String(), user.String()).Scan(&active, &admin, &blacklisted); err != nil {
 		return missing(err)
 	}
 	if decision == "approved" && (!active || blacklisted) {
 		return ErrForbidden
 	}
-	member, memberErr := u.LoadOne("domain.members", team.String(), user.String())
+	member, memberErr := u.LoadOne("team.members", team.String(), user.String())
 	if memberErr != nil && !errors.Is(memberErr, sql.ErrNoRows) {
 		return memberErr
 	}
@@ -130,19 +160,20 @@ func (s *Service) Decide(ctx context.Context, actor, team, request uuid.UUID, de
 	}
 	now := time.Now().UTC()
 	item.Status = decision
+	item.TeamID = team
 	item.DecidedBy = actor
 	item.DecidedAt = &now
-	rows := []store.Row{store.NewRow("domain.join_requests", team.String(), user.String(), item)}
+	rows := []store.Row{store.NewRow("team.join_requests", team.String(), user.String(), item)}
 	if memberErr == nil {
 		rows = append(rows, member)
 	} else if decision == "approved" {
-		rows = append(rows, store.NewRow("domain.members", team.String(), user.String(), domain.RoleMember))
+		rows = append(rows, store.NewRow("team.members", team.String(), user.String(), teamModel.RoleMember))
 	}
 	if decision == "blocked" {
-		if _, err = u.LoadOne("domain.blacklists", team.String(), user.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if _, err = u.LoadOne("team.blacklists", team.String(), user.String()); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		rows = append(rows, store.NewRow("domain.blacklists", team.String(), user.String(), domain.BlacklistEntry{DomainID: team, UserID: user, Reason: strings.TrimSpace(reason), AddedBy: actor, CreatedAt: now}))
+		rows = append(rows, store.NewRow("team.blacklists", team.String(), user.String(), teamBlacklistEntry{TeamID: team, UserID: user, Reason: strings.TrimSpace(reason), AddedBy: actor, CreatedAt: now}))
 	}
 	return u.Save(rows)
 }
@@ -159,7 +190,7 @@ type Invitation struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-const inviteSelect = `SELECT i.id,i.team_id,d.data->>'name',i.revision_no,r.enabled,r.max_uses,i.uses,r.expires_at,i.created_at FROM domain.team_invitations i JOIN domain.team_invitation_revisions r ON r.invitation_id=i.id AND r.revision_no=i.revision_no JOIN domain.domains d ON d.parent_id='' AND d.id=i.team_id AND d.deleted_at IS NULL `
+const inviteSelect = `SELECT i.id,i.team_id,d.data->>'name',i.version,i.enabled,i.max_uses,i.uses,i.expires_at,i.created_at FROM team.invitations i JOIN team.teams d ON d.parent_id='' AND d.id=i.team_id AND d.deleted_at IS NULL `
 
 func scanInvitation(row scanner) (Invitation, error) {
 	var i Invitation
@@ -180,7 +211,7 @@ func (s *Service) Invitations(ctx context.Context, actor, team uuid.UUID, page, 
 	if err = teamAccess(ctx, tx, actor, team, true); err != nil {
 		return out, err
 	}
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM domain.team_invitations WHERE team_id=$1`, team.String()).Scan(&out.Total); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM team.invitations WHERE team_id=$1`, team.String()).Scan(&out.Total); err != nil {
 		return out, err
 	}
 	rows, err := tx.QueryContext(ctx, inviteSelect+`WHERE i.team_id=$1 ORDER BY i.created_at DESC,i.id DESC LIMIT $2 OFFSET $3`, team.String(), size, (page-1)*size)
@@ -215,24 +246,18 @@ func (s *Service) WriteInvitation(ctx context.Context, actor, team, id uuid.UUID
 			return Invitation{}, ErrConflict
 		}
 		id = uuid.New()
-		_, err = u.Tx.ExecContext(ctx, `INSERT INTO domain.team_invitations(id,team_id,created_by)VALUES($1,$2,$3)`, id, team.String(), actor)
+		_, err = u.Tx.ExecContext(ctx, `INSERT INTO team.invitations(id,team_id,created_by,version,enabled,max_uses,expires_at,uses,created_at) VALUES($1,$2,$3,1,$4,$5,$6,0,now())`, id, team.String(), actor, enabled, maxUses, expires)
 	} else {
-		if err = u.Tx.QueryRowContext(ctx, `SELECT revision_no FROM domain.team_invitations WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, team.String()).Scan(&version); err != nil {
+		if err = u.Tx.QueryRowContext(ctx, `SELECT version FROM team.invitations WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, team.String()).Scan(&version); err != nil {
 			return Invitation{}, missing(err)
 		}
 		if version != expected {
 			return Invitation{}, ErrConflict
 		}
 		version++
-		_, err = u.Tx.ExecContext(ctx, `UPDATE domain.team_invitations SET revision_no=$2 WHERE id=$1`, id, version)
+		_, err = u.Tx.ExecContext(ctx, `UPDATE team.invitations SET version=$2,enabled=$3,max_uses=$4,expires_at=$5 WHERE id=$1`, id, version, enabled, maxUses, expires)
 	}
 	if err != nil {
-		return Invitation{}, err
-	}
-	if _, err = u.Tx.ExecContext(ctx, `INSERT INTO domain.team_invitation_revisions(invitation_id,revision_no,enabled,max_uses,expires_at,changed_by)VALUES($1,$2,$3,$4,$5,$6)`, id, version, enabled, maxUses, expires, actor); err != nil {
-		return Invitation{}, err
-	}
-	if err = event(ctx, u.Tx, actor, "team", "team_invitation_write", id.String(), map[string]any{"version": version, "enabled": enabled}); err != nil {
 		return Invitation{}, err
 	}
 	item, err := scanInvitation(u.Tx.QueryRowContext(ctx, inviteSelect+`WHERE i.id=$1`, id))
@@ -252,7 +277,7 @@ func (s *Service) AcceptInvitation(ctx context.Context, actor, id uuid.UUID) (uu
 		return uuid.Nil, err
 	}
 	var active, blacklisted bool
-	if err = u.Tx.QueryRowContext(ctx, `SELECT is_active,EXISTS(SELECT 1 FROM domain.blacklists WHERE parent_id=$2 AND id=$3 AND deleted_at IS NULL) FROM auth.users WHERE id=$1`, actor, i.TeamID.String(), actor.String()).Scan(&active, &blacklisted); err != nil {
+	if err = u.Tx.QueryRowContext(ctx, `SELECT is_active,EXISTS(SELECT 1 FROM team.blacklists WHERE parent_id=$2 AND id=$3 AND deleted_at IS NULL) FROM auth.users WHERE id=$1`, actor, i.TeamID.String(), actor.String()).Scan(&active, &blacklisted); err != nil {
 		return uuid.Nil, missing(err)
 	}
 	if !active || blacklisted {
@@ -261,7 +286,7 @@ func (s *Service) AcceptInvitation(ctx context.Context, actor, id uuid.UUID) (uu
 	if !i.Enabled || !i.ExpiresAt.After(time.Now()) {
 		return uuid.Nil, ErrForbidden
 	}
-	if _, err = u.LoadOne("domain.members", i.TeamID.String(), actor.String()); err == nil {
+	if _, err = u.LoadOne("team.members", i.TeamID.String(), actor.String()); err == nil {
 		return i.TeamID, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, err
@@ -269,12 +294,12 @@ func (s *Service) AcceptInvitation(ctx context.Context, actor, id uuid.UUID) (uu
 	if i.Uses >= i.MaxUses {
 		return uuid.Nil, ErrForbidden
 	}
-	if _, err = u.Tx.ExecContext(ctx, `UPDATE domain.team_invitations SET uses=uses+1 WHERE id=$1`, id); err != nil {
+	if _, err = u.Tx.ExecContext(ctx, `UPDATE team.invitations SET uses=uses+1 WHERE id=$1`, id); err != nil {
 		return uuid.Nil, err
 	}
-	rows := []store.Row{store.NewRow("domain.members", i.TeamID.String(), actor.String(), domain.RoleMember)}
-	if request, loadErr := u.LoadOne("domain.join_requests", i.TeamID.String(), actor.String()); loadErr == nil {
-		item, err := store.DecodeRow[domain.JoinRequest](request)
+	rows := []store.Row{store.NewRow("team.members", i.TeamID.String(), actor.String(), teamModel.RoleMember)}
+	if request, loadErr := u.LoadOne("team.join_requests", i.TeamID.String(), actor.String()); loadErr == nil {
+		item, err := store.DecodeRow[joinRequestData](request)
 		if err != nil {
 			return uuid.Nil, err
 		}
@@ -284,12 +309,10 @@ func (s *Service) AcceptInvitation(ctx context.Context, actor, id uuid.UUID) (uu
 			item.DecidedBy = actor
 			item.DecidedAt = &now
 		}
-		rows = append(rows, store.NewRow("domain.join_requests", i.TeamID.String(), actor.String(), item))
+		item.TeamID = i.TeamID
+		rows = append(rows, store.NewRow("team.join_requests", i.TeamID.String(), actor.String(), item))
 	} else if !errors.Is(loadErr, sql.ErrNoRows) {
 		return uuid.Nil, loadErr
-	}
-	if err = event(ctx, u.Tx, actor, "team", "team_invitation_accept", id.String(), map[string]any{"teamId": i.TeamID}); err != nil {
-		return uuid.Nil, err
 	}
 	return i.TeamID, u.Save(rows)
 }

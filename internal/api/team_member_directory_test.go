@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 func TestTeamMemberDirectory(t *testing.T) { checkTeamMemberDirectory(t, fixServer(t)) }
@@ -29,7 +29,7 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 	}
 	owner, token := fixUser(t, s, uuid.NewString()+"@example.test")
 	_, otherToken := fixUser(t, s, uuid.NewString()+"@example.test")
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Directory", IsPublic: true, JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "Directory", IsPublic: true, JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,11 +40,11 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		role := domain.RoleMember
+		role := teamModel.RoleMember
 		if i == 6 {
-			role = domain.RoleAdmin
+			role = teamModel.RoleAdmin
 		}
-		if err = s.domainService.ChangeMemberRole(owner, team.ID, u.ID, role); err != nil {
+		if err = s.teamService.ChangeMemberRole(owner, team.ID, u.ID, role); err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {
@@ -52,20 +52,20 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 			ordinaryToken = accessToken
 		}
 	}
-	if _, err := s.domainService.BatchUpdatePermissions(owner, team.ID, "domain", []domain.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"problem.create"}}}, "local deny"); err != nil {
+	if _, err := s.teamService.BatchUpdatePermissions(owner, team.ID, "team", []teamModel.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"problem.create"}}}, "local deny"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.domainService.BatchUpdatePermissions(admin, team.ID, "global", []domain.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"blog.create"}}}, "global deny"); err != nil {
+	if _, err := s.teamService.BatchUpdatePermissions(admin, team.ID, "site", []teamModel.BatchPermissionUpdate{{UserID: ordinaryID, Deny: []string{"blog.create"}}}, "global deny"); err != nil {
 		t.Fatal(err)
 	}
-	path := "/teams/" + team.ID.String() + "/members"
-	read := func(query, credential string, want int) domain.MemberPage {
+	path := "/teams/" + team.ID.String() + "/users"
+	read := func(query, credential string, want int) teamModel.MemberPage {
 		t.Helper()
 		r := doJSON(t, s, "GET", path+query, credential, "")
 		if r.Code != want {
 			t.Fatalf("directory %s: %d %s", query, r.Code, r.Body.String())
 		}
-		var envelope struct{ Data domain.MemberPage }
+		var envelope struct{ Data teamModel.MemberPage }
 		if want == 200 && json.Unmarshal(r.Body.Bytes(), &envelope) != nil {
 			t.Fatal("invalid directory JSON")
 		}
@@ -80,7 +80,7 @@ func checkTeamMemberDirectory(t *testing.T, s *Server) {
 		t.Fatal("pagination/count mismatch", first, second)
 	}
 	admins := read("?role=admin&q=Member", token, 200)
-	if admins.Total != 1 || admins.Items[0].Role != domain.RoleAdmin {
+	if admins.Total != 1 || admins.Items[0].Role != teamModel.RoleAdmin {
 		t.Fatal("role filter mismatch", admins)
 	}
 	managerPage := read("?q="+ordinaryID.String(), token, 200)

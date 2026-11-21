@@ -4,22 +4,22 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func contestRuleDefault(format string, value *int, competitive int) int {
 	if value != nil {
 		return *value
 	}
-	if format == string(domain.FormatACM) || format == string(domain.FormatCF) {
+	if format == string(teamModel.FormatACM) || format == string(teamModel.FormatCF) {
 		return competitive
 	}
 	return 0
 }
 
 // A contest manager cannot turn an unrelated private slug into an access grant.
-func (s *Server) validateContestProblems(actor uuid.UUID, targets []domain.ContestProblem, existing []domain.ContestProblem) error {
+func (s *Server) validateContestProblems(actor uuid.UUID, targets []teamModel.ContestProblem, existing []teamModel.ContestProblem) error {
 	linked := map[string]bool{}
 	for _, item := range existing {
 		linked[item.ProblemSlug] = true
@@ -31,18 +31,18 @@ func (s *Server) validateContestProblems(actor uuid.UUID, targets []domain.Conte
 		}
 		detail, err := s.problemService.Problem(actor, slug)
 		if err != nil {
-			return domain.ErrForbidden
+			return teamModel.ErrForbidden
 		}
 		if s.problemService.Can(actor, slug, problem.PermissionManage) {
 			continue
 		}
 		_, ok := problem.PublishedDetail(detail)
 		if !ok {
-			return domain.ErrInvalidInput
+			return teamModel.ErrInvalidInput
 		}
 		public := detail.AccessSummary != nil && detail.AccessSummary.Sitewide
 		if !public {
-			return domain.ErrForbidden
+			return teamModel.ErrForbidden
 		}
 	}
 	return nil

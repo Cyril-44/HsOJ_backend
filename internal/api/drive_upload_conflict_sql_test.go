@@ -118,19 +118,19 @@ func TestSQLDriveUploadConflictResolution(t *testing.T) {
 
 	ownerID, ownerToken := fixUser(t, first, "drive-conflict-"+uuid.NewString()+"@hsoj.local")
 	_, otherToken := fixUser(t, first, "drive-conflict-other-"+uuid.NewString()+"@hsoj.local")
-	seed := doJSON(t, first, http.MethodPost, "/drives/me/entries", ownerToken,
+	seed := doJSON(t, first, http.MethodPost, "/personal/drive/entries", ownerToken,
 		`{"expectedRevision":0,"files":[{"name":"old.txt","content":"original"}]}`)
 	if seed.Code != http.StatusCreated {
 		t.Fatalf("seed existing file: %d %s", seed.Code, seed.Body.String())
 	}
 
 	opID := uuid.NewString()
-	staged := doJSON(t, first, http.MethodPost, "/drives/me/entries", ownerToken,
+	staged := doJSON(t, first, http.MethodPost, "/personal/drive/entries", ownerToken,
 		fmt.Sprintf(`{"expectedRevision":1,"operationId":%q,"files":[{"name":"plain.txt","content":"plain"},{"name":"old.txt","content":"replacement"},{"name":"tail.txt","content":"tail"}]}`, opID))
 	if staged.Code != http.StatusConflict || !strings.Contains(staged.Body.String(), `"code":"drive_upload_conflict"`) {
 		t.Fatalf("expected resolvable conflict: %d %s", staged.Code, staged.Body.String())
 	}
-	changedPending := doJSON(t, second, http.MethodPost, "/drives/me/entries", ownerToken,
+	changedPending := doJSON(t, second, http.MethodPost, "/personal/drive/entries", ownerToken,
 		fmt.Sprintf(`{"expectedRevision":1,"operationId":%q,"files":[{"name":"different.txt","content":"different"}]}`, opID))
 	if changedPending.Code != http.StatusConflict || !strings.Contains(changedPending.Body.String(), `"code":"operation_id_conflict"`) {
 		t.Fatalf("reused pending operation ID with different payload: %d %s", changedPending.Code, changedPending.Body.String())
@@ -156,18 +156,18 @@ func TestSQLDriveUploadConflictResolution(t *testing.T) {
 	}
 
 	// The pending request is owner-scoped and has not published the plain prefix.
-	foreign := doJSON(t, second, http.MethodPost, "/drives/me/uploads/"+opID+"/resolve", otherToken,
+	foreign := doJSON(t, second, http.MethodPost, "/personal/drive/uploads/"+opID+"/resolve", otherToken,
 		`{"choices":[]}`)
 	if foreign.Code != http.StatusNotFound {
 		t.Fatalf("other owner resolved staged upload: %d %s", foreign.Code, foreign.Body.String())
 	}
-	page := doJSON(t, second, http.MethodGet, "/drives/me/entries?pageSize=100", ownerToken, "")
+	page := doJSON(t, second, http.MethodGet, "/personal/drive/entries?pageSize=100", ownerToken, "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `"revision":1`) || strings.Contains(page.Body.String(), `"plain.txt"`) || strings.Contains(page.Body.String(), `"tail.txt"`) {
 		t.Fatalf("conflicted batch published a prefix: %d %s", page.Code, page.Body.String())
 	}
 
 	resolveBody := fmt.Sprintf(`{"choices":[{"index":1,"path":"old.txt","existingId":%q,"action":"rename","existingName":"old-before.txt","incomingName":"new.txt"}]}`, c.Conflict.Existing.ID)
-	resolved := doJSON(t, second, http.MethodPost, "/drives/me/uploads/"+opID+"/resolve", ownerToken, resolveBody)
+	resolved := doJSON(t, second, http.MethodPost, "/personal/drive/uploads/"+opID+"/resolve", ownerToken, resolveBody)
 	if resolved.Code != http.StatusCreated || !strings.Contains(resolved.Body.String(), `"revision":2`) {
 		t.Fatalf("resolve staged upload: %d %s", resolved.Code, resolved.Body.String())
 	}
@@ -176,7 +176,7 @@ func TestSQLDriveUploadConflictResolution(t *testing.T) {
 			t.Fatalf("rename resolution omitted %q: %s", name, resolved.Body.String())
 		}
 	}
-	replayed := doJSON(t, first, http.MethodPost, "/drives/me/uploads/"+opID+"/resolve", ownerToken, resolveBody)
+	replayed := doJSON(t, first, http.MethodPost, "/personal/drive/uploads/"+opID+"/resolve", ownerToken, resolveBody)
 	var firstReplay, secondReplay struct {
 		Data json.RawMessage `json:"data"`
 	}
@@ -189,13 +189,13 @@ func TestSQLDriveUploadConflictResolution(t *testing.T) {
 	if replayed.Code != http.StatusCreated || !bytes.Equal(firstReplay.Data, secondReplay.Data) {
 		t.Fatalf("identical resolution did not replay result: %d %s (first %s)", replayed.Code, replayed.Body.String(), resolved.Body.String())
 	}
-	history := doJSON(t, first, http.MethodGet, "/drives/me/history", ownerToken, "")
+	history := doJSON(t, first, http.MethodGet, "/personal/drive/history", ownerToken, "")
 	if history.Code != http.StatusOK || !strings.Contains(history.Body.String(), `"total":2`) {
 		t.Fatalf("resolution should append exactly one revision: %d %s", history.Code, history.Body.String())
 	}
 
 	// All-discard is a terminal no-op and cannot be replayed with a different choice.
-	secondConflict := doJSON(t, first, http.MethodPost, "/drives/me/entries", ownerToken,
+	secondConflict := doJSON(t, first, http.MethodPost, "/personal/drive/entries", ownerToken,
 		`{"expectedRevision":2,"operationId":"`+uuid.NewString()+`","files":[{"name":"tail.txt","content":"ignored"}]}`)
 	if secondConflict.Code != http.StatusConflict {
 		t.Fatalf("expected second conflict: %d %s", secondConflict.Code, secondConflict.Body.String())
@@ -215,16 +215,16 @@ func TestSQLDriveUploadConflictResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondChoice := fmt.Sprintf(`{"choices":[{"index":0,"path":"tail.txt","existingId":%q,"action":"discard"}]}`, secondEnvelope.Error.Details.Conflict.Existing.ID)
-	noop := doJSON(t, second, http.MethodPost, "/drives/me/uploads/"+secondEnvelope.Error.Details.OperationID+"/resolve", ownerToken, secondChoice)
+	noop := doJSON(t, second, http.MethodPost, "/personal/drive/uploads/"+secondEnvelope.Error.Details.OperationID+"/resolve", ownerToken, secondChoice)
 	if noop.Code != http.StatusCreated || !strings.Contains(noop.Body.String(), `"revision":2`) {
 		t.Fatalf("discard should be a no-op at current revision: %d %s", noop.Code, noop.Body.String())
 	}
 	changedChoice := strings.Replace(secondChoice, `"action":"discard"`, `"action":"replace"`, 1)
-	changed := doJSON(t, first, http.MethodPost, "/drives/me/uploads/"+secondEnvelope.Error.Details.OperationID+"/resolve", ownerToken, changedChoice)
+	changed := doJSON(t, first, http.MethodPost, "/personal/drive/uploads/"+secondEnvelope.Error.Details.OperationID+"/resolve", ownerToken, changedChoice)
 	if changed.Code != http.StatusConflict {
 		t.Fatalf("terminal discard decision was changed: %d %s", changed.Code, changed.Body.String())
 	}
-	history = doJSON(t, first, http.MethodGet, "/drives/me/history", ownerToken, "")
+	history = doJSON(t, first, http.MethodGet, "/personal/drive/history", ownerToken, "")
 	if history.Code != http.StatusOK || !strings.Contains(history.Body.String(), `"total":2`) {
 		t.Fatalf("discard appended a history revision: %d %s", history.Code, history.Body.String())
 	}

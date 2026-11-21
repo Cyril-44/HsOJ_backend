@@ -34,7 +34,7 @@ func captchaBatchServer(t *testing.T) (*Server, string, *atomic.Int32) {
 
 func TestReadProofReusesVerificationAndRejectsScopeChanges(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
-	request := httptest.NewRequest("POST", "/security/recaptcha/search", nil)
+	request := httptest.NewRequest("POST", "/auth/recaptcha/search", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("X-Recaptcha-Token", "search")
 	w := httptest.NewRecorder()
@@ -121,7 +121,7 @@ func TestReadProofBindsTransportHostWhenConfiguredGoogleHostDiffers(t *testing.T
 	})
 	_, bearer := fixUser(t, s, "read-proof-host@example.com")
 
-	exchange := httptest.NewRequest(http.MethodPost, "http://localhost/security/recaptcha/search", nil)
+	exchange := httptest.NewRequest(http.MethodPost, "http://localhost/auth/recaptcha/search", nil)
 	exchange.Header.Set("Authorization", "Bearer "+bearer)
 	exchange.Header.Set("X-Recaptcha-Token", "search")
 	exchangeResponse := httptest.NewRecorder()
@@ -176,7 +176,7 @@ func TestBatchDownloadOneVerificationAndAllOrNothingPermissions(t *testing.T) {
 	}
 	download := func(items []map[string]string) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(map[string]any{"entries": items})
-		r := httptest.NewRequest("POST", "/files/download-batch", bytes.NewReader(raw))
+		r := httptest.NewRequest("POST", "/personal/files/download-batch", bytes.NewReader(raw))
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Recaptcha-Token", "file_download")
 		w := httptest.NewRecorder()

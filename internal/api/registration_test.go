@@ -55,11 +55,11 @@ func TestRegistrationClosurePrecedesVerificationAndIdempotency(t *testing.T) {
 	if _, err := s.auth.UpdateLoginSettings(admin.ID, auth.LoginSettingsInput{ExpectedRevision: current.RevisionNo, PersistenceDays: 7, RegistrationEnabled: true, Reason: "stale write"}); err != auth.ErrSettingsConflict {
 		t.Fatal("stale settings overwrote closure")
 	}
-	if _, err := s.auth.RestoreLoginSettings(admin.ID, current.ID, closed.RevisionNo, "reopen registration"); err != nil {
+	if _, err := s.auth.UpdateLoginSettings(admin.ID, auth.LoginSettingsInput{ExpectedRevision: closed.RevisionNo, PersistenceDays: closed.PersistenceDays, RegistrationEnabled: true, Reason: "reopen registration"}); err != nil {
 		t.Fatal(err)
 	}
-	if !s.auth.RegistrationEnabled() || len(s.auth.LoginSettingsHistory()) != 3 {
-		t.Fatal("restore did not append settings history")
+	if !s.auth.RegistrationEnabled() || s.auth.LoginSettings().RevisionNo != closed.RevisionNo+1 {
+		t.Fatal("current registration setting did not update")
 	}
 	if w := doJSON(t, s, http.MethodGet, "/users/"+admin.ID.String()+"/profile", access, ""); w.Code != 200 || strings.Contains(w.Body.String(), "profileVisibility") {
 		t.Fatal("profile is not uniformly visible to signed-in users")

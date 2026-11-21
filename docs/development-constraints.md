@@ -270,7 +270,20 @@ change.
     Do not infer the expected hostname from Origin or forwarded-host headers.
     Configuration changes require an API restart. Read proofs remain bound to
     the API transport Host, user, action, IP and expiry even when the Google
-    browser hostname comes from the configured list.
+    browser hostname comes from the configured list. CAPTCHA policy is resolved
+    per HTTP operation by the exact method and canonical route template in the
+    OpenAPI operation catalog; never infer it from a runtime path regex or a
+    wildcard. Every routed operation has a catalog row, including explicit
+    exemptions. Policy selections are keyed by stable operationId, use the
+    operation's declared action/version/default, and are updated with a
+    monotonic revision CAS in one current settings row. A missing catalog match
+    or settings read failure on a protected route fails closed. Login and
+    registration retain V2; other enabled operations use V3. File-category
+    exemptions run only after authentication, authorization and category
+    resolution. Session refresh/logout, public bootstrap, health and SSE remain
+    exempt. A GET proof is reusable for at most 60 seconds and is bound to the
+    same authenticated user, action, client IP and API Host; it cannot authorize
+    mutations or downloads.
 
 28. Audit-log grouping must use the literal `drive_` prefix when distinguishing
     personal-drive operations from account-security `user` events; SQL must not
@@ -296,4 +309,4 @@ change.
     public.
 
 
-30. External file imports use administrator-managed immutable domain revisions, not a browser or code hardcoded provider list. Root domains are canonical ASCII DNS/ACE names, permit only themselves and dot-delimited subdomains, exclude public suffixes and localhost, and reject schemes, ports, IPs and wildcards; an empty set disables imports. Each fetch snapshots rules once and checks HTTPS/443 initial, rewritten and redirected URLs. The API resolves DNS and rejects failed, private or mixed answers before connecting. Direct, HTTP(S) CONNECT and SOCKS5 routes connect or tunnel only to validated public IP literals and retain hostname TLS identity. SOCKS5H sends the normalized hostname to the configured proxy, while retaining hostname TLS identity; because the API cannot inspect DNS answers visible only inside that proxy, it relies on the operator-configured proxy to block private destination routing. `FILE_IMPORT_PROXY` overrides `file_import.proxy`, supports HTTP(S)/SOCKS5/SOCKS5H, and explicit blank means direct while ignoring global HTTP proxy variables for downloads. Proxy failures never fall back and proxy configuration/errors never reach browser responses; callers never receive the proxy URL or credentials. Trusted private proxy infrastructure is permitted; imports require local DNS and public egress, while startup and direct uploads do not require Internet. Effective settings changes append immutable history and take effect across instances immediately; an unchanged canonical PUT returns the current revision without adding history. Restore always appends a revision. Apply `db/migrations/file-import-domains.sql` as database owner before replacing the live API; the migration is additive, seeds defaults and installs the scoped API grant. Fresh schema includes the settings. No runtime compatibility path is supported.
+30. External file imports use administrator-managed current domain settings, not a browser or code hardcoded provider list. Root domains are canonical ASCII DNS/ACE names, permit only themselves and dot-delimited subdomains, exclude public suffixes and localhost, and reject schemes, ports, IPs and wildcards; an empty set disables imports. Each fetch snapshots rules once and checks HTTPS/443 initial, rewritten and redirected URLs. The API resolves DNS and rejects failed, private or mixed answers before connecting. Direct, HTTP(S) CONNECT and SOCKS5 routes connect or tunnel only to validated public IP literals and retain hostname TLS identity. SOCKS5H sends the normalized hostname to the configured proxy, while retaining hostname TLS identity; because the API cannot inspect DNS answers visible only inside that proxy, it relies on the operator-configured proxy to block private destination routing. `FILE_IMPORT_PROXY` overrides `file_import.proxy`, supports HTTP(S)/SOCKS5/SOCKS5H, and explicit blank means direct while ignoring global HTTP proxy variables for downloads. Proxy failures never fall back and proxy configuration/errors never reach browser responses; callers never receive the proxy URL or credentials. Trusted private proxy infrastructure is permitted; imports require local DNS and public egress, while startup and direct uploads do not require Internet. Effective settings changes update one current row using a monotonic revision CAS and take effect across instances immediately; an unchanged canonical PUT returns the current revision without updating it. No settings history or restore endpoint exists. Apply `db/migrations/file-import-domains.sql` as database owner before replacing the live API; the migration retains only the selected current allowlist and installs the scoped API grant. Fresh schema includes the settings. No runtime compatibility path is supported.

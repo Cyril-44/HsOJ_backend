@@ -7,14 +7,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type sqlDirectoryPermissions struct{ admin uuid.UUID }
 
-func (sqlDirectoryPermissions) Authorized(uuid.UUID, uuid.UUID, domain.Permission) bool { return false }
-func (sqlDirectoryPermissions) AllowedByDefault(uuid.UUID, uuid.UUID, domain.Permission) bool {
+func (sqlDirectoryPermissions) Authorized(uuid.UUID, uuid.UUID, teamModel.Permission) bool {
+	return false
+}
+func (sqlDirectoryPermissions) AllowedByDefault(uuid.UUID, uuid.UUID, teamModel.Permission) bool {
 	return true
 }
 func (p sqlDirectoryPermissions) IsPlatformAdmin(actor uuid.UUID) bool { return actor == p.admin }

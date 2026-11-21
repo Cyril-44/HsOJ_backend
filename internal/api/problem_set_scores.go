@@ -71,13 +71,13 @@ func (s *Server) problemSetScores(w http.ResponseWriter, r *http.Request) {
 		problemIDs[i] = p.ID.String()
 	}
 	var total int
-	rosterWhere := `m.parent_id=$1 AND m.deleted_at IS NULL AND u.is_active AND NOT EXISTS(SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM domain.members m JOIN auth.users u ON u.id=m.id::uuid JOIN domain.domains d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL WHERE `+rosterWhere, meta.TeamID.String()).Scan(&total); err != nil {
+	rosterWhere := `m.parent_id=$1 AND m.deleted_at IS NULL AND u.is_active AND NOT EXISTS(SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM team.members m JOIN auth.users u ON u.id=m.id::uuid JOIN team.teams d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL WHERE `+rosterWhere, meta.TeamID.String()).Scan(&total); err != nil {
 		httpx.Fail(w, r, 500, "database_error", "problem set scores unavailable", nil)
 		return
 	}
 	offset := (page - 1) * pageSize
-	users, err := tx.QueryContext(ctx, `SELECT u.id,u.display_name FROM domain.members m JOIN auth.users u ON u.id=m.id::uuid JOIN domain.domains d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL WHERE `+rosterWhere+` ORDER BY lower(u.display_name),u.id LIMIT $2 OFFSET $3`, meta.TeamID.String(), pageSize, offset)
+	users, err := tx.QueryContext(ctx, `SELECT u.id,u.display_name FROM team.members m JOIN auth.users u ON u.id=m.id::uuid JOIN team.teams d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL WHERE `+rosterWhere+` ORDER BY lower(u.display_name),u.id LIMIT $2 OFFSET $3`, meta.TeamID.String(), pageSize, offset)
 	if err != nil {
 		httpx.Fail(w, r, 500, "database_error", "problem set scores unavailable", nil)
 		return

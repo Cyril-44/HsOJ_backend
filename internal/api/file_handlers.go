@@ -71,7 +71,7 @@ func (s *Server) fileDownloadGate(next http.Handler, verify bool) http.Handler {
 
 func (s *Server) downloadURL(w http.ResponseWriter, r *http.Request) {
 	record := r.Context().Value(downloadRecordKey{}).(storage.FileRecord)
-	httpx.Write(w, r, http.StatusOK, map[string]any{"fileId": record.ID, "category": record.Category, "url": "/files/" + record.ID + "/raw", "expiresIn": 0})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"fileId": record.ID, "category": record.Category, "url": "/personal/files/" + record.ID + "/raw", "expiresIn": 0})
 }
 
 func (s *Server) fileRaw(w http.ResponseWriter, r *http.Request) {

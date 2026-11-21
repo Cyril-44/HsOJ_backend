@@ -12,50 +12,77 @@ import (
 
 type EditorSnapshot struct {
 	ProblemSummary
-	Version     int                 `json:"version"`
-	Permissions *ProblemPermissions `json:"permissions"`
+	Version         int                 `json:"version"`
+	SectionVersions SectionVersions     `json:"sectionVersions"`
+	Permissions     *ProblemPermissions `json:"permissions"`
 }
 type EditorAcknowledgement struct {
-	Version             int       `json:"version"`
-	RevisionID          uuid.UUID `json:"revisionId"`
-	PublishedRevisionID uuid.UUID `json:"publishedRevisionId"`
-	UpdatedAt           time.Time `json:"updatedAt"`
+	Version             int             `json:"version"`
+	SectionVersions     SectionVersions `json:"sectionVersions"`
+	RevisionID          uuid.UUID       `json:"revisionId"`
+	PublishedRevisionID uuid.UUID       `json:"publishedRevisionId"`
+	UpdatedAt           time.Time       `json:"updatedAt"`
 }
 type EditorTestdata struct {
 	SubtaskMode bool         `json:"subtaskMode"`
 	Groups      []DraftGroup `json:"groups"`
 }
 type EditorPatch struct {
-	ExpectedRevision int `json:"expectedRevision"`
+	ExpectedRevisions SectionVersions `json:"expectedRevisions"`
 	ProblemUpdate
 	Metadata *ProblemMetaUpdate `json:"metadata,omitempty"`
 	Testdata *EditorTestdata    `json:"testdata,omitempty"`
 }
 
+type SectionVersions struct {
+	Statement int `json:"statement"`
+	Config    int `json:"config"`
+	Testdata  int `json:"testdata"`
+	ACL       int `json:"acl"`
+}
+
+func (v SectionVersions) get(section string) int {
+	switch section {
+	case "statement":
+		return v.Statement
+	case "config":
+		return v.Config
+	case "testdata":
+		return v.Testdata
+	case "acl":
+		return v.ACL
+	default:
+		return 0
+	}
+}
+
 func ack(p *storedProblem) EditorAcknowledgement {
-	return EditorAcknowledgement{p.Current().RevisionNo, p.CurrentRevisionID, p.PublishedRevisionID, p.UpdatedAt}
+	return EditorAcknowledgement{Version: p.Current().RevisionNo, SectionVersions: p.sectionVersions(), RevisionID: p.CurrentRevisionID, PublishedRevisionID: p.PublishedRevisionID, UpdatedAt: p.UpdatedAt}
 }
 
 func (s *Service) Editor(actor uuid.UUID, slug string) (EditorSnapshot, error) {
 	if s.db == nil {
-		if !s.Can(actor, slug, PermissionEdit) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		p := s.problemBySlugLocked(slug)
+		if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 			return EditorSnapshot{}, ErrNotFound
 		}
-		detail, err := s.SystemProblem(slug)
-		if err != nil {
-			return EditorSnapshot{}, err
-		}
-		if detail.DeletedAt != nil {
-			return EditorSnapshot{}, ErrNotFound
-		}
-		return EditorSnapshot{detail.ProblemSummary, detail.CurrentRevision.RevisionNo, &ProblemPermissions{true, s.Can(actor, slug, PermissionManage)}}, nil
+		detail := s.detailLocked(p)
+		versions := p.sectionVersions()
+		return EditorSnapshot{ProblemSummary: detail.ProblemSummary, Version: detail.CurrentRevision.RevisionNo, SectionVersions: versions, Permissions: &ProblemPermissions{true, s.canLocked(actor, p, PermissionManage)}}, nil
 	}
 	prefix, args := s.directoryRights(actor, directoryCandidates(ListFilter{}, slug))
 	var pr, rr, br []byte
 	var owner bool
+	var versions SectionVersions
 	err := s.db.QueryRow(prefix+` SELECT jsonb_build_object('id',p.id,'slug',p.slug,'ownerId',p.owner_id,'bankId',p.bank_id,'currentRevisionId',r.id,'publishedRevisionId',p.published_revision_id,'createdAt',p.created_at,'updatedAt',p.updated_at),
- c.data||jsonb_build_object('id',r.id,'problemId',p.id,'revisionNo',r.revision_no,'state',r.state,'createdBy',r.created_by,'createdAt',r.created_at,'publishedAt',r.published_at,'testdataRevisionId',r.testdata_id,'fileManifestId',r.file_manifest_id),b.data,p.owner
- FROM rights p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id WHERE p.can_edit`, args...).Scan(&pr, &rr, &br, &owner)
+ c.data||jsonb_build_object('id',r.id,'problemId',p.id,'revisionNo',r.revision_no,'state',r.state,'createdBy',r.created_by,'createdAt',r.created_at,'publishedAt',r.published_at,'testdataRevisionId',r.testdata_id,'fileManifestId',r.file_manifest_id),b.data,p.owner,
+ COALESCE((SELECT max(revision_no) FROM problem.section_revisions WHERE problem_id=p.id AND section='statement'),0),
+ COALESCE((SELECT max(revision_no) FROM problem.section_revisions WHERE problem_id=p.id AND section='config'),0),
+ COALESCE((SELECT max(revision_no) FROM problem.section_revisions WHERE problem_id=p.id AND section='testdata'),0),
+ COALESCE((SELECT revision_no FROM problem.acl_revisions WHERE id=p.acl_revision_id),0)
+	FROM rights p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id WHERE p.can_edit`, args...).Scan(&pr, &rr, &br, &owner, &versions.Statement, &versions.Config, &versions.Testdata, &versions.ACL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return EditorSnapshot{}, ErrNotFound
 	}
@@ -66,7 +93,9 @@ func (s *Service) Editor(actor uuid.UUID, slug string) (EditorSnapshot, error) {
 	if err != nil {
 		return EditorSnapshot{}, err
 	}
-	return EditorSnapshot{summary, summary.CurrentRevision.RevisionNo, &ProblemPermissions{true, owner}}, nil
+	// The current head and all independent section heads are read from one SQL
+	// statement so the editor never receives a mixed snapshot during a save.
+	return EditorSnapshot{ProblemSummary: summary, Version: summary.CurrentRevision.RevisionNo, SectionVersions: versions, Permissions: &ProblemPermissions{true, owner}}, nil
 }
 
 func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (EditorAcknowledgement, error) {
@@ -79,6 +108,9 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 		if input.Branches != nil {
 			branches, err := s.normalizeBranches(*input.Branches)
 			if err != nil {
+				return EditorAcknowledgement{}, err
+			}
+			if _, err := s.validateStatementAttachments(actor, slug, branches, false); err != nil {
 				return EditorAcknowledgement{}, err
 			}
 			input.Branches = &branches
@@ -118,7 +150,13 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return EditorAcknowledgement{}, ErrNotFound
 	}
-	if p.Current().RevisionNo != input.ExpectedRevision {
+	touchesStatement := input.Branches != nil
+	touchesConfig := input.TypeCode != nil || input.TypeConfig != nil || input.TimeLimitMS != nil || input.MemoryLimitKB != nil || input.Metadata != nil
+	touchesTestdata := input.Testdata != nil
+	versions := p.sectionVersions()
+	if touchesStatement && (input.ExpectedRevisions.Statement == 0 || input.ExpectedRevisions.Statement != versions.Statement) ||
+		touchesConfig && (input.ExpectedRevisions.Config == 0 || input.ExpectedRevisions.Config != versions.Config) ||
+		touchesTestdata && (input.ExpectedRevisions.Testdata == 0 || input.ExpectedRevisions.Testdata != versions.Testdata) {
 		return EditorAcknowledgement{}, ErrRevisionConflict
 	}
 	if !validRevisionReason(input.Reason) {
@@ -152,6 +190,8 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 	if reflect.DeepEqual(beforeDoc, afterDoc) && !dataChanged {
 		return ack(p), nil
 	}
+	statementChanged := !reflect.DeepEqual(beforeDoc.Branches, afterDoc.Branches)
+	configChanged := beforeDoc.TypeCode != afterDoc.TypeCode || !reflect.DeepEqual(beforeDoc.TypeConfig, afterDoc.TypeConfig) || beforeDoc.TimeLimitMS != afterDoc.TimeLimitMS || beforeDoc.MemoryLimitKB != afterDoc.MemoryLimitKB || !reflect.DeepEqual(metadataOf(p), metadataOf(work))
 	final := cloneRevision(work.Current())
 	final.ID = uuid.New()
 	final.RevisionNo = p.nextRevisionNo()
@@ -167,9 +207,28 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 		staged.draftComponents[final.TestdataID] = work.draftHistory[len(work.draftHistory)-1]
 		final.Action = "edit_testdata"
 	}
+	// Metadata staging may have built a temporary composite revision. The
+	// editor PATCH persists one composite revision, so section provenance must
+	// point at that revision instead of the discarded staging revision.
+	work.sectionHistory = append([]SectionRevision{}, p.sectionHistory...)
 	work.revisions = append(cloneRevisionHistory(p.revisions), final)
 	work.CurrentRevisionID = final.ID
 	work.UpdatedAt = final.CreatedAt
+	if statementChanged {
+		if err := appendSectionRevision(work, "statement", final.ID, actor, input.Reason, final.CreatedAt, sectionData(work, "statement")); err != nil {
+			return EditorAcknowledgement{}, err
+		}
+	}
+	if configChanged {
+		if err := appendSectionRevision(work, "config", final.ID, actor, input.Reason, final.CreatedAt, sectionData(work, "config")); err != nil {
+			return EditorAcknowledgement{}, err
+		}
+	}
+	if dataChanged {
+		if err := appendSectionRevision(work, "testdata", final.ID, actor, input.Reason, final.CreatedAt, sectionData(work, "testdata")); err != nil {
+			return EditorAcknowledgement{}, err
+		}
+	}
 	s.problems[p.ID] = work
 	s.tagsByKey = staged.tagsByKey
 	s.draftComponents = staged.draftComponents
@@ -184,6 +243,8 @@ func (s *Service) stageProblem(p *storedProblem) *Service {
 	work.typeOrder = s.typeOrder
 	work.testAssetStore = s.testAssetStore
 	work.statementPDFValidator = s.statementPDFValidator
+	work.statementAttachmentValidator = s.statementAttachmentValidator
+	work.statementAttachmentBinder = s.statementAttachmentBinder
 	work.tagLookup = s.tagLookup
 	work.tagsByKey = map[string]Tag{}
 	for k, v := range s.tagsByKey {
@@ -195,6 +256,7 @@ func (s *Service) stageProblem(p *storedProblem) *Service {
 	copy.Languages = append([]ProblemLanguage{}, p.Languages...)
 	copy.grants = cloneGrants(p.grants)
 	copy.aclHistory = append([]ACLRevision{}, p.aclHistory...)
+	copy.sectionHistory = append([]SectionRevision{}, p.sectionHistory...)
 	copy.draftHistory = append([]storedDraft{}, p.draftHistory...)
 	for i := range copy.draftHistory {
 		copy.draftHistory[i].Groups = cloneDraftGroups(copy.draftHistory[i].Groups)

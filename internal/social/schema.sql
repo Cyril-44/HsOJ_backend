@@ -34,15 +34,17 @@ CREATE OR REPLACE TRIGGER retain_favorites BEFORE DELETE ON community.favorites
 CREATE TABLE IF NOT EXISTS content.pastes (
  id uuid PRIMARY KEY, owner_id uuid NOT NULL REFERENCES auth.users(id),
  revision_no integer NOT NULL CHECK (revision_no > 0),
+ is_public boolean NOT NULL DEFAULT false,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
- deleted_at timestamptz, deleted_by uuid REFERENCES auth.users(id)
+ deleted_at timestamptz, deleted_by uuid REFERENCES auth.users(id), deleted_reason text NOT NULL DEFAULT ''
 );
 ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id);
+ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_reason text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS content.paste_revisions (
  paste_id uuid NOT NULL REFERENCES content.pastes(id), revision_no integer NOT NULL,
  body text NOT NULL CHECK (octet_length(body) BETWEEN 1 AND 1048576),
- is_public boolean NOT NULL DEFAULT false, reason text NOT NULL DEFAULT '',
+ reason text NOT NULL DEFAULT '',
  created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(paste_id,revision_no)
 );
 CREATE INDEX IF NOT EXISTS pastes_owner_updated ON content.pastes(owner_id,updated_at DESC,id);

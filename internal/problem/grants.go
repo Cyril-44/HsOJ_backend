@@ -3,31 +3,61 @@ package problem
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 type GrantSubject struct {
 	Kind SubjectKind `json:"kind"`
-	ID   uuid.UUID   `json:"id"`
+	ID   uuid.UUID   `json:"-"`
+}
+
+func (s GrantSubject) MarshalJSON() ([]byte, error) {
+	type view struct {
+		Kind SubjectKind `json:"kind"`
+		ID   *uuid.UUID  `json:"id,omitempty"`
+	}
+	var id *uuid.UUID
+	if s.Kind != SubjectSitewide {
+		value := s.ID
+		id = &value
+	}
+	return json.Marshal(view{Kind: s.Kind, ID: id})
+}
+
+func (s *GrantSubject) UnmarshalJSON(data []byte) error {
+	var value struct {
+		Kind SubjectKind `json:"kind"`
+		ID   *uuid.UUID  `json:"id"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	s.Kind = value.Kind
+	s.ID = uuid.Nil
+	if value.ID != nil {
+		s.ID = *value.ID
+	}
+	return nil
 }
 
 // BatchGrantInput changes selected permissions or revokes selected entries
 // atomically; unrelated subjects, roles and permissions remain unchanged.
 type BatchGrantInput struct {
-	ExpectedRevision int            `json:"expectedRevision"`
-	DomainRoles      []domain.Role  `json:"domainRoles,omitempty"`
-	RevokeIDs        []uuid.UUID    `json:"revokeIds,omitempty"`
-	Subjects         []GrantSubject `json:"subjects"`
-	Permissions      []Permission   `json:"permissions"`
-	Effect           string         `json:"effect"`
-	ExpiresAt        *time.Time     `json:"expiresAt,omitempty"`
-	Reason           string         `json:"reason"`
+	ExpectedRevision int              `json:"expectedRevision"`
+	TeamRoles        []teamModel.Role `json:"teamRoles,omitempty"`
+	RevokeIDs        []uuid.UUID      `json:"revokeIds,omitempty"`
+	Subjects         []GrantSubject   `json:"subjects"`
+	Permissions      []Permission     `json:"permissions"`
+	Effect           string           `json:"effect"`
+	ExpiresAt        *time.Time       `json:"expiresAt,omitempty"`
+	Reason           string           `json:"reason"`
 }
 
 type ACLRevision struct {
@@ -43,7 +73,7 @@ type ACLRevision struct {
 func cloneGrants(in []Grant) []Grant {
 	out := append([]Grant{}, in...)
 	for i := range out {
-		out[i].DomainRoles = append([]domain.Role{}, out[i].DomainRoles...)
+		out[i].TeamRoles = append([]teamModel.Role{}, out[i].TeamRoles...)
 		if out[i].ExpiresAt != nil {
 			v := *out[i].ExpiresAt
 			out[i].ExpiresAt = &v
@@ -117,8 +147,8 @@ func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInpu
 	if input.ExpectedRevision != p.aclVersion() {
 		return nil, ErrRevisionConflict
 	}
-	input.DomainRoles = append([]domain.Role{}, input.DomainRoles...)
-	if !validDomainRoles(input.DomainRoles) {
+	input.TeamRoles = append([]teamModel.Role{}, input.TeamRoles...)
+	if !validTeamRoles(input.TeamRoles) {
 		return nil, ErrInvalidInput
 	}
 	if len(input.RevokeIDs) > 0 {
@@ -153,13 +183,14 @@ func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInpu
 		(input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now().UTC())) {
 		return nil, ErrInvalidInput
 	}
-	slices.Sort(input.DomainRoles)
-	subjects := make(map[GrantSubject]bool, len(input.Subjects))
+	slices.Sort(input.TeamRoles)
+	subjects := make(map[string]bool, len(input.Subjects))
 	for _, subject := range input.Subjects {
-		if !validSubject(subject.Kind) || subject.Kind == SubjectUser && subject.ID == uuid.Nil || subject.Kind == SubjectDomain && subject.ID == uuid.Nil && len(input.DomainRoles) > 0 || subjects[subject] {
+		key := subjectKey(subject)
+		if !validSubject(subject.Kind) || subject.Kind == SubjectUser && subject.ID == uuid.Nil || subject.Kind == SubjectTeam && subject.ID == uuid.Nil || subject.Kind == SubjectSitewide && subject.ID != uuid.Nil || subject.Kind != SubjectTeam && len(input.TeamRoles) > 0 || subjects[key] {
 			return nil, ErrInvalidInput
 		}
-		subjects[subject] = true
+		subjects[key] = true
 	}
 	permissions := make(map[Permission]bool, len(input.Permissions))
 	for _, permission := range input.Permissions {
@@ -171,7 +202,7 @@ func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInpu
 	// Validate the entire request before changing any rows.
 	next := make([]Grant, 0, len(p.grants)+len(subjects)*len(permissions))
 	for _, grant := range p.grants {
-		if subjects[GrantSubject{grant.Subject, grant.SubjectID}] && permissions[grant.Permission] && (grant.Subject == SubjectUser || slices.Equal(grant.DomainRoles, input.DomainRoles)) {
+		if subjects[subjectKey(grantSubject(grant))] && permissions[grant.Permission] && (grant.Subject != SubjectTeam || slices.Equal(grant.TeamRoles, input.TeamRoles)) {
 			continue
 		}
 		next = append(next, grant)
@@ -180,8 +211,8 @@ func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInpu
 		for _, subject := range input.Subjects {
 			for _, permission := range input.Permissions {
 				next = append(next, Grant{ID: uuid.New(), ProblemID: p.ID, Subject: subject.Kind, SubjectID: subject.ID,
-					DomainRoles: rolesForSubject(subject.Kind, input.DomainRoles),
-					Permission:  permission, Effect: Effect(input.Effect), ExpiresAt: input.ExpiresAt,
+					TeamRoles:  rolesForSubject(subject.Kind, input.TeamRoles),
+					Permission: permission, Effect: Effect(input.Effect), ExpiresAt: input.ExpiresAt,
 					CreatedBy: actor, CreatedAt: time.Now().UTC()})
 			}
 		}
@@ -312,13 +343,21 @@ func (s *Service) RestoreACL(actor uuid.UUID, slug string, id uuid.UUID, expecte
 	return p.aclHistory[len(p.aclHistory)-1], nil
 }
 
-func rolesForSubject(kind SubjectKind, roles []domain.Role) []domain.Role {
-	if kind == SubjectUser {
+func rolesForSubject(kind SubjectKind, roles []teamModel.Role) []teamModel.Role {
+	if kind != SubjectTeam {
 		return nil
 	}
-	out := append([]domain.Role{}, roles...)
+	out := append([]teamModel.Role{}, roles...)
 	slices.Sort(out)
 	return out
+}
+
+func grantSubject(g Grant) GrantSubject { return GrantSubject{Kind: g.Subject, ID: g.SubjectID} }
+func subjectKey(s GrantSubject) string {
+	if s.Kind == SubjectSitewide {
+		return string(s.Kind)
+	}
+	return string(s.Kind) + ":" + s.ID.String()
 }
 
 func (s *Service) ACLHistoryDetail(actor uuid.UUID, slug string, id uuid.UUID) (ACLRevision, error) {

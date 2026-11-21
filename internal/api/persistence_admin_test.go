@@ -91,13 +91,13 @@ func TestCloudDriveLifecycle(t *testing.T) {
 	_, otherToken := fixUser(t, s, "drive-other@hsoj.local")
 
 	// Drive provisions lazily and is stable.
-	record := doJSON(t, s, http.MethodGet, "/drives/me", token, "")
+	record := doJSON(t, s, http.MethodGet, "/personal/drive", token, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"ownerId":"`+userID.String()+`"`) {
 		t.Fatalf("drive provision: %d %s", record.Code, record.Body.String())
 	}
 
 	// A file batch creates one whole-drive operation.
-	record = doJSON(t, s, http.MethodPost, "/drives/me/entries", token,
+	record = doJSON(t, s, http.MethodPost, "/personal/drive/entries", token,
 		`{"expectedRevision":0,"files":[{"name":"notes.md","contentType":"text/markdown","content":"# v1"}]}`)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", record.Code, record.Body.String())
@@ -115,14 +115,14 @@ func TestCloudDriveLifecycle(t *testing.T) {
 		t.Fatalf("upload result: %s (%v)", record.Body.String(), err)
 	}
 	entryID, fileID := uploaded.Data.Items[0].ID, uploaded.Data.Items[0].FileID
-	record = doJSON(t, s, http.MethodGet, "/files/"+fileID+"/download-url", token, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+fileID+"/download-url", token, "")
 	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), "preview") {
 		t.Fatalf("download pointer: %d %s", record.Code, record.Body.String())
 	}
 
 	// Delete is a new snapshot with no recycle-bin state. Restore one selected
 	// file from the deletion's before snapshot, preserving its immutable bytes.
-	record = doJSON(t, s, http.MethodPost, "/drives/me/operations", token,
+	record = doJSON(t, s, http.MethodPost, "/personal/drive/operations", token,
 		`{"expectedRevision":1,"action":"delete","entryIds":["`+entryID+`"],"reason":"remove file"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("delete: %d %s", record.Code, record.Body.String())
@@ -135,11 +135,11 @@ func TestCloudDriveLifecycle(t *testing.T) {
 	if err := json.Unmarshal(record.Body.Bytes(), &deleted); err != nil || deleted.Data.Revision != 2 {
 		t.Fatalf("delete response: %s (%v)", record.Body.String(), err)
 	}
-	record = doJSON(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/drive/entries", token, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"total":0`) {
 		t.Fatalf("deleted file should not be listed: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/drives/me/history?pageSize=10", token, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/drive/history?pageSize=10", token, "")
 	var history struct {
 		Data struct {
 			Items []struct {
@@ -152,18 +152,18 @@ func TestCloudDriveLifecycle(t *testing.T) {
 		t.Fatalf("history: %d %s (%v)", record.Code, record.Body.String(), err)
 	}
 	deleteOperation := history.Data.Items[0].ID
-	record = doJSON(t, s, http.MethodPost, "/drives/me/history/"+deleteOperation+"/restore", token,
+	record = doJSON(t, s, http.MethodPost, "/personal/drive/history/"+deleteOperation+"/restore", token,
 		`{"expectedRevision":2,"source":"before","entryIds":["`+entryID+`"],"reason":"restore selected file"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revision":3`) {
 		t.Fatalf("selected history restore: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/files/"+fileID+"/raw", token, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+fileID+"/raw", token, "")
 	if record.Code != http.StatusOK || record.Body.String() != "# v1" {
 		t.Fatalf("restored bytes: %d %s", record.Code, record.Body.String())
 	}
 
 	// Other users' drives are isolated.
-	record = doJSON(t, s, http.MethodGet, "/drives/me/entries", otherToken, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/drive/entries", otherToken, "")
 	if record.Code != http.StatusOK || strings.Contains(record.Body.String(), "notes.md") {
 		t.Fatalf("drive isolation: %d %s", record.Code, record.Body.String())
 	}

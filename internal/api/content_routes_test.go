@@ -11,8 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 func contentTestServer(t *testing.T) *Server {
@@ -56,43 +56,43 @@ func TestBlogHTTPFlow(t *testing.T) {
 	readerID, readerToken := registerContentUser(t, s, "reader@example.com")
 
 	// Create a personal public blog in the global domain (personal tier).
-	record := doJSON(t, s, http.MethodPost, "/posts", authorToken,
+	record := doJSON(t, s, http.MethodPost, "/blogs", authorToken,
 		`{"slug":"markdown-tour","title":"Markdown tour","body":"# Heading\n\nSome **bold** text","visibility":"public"}`)
 	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"revisionNo":1`) {
 		t.Fatalf("create blog: %d %s", record.Code, record.Body.String())
 	}
 
 	// Editing appends an immutable revision.
-	record = doJSON(t, s, http.MethodPatch, "/posts/markdown-tour", authorToken,
+	record = doJSON(t, s, http.MethodPatch, "/blogs/markdown-tour", authorToken,
 		`{"title":"Markdown tour v2","reason":"clarity"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":2`) {
 		t.Fatalf("edit blog: %d %s", record.Code, record.Body.String())
 	}
 
 	// Readers see the public tier; markdown search matches bodies.
-	record = doJSON(t, s, http.MethodGet, "/posts?q=bold&sort=createdAt&order=asc", readerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs?q=bold&sort=createdAt&order=asc", readerToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "markdown-tour") {
 		t.Fatalf("search blogs: %d %s", record.Code, record.Body.String())
 	}
 	if strings.Contains(record.Body.String(), "Some **bold** text") {
 		t.Fatal("list responses must not embed full markdown bodies")
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts?q=nothing-matches", readerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs?q=nothing-matches", readerToken, "")
 	if !strings.Contains(record.Body.String(), `"items":[]`) {
 		t.Fatalf("empty search: %s", record.Body.String())
 	}
 
 	// Retract (privileged reason) hides the blog from readers, restore
 	// brings it back, and revision restore rolls content forward.
-	record = doJSON(t, s, http.MethodDelete, "/posts/markdown-tour", authorToken, `{"reason":"take down"}`)
+	record = doJSON(t, s, http.MethodDelete, "/blogs/markdown-tour", authorToken, `{"reason":"take down"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("retract blog: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour", readerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour", readerToken, "")
 	if record.Code != http.StatusNotFound {
 		t.Fatalf("retracted blog must 404 for readers: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour", authorToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour", authorToken, "")
 	if record.Code != http.StatusOK {
 		t.Fatalf("author still sees retracted blog: %d %s", record.Code, record.Body.String())
 	}
@@ -103,11 +103,11 @@ func TestBlogHTTPFlow(t *testing.T) {
 			} `json:"items"`
 		} `json:"data"`
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour/revisions", authorToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour/revisions", authorToken, "")
 	if err := json.Unmarshal(record.Body.Bytes(), &history); err != nil || len(history.Data.Items) != 2 {
 		t.Fatalf("revisions: %s (%v)", record.Body.String(), err)
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour/revisions?page=9223372036854775807&pageSize=100", authorToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour/revisions?page=9223372036854775807&pageSize=100", authorToken, "")
 	if record.Code != http.StatusBadRequest {
 		t.Fatalf("overflowing history page should be rejected: %d %s", record.Code, record.Body.String())
 	}
@@ -115,14 +115,14 @@ func TestBlogHTTPFlow(t *testing.T) {
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/restore", authorToken, `{"reason":"owner bypass"}`); record.Code != http.StatusForbidden {
+	if record = doJSON(t, s, http.MethodPost, "/blogs/markdown-tour/restore", authorToken, `{"reason":"owner bypass"}`); record.Code != http.StatusForbidden {
 		t.Fatalf("blog owner restored deleted blog: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/restore", adminToken, `{"reason":"admin restore"}`)
+	record = doJSON(t, s, http.MethodPost, "/blogs/markdown-tour/restore", adminToken, `{"reason":"admin restore"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":3`) {
 		t.Fatalf("admin restore: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/revisions/"+history.Data.Items[0].ID+"/restore",
+	record = doJSON(t, s, http.MethodPost, "/blogs/markdown-tour/revisions/"+history.Data.Items[0].ID+"/restore",
 		authorToken, `{"reason":"rollback wording"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":4`) {
 		t.Fatalf("revision restore: %d %s", record.Code, record.Body.String())
@@ -130,21 +130,21 @@ func TestBlogHTTPFlow(t *testing.T) {
 
 	// Moderation tier: a platform admin hides the blog; readers get 404,
 	// the admin keeps access, and the state is reversible.
-	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/moderate", adminToken,
+	record = doJSON(t, s, http.MethodPost, "/blogs/markdown-tour/moderate", adminToken,
 		`{"state":"hidden","reason":"reports"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"moderationState":"hidden"`) {
 		t.Fatalf("moderate blog: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour", readerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour", readerToken, "")
 	if record.Code != http.StatusNotFound {
 		t.Fatalf("hidden blog must 404 for readers: %d", record.Code)
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/markdown-tour", adminToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/markdown-tour", adminToken, "")
 	if record.Code != http.StatusOK {
 		t.Fatalf("admin reads hidden blog: %d", record.Code)
 	}
 	// Ordinary readers cannot moderate.
-	record = doJSON(t, s, http.MethodPost, "/posts/markdown-tour/moderate", readerToken,
+	record = doJSON(t, s, http.MethodPost, "/blogs/markdown-tour/moderate", readerToken,
 		`{"state":"published","reason":"self"}`)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("reader moderate: %d", record.Code)
@@ -159,78 +159,142 @@ func TestBlogCommentsSearchAndSortHTTP(t *testing.T) {
 	_, commenterToken := registerContentUser(t, s, "commenter@example.com")
 	otherID, otherToken := registerContentUser(t, s, "other@example.com")
 
-	if record := doJSON(t, s, http.MethodPost, "/posts", authorToken,
+	if record := doJSON(t, s, http.MethodPost, "/blogs", authorToken,
 		`{"slug":"qiuzhi","title":"求知","body":"求推荐 Golang 书籍"}`); record.Code != http.StatusCreated {
 		t.Fatalf("create blog: %d %s", record.Code, record.Body.String())
 	}
 	// Three floors across authors; floor 3 replies to floor 1.
-	first := postComment(t, s, "/posts/qiuzhi/comments", commenterToken, `{"body":"《Go 语言圣经》值得一读"}`)
+	first := postComment(t, s, "/blogs/qiuzhi/comments", commenterToken, `{"body":"《Go 语言圣经》值得一读"}`)
 	if first.Data.Floor != 1 {
 		t.Fatalf("first floor: %+v", first)
 	}
-	if second := postComment(t, s, "/posts/qiuzhi/comments", otherToken, `{"body":"同求，蹲一个后续"}`); second.Data.Floor != 2 {
+	if second := postComment(t, s, "/blogs/qiuzhi/comments", otherToken, `{"body":"同求，蹲一个后续"}`); second.Data.Floor != 2 {
 		t.Fatalf("second floor: %+v", second)
 	}
-	third := postComment(t, s, "/posts/qiuzhi/comments", authorToken,
+	third := postComment(t, s, "/blogs/qiuzhi/comments", authorToken,
 		`{"body":"谢谢推荐！","parentId":"`+first.Data.ID+`"}`)
 	if third.Data.Floor != 3 || third.Data.ParentID != first.Data.ID {
 		t.Fatalf("branch floor: %+v", third.Data)
 	}
 
 	// Markdown search, floor sorting and author filters.
-	record := doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?"+url.Values{"q": []string{"GO 语言"}}.Encode(), commenterToken, "")
+	record := doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments?"+url.Values{"q": []string{"GO 语言"}}.Encode(), commenterToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"floor":1`) ||
 		strings.Contains(record.Body.String(), `"floor":2`) {
 		t.Fatalf("comment search: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?sort=floor&order=desc", commenterToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments?sort=floor&order=desc", commenterToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"floor":3`) ||
 		!strings.Contains(record.Body.String(), `"floor":1`) {
 		t.Fatalf("floor sort: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?authorId="+otherID.String(), commenterToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments?authorId="+otherID.String(), commenterToken, "")
 	if !strings.Contains(record.Body.String(), `"total":1`) || !strings.Contains(record.Body.String(), `"floor":2`) {
 		t.Fatalf("author filter: %s", record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments?parentId="+first.Data.ID, commenterToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments?parentId="+first.Data.ID, commenterToken, "")
 	if !strings.Contains(record.Body.String(), `"total":1`) || !strings.Contains(record.Body.String(), `"floor":3`) {
 		t.Fatalf("branch filter: %s", record.Body.String())
 	}
 
 	// Edit -> revision 2; retract hides; restore returns.
-	record = doJSON(t, s, http.MethodPatch, "/comments/"+first.Data.ID, commenterToken,
+	record = doJSON(t, s, http.MethodPatch, "/blogs/qiuzhi/comments/"+first.Data.ID, commenterToken,
 		`{"body":"《Go 语言圣经》(The Go Programming Language)","reason":"add title"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":2`) {
 		t.Fatalf("edit comment: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodDelete, "/comments/"+first.Data.ID, commenterToken, `{"reason":"重发"}`)
+	record = doJSON(t, s, http.MethodDelete, "/blogs/qiuzhi/comments/"+first.Data.ID, commenterToken, `{"reason":"重发"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("retract comment: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/posts/qiuzhi/comments", commenterToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments", commenterToken, "")
 	if strings.Contains(record.Body.String(), `"floor":1"`) && strings.Contains(record.Body.String(), first.Data.ID) {
 		t.Fatalf("retracted comment must vanish: %s", record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPost, "/comments/"+first.Data.ID+"/restore", commenterToken, `{"reason":"撤销删除"}`)
+	record = doJSON(t, s, http.MethodPost, "/blogs/qiuzhi/comments/"+first.Data.ID+"/restore", commenterToken, `{"reason":"撤销删除"}`)
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"state":"active"`) {
 		t.Fatalf("restore comment: %d %s", record.Code, record.Body.String())
 	}
 	// Revision history follows current parent-blog visibility.
-	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions", otherToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments/"+first.Data.ID+"/revisions", otherToken, "")
 	if record.Code != http.StatusOK {
 		t.Fatalf("authorized blog viewer revisions: %d", record.Code)
 	}
-	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions", commenterToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments/"+first.Data.ID+"/revisions", commenterToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revisionNo":1`) || strings.Contains(record.Body.String(), `"body"`) {
 		t.Fatalf("author revisions: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID+"/revisions/1", otherToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments/"+first.Data.ID+"/revisions/1", otherToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"revision":{"id"`) || !strings.Contains(record.Body.String(), `"body":`) {
 		t.Fatalf("viewer revision detail: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/comments/"+first.Data.ID, otherToken, "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/qiuzhi/comments/"+first.Data.ID, otherToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"childCount":1`) {
 		t.Fatalf("reply detail metadata: %d %s", record.Code, record.Body.String())
+	}
+}
+
+func TestNestedBlogCommentRoutesRequireTheNamedParent(t *testing.T) {
+	s := contentTestServer(t)
+	_, authorToken := registerContentUser(t, s, "nested-author@example.com")
+	_, readerToken := registerContentUser(t, s, "nested-reader@example.com")
+	for _, slug := range []string{"nested-first", "nested-second"} {
+		if record := doJSON(t, s, http.MethodPost, "/blogs", authorToken,
+			`{"slug":"`+slug+`","title":"`+slug+`","body":"blog body"}`); record.Code != http.StatusCreated {
+			t.Fatalf("create blog %s: %d %s", slug, record.Code, record.Body.String())
+		}
+	}
+	comment := postComment(t, s, "/blogs/nested-first/comments", readerToken, `{"body":"original comment"}`)
+	wrong := "/blogs/nested-second/comments/" + comment.Data.ID
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, wrong, ""},
+		{http.MethodPatch, wrong, `{"body":"cross-parent edit"}`},
+		{http.MethodDelete, wrong, `{"reason":"cross-parent delete"}`},
+		{http.MethodGet, wrong + "/revisions", ""},
+		{http.MethodGet, wrong + "/operations", ""},
+		{http.MethodPost, wrong + "/restore", `{"reason":"cross-parent restore"}`},
+		{http.MethodPost, wrong + "/revisions/not-a-revision-id/restore", `{"reason":"cross-parent revision restore"}`},
+	} {
+		if record := doJSON(t, s, tc.method, tc.path, readerToken, tc.body); record.Code != http.StatusNotFound {
+			t.Fatalf("cross-parent route %s %s returned %d: %s", tc.method, tc.path, record.Code, record.Body.String())
+		}
+	}
+	if record := doJSON(t, s, http.MethodGet, "/blogs/nested-first/comments/"+comment.Data.ID, readerToken, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "original comment") {
+		t.Fatalf("correct parent should still read comment: %d %s", record.Code, record.Body.String())
+	}
+}
+
+func TestNestedDiscussionReplyRoutesRequireTheNamedParent(t *testing.T) {
+	s := contentTestServer(t)
+	actor, token := registerContentUser(t, s, "nested-floor@example.com")
+	first, _, err := s.contentService.CreateDiscussion(actor, content.DiscussionInput{Title: "First thread", Body: "op"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := s.contentService.CreateDiscussion(actor, content.DiscussionInput{Title: "Second thread", Body: "op"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.contentService.CreateFloor(actor, first.ID, uuid.Nil, "original reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := "/discussions/" + second.ID.String() + "/replies/" + reply.ID.String()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, wrong, ""},
+		{http.MethodPatch, wrong, `{"body":"cross-parent edit"}`},
+		{http.MethodDelete, wrong, `{"reason":"cross-parent delete"}`},
+		{http.MethodGet, wrong + "/revisions", ""},
+		{http.MethodGet, wrong + "/operations", ""},
+		{http.MethodPost, wrong + "/restore", `{"reason":"cross-parent restore"}`},
+		{http.MethodPost, wrong + "/revisions/not-a-revision-id/restore", `{"reason":"cross-parent revision restore"}`},
+	} {
+		if record := doJSON(t, s, tc.method, tc.path, token, tc.body); record.Code != http.StatusNotFound {
+			t.Fatalf("cross-parent route %s %s returned %d: %s", tc.method, tc.path, record.Code, record.Body.String())
+		}
+	}
+	if record := doJSON(t, s, http.MethodGet, "/discussions/"+first.ID.String()+"/replies/"+reply.ID.String(), token, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "original reply") {
+		t.Fatalf("correct parent should still read reply: %d %s", record.Code, record.Body.String())
 	}
 }
 
@@ -264,32 +328,32 @@ func TestBlogSettingsHTTPAndLockedComments(t *testing.T) {
 	if err := s.auth.SetRole(admin, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if record := doJSON(t, s, http.MethodPost, "/posts", ownerToken,
+	if record := doJSON(t, s, http.MethodPost, "/blogs", ownerToken,
 		`{"slug":"settings-post","title":"Settings","body":"body","visibility":"public"}`); record.Code != http.StatusCreated {
 		t.Fatalf("create post: %d %s", record.Code, record.Body.String())
 	}
-	if record := doJSON(t, s, http.MethodPatch, "/posts/settings-post/settings", readerToken,
+	if record := doJSON(t, s, http.MethodPatch, "/admin/blogs/settings-post/settings", readerToken,
 		`{"pinned":true,"reason":"unauthorized"}`); record.Code != http.StatusForbidden {
 		t.Fatalf("non-admin settings: %d %s", record.Code, record.Body.String())
 	}
-	root := postComment(t, s, "/posts/settings-post/comments", ownerToken, `{"body":"existing root"}`)
-	if record := doJSON(t, s, http.MethodPatch, "/posts/settings-post/settings", adminToken,
+	root := postComment(t, s, "/blogs/settings-post/comments", ownerToken, `{"body":"existing root"}`)
+	if record := doJSON(t, s, http.MethodPatch, "/admin/blogs/settings-post/settings", adminToken,
 		`{"pinned":true,"commentsLocked":true,"reason":"feature and freeze"}`); record.Code != http.StatusOK ||
 		!strings.Contains(record.Body.String(), `"isPinned":true`) || !strings.Contains(record.Body.String(), `"commentsLocked":true`) || strings.Contains(record.Body.String(), `"body"`) {
 		t.Fatalf("admin settings: %d %s", record.Code, record.Body.String())
 	}
-	if record := doJSON(t, s, http.MethodGet, "/comments/"+root.Data.ID, readerToken, ""); record.Code != http.StatusOK {
+	if record := doJSON(t, s, http.MethodGet, "/blogs/settings-post/comments/"+root.Data.ID, readerToken, ""); record.Code != http.StatusOK {
 		t.Fatalf("existing comment remains readable: %d %s", record.Code, record.Body.String())
 	}
-	if record := doJSON(t, s, http.MethodPost, "/posts/settings-post/comments", readerToken,
+	if record := doJSON(t, s, http.MethodPost, "/blogs/settings-post/comments", readerToken,
 		`{"body":"new comment"}`); record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "blog_comments_locked") {
 		t.Fatalf("locked new comment: %d %s", record.Code, record.Body.String())
 	}
-	if record := doJSON(t, s, http.MethodPost, "/posts/settings-post/comments", readerToken,
+	if record := doJSON(t, s, http.MethodPost, "/blogs/settings-post/comments", readerToken,
 		`{"parentId":"`+root.Data.ID+`","body":"new reply"}`); record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "blog_comments_locked") {
 		t.Fatalf("locked new reply: %d %s", record.Code, record.Body.String())
 	}
-	if record := doJSON(t, s, http.MethodGet, "/posts", readerToken, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"slug":"settings-post"`) {
+	if record := doJSON(t, s, http.MethodGet, "/blogs", readerToken, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"slug":"settings-post"`) {
 		t.Fatalf("settings blog remains visible: %d %s", record.Code, record.Body.String())
 	}
 	_ = owner
@@ -304,18 +368,18 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 
 	// Team domain; the OP joins (member baseline carries discussion.create
 	// and discussion.reply).
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Tieba", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "Tieba", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []uuid.UUID{opID, replierID} {
-		if _, err := s.domainService.JoinByUUID(id, team.ID, "", ""); err != nil {
+		if _, err := s.teamService.JoinByUUID(id, team.ID, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	record := doJSON(t, s, http.MethodPost, "/discussions", opToken,
-		`{"domainId":"`+team.ID.String()+`","title":"每周一题","body":"发题解，禁止灌水"}`)
+		`{"teamId":"`+team.ID.String()+`","title":"每周一题","body":"发题解，禁止灌水"}`)
 	if record.Code != http.StatusCreated {
 		t.Fatalf("create thread: %d %s", record.Code, record.Body.String())
 	}
@@ -332,15 +396,15 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 	threadID := created.Data.Discussion.ID
 
 	// Floors: sequential numbering, reply-to-floor branches.
-	floor1 := postComment(t, s, "/discussions/"+threadID+"/posts", replierToken, `{"body":"第一题题解如下"}`)
-	floor2 := postComment(t, s, "/discussions/"+threadID+"/posts", ownerToken,
+	floor1 := postComment(t, s, "/discussions/"+threadID+"/replies", replierToken, `{"body":"第一题题解如下"}`)
+	floor2 := postComment(t, s, "/discussions/"+threadID+"/replies", ownerToken,
 		`{"body":"已收录","parentId":"`+floor1.Data.ID+`"}`)
 	if floor1.Data.Floor != 1 || floor2.Data.Floor != 2 {
 		t.Fatalf("floors: %+v %+v", floor1.Data, floor2.Data)
 	}
 
 	// Floor search hits markdown bodies.
-	record = doJSON(t, s, http.MethodGet, "/discussions/"+threadID+"/posts?"+url.Values{"q": []string{"题解"}}.Encode(), opToken, "")
+	record = doJSON(t, s, http.MethodGet, "/discussions/"+threadID+"/replies?"+url.Values{"q": []string{"题解"}}.Encode(), opToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"floor":1`) {
 		t.Fatalf("floor search: %d %s", record.Code, record.Body.String())
 	}
@@ -348,7 +412,7 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 	// A domain admin locks the thread: new floors are rejected with 409,
 	// author edits still work.
 	adminID, adminToken := registerContentUser(t, s, "tieba-admin@example.com")
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, adminID, domain.RoleAdmin); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, adminID, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	record = doJSON(t, s, http.MethodPost, "/discussions/"+threadID+"/lock", adminToken,
@@ -356,11 +420,11 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"isLocked":true`) {
 		t.Fatalf("lock thread: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPost, "/discussions/"+threadID+"/posts", replierToken, `{"body":"迟到"}`)
+	record = doJSON(t, s, http.MethodPost, "/discussions/"+threadID+"/replies", replierToken, `{"body":"迟到"}`)
 	if record.Code != http.StatusConflict || !strings.Contains(record.Body.String(), "discussion_locked") {
 		t.Fatalf("locked floor: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPatch, "/discussion-posts/"+floor1.Data.ID, replierToken,
+	record = doJSON(t, s, http.MethodPatch, "/discussions/"+threadID+"/replies/"+floor1.Data.ID, replierToken,
 		`{"body":"第一题题解（更新）","reason":"勘误"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("edit floor under lock: %d %s", record.Code, record.Body.String())
@@ -373,11 +437,11 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 		t.Fatalf("pin thread: %d %s", record.Code, record.Body.String())
 	}
 	if _, _, err := s.contentService.CreateDiscussion(opID, content.DiscussionInput{
-		DomainID: team.ID, Title: "每周二题", Body: "second thread",
+		TeamID: team.ID, Title: "每周二题", Body: "second thread",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	record = doJSON(t, s, http.MethodGet, "/discussions?domainId="+team.ID.String()+"&sort=createdAt&order=desc", opToken, "")
+	record = doJSON(t, s, http.MethodGet, "/discussions?teamId="+team.ID.String()+"&sort=createdAt&order=desc", opToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), threadID) {
 		t.Fatalf("thread list: %d %s", record.Code, record.Body.String())
 	}
@@ -413,11 +477,11 @@ func TestDiscussionTiebaHTTP(t *testing.T) {
 	}
 
 	// Floor revision lifecycle mirrors blog comments.
-	record = doJSON(t, s, http.MethodDelete, "/discussion-posts/"+floor2.Data.ID, ownerToken, `{"reason":"清理"}`)
+	record = doJSON(t, s, http.MethodDelete, "/discussions/"+threadID+"/replies/"+floor2.Data.ID, ownerToken, `{"reason":"清理"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("delete floor: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPost, "/discussion-posts/"+floor2.Data.ID+"/restore", ownerToken, `{"reason":"恢复"}`)
+	record = doJSON(t, s, http.MethodPost, "/discussions/"+threadID+"/replies/"+floor2.Data.ID+"/restore", ownerToken, `{"reason":"恢复"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("restore floor: %d %s", record.Code, record.Body.String())
 	}
@@ -438,11 +502,11 @@ func TestContentRoutesFailClosedOnCaptcha(t *testing.T) {
 	endpoints := []struct {
 		method, path, body string
 	}{
-		{http.MethodPost, "/posts", `{"slug":"x","title":"t","body":"b"}`},
-		{http.MethodPost, "/posts/x/comments", `{"body":"hi"}`},
-		{http.MethodPatch, "/comments/" + zero, `{"body":"hi"}`},
+		{http.MethodPost, "/blogs", `{"slug":"x","title":"t","body":"b"}`},
+		{http.MethodPost, "/blogs/x/comments", `{"body":"hi"}`},
+		{http.MethodPatch, "/blogs/x/comments/" + zero, `{"body":"hi"}`},
 		{http.MethodPost, "/discussions", `{"title":"t","body":"b"}`},
-		{http.MethodPatch, "/discussion-posts/" + zero, `{"body":"hi"}`},
+		{http.MethodPatch, "/discussions/" + zero + "/replies/" + zero, `{"body":"hi"}`},
 	}
 	for _, endpoint := range endpoints {
 		record := doJSON(t, s, endpoint.method, endpoint.path, token, endpoint.body)
@@ -451,8 +515,8 @@ func TestContentRoutesFailClosedOnCaptcha(t *testing.T) {
 		}
 	}
 	// Business lists also fail closed without read verification.
-	record := doJSON(t, s, http.MethodGet, "/posts?q=anything", token, "")
+	record := doJSON(t, s, http.MethodGet, "/blogs?q=anything", token, "")
 	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "recaptcha_required") {
-		t.Fatalf("/posts must require read verification: %d %s", record.Code, record.Body.String())
+		t.Fatalf("/blogs must require read verification: %d %s", record.Code, record.Body.String())
 	}
 }

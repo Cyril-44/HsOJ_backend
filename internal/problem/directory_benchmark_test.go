@@ -27,7 +27,7 @@ func TestDirectoryReadQueryPlan(t *testing.T) {
 	if err := db.DB.QueryRow(`SELECT data->'problem'->>'bankId' FROM problem.problems WHERE deleted_at IS NULL AND data->'problem'->>'deletedAt' IS NULL GROUP BY 1 ORDER BY count(*) DESC LIMIT 1`).Scan(&bank); err != nil {
 		t.Fatal(err)
 	}
-	query, args, err := service.directoryVisible(uuid.New(), ListFilter{DomainID: &uuid.Nil, BankID: bank}, "")
+	query, args, err := service.directoryVisible(uuid.New(), ListFilter{TeamID: &uuid.Nil, BankID: bank}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestDirectoryReadQueryPlan(t *testing.T) {
 	visit(plan)
 	for i := 0; i < 3; i++ {
 		start := time.Now()
-		items, total, err := service.ListProblemPage(uuid.New(), ListFilter{DomainID: &uuid.Nil, BankID: bank}, 1, 50)
+		items, total, err := service.ListProblemPage(uuid.New(), ListFilter{TeamID: &uuid.Nil, BankID: bank}, 1, 50)
 		if err != nil {
 			t.Fatal(err)
 		}

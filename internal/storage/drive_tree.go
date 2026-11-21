@@ -396,11 +396,6 @@ func (s *Service) commitDriveSnapshot(ctx context.Context, owner uuid.UUID, driv
 	if _, err := tx.ExecContext(ctx, `UPDATE storage.drives SET revision_no=$2 WHERE id=$1`, drive.ID, next); err != nil {
 		return DriveMutationResult{}, err
 	}
-	detail, _ := json.Marshal(map[string]any{"operationId": operationID, "revision": next, "changeCount": len(plan.Changes), "fileCount": fileCount})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail)
-	 VALUES($1,'user','drive_'||$2,$3,'storage.drives',$4,'update personal file drive',$5,$6)`, uuid.New(), action, owner, drive.ID, reason, detail); err != nil {
-		return DriveMutationResult{}, err
-	}
 	if err := tx.Commit(); err != nil {
 		return DriveMutationResult{}, err
 	}
@@ -722,11 +717,6 @@ func (s *Service) commitDrivePlanInTx(ctx context.Context, tx *sql.Tx, owner uui
 		return DriveMutationResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE storage.drives SET revision_no=$2 WHERE id=$1`, drive.ID, next); err != nil {
-		return DriveMutationResult{}, err
-	}
-	detail, _ := json.Marshal(map[string]any{"operationId": operationID, "revision": next, "changeCount": len(plan.Changes), "fileCount": fileCount, "restoredFrom": restoredFrom})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail)
-	 VALUES($1,'user','drive_restore',$2,'storage.drives',$3,'restore personal drive selection',$4,$5)`, uuid.New(), owner, drive.ID, reason, detail); err != nil {
 		return DriveMutationResult{}, err
 	}
 	if err := tx.Commit(); err != nil {

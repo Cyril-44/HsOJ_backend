@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"context"
 	"os"
 	"testing"
 	"time"
@@ -9,11 +8,11 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
-func TestSQLPostSettingsRollbackPreservesOperationEvidence(t *testing.T) {
+func TestSQLPostSettingsRemainCurrentStateInReadOnlyHistory(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("run with ci/postgres.sh")
@@ -35,7 +34,7 @@ func TestSQLPostSettingsRollbackPreservesOperationEvidence(t *testing.T) {
 	if err := accounts.SetRole(admin.ID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -59,27 +58,20 @@ func TestSQLPostSettingsRollbackPreservesOperationEvidence(t *testing.T) {
 	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='content.posts' AND entity_id=$1 AND action='SetPostSettings' ORDER BY id DESC LIMIT 1`, post.ID.String()).Scan(&change); err != nil {
 		t.Fatal(err)
 	}
-	var operationsBefore int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM content.operations WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'action' IN ('pin','lock')`, post.ID.String()).Scan(&operationsBefore); err != nil || operationsBefore != 2 {
-		t.Fatalf("expected pin and lock evidence before rollback, got %d: %v", operationsBefore, err)
-	}
-	if err := db.RollbackChange(context.Background(), change, admin.ID, "restore post settings"); err != nil {
-		t.Fatal(err)
+	var operations int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM content.operations WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'action' IN ('pin','lock')`, post.ID.String()).Scan(&operations); err != nil || operations != 0 {
+		t.Fatalf("current-state flags unexpectedly created content revisions: %d, %v", operations, err)
 	}
 	var pinned, locked bool
 	if err := db.DB.QueryRow(`SELECT (data->>'isPinned')::boolean,(data->>'commentsLocked')::boolean FROM content.posts WHERE id=$1 AND deleted_at IS NULL`, post.ID.String()).Scan(&pinned, &locked); err != nil {
 		t.Fatal(err)
 	}
-	if pinned || locked {
-		t.Fatalf("post settings did not roll back: pinned=%v locked=%v", pinned, locked)
+	if !pinned || !locked {
+		t.Fatalf("current-state flags changed without a resource restore: pinned=%v locked=%v", pinned, locked)
 	}
-	var operationsAfter int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM content.operations WHERE parent_id=$1 AND deleted_at IS NULL AND data->>'action' IN ('pin','lock')`, post.ID.String()).Scan(&operationsAfter); err != nil || operationsAfter != 2 {
-		t.Fatalf("rollback erased pin/lock evidence: %d operations, %v", operationsAfter, err)
-	}
-	var rollbackEvidence int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE change_id<>$1 AND table_name='content.posts' AND entity_id=$2 AND action='rollback' AND reason='restore post settings'`, change, post.ID.String()).Scan(&rollbackEvidence); err != nil || rollbackEvidence != 1 {
-		t.Fatalf("rollback history was not retained: %d, %v", rollbackEvidence, err)
+	var historyReason string
+	if err := db.DB.QueryRow(`SELECT reason FROM audit.row_history WHERE change_id=$1 AND table_name='content.posts' AND action='SetPostSettings'`, change).Scan(&historyReason); err != nil || historyReason != "pin and lock for history regression" {
+		t.Fatalf("read-only settings history missing: reason=%q err=%v", historyReason, err)
 	}
 }
 

@@ -119,7 +119,7 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities,
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "judge-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Judge task"}}, TypeCode: "traditional",
 		Languages: append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}, problem.ProblemLanguage{Language: "go"}),
-		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -416,7 +416,7 @@ func TestDualSourceCommunicationSubmission(t *testing.T) {
 			"interactor":    map[string]any{"text": "#include \"testlib.h\"\nint main(){}"},
 			"communication": map[string]any{"mode": "dual_source"},
 		},
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +492,7 @@ func TestJudgingWithoutObjectPipeline(t *testing.T) {
 	}
 	created, err := problems.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "pipeline-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Pipeline"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)

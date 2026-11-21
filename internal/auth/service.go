@@ -59,6 +59,19 @@ type ProfileInput struct {
 type PreferencesInput struct {
 	PreferredLocale *string `json:"preferredLocale"`
 	DefaultCodeOpen *bool   `json:"defaultCodeOpen"`
+	Reason          string  `json:"reason,omitempty"`
+}
+type Preferences struct {
+	PreferredLocale string `json:"preferredLocale"`
+	DefaultCodeOpen bool   `json:"defaultCodeOpen"`
+}
+type PreferencesRevision struct {
+	ID          uuid.UUID   `json:"id"`
+	RevisionNo  int         `json:"revisionNo"`
+	Preferences Preferences `json:"preferences"`
+	ChangedBy   uuid.UUID   `json:"changedBy"`
+	Reason      string      `json:"reason,omitempty"`
+	CreatedAt   time.Time   `json:"createdAt"`
 }
 type CaptchaVerification struct {
 	Action     string    `json:"action"`
@@ -67,10 +80,11 @@ type CaptchaVerification struct {
 	VerifiedAt time.Time `json:"verifiedAt"`
 }
 type account struct {
-	user      User
-	hash      []byte
-	profile   PublicProfile
-	revisions []ProfileRevision
+	user                User
+	hash                []byte
+	profile             PublicProfile
+	revisions           []ProfileRevision
+	preferenceRevisions []PreferencesRevision
 }
 type Service struct {
 	db                          *sql.DB
@@ -81,7 +95,7 @@ type Service struct {
 	refresh                     map[string]uuid.UUID
 	rotated                     map[string]rotatedToken
 	captchaVerifications        []CaptchaVerification
-	loginSettings               []LoginSettingsRevision
+	loginSettings               LoginSettingsRevision
 }
 
 func New(as, rs string, at, rt time.Duration) *Service {
@@ -110,7 +124,7 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initLoginSettingsLocked()
-	if !s.loginSettings[len(s.loginSettings)-1].RegistrationEnabled {
+	if !s.loginSettings.RegistrationEnabled {
 		return User{}, "", ErrRegistrationClosed
 	}
 	email, err := normalizeEmail(email)
@@ -139,9 +153,13 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 	}
 	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, IsActive: true}
 	p := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
+	now := time.Now().UTC()
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
 		ID: uuid.New(), RevisionNo: 1, Profile: p, ChangedBy: u.ID, Reason: "register",
 		CreatedAt: p.UpdatedAt,
+	}}, preferenceRevisions: []PreferencesRevision{{
+		ID: uuid.New(), RevisionNo: 1, Preferences: Preferences{PreferredLocale: u.PreferredLocale, DefaultCodeOpen: u.DefaultCodeOpen},
+		ChangedBy: u.ID, Reason: "register", CreatedAt: now,
 	}}}
 	return u, s.token(u, s.accessSecret, s.accessTTL, "access"), nil
 }
@@ -755,6 +773,10 @@ func (s *Service) UpdatePreferences(id uuid.UUID, input PreferencesInput) (User,
 	if x == nil {
 		return User{}, ErrUnauthorized
 	}
+	if !validRevisionReason(input.Reason) {
+		return User{}, ErrInvalidProfile
+	}
+	before := Preferences{PreferredLocale: x.user.PreferredLocale, DefaultCodeOpen: x.user.DefaultCodeOpen}
 	if input.PreferredLocale != nil {
 		locale := strings.TrimSpace(*input.PreferredLocale)
 		if !validLocale(locale) {
@@ -765,7 +787,73 @@ func (s *Service) UpdatePreferences(id uuid.UUID, input PreferencesInput) (User,
 	if input.DefaultCodeOpen != nil {
 		x.user.DefaultCodeOpen = *input.DefaultCodeOpen
 	}
+	appendPreferencesRevision(x, id, input.Reason, before, false)
 	return x.user, nil
+}
+
+func appendPreferencesRevision(x *account, id uuid.UUID, reason string, before Preferences, force bool) {
+	next := Preferences{PreferredLocale: x.user.PreferredLocale, DefaultCodeOpen: x.user.DefaultCodeOpen}
+	if next == before && !force {
+		return
+	}
+	created := time.Now().UTC()
+	no := len(x.preferenceRevisions) + 1
+	x.preferenceRevisions = append(x.preferenceRevisions, PreferencesRevision{
+		ID: uuid.New(), RevisionNo: no, Preferences: next, ChangedBy: id,
+		Reason: strings.TrimSpace(reason), CreatedAt: created,
+	})
+}
+
+func (s *Service) PreferencesHistory(id uuid.UUID) ([]PreferencesRevision, bool) {
+	if s.db != nil {
+		return s.sqlPreferencesHistory(id)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, x := range s.users {
+		if x.user.ID == id {
+			return append([]PreferencesRevision(nil), x.preferenceRevisions...), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) PreferenceHistoryDetail(id, revisionID uuid.UUID) (PreferencesRevision, bool) {
+	if s.db != nil {
+		return s.sqlPreferenceHistoryDetail(id, revisionID)
+	}
+	revisions, ok := s.PreferencesHistory(id)
+	if !ok {
+		return PreferencesRevision{}, false
+	}
+	for _, revision := range revisions {
+		if revision.ID == revisionID {
+			return revision, true
+		}
+	}
+	return PreferencesRevision{}, false
+}
+
+func (s *Service) RestorePreferences(id, revisionID uuid.UUID, reason string) (PreferencesRevision, error) {
+	if s.db != nil {
+		return s.sqlRestorePreferences(id, revisionID, reason)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.accountByIDLocked(id)
+	if x == nil || !validRevisionReason(reason) {
+		return PreferencesRevision{}, ErrInvalidProfile
+	}
+	for _, revision := range x.preferenceRevisions {
+		if revision.ID == revisionID {
+			before := Preferences{PreferredLocale: x.user.PreferredLocale, DefaultCodeOpen: x.user.DefaultCodeOpen}
+			x.user.PreferredLocale = revision.Preferences.PreferredLocale
+			x.user.DefaultCodeOpen = revision.Preferences.DefaultCodeOpen
+			appendPreferencesRevision(x, id, reason, before, true)
+			return x.preferenceRevisions[len(x.preferenceRevisions)-1], nil
+		}
+	}
+	return PreferencesRevision{}, ErrInvalidProfile
 }
 func (s *Service) ChangeEmail(id uuid.UUID, currentPassword, newEmail string) (User, error) {
 	if s.db != nil {

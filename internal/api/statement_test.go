@@ -51,7 +51,7 @@ func TestProblemBranchTitlesRequiredAPI(t *testing.T) {
 func TestProblemStatementAPI(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "statements@example.com")
-	upload := doJSON(t, s, "POST", "/files", token, `{"category":"assets","contentType":"application/pdf","contentBase64":"JVBERi0xLjcK"}`)
+	upload := doJSON(t, s, "POST", "/personal/files", token, `{"category":"assets","contentType":"application/pdf","contentBase64":"JVBERi0xLjcK"}`)
 	if upload.Code != 201 {
 		t.Fatalf("PDF upload: %d %s", upload.Code, upload.Body.String())
 	}
@@ -71,15 +71,32 @@ func TestProblemStatementAPI(t *testing.T) {
 	if err := json.Unmarshal(create.Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)
 	}
-	initial := detail.Data.CurrentRevision.ID
+	historyList := doJSON(t, s, "GET", "/problems/statement-api/history/statement", token, "")
+	if historyList.Code != http.StatusOK {
+		t.Fatalf("section history: %d %s", historyList.Code, historyList.Body.String())
+	}
+	var sectionHistory struct {
+		Data struct {
+			Items []struct {
+				ID string `json:"id"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(historyList.Body.Bytes(), &sectionHistory); err != nil || len(sectionHistory.Data.Items) == 0 {
+		t.Fatalf("decode section history: err=%v body=%s", err, historyList.Body.String())
+	}
+	initial := sectionHistory.Data.Items[0].ID
 	if len(detail.Data.CurrentRevision.Branches) != 2 {
 		t.Fatal("titled branch lost")
 	}
-	pdf := doJSON(t, s, "GET", "/files/"+file.Data.ID+"/raw", token, "")
-	if pdf.Code != 200 || pdf.Header().Get("Content-Type") != "application/pdf" || !strings.HasPrefix(pdf.Body.String(), "%PDF-") {
-		t.Fatalf("PDF raw: %d %s", pdf.Code, pdf.Body.String())
+	if raw := doJSON(t, s, "GET", "/personal/files/"+file.Data.ID+"/raw", token, ""); raw.Code != http.StatusForbidden {
+		t.Fatalf("bound PDF must not use the generic file endpoint: %d %s", raw.Code, raw.Body.String())
 	}
-	if anon := doJSON(t, s, "GET", "/files/"+file.Data.ID+"/raw", "", ""); anon.Code != 401 {
+	pdf := doJSON(t, s, "GET", "/problems/statement-api/editor/attachments/"+file.Data.ID, token, "")
+	if pdf.Code != 200 || pdf.Header().Get("Content-Type") != "application/pdf" || !strings.HasPrefix(pdf.Body.String(), "%PDF-") {
+		t.Fatalf("problem-bound PDF: %d %s", pdf.Code, pdf.Body.String())
+	}
+	if anon := doJSON(t, s, "GET", "/personal/files/"+file.Data.ID+"/raw", "", ""); anon.Code != 401 {
 		t.Fatalf("anonymous PDF: %d", anon.Code)
 	}
 	body := `{"branch":"zh-CN","title":"自定义","statementMode":"custom","sections":[{"type":"markdown","title":"背景","markdown":"before"},{"type":"pdf","pdfFileId":"` + file.Data.ID + `"},{"type":"sample","sample":{"input":"1\n","output":"2\n","explanation":"说明"}},{"type":"markdown","title":"提示","markdown":"after"}]}`
@@ -91,7 +108,7 @@ func TestProblemStatementAPI(t *testing.T) {
 	if languages.Code != 200 || !strings.Contains(languages.Body.String(), `"sections"`) {
 		t.Fatalf("localized read: %d %s", languages.Code, languages.Body.String())
 	}
-	restore := doJSON(t, s, "POST", "/problems/statement-api/history/"+initial.String()+"/restore", token, `{"expectedRevision":2,"reason":"restore PDF"}`)
+	restore := doJSON(t, s, "POST", "/problems/statement-api/history/statement/"+initial+"/restore", token, `{"expectedRevision":2,"reason":"restore PDF"}`)
 	if restore.Code != 200 {
 		t.Fatalf("restore PDF: %d %s", restore.Code, restore.Body.String())
 	}

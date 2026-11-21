@@ -1,11 +1,12 @@
 package content
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 type fakeIdentities struct {
@@ -32,14 +33,14 @@ func (f *fakeIdentities) DisplayName(id uuid.UUID) string { return f.users[id] }
 
 // newFixture wires a content service against a real domain evaluator so the
 // permission tiers (global / team / personal) are exercised end to end.
-func newFixture(t *testing.T) (*Service, *domain.Service, *fakeIdentities, domain.Domain, uuid.UUID, uuid.UUID, uuid.UUID) {
+func newFixture(t *testing.T) (*Service, *teamModel.Service, *fakeIdentities, teamModel.Team, uuid.UUID, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	identities := newIdentities()
 	owner, member, outsider := identities.add("owner"), identities.add("member"), identities.add("outsider")
 	platformAdmin := identities.add("platform")
 	identities.admins[platformAdmin] = true
-	domains := domain.NewService(identities)
-	team, err := domains.CreateTeam(owner, domain.TeamInput{Name: "Team", IsPublic: true, JoinType: domain.JoinOpen})
+	domains := teamModel.NewService(identities)
+	team, err := domains.CreateTeam(owner, teamModel.TeamInput{Name: "Team", IsPublic: true, JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +56,14 @@ func TestBlogPermissionTiers(t *testing.T) {
 	service, domains, identities, team, owner, member, outsider := newFixture(t)
 
 	// Personal tier: any active user publishes a personal blog in the global
-	// domain; visibility choices are public / domain / private.
+	// domain; visibility choices are public / team / private.
 	personal, _, err := service.CreatePost(outsider, PostInput{
 		Slug: "personal-blog", Title: "Personal", Body: "# hello", Visibility: VisibilityPublic,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if personal.DomainID != domain.GlobalDomainID || personal.Visibility != VisibilityPublic {
+	if personal.TeamID != uuid.Nil || personal.Visibility != VisibilityPublic {
 		t.Fatalf("unexpected personal blog: %+v", personal)
 	}
 	// Everyone reads the public tier.
@@ -72,7 +73,7 @@ func TestBlogPermissionTiers(t *testing.T) {
 
 	// Team tier: members publish inside the domain (default domain-visible).
 	teamBlog, _, err := service.CreatePost(member, PostInput{
-		DomainID: team.ID, Slug: "team-blog", Title: "Team", Body: "internal draft", Visibility: VisibilityDomain,
+		TeamID: team.ID, Slug: "team-blog", Title: "Team", Body: "internal draft", Visibility: VisibilityTeam,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func TestBlogPermissionTiers(t *testing.T) {
 	}
 	// Non-members cannot publish into the team domain.
 	if _, _, err := service.CreatePost(outsider, PostInput{
-		DomainID: team.ID, Slug: "intruder", Title: "Nope", Body: "x", Visibility: VisibilityDomain,
+		TeamID: team.ID, Slug: "intruder", Title: "Nope", Body: "x", Visibility: VisibilityTeam,
 	}); err == nil {
 		t.Fatal("outsider must not create team blogs")
 	}
@@ -107,7 +108,7 @@ func TestBlogPermissionTiers(t *testing.T) {
 	for id := range identities.admins {
 		platform = id
 	}
-	if _, err := domains.BatchUpdatePermissions(platform, domain.GlobalDomainID, "global", []domain.BatchPermissionUpdate{
+	if _, err := domains.BatchUpdatePermissions(platform, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{
 		{UserID: banned, Deny: []string{"blog.create"}},
 	}, "spam wave"); err != nil {
 		t.Fatal(err)
@@ -121,7 +122,7 @@ func TestBlogPermissionTiers(t *testing.T) {
 	// Moderation tier: a team admin hides the team blog; outsiders get 404,
 	// moderators still read it, and the state is reversible.
 	admin := identities.add("team-admin")
-	if err := domains.ChangeMemberRole(owner, team.ID, admin, domain.RoleAdmin); err != nil {
+	if err := domains.ChangeMemberRole(owner, team.ID, admin, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.ModeratePost(admin, "team-blog", ModerationHidden, "report"); err != nil {
@@ -213,13 +214,42 @@ func TestBlogRevisionLifecycle(t *testing.T) {
 	}
 }
 
+func TestPostHistoryContainsContentOnlyAndRestoreKeepsCurrentVisibility(t *testing.T) {
+	service, _, _, _, owner, _, _ := newFixture(t)
+	post, revisions, err := service.CreatePost(owner, PostInput{Slug: "content-only", Title: "First", Body: "first body", Visibility: VisibilityPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := VisibilityPrivate
+	post, revisions, err = service.UpdatePost(owner, post.Slug, PostUpdate{Visibility: &private})
+	if err != nil || len(revisions) != 1 || post.Visibility != VisibilityPrivate {
+		t.Fatalf("visibility-only change must update current state without adding content history: post=%+v revisions=%d err=%v", post, len(revisions), err)
+	}
+	body := "second body"
+	_, revisions, err = service.UpdatePost(owner, post.Slug, PostUpdate{Body: &body})
+	if err != nil || len(revisions) != 2 {
+		t.Fatalf("content update: revisions=%d err=%v", len(revisions), err)
+	}
+	post, revisions, err = service.RestorePostRevision(owner, post.Slug, revisions[0].ID, "restore text")
+	if err != nil || post.Body != "first body" || post.Visibility != VisibilityPrivate || len(revisions) != 3 {
+		t.Fatalf("content restore must preserve current visibility: post=%+v revisions=%d err=%v", post, len(revisions), err)
+	}
+	encoded, err := json.Marshal(revisions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "visibility") {
+		t.Fatalf("revision snapshot contains non-content visibility: %s", encoded)
+	}
+}
+
 func TestBlogListSearchAndSort(t *testing.T) {
 	service, _, _, team, _, member, _ := newFixture(t)
 	author := member
 	for _, blog := range []PostInput{
 		{Slug: "go-tips", Title: "Go tips", Body: "goroutines explained", Visibility: VisibilityPublic},
 		{Slug: "rust-notes", Title: "Rust notes", Body: "borrow checker", Visibility: VisibilityPublic},
-		{DomainID: team.ID, Slug: "team-internal", Title: "Internal", Body: "secret roadmap", Visibility: VisibilityDomain},
+		{TeamID: team.ID, Slug: "team-internal", Title: "Internal", Body: "secret roadmap", Visibility: VisibilityTeam},
 	} {
 		if _, _, err := service.CreatePost(author, blog); err != nil {
 			t.Fatal(err)
@@ -233,7 +263,7 @@ func TestBlogListSearchAndSort(t *testing.T) {
 	// Domain filter + title sort ascending.
 	page, err = service.ListPosts(author, PostQuery{
 		ListQuery: ListQuery{Sort: "title", Order: "asc"},
-		DomainID:  &team.ID,
+		TeamID:    &team.ID,
 	})
 	items := page.Items.([]PostListItem)
 	if err != nil || len(items) != 1 || items[0].Slug != "team-internal" {
@@ -332,7 +362,7 @@ func TestSharedCommentComponentOnBlogs(t *testing.T) {
 	}
 	// Moderators retract any comment; authors retract their own.
 	admin := identities.add("team-admin")
-	if err := domains.ChangeMemberRole(owner, team.ID, admin, domain.RoleAdmin); err != nil {
+	if err := domains.ChangeMemberRole(owner, team.ID, admin, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.DeleteComment(admin, second.ID, "off topic"); err == nil {
@@ -376,10 +406,10 @@ func TestPostSettingsAreAdminOnlyIndependentAndPinnedFirst(t *testing.T) {
 	if _, err := service.SetPostSettings(owner, first.Slug, PostSettings{Pinned: boolPtr(true), Reason: "feature"}); err != ErrForbidden {
 		t.Fatalf("owner must not pin: %v", err)
 	}
-	if _, _, err := service.CreatePost(member, PostInput{DomainID: team.ID, Slug: "team-post", Title: "Team", Body: "body", Visibility: VisibilityDomain}); err != nil {
+	if _, _, err := service.CreatePost(member, PostInput{TeamID: team.ID, Slug: "team-post", Title: "Team", Body: "body", Visibility: VisibilityTeam}); err != nil {
 		t.Fatal(err)
 	}
-	if !domains.Authorized(owner, team.ID, domain.PermBlogModerate) {
+	if !domains.Authorized(owner, team.ID, teamModel.PermBlogModerate) {
 		t.Fatal("fixture actor must hold ordinary blog moderation permission")
 	}
 	if _, err := service.SetPostSettings(owner, "team-post", PostSettings{Pinned: boolPtr(true), Reason: "moderate"}); err != ErrForbidden {
@@ -432,9 +462,9 @@ func TestPostSettingsAreAdminOnlyIndependentAndPinnedFirst(t *testing.T) {
 	for _, op := range ops {
 		actions = append(actions, op.Action)
 	}
-	want := []string{ActionCreate, ActionPin, ActionLock, ActionUnlock, ActionLock, ActionUnpin}
+	want := []string{ActionCreate}
 	if len(actions) != len(want) {
-		t.Fatalf("no-op settings must not be audited; got %v", actions)
+		t.Fatalf("current settings must not enter restorable content operations; got %v", actions)
 	}
 	for i := range want {
 		if actions[i] != want[i] {
@@ -450,14 +480,14 @@ func TestDiscussionTiebaFlow(t *testing.T) {
 
 	// OP opens a thread inside the team domain (tieba mode).
 	thread, _, err := service.CreateDiscussion(member, DiscussionInput{
-		DomainID: team.ID, Title: "Weekly contest", Body: "Post your solutions",
+		TeamID: team.ID, Title: "Weekly contest", Body: "Post your solutions",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Outsiders cannot open threads in a team domain.
 	if _, _, err := service.CreateDiscussion(outsider, DiscussionInput{
-		DomainID: team.ID, Title: "Intrusion", Body: "hello",
+		TeamID: team.ID, Title: "Intrusion", Body: "hello",
 	}); err == nil {
 		t.Fatal("outsider must not open team threads")
 	}
@@ -484,7 +514,7 @@ func TestDiscussionTiebaFlow(t *testing.T) {
 
 	// Moderators lock the thread: no new floors, edits still allowed.
 	admin := identities.add("team-admin")
-	if err := domains.ChangeMemberRole(owner, team.ID, admin, domain.RoleAdmin); err != nil {
+	if err := domains.ChangeMemberRole(owner, team.ID, admin, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.SetDiscussionLock(admin, thread.ID, true, "flame war"); err != nil {
@@ -502,12 +532,12 @@ func TestDiscussionTiebaFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := service.CreateDiscussion(owner, DiscussionInput{
-		DomainID: team.ID, Title: "Newer thread", Body: "fresh",
+		TeamID: team.ID, Title: "Newer thread", Body: "fresh",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	page, err := service.ListDiscussions(owner, DiscussionQuery{
-		ListQuery: ListQuery{Sort: "createdAt", Order: "desc"}, DomainID: &team.ID,
+		ListQuery: ListQuery{Sort: "createdAt", Order: "desc"}, TeamID: &team.ID,
 	})
 	items := page.Items.([]DiscussionListItem)
 	if err != nil || len(items) != 2 || items[0].ID != thread.ID || !items[0].IsPinned {
@@ -548,12 +578,12 @@ func TestDiscussionTiebaFlow(t *testing.T) {
 
 func TestModeratedDiscussionVisibility(t *testing.T) {
 	service, domains, identities, team, owner, member, outsider := newFixture(t)
-	thread, _, err := service.CreateDiscussion(member, DiscussionInput{DomainID: team.ID, Title: "T", Body: "b"})
+	thread, _, err := service.CreateDiscussion(member, DiscussionInput{TeamID: team.ID, Title: "T", Body: "b"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	admin := identities.add("team-admin")
-	if err := domains.ChangeMemberRole(owner, team.ID, admin, domain.RoleAdmin); err != nil {
+	if err := domains.ChangeMemberRole(owner, team.ID, admin, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.ModerateDiscussion(admin, thread.ID, ModerationHidden, "spoilers"); err != nil {

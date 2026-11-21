@@ -16,10 +16,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	contract "hsoj/api"
 	"hsoj/internal/audit"
 	"hsoj/internal/auth"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
@@ -31,6 +31,7 @@ import (
 	"hsoj/internal/social"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 	"net"
 	"net/http"
 
@@ -46,10 +47,9 @@ import (
 type Server struct {
 	cfg            config.Config
 	auth           *auth.Service
-	auditLog       *audit.Service
 	problemService *problem.Service
 	judgeService   *judge.Service
-	domainService  *domain.Service
+	teamService    *teamModel.Service
 	contentService *content.Service
 	socialService  *social.Service
 	storageService *storage.Service
@@ -113,6 +113,9 @@ func NewWithError(cfg config.Config) (*Server, error) {
 }
 
 func newServer(cfg config.Config) (server *Server, err error) {
+	if err := contract.Validate(); err != nil {
+		return nil, fmt.Errorf("initialize API operation catalog: %w", err)
+	}
 	importTransport, err := newImportTransport(cfg)
 	if err != nil {
 		return nil, err
@@ -122,9 +125,9 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		return nil, err
 	}
 	authService := auth.New(cfg.JWTAccessSecret, cfg.JWTRefreshSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
-	domainService := domain.NewService(authService)
-	problemService := problem.NewService(problemIdentities{accounts: authService, domains: domainService})
-	contentService := content.NewService(domainService, authService)
+	teamService := teamModel.NewService(authService)
+	problemService := problem.NewService(problemIdentities{accounts: authService, teams: teamService})
+	contentService := content.NewService(teamService, authService)
 
 	// PostgreSQL is the business source of truth; MinIO stores immutable bytes.
 	var stateStore *store.Store
@@ -145,8 +148,6 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	if cfg.DatabaseURL != "" {
 		if opened, err := store.Open(cfg.DatabaseURL); err == nil {
 			stateStore = opened
-			stateStore.RestoreProblem = problemService.RestoreAudit
-			stateStore.RestoreContest = domainService.RestoreContestAudit
 		} else {
 			return nil, fmt.Errorf("initialize PostgreSQL: %w", err)
 		}
@@ -163,6 +164,12 @@ func newServer(cfg config.Config) (server *Server, err error) {
 			return nil, fmt.Errorf("initialize file storage: %w", err)
 		}
 	}
+	problemService.SetStatementAttachmentValidator(func(actor uuid.UUID, slug string, id uuid.UUID, allowOwned bool) error {
+		return storageService.ValidateStatementAttachment(context.Background(), actor, slug, id, allowOwned)
+	})
+	problemService.SetStatementAttachmentBinder(func(tx *sql.Tx, actor, problemID uuid.UUID, slug string, ids []uuid.UUID) error {
+		return storageService.BindInitialStatementAttachments(context.Background(), tx, actor, problemID, slug, ids)
+	})
 	problemService.SetStatementPDFValidator(func(id uuid.UUID) error {
 		record, err := storageService.Record(id.String())
 		if err != nil || record.Category != storage.Assets {
@@ -196,13 +203,14 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		}
 		return problem.Asset{FileID: uuid.MustParse(record.ID)}, nil
 	})
-	auditService := audit.New()
 	if stateStore != nil {
-		auditService = audit.NewWithDB(stateStore.DB)
+		if err := audit.EnsureSettings(context.Background(), stateStore.DB, operationDefaults()); err != nil {
+			return nil, fmt.Errorf("initialize audit settings: %w", err)
+		}
 		if err := authService.UseDatabase(stateStore.DB); err != nil {
 			return nil, fmt.Errorf("initialize accounts: %w", err)
 		}
-		if err := domainService.UseDatabase(stateStore.DB); err != nil {
+		if err := teamService.UseDatabase(stateStore.DB); err != nil {
 			return nil, err
 		}
 		if err := problemService.UseDatabase(stateStore.DB); err != nil {
@@ -217,18 +225,15 @@ func newServer(cfg config.Config) (server *Server, err error) {
 			return nil, fmt.Errorf("initialize audit GeoIP resolver: %w", err)
 		}
 	}
-	contentService.SetOperationSink(func(operation content.Operation) {
-		auditService.Record(audit.SourceBlog, operation.Action, operation.ActorID, operation.EntityType, operation.EntityID.String(), operation.Action+" "+operation.EntityType, operation.Reason, operation.Detail)
-	})
 	// The judge problem store is wrapped with the contest temporary-privilege
 	// bypass: registered participants may read and submit a contest's private
 	// problems while the contest runs.
 	judgeService := judge.NewService(contestProblemStore{
-		ProblemStore: problemService, system: problemService, domains: domainService,
-	}, domainIdentities{accounts: authService, domains: domainService})
-	domainService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
-	judgeService.SetContestVisibilitySource(domainService)
-	judgeService.SetTeamAccessSource(domainService)
+		ProblemStore: problemService, system: problemService, teams: teamService,
+	}, teamIdentities{accounts: authService, teams: teamService})
+	teamService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
+	judgeService.SetContestVisibilitySource(teamService)
+	judgeService.SetTeamAccessSource(teamService)
 	if storageService != nil {
 		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
 		// Jobs reference the object store by endpoint/bucket; the worker
@@ -272,6 +277,9 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		return nil, fmt.Errorf("initialize recaptcha settings: %w", err)
 	}
 	if businessDB != nil {
+		if err := ensureDefaultImportDomains(context.Background(), businessDB); err != nil {
+			return nil, fmt.Errorf("initialize file import domains: %w", err)
+		}
 		var importDomainsJSON string
 		if err := businessDB.QueryRowContext(context.Background(), `SELECT to_json(domains)::text FROM storage.file_import_domain_revisions ORDER BY revision_no DESC LIMIT 1`).Scan(&importDomainsJSON); err != nil {
 			return nil, fmt.Errorf("initialize file import domains: %w", err)
@@ -313,9 +321,9 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	}
 	server = &Server{
 		recaptcha: captchaSettings,
-		cfg:       cfg, auth: authService, auditLog: auditService, problemService: problemService,
+		cfg:       cfg, auth: authService, problemService: problemService,
 		judgeService:   judgeService,
-		domainService:  domainService,
+		teamService:    teamService,
 		contentService: contentService,
 		storageService: storageService,
 		translator:     translator,
@@ -336,14 +344,15 @@ func newServer(cfg config.Config) (server *Server, err error) {
 }
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
-	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	r.With(s.auditOperation).Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, http.StatusOK, map[string]any{"status": "ok", "time": time.Now()})
 	})
-	r.Get("/file-shares/{token}", s.fileSharePublic)
-	r.With(s.requireRecaptcha("file_download", true)).Post("/file-shares/{token}/download", s.fileShareDownload)
-	r.Get("/auth/capabilities", s.authCapabilities)
-	r.With(s.requireRegistrationOpen, s.withIdempotency, s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
+	r.With(s.auditOperation).Get("/personal/shares/{token}", s.fileSharePublic)
+	r.With(s.auditOperation, s.requireRecaptcha("file_download", true)).Post("/personal/shares/{token}/download", s.fileShareDownload)
+	r.With(s.auditOperation).Get("/auth/capabilities", s.authCapabilities)
+	r.With(s.auditOperation, s.requireRegistrationOpen, s.withIdempotency, s.requireRecaptcha("auth", false)).Post("/auth/register", s.register)
 	r.Group(func(r chi.Router) {
+		r.Use(s.auditOperation)
 		r.Group(func(r chi.Router) {
 			r.Use(s.withIdempotency)
 			// Session management is cookie-bearer and CAPTCHA-exempt:
@@ -359,37 +368,40 @@ func (s *Server) Router() http.Handler {
 			r.With(s.requireRecaptcha("auth", false)).Post("/auth/login", s.login)
 		})
 		// Public site bootstrap and the root homepage.
-		r.Get("/security/recaptcha-policy", s.recaptchaPolicy)
+		r.Get("/auth/recaptcha-policy", s.recaptchaPolicy)
+		r.Get("/site-pages/home", s.homepageProfile)
 		r.Get("/site-pages/{page}", s.sitePage)
 		r.Get("/i18n/locales", s.locales)
 		r.Get("/i18n/translations", s.translations)
-		// Only the root homepage is public; other domain profiles require login.
-		r.Get("/domains/0", s.homepageProfile)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireAuth)
 			r.Use(s.protectApiRecaptcha)
-			r.Get("/files/import/domains", s.fileImportDomainsPublic)
-			r.Post("/security/recaptcha/{action}", s.recaptchaReadProof)
+			r.Get("/personal/files/import/domains", s.fileImportDomainsPublic)
+			r.Post("/auth/recaptcha/{action}", s.recaptchaReadProof)
 			r.Get("/ws", s.hub.ServeHTTP)
 			r.Get("/auth/me", s.me)
-			r.Get("/favorites", s.favorites)
-			r.Get("/favorites/status", s.favoriteStatus)
-			r.With(s.withIdempotency).Put("/favorites", s.favorites)
-			r.Get("/auth/profile/revisions", s.profileRevisions)
+			r.Get("/personal/favorites", s.favorites)
+			r.Get("/personal/favorites/status", s.favoriteStatus)
+			r.With(s.withIdempotency).Put("/personal/favorites", s.favorites)
+			r.Get("/personal/profile/revisions", s.profileRevisions)
+			r.Get("/personal/preferences/history", s.preferencesHistory)
+			r.Get("/personal/preferences/history/{revisionId}", s.preferencesHistoryDetail)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("auth", true))
-				r.Patch("/auth/profile", s.updateProfile)
-				r.Post("/auth/profile/revisions/{revisionId}/restore", s.restoreProfile)
-				r.Patch("/auth/preferences", s.preferences)
+				r.Patch("/personal/profile", s.updateProfile)
+				r.Post("/personal/profile/revisions/{revisionId}/restore", s.restoreProfile)
+				r.Patch("/personal/preferences", s.preferences)
+				r.With(s.requireReason).Post("/personal/preferences/history/{revisionId}/restore", s.restorePreferences)
 				r.Patch("/auth/email", s.changeEmail)
 				r.Patch("/auth/password", s.changePassword)
 			})
 			r.Get("/teams", s.listTeams)
-			r.Get("/teams/{teamId}/members", s.domainTeamMembers)
 			r.Get("/teams/{teamId}/blacklist", s.listBlacklist)
-			r.Get("/domains", s.listDomains)
-			r.Get("/domains/{domainId}/me", s.domainMe)
+			r.Get("/teams/{teamId}/me", s.teamMe)
+			r.Get("/teams/{teamId}/users", s.teamUsers)
+			r.Get("/teams/{teamId}/history", s.teamHistory)
+			r.Get("/teams/{teamId}/history/{revisionId}", s.teamHistoryDetail)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("team_write", true))
@@ -398,7 +410,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/teams/{teamId}/blacklist", s.addBlacklist)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
-					r.Post("/teams/{teamId}/members", s.addDomainTeamMember)
+					r.Post("/teams/{teamId}/members", s.addTeamMember)
 					r.Delete("/teams/{teamId}/members/{userId}", s.removeTeamMember)
 					r.Delete("/teams/{teamId}/blacklist/{userId}", s.removeBlacklist)
 				})
@@ -421,18 +433,20 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}", s.problem)
 			r.Get("/problems/{slug}/editor", s.problemEditor)
 			r.Get("/problems/{slug}/editor/testdata", s.problemEditorTestdata)
-			r.Get("/problems/{slug}/history", s.problemHistory)
-			r.Get("/problems/{slug}/history/{revisionId}", s.problemHistoryDetail)
-			r.Get("/problems/{slug}/history/{revisionId}/files", s.problemHistoryFiles)
-			r.Get("/problem-banks", s.problemBanks)
-			r.Get("/problem-types", s.problemTypes)
-			r.Get("/tags", s.tags)
-			r.Get("/languages", s.languages)
+			r.Get("/problems/{slug}/history/{section}", s.problemSectionHistory)
+			r.Get("/problems/{slug}/history/{section}/{revisionId}", s.problemSectionHistoryDetail)
+			r.Get("/problems/{slug}/attachments", s.problemStatementAttachments)
+			r.Get("/problems/{slug}/attachments/{fileId}", s.problemStatementAttachmentDownload)
+			r.Get("/problems/{slug}/editor/attachments/{fileId}", s.editorStatementAttachmentDownload)
+			r.Get("/problems/{slug}/history/testdata/{revisionId}/files", s.problemHistoryFiles)
+			r.Get("/problems/catalog/banks", s.problemBanks)
+			r.Get("/problems/catalog/types", s.problemTypes)
+			r.Get("/problems/catalog/tags", s.tags)
+			r.Get("/problems/catalog/languages", s.languages)
 			r.Get("/users", s.users)
 			r.Get("/users/search", s.userSearch)
 			r.Get("/users/{id}/profile", s.publicProfile)
-			r.Get("/domains/{domainId}", s.domainProfile)
-			r.Get("/domains/{domainId}/users", s.domainUsers)
+			r.Get("/teams/{teamId}", s.teamProfile)
 			r.Get("/problems/{slug}/acl", s.problemACL)
 			r.Get("/problems/{slug}/acl/history", s.problemACLHistory)
 			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
@@ -443,7 +457,7 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
 				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
-				r.Post("/problems/{slug}/history/{revisionId}/files/restore", s.problemHistoryRestoreFiles)
+				r.Post("/problems/{slug}/history/testdata/{revisionId}/files/restore", s.problemHistoryRestoreFiles)
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency, s.requireRecaptcha("problem_write", true))
@@ -459,15 +473,14 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems/{slug}/fork", s.forkProblem)
 				r.Patch("/problems/{slug}/editor", s.patchProblemEditor)
 				r.Post("/problems/{slug}/publish", s.publishProblemEditor)
-				r.Post("/problems/{slug}/history/{revisionId}/restore", s.restoreProblemHistory)
+				r.Post("/problems/{slug}/history/{section}/{revisionId}/restore", s.restoreProblemSection)
+				r.Post("/problems/{slug}/attachments", s.problemStatementAttachments)
 				r.With(s.requireReason).Delete("/problems/{slug}", s.deleteProblem)
 				r.With(s.requireReason).Post("/problems/{slug}/restore", s.restoreProblem)
 				r.With(s.requireReason).Post("/problems/{slug}/acl", s.batchProblemGrants)
 				r.With(s.requireReason).Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
 				r.With(s.requireReason).Post("/problems/{slug}/acl/history/{revisionId}/restore", s.restoreProblemACL)
-				r.Post("/problem-banks", s.createProblemBank)
 			})
-			r.Get("/workspaces", s.workspaces)
 			r.Get("/pastes", s.pastes)
 			r.Get("/pastes/{id}", s.paste)
 			r.Get("/pastes/{id}/history", s.pasteHistory)
@@ -479,7 +492,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/uploads/{uploadId}/events", s.uploadEvents)
 			r.Get("/teams/{teamId}/join-requests", s.teamRequests)
 			r.Get("/teams/{teamId}/invitations", s.teamInvitations)
-			r.Get("/team-invitations/{invitationId}", s.teamInvitation)
+			r.Get("/teams/invitations/{invitationId}", s.teamInvitation)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency, s.requireRecaptcha("content_publish", true))
 				r.Post("/pastes", s.pastes)
@@ -492,47 +505,48 @@ func (s *Server) Router() http.Handler {
 				r.Post("/teams/{teamId}/join-requests/{requestId}/decision", s.teamRequests)
 				r.Post("/teams/{teamId}/invitations", s.teamInvitations)
 				r.Patch("/teams/{teamId}/invitations/{invitationId}", s.teamInvitations)
-				r.Post("/team-invitations/{invitationId}/accept", s.teamInvitation)
+				r.Post("/teams/invitations/{invitationId}/accept", s.teamInvitation)
 			})
-			r.With(s.authorizeFileMetadata).Get("/files/{id}/download-url", s.downloadURL)
+			r.With(s.authorizeFileMetadata).Get("/personal/files/{id}/download-url", s.downloadURL)
 			// Streaming multipart upload: same rules as POST /files but without
 			// the 2 MiB JSON cap. Bodies exceed the idempotency cache limit, so
 			// it deliberately sits outside the withIdempotency group.
-			r.With(withUploadTimeout(uploadTimeout)).Post("/files/upload", s.uploadFileMultipart)
+			r.With(withUploadTimeout(uploadTimeout)).Post("/personal/files/upload", s.uploadFileMultipart)
 			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("submission", true)).Post("/submissions/temporary/files", s.uploadTemporaryFiles)
 			r.With(s.requireRecaptcha("submission", true)).Post("/submissions/temporary", s.createTemporarySubmission)
 			r.Group(func(r chi.Router) {
 				r.Use(withUploadTimeout(uploadTimeout), s.withIdempotency)
-				r.Post("/files", s.uploadFile)
-				r.Post("/files/import", s.importFile)
+				r.Post("/personal/files", s.uploadFile)
+				r.Post("/personal/files/import", s.importFile)
 			})
 
-			r.With(s.requireRecaptcha("file_download", true)).Post("/files/download-batch", s.downloadFileBatch)
-			r.With(s.authorizeFileDownload).Get("/files/{id}/raw", s.fileRaw)
+			r.With(s.requireRecaptcha("file_download", true)).Post("/personal/files/download-batch", s.downloadFileBatch)
+			r.With(s.authorizeFileDownload).Get("/personal/files/{id}/raw", s.fileRaw)
 			// Personal file manager. Every mutation commits one complete tree
 			// snapshot; multipart uploads stage bytes before their single commit.
-			r.Get("/drives/me", s.driveMe)
-			r.Get("/drives/me/entries", s.driveEntriesList)
-			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("file_write", true)).Post("/drives/me/entries", s.driveEntriesRequest)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/uploads/{operationId}/resolve", s.driveUploadResolve)
-			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/operations", s.driveOperation)
-			r.Get("/drives/me/history", s.driveHistory)
-			r.Get("/drives/me/history/{operationId}", s.driveHistoryDetail)
-			r.Get("/drives/me/history/{operationId}/changes", s.driveHistoryChanges)
-			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/drives/me/history/{operationId}/restore", s.driveHistoryRestore)
-			r.Get("/drives/me/shares", s.driveSharesList)
-			r.With(s.requireRecaptcha("file_write", true)).Post("/drives/me/shares", s.driveShareCreate)
-			r.With(s.requireRecaptcha("file_write", true)).Patch("/drives/me/shares/{shareId}", s.driveShareRevoke)
+			r.Get("/personal/drive", s.driveMe)
+			r.Get("/personal/drive/entries", s.driveEntriesList)
+			r.With(withUploadTimeout(uploadTimeout), s.requireRecaptcha("file_write", true)).Post("/personal/drive/entries", s.driveEntriesRequest)
+			r.With(s.requireRecaptcha("file_write", true)).Post("/personal/drive/uploads/{operationId}/resolve", s.driveUploadResolve)
+			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/personal/drive/operations", s.driveOperation)
+			r.Get("/personal/drive/history", s.driveHistory)
+			r.Get("/personal/drive/history/{operationId}", s.driveHistoryDetail)
+			r.Get("/personal/drive/history/{operationId}/changes", s.driveHistoryChanges)
+			r.With(s.withIdempotency, s.requireRecaptcha("file_write", true)).Post("/personal/drive/history/{operationId}/restore", s.driveHistoryRestore)
+			r.Get("/personal/drive/shares", s.driveSharesList)
+			r.With(s.requireRecaptcha("file_write", true)).Post("/personal/drive/shares", s.driveShareCreate)
+			r.With(s.requireRecaptcha("file_write", true)).Patch("/personal/drive/shares/{shareId}", s.driveShareRevoke)
 			// Admin user management (platform admins; V3 silent verification).
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/submissions", s.adminSubmissions)
 				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
-				r.Get("/admin/file-import-domains/revisions", s.adminFileImportDomainsHistory)
 				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Put("/admin/file-import-domains", s.updateFileImportDomains)
-				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/file-import-domains/revisions/{revisionNo}/restore", s.restoreFileImportDomains)
 				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
 				r.Get("/admin/users", s.adminListUsers)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/users/permissions", s.siteBatchPermissions)
+				r.With(s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/admin/problem-banks", s.createProblemBank)
+				r.With(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Patch("/admin/site-pages/home", s.updateHomepage)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}", s.adminPatchUser)
 				r.With(s.requireRecaptcha("admin", true)).Patch("/admin/users/{userId}/password", s.adminSetPassword)
 			})
@@ -540,23 +554,20 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/auth/settings", s.loginSettings)
-				r.Get("/admin/auth/settings/revisions", s.loginSettingsHistory)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason)
 					r.Patch("/admin/auth/settings", s.updateLoginSettings)
-					r.Post("/admin/auth/settings/revisions/{revisionId}/restore", s.restoreLoginSettings)
 				})
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
 				r.Get("/admin/recaptcha", s.recaptchaPolicy)
-				r.Get("/admin/recaptcha/revisions", s.recaptchaHistory)
 				r.With(s.withIdempotency, s.requireReason).Put("/admin/recaptcha", s.updateRecaptcha)
-				r.With(s.withIdempotency, s.requireReason).Post("/admin/recaptcha/revisions/{revisionId}/restore", s.restoreRecaptcha)
 			})
 			r.With(s.requirePlatformAdmin).Get("/admin/logs", s.adminLogs)
+			r.With(s.requirePlatformAdmin).Get("/admin/logs/settings", s.auditSettings)
+			r.With(s.requirePlatformAdmin, s.requireRecaptcha("admin", true), s.withIdempotency).Put("/admin/logs/settings", s.updateAuditSettings)
 			r.With(s.requirePlatformAdmin).Get("/admin/operations", s.adminOperations)
-			r.With(s.requirePlatformAdmin, s.requireRecaptcha("admin", true), s.withIdempotency, s.requireReason).Post("/admin/operations/{changeId}/rollback", s.adminRollbackOperation)
 			r.With(s.requirePlatformAdmin).Get("/admin/translate/tasks", s.adminTranslateTasks)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
 			r.With(s.requirePlatformAdmin).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
@@ -584,7 +595,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/problems/{slug}/ide/run", s.ideRun)
 			// Translation: any logged-in user may queue; task status polling.
 			r.Post("/problems/{slug}/translate", s.translateProblem)
-			r.Get("/translate/tasks/{taskId}", s.translateTaskStatus)
+			r.Get("/problems/translation-tasks/{taskId}", s.translateTaskStatus)
 			r.Get("/submissions", s.submissions)
 			r.Get("/submissions/{submissionId}", s.submission)
 			r.Get("/submissions/{submissionId}/result", s.submissionResult)
@@ -602,29 +613,35 @@ func (s *Server) Router() http.Handler {
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Post("/submissions/{submissionId}/rejudge", s.rejudgeSubmission)
-					r.With(s.requirePlatformAdmin).Post("/problems/{slug}/rejudge", s.rejudgeProblem)
+					r.With(s.requirePlatformAdmin).Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
 				})
 			})
-			r.Get("/domains/{domainId}/contests/{contestId}/scoreboard", s.contestScoreboard)
+			r.Get("/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
 			r.Get("/contests/{contestId}/acl", s.contestACL)
+			r.Get("/contests/{contestId}/history/{section}", s.contestHistory)
+			r.Get("/contests/{contestId}/history/{section}/{revisionId}", s.contestHistoryDetail)
+			r.Get("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
+			r.Get("/contests/{contestId}/problems/{problemLabel}/attachments/{fileId}", s.contestProblemStatementAttachmentDownload)
 			r.Get("/contests/{contestId}/acl/history", s.contestACLHistory)
 			r.Get("/contests/{contestId}/acl/history/{revisionId}", s.contestACLDetail)
 			r.Get("/contests/{contestId}/invitations", s.contestInvitations)
 			r.Get("/contests/{contestId}/invitations/{invitationId}/history", s.contestInvitationHistory)
-			r.Get("/contest-invitations/{invitationId}", s.contestInvitationPreview)
+			r.Get("/contests/invitations/{invitationId}", s.contestInvitationPreview)
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
+			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency, s.requireRecaptcha("problem_write", true)).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("contest_submission", true))
 				r.Post("/contests", s.createContest)
 				r.Post("/contests/{contestId}/acl", s.contestACLChange)
+				r.Post("/contests/{contestId}/history/{section}/{revisionId}/restore", s.contestHistoryRestore)
 				r.Post("/contests/{contestId}/invitations", s.contestInvitationWrite)
 				r.Patch("/contests/{contestId}/invitations/{invitationId}", s.contestInvitationWrite)
 				r.Post("/contests/{contestId}/invitations/{invitationId}/restore", s.contestInvitationRestore)
-				r.Post("/contest-invitations/{invitationId}/accept", s.contestInvitationAccept)
+				r.Post("/contests/invitations/{invitationId}/accept", s.contestInvitationAccept)
 				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
 				r.Group(func(r chi.Router) {
@@ -639,9 +656,14 @@ func (s *Server) Router() http.Handler {
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
-				r.Use(s.requireRecaptcha("domain_admin", true))
-				r.Post("/domains/{domainId}/admin/users/batch-permissions", s.batchPermissions)
-				r.Patch("/domains/{domainId}/profile", s.patchDomainProfile)
+				r.Use(s.requireRecaptcha("team_admin", true))
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.withIdempotency)
+				r.Use(s.requireRecaptcha("team_admin", true))
+				r.Post("/teams/{teamId}/members/permissions", s.teamBatchPermissions)
+				r.Patch("/teams/{teamId}/profile", s.teamProfile)
+				r.Post("/teams/{teamId}/history/{revisionId}/restore", s.restoreTeamHistory)
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -651,51 +673,51 @@ func (s *Server) Router() http.Handler {
 			// Blogs, comments and discussions: reads are open to authorized
 			// viewers; writes inherit the v3 policies seeded for /posts,
 			// /comments, /discussions and /discussion-posts.
-			r.Get("/posts", s.listPosts)
-			r.Get("/posts/{slug}", s.getPost)
-			r.Get("/posts/{slug}/revisions", s.postRevisions)
-			r.Get("/posts/{slug}/revisions/{revisionNo}", s.postRevision)
-			r.Get("/posts/{slug}/operations", s.postOperations)
-			r.Get("/posts/{slug}/comments", s.listPostComments)
-			r.Get("/comments/{id}", s.getComment)
-			r.Get("/comments/{id}/revisions", s.commentRevisions)
-			r.Get("/comments/{id}/revisions/{revisionNo}", s.commentRevision)
-			r.Get("/comments/{id}/operations", s.commentOperations)
+			r.Get("/blogs", s.listPosts)
+			r.Get("/blogs/{slug}", s.getPost)
+			r.Get("/blogs/{slug}/revisions", s.postRevisions)
+			r.Get("/blogs/{slug}/revisions/{revisionNo}", s.postRevision)
+			r.Get("/blogs/{slug}/operations", s.postOperations)
+			r.Get("/blogs/{slug}/comments", s.listPostComments)
+			r.Get("/blogs/{slug}/comments/{id}", s.getComment)
+			r.Get("/blogs/{slug}/comments/{id}/revisions", s.commentRevisions)
+			r.Get("/blogs/{slug}/comments/{id}/revisions/{revisionNo}", s.commentRevision)
+			r.Get("/blogs/{slug}/comments/{id}/operations", s.commentOperations)
 			r.Get("/discussions", s.listDiscussions)
 			r.Get("/discussions/{id}", s.getDiscussion)
 			r.Get("/discussions/{id}/revisions", s.discussionRevisions)
 			r.Get("/discussions/{id}/revisions/{revisionNo}", s.discussionRevision)
 			r.Get("/discussions/{id}/operations", s.discussionOperations)
-			r.Get("/discussions/{id}/posts", s.listFloors)
-			r.Get("/discussion-posts/{id}", s.getFloor)
-			r.Get("/discussion-posts/{id}/revisions", s.floorRevisions)
-			r.Get("/discussion-posts/{id}/revisions/{revisionNo}", s.floorRevision)
-			r.Get("/discussion-posts/{id}/operations", s.floorOperations)
+			r.Get("/discussions/{id}/replies", s.listFloors)
+			r.Get("/discussions/{discussionId}/replies/{id}", s.getFloor)
+			r.Get("/discussions/{discussionId}/replies/{id}/revisions", s.floorRevisions)
+			r.Get("/discussions/{discussionId}/replies/{id}/revisions/{revisionNo}", s.floorRevision)
+			r.Get("/discussions/{discussionId}/replies/{id}/operations", s.floorOperations)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("content_publish", true))
-				r.Post("/posts", s.createPost)
-				r.Patch("/posts/{slug}", s.updatePost)
-				r.With(s.requirePlatformAdmin, s.requireReason).Patch("/posts/{slug}/settings", s.updatePostSettings)
-				r.Post("/posts/{slug}/moderate", s.moderatePost)
-				r.Post("/posts/{slug}/expose", s.exposePost)
+				r.Post("/blogs", s.createPost)
+				r.Patch("/blogs/{slug}", s.updatePost)
+				r.With(s.requirePlatformAdmin, s.requireReason).Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)
+				r.Post("/blogs/{slug}/moderate", s.moderatePost)
+				r.Post("/blogs/{slug}/expose", s.exposePost)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
-					r.Delete("/posts/{slug}", s.deletePost)
-					r.Post("/posts/{slug}/restore", s.restorePost)
-					r.Post("/posts/{slug}/revisions/{revisionId}/restore", s.restorePostRevision)
+					r.Delete("/blogs/{slug}", s.deletePost)
+					r.Post("/blogs/{slug}/restore", s.restorePost)
+					r.Post("/blogs/{slug}/revisions/{revisionId}/restore", s.restorePostRevision)
 				})
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("comment_publish", true))
-				r.Post("/posts/{slug}/comments", s.createComment)
-				r.Patch("/comments/{id}", s.updateComment)
+				r.Post("/blogs/{slug}/comments", s.createComment)
+				r.Patch("/blogs/{slug}/comments/{id}", s.updateComment)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
-					r.Delete("/comments/{id}", s.deleteComment)
-					r.Post("/comments/{id}/restore", s.restoreComment)
-					r.Post("/comments/{id}/revisions/{revisionId}/restore", s.restoreCommentRevision)
+					r.Delete("/blogs/{slug}/comments/{id}", s.deleteComment)
+					r.Post("/blogs/{slug}/comments/{id}/restore", s.restoreComment)
+					r.Post("/blogs/{slug}/comments/{id}/revisions/{revisionId}/restore", s.restoreCommentRevision)
 				})
 			})
 			r.Group(func(r chi.Router) {
@@ -706,7 +728,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/discussions/{id}/lock", s.lockDiscussion)
 				r.Post("/discussions/{id}/pin", s.pinDiscussion)
 				r.Post("/discussions/{id}/moderate", s.moderateDiscussion)
-				r.Post("/discussions/{id}/posts", s.createFloor)
+				r.Post("/discussions/{id}/replies", s.createFloor)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Delete("/discussions/{id}", s.deleteDiscussion)
@@ -717,12 +739,12 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Use(s.requireRecaptcha("discussion_publish", true))
-				r.Patch("/discussion-posts/{id}", s.updateFloor)
+				r.Patch("/discussions/{discussionId}/replies/{id}", s.updateFloor)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
-					r.Delete("/discussion-posts/{id}", s.deleteFloor)
-					r.Post("/discussion-posts/{id}/restore", s.restoreFloor)
-					r.Post("/discussion-posts/{id}/revisions/{revisionId}/restore", s.restoreFloorRevision)
+					r.Delete("/discussions/{discussionId}/replies/{id}", s.deleteFloor)
+					r.Post("/discussions/{discussionId}/replies/{id}/restore", s.restoreFloor)
+					r.Post("/discussions/{discussionId}/replies/{id}/revisions/{revisionId}/restore", s.restoreFloorRevision)
 				})
 			})
 		})
@@ -761,6 +783,7 @@ func (s *Server) requireReason(next http.Handler) http.Handler {
 			httpx.Fail(w, r, http.StatusBadRequest, "reason_required", "privileged writes require a non-empty reason", nil)
 			return
 		}
+		setOperationAuditReason(r, strings.TrimSpace(input.Reason))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(w, r)
 	})
@@ -789,8 +812,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	s.recordMemoryAuthEvent("register_success", issued.User.ID, ip, authFlowRegister, "")
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowRegister, "")
+	setOperationAuditActor(r, issued.User.ID)
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, 201, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
@@ -803,7 +825,6 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	ip := s.auditClientIP(r)
 	issued, e := s.auth.LoginSession(r.Context(), auth.AuthRequest{IP: ip}, x.Email, x.Password)
 	if errors.Is(e, auth.ErrUnauthorized) {
-		s.recordMemoryAuthEvent("login_failure", uuid.Nil, ip, authFlowLogin, "")
 		httpx.Fail(w, r, 401, "invalid_credentials", "email or password is incorrect", map[string]any{"field": "password"})
 		return
 	}
@@ -811,8 +832,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	s.recordMemoryAuthEvent("login_success", issued.User.ID, ip, authFlowLogin, "")
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowLogin, "")
+	setOperationAuditActor(r, issued.User.ID)
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, 200, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
@@ -832,7 +852,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowRefresh, issued.Rotation)
+	setOperationAuditActor(r, issued.User.ID)
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, 200, map[string]any{"user": issued.User, "accessToken": issued.AccessToken, "refreshTokenRotated": issued.RefreshToken != ""})
 }
@@ -869,6 +889,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			httpx.Fail(w, r, 401, "unauthorized", "user not found", nil)
 			return
 		}
+		setOperationAuditActor(r, u.ID)
 		next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), u)))
 	})
 }
@@ -881,7 +902,6 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-	secret := s.cfg.RecaptchaSecret(v3)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Value(captchaVerifiedKey{}) == true {
@@ -892,23 +912,39 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 				next.ServeHTTP(w, r)
 				return
 			}
-			if op := recaptcha.Match(r.Method, r.URL.Path); op != nil && s.recaptcha != nil {
-				revision, err := s.recaptcha.Current(r.Context())
-				if err != nil {
-					httpx.Fail(w, r, 503, "database_error", "cannot read verification policy", nil)
-					return
-				}
-				if !revision.Enabled[op.ID] {
+			effectiveAction, effectiveV3 := action, v3
+			operation, matched := requestOperation(r)
+			route := chi.RouteContext(r.Context())
+			if route != nil && route.RoutePattern() != "" && !matched {
+				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_policy_unavailable", "request operation is missing from the verification catalog", nil)
+				return
+			}
+			if matched && operation.OperationID != "recaptcha_proof" {
+				if operation.Captcha == nil {
 					next.ServeHTTP(w, r)
 					return
 				}
+				effectiveAction = operation.Captcha.Action
+				effectiveV3 = operation.Captcha.Version == 3
+				if s.recaptcha != nil {
+					revision, err := s.recaptcha.Current(r.Context())
+					if err != nil {
+						httpx.Fail(w, r, http.StatusServiceUnavailable, "database_error", "cannot read verification policy", nil)
+						return
+					}
+					if !revision.Enabled[operation.OperationID] {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
 			}
+			secret := s.cfg.RecaptchaSecret(effectiveV3)
 			if secret == "" || proxyErr != nil {
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unconfigured", "reCAPTCHA is enabled but not configured", nil)
 				return
 			}
-			if v3 && reusableReadAction(action) && r.Method == http.MethodGet && r.Header.Get("X-Recaptcha-Proof") != "" {
-				if s.validReadProof(r, action) {
+			if effectiveV3 && reusableReadAction(effectiveAction) && r.Method == http.MethodGet && r.Header.Get("X-Recaptcha-Proof") != "" {
+				if s.validReadProof(r, effectiveAction) {
 					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), captchaVerifiedKey{}, true)))
 					return
 				}
@@ -946,11 +982,11 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 				}
 				if attempt == 0 && r.Context().Err() == nil {
 					slog.Warn("recaptcha verify transport error; retrying",
-						"requestId", httpx.RequestID(r), "action", action, "error", err)
+						"requestId", httpx.RequestID(r), "action", effectiveAction, "error", err)
 					continue
 				}
 				slog.Warn("recaptcha verify unreachable",
-					"requestId", httpx.RequestID(r), "action", action, "error", err)
+					"requestId", httpx.RequestID(r), "action", effectiveAction, "error", err)
 				httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_unavailable", "reCAPTCHA verification is unavailable", nil)
 				return
 			}
@@ -968,7 +1004,7 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 					providerHost = ""
 				}
 				slog.Warn("recaptcha verify rejected by provider",
-					"requestId", httpx.RequestID(r), "action", action, "v3", v3,
+					"requestId", httpx.RequestID(r), "action", effectiveAction, "v3", effectiveV3,
 					"host", providerHost, "requestHost", r.Host, "status", response.StatusCode)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA verification failed", nil)
 				return
@@ -978,21 +1014,21 @@ func (s *Server) requireRecaptcha(action string, v3 bool) func(http.Handler) htt
 			if !hostnameMatches {
 				s.recordCaptchaFailure(ip)
 				slog.Warn("recaptcha hostname mismatch",
-					"requestId", httpx.RequestID(r), "action", action,
+					"requestId", httpx.RequestID(r), "action", effectiveAction,
 					"tokenHost", responseHost, "requestHost", requestHost)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA hostname did not match", nil)
 				return
 			}
-			if v3 && (result.Action != action || result.Score < s.cfg.RecaptchaV3MinScore) {
+			if effectiveV3 && (result.Action != effectiveAction || result.Score < s.cfg.RecaptchaV3MinScore) {
 				s.recordCaptchaFailure(ip)
 				slog.Warn("recaptcha action or score below threshold",
-					"requestId", httpx.RequestID(r), "action", action, "tokenAction", result.Action,
+					"requestId", httpx.RequestID(r), "action", effectiveAction, "tokenAction", result.Action,
 					"score", result.Score, "threshold", s.cfg.RecaptchaV3MinScore, "host", responseHost)
 				httpx.Fail(w, r, http.StatusForbidden, "recaptcha_failed", "reCAPTCHA action or score did not match", nil)
 				return
 			}
 			slog.Info("recaptcha verified",
-				"requestId", httpx.RequestID(r), "action", action, "score", result.Score, "host", responseHost)
+				"requestId", httpx.RequestID(r), "action", effectiveAction, "score", result.Score, "host", responseHost)
 			if err := s.auth.RecordCaptchaVerification(r.Context(), auth.CaptchaVerification{
 				Action: result.Action, Score: result.Score, Hostname: result.Hostname,
 			}); err != nil {
@@ -1066,7 +1102,15 @@ func (s *Server) recordCaptchaFailure(ip string) {
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	httpx.Write(w, r, 200, u)
+	overrides := s.teamService.OverridesFor(uuid.Nil, u.ID, true)
+	siteOverrides := s.teamService.SiteOverridesFor(u.ID)
+	httpx.Write(w, r, 200, struct {
+		auth.User
+		AllowPermissions     []string `json:"allowPermissions"`
+		DenyPermissions      []string `json:"denyPermissions"`
+		SiteAllowPermissions []string `json:"siteAllowPermissions"`
+		SiteDenyPermissions  []string `json:"siteDenyPermissions"`
+	}{User: u, AllowPermissions: overrides.AllowPermissions, DenyPermissions: overrides.DenyPermissions, SiteAllowPermissions: siteOverrides.AllowPermissions, SiteDenyPermissions: siteOverrides.DenyPermissions})
 }
 
 // adminProblemTrash serves GET /admin/problems/trash: every problem whose
@@ -1122,8 +1166,8 @@ func (s *Server) adminTrash(w http.ResponseWriter, r *http.Request) {
 	var countSQL, rowsSQL string
 	switch typ {
 	case "contests":
-		countSQL = `SELECT count(*) FROM domain.contests WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0)`
-		rowsSQL = `SELECT c.id,data->>'name',(data->>'deletedAt')::timestamptz,coalesce(e.actor_id::text,''),coalesce(e.reason,''),0 FROM domain.contests c LEFT JOIN LATERAL (SELECT actor_id,reason FROM audit.events WHERE target_type='domain.contests' AND target_id=c.id AND action='DeleteContest' ORDER BY occurred_at DESC LIMIT 1) e ON true WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
+		countSQL = `SELECT count(*) FROM contest.contests WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0)`
+		rowsSQL = `SELECT c.id,data->>'name',(data->>'deletedAt')::timestamptz,coalesce(data->>'deletedBy',''),coalesce(data->>'deletedReason',''),0 FROM contest.contests c WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'name'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
 	case "discussions":
 		countSQL = `SELECT count(*) FROM content.discussions WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0)`
 		rowsSQL = `SELECT id,data->>'title',(data->>'deletedAt')::timestamptz,coalesce((SELECT o.data->>'actorId' FROM content.operations o WHERE o.data->>'entityType'='discussion' AND o.data->>'entityId'=d.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),coalesce((SELECT o.data->>'reason' FROM content.operations o WHERE o.data->>'entityType'='discussion' AND o.data->>'entityId'=d.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),0 FROM content.discussions d WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
@@ -1132,7 +1176,7 @@ func (s *Server) adminTrash(w http.ResponseWriter, r *http.Request) {
 		rowsSQL = `SELECT id,coalesce(data->>'title',data->>'slug'),(data->>'deletedAt')::timestamptz,coalesce((SELECT o.data->>'actorId' FROM content.operations o WHERE o.data->>'entityType'='post' AND o.data->>'entityId'=p.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),coalesce((SELECT o.data->>'reason' FROM content.operations o WHERE o.data->>'entityType'='post' AND o.data->>'entityId'=p.id AND o.data->>'action'='retract' ORDER BY (o.data->>'occurredAt')::timestamptz DESC LIMIT 1),''),0 FROM content.posts p WHERE deleted_at IS NULL AND COALESCE(data->>'deletedAt','')<>'' AND ($1='' OR strpos(lower(data->>'title'),lower($1))>0 OR strpos(lower(data->>'slug'),lower($1))>0) ORDER BY (data->>'deletedAt')::timestamptz DESC,id LIMIT $2 OFFSET $3`
 	case "pastes":
 		countSQL = `SELECT count(*) FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(r.body),lower($1))>0)`
-		rowsSQL = `SELECT p.id::text,left(r.body,120),p.deleted_at,coalesce(p.deleted_by::text,''),coalesce((SELECT e.detail->>'reason' FROM audit.events e WHERE e.source='pastebin' AND e.action='paste_delete' AND e.target_id=p.id::text ORDER BY e.occurred_at DESC LIMIT 1),''),p.revision_no FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(r.body),lower($1))>0) ORDER BY p.deleted_at DESC,p.id LIMIT $2 OFFSET $3`
+		rowsSQL = `SELECT p.id::text,left(r.body,120),p.deleted_at,coalesce(p.deleted_by::text,''),coalesce(p.deleted_reason,''),p.revision_no FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(r.body),lower($1))>0) ORDER BY p.deleted_at DESC,p.id LIMIT $2 OFFSET $3`
 	default:
 		httpx.Fail(w, r, 400, "invalid_input", "type must be problems, contests, discussions, blogs, or pastes", nil)
 		return
@@ -1203,7 +1247,7 @@ func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
 			return
 		}
-		_, err = s.domainService.RestoreDeletedContest(r.Context(), u.ID, contestID, input.Reason)
+		_, err = s.teamService.RestoreDeletedContest(r.Context(), u.ID, contestID, input.Reason)
 	case "blogs":
 		if _, e := uuid.Parse(id); e != nil {
 			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
@@ -1250,7 +1294,7 @@ func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
 		case "blogs", "discussions":
 			s.writeContentError(w, r, err)
 		case "contests":
-			s.writeDomainError(w, r, err)
+			s.writeTeamError(w, r, err)
 		default:
 			s.writeProblemError(w, r, err)
 		}
@@ -1406,10 +1450,6 @@ func (s *Server) changeEmail(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	if s.stateStore == nil {
-		s.auditLog.Record(audit.SourceUser, "email_change", u.ID, "user", u.ID.String(), "修改了账号邮箱", "", nil)
-	}
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowEmailChange, "")
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"user": issued.User, "accessToken": issued.AccessToken})
 }
@@ -1437,10 +1477,6 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 503, "database_error", "authentication service unavailable", nil)
 		return
 	}
-	if s.stateStore == nil {
-		s.auditLog.Record(audit.SourceUser, "password_change", u.ID, "user", u.ID.String(), "修改了账号密码", "", nil)
-	}
-	s.recordMemoryAuthEvent("access_token_issued", issued.User.ID, ip, authFlowPasswordChange, "")
 	s.writeRefreshCookieWithTTL(w, r, issued.RefreshToken, issued.RefreshTTL)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"accessToken": issued.AccessToken, "passwordChanged": true})
 }
@@ -1448,13 +1484,13 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var filter problem.ListFilter
-	if raw := r.URL.Query().Get("domainId"); raw != "" {
-		domainID, err := parseDomainID(raw)
+	if raw := r.URL.Query().Get("teamId"); raw != "" {
+		teamID, err := uuid.Parse(raw)
 		if err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
 			return
 		}
-		filter.DomainID = &domainID
+		filter.TeamID = &teamID
 	}
 	if raw := r.URL.Query().Get("ownerId"); raw != "" {
 		ownerID, err := uuid.Parse(raw)
@@ -1544,7 +1580,7 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid problem", nil)
 		return
 	}
-	if !s.domainService.AllowedByDefault(u.ID, domain.GlobalDomainID, domain.PermProblemCreate) {
+	if !s.teamService.AllowedByDefault(u.ID, uuid.Nil, teamModel.PermProblemCreate) {
 		httpx.Fail(w, r, 403, "forbidden", "problem creation is disabled", nil)
 		return
 	}
@@ -1694,8 +1730,6 @@ func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	s.auditLog.Record(audit.SourceProblem, "delete", u.ID, "problem", chi.URLParam(r, "slug"),
-		"删除题目（进入回收站）", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
 func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
@@ -1712,8 +1746,6 @@ func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	s.auditLog.Record(audit.SourceProblem, "restore", u.ID, "problem", restored.Slug,
-		"从回收站恢复题目", input.Reason, nil)
 	httpx.Write(w, r, http.StatusOK, restored)
 }
 
@@ -2060,7 +2092,7 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	if input.TeamID != nil {
 		teamID = *input.TeamID
 	}
-	if !s.domainService.AllowedByDefault(u.ID, domain.GlobalDomainID, domain.PermSubmissionCreate) {
+	if !s.teamService.AllowedByDefault(u.ID, uuid.Nil, teamModel.PermSubmissionCreate) {
 		httpx.Fail(w, r, 403, "forbidden", "submission permission denied", nil)
 		return
 	}
@@ -2136,7 +2168,7 @@ func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
 // as a flat list (unparseable inputs are returned verbatim).
 func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	if s.domainService.HasActiveContestProblem(u.ID, chi.URLParam(r, "slug"), time.Now().UTC()) {
+	if s.teamService.HasActiveContestProblem(u.ID, chi.URLParam(r, "slug"), time.Now().UTC()) {
 		s.writeJudgeError(w, r, judge.ErrContestSubmissionRequired)
 		return
 	}
@@ -2179,12 +2211,12 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err error) {
-	var penalty *domain.ContestPenaltyError
+	var penalty *teamModel.ContestPenaltyError
 	switch {
 	case errors.Is(err, judge.ErrContestSubmissionRequired):
 		httpx.Fail(w, r, http.StatusForbidden, "contest_submission_required", "submit this problem through its active contest", nil)
-	case errors.As(err, &penalty), errors.Is(err, domain.ErrContestNotRunning), errors.Is(err, domain.ErrNotRegistered), errors.Is(err, domain.ErrSubmissionLimit), errors.Is(err, domain.ErrContestNotFound), errors.Is(err, domain.ErrForbidden):
-		s.writeDomainError(w, r, err)
+	case errors.As(err, &penalty), errors.Is(err, teamModel.ErrContestNotRunning), errors.Is(err, teamModel.ErrNotRegistered), errors.Is(err, teamModel.ErrSubmissionLimit), errors.Is(err, teamModel.ErrContestNotFound), errors.Is(err, teamModel.ErrForbidden):
+		s.writeTeamError(w, r, err)
 	case errors.Is(err, judge.ErrUnsupportedLanguage):
 		httpx.Fail(w, r, http.StatusBadRequest, "unsupported_language", "language not supported by this problem", nil)
 	case errors.Is(err, judge.ErrProblemNotReady):

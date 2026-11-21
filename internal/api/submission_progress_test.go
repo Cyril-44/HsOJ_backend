@@ -25,7 +25,7 @@ func TestSubmissionEventStreamShowsLiveCasesAndRestoresSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{Slug: "live-task", Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Live fixture"}}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{Slug: "live-task", Branches: []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Live fixture"}}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -47,7 +47,7 @@ func (s *Server) requireEditorVersionMode(next http.Handler, allowRebase bool) h
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		version, err := strconv.Atoi(strings.Trim(r.Header.Get("If-Match"), `"`))
 		if err != nil || version < 1 {
-			httpx.Fail(w, r, 400, "invalid_input", "If-Match must name the current editor revision", nil)
+			httpx.Fail(w, r, 400, "invalid_input", "If-Match must name the current testdata section version", nil)
 			return
 		}
 		receipt := &storage.ProblemWriteReceipt{ExpectedRevision: version, AllowRebase: allowRebase}

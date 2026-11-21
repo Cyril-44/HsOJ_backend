@@ -12,7 +12,7 @@ import (
 
 type replyRow struct {
 	Reply    Reply     `json:"reply"`
-	DomainID uuid.UUID `json:"domainId"`
+	TeamID   uuid.UUID `json:"teamId"`
 	TargetID uuid.UUID `json:"targetId"`
 }
 
@@ -102,7 +102,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 			if err != nil {
 				return err
 			}
-			reply := &storedReply{Reply: value.Reply, domainID: value.DomainID, targetID: value.TargetID}
+			reply := &storedReply{Reply: value.Reply, teamID: value.TeamID, targetID: value.TargetID}
 			target.items[reply.ID] = reply
 			target.order[reply.targetID] = append(target.order[reply.targetID], reply.ID)
 			if reply.Floor > target.nextFloor[reply.targetID] {
@@ -214,7 +214,7 @@ func (s *Service) databaseRows() []store.Row {
 			table, revisionTable = "content.floors", "content.floor_revisions"
 		}
 		for id, reply := range target.items {
-			add(table, reply.targetID.String(), id.String(), replyRow{reply.Reply, reply.domainID, reply.targetID})
+			add(table, reply.targetID.String(), id.String(), replyRow{reply.Reply, reply.teamID, reply.targetID})
 			for _, r := range reply.revisions {
 				add(revisionTable, id.String(), r.ID.String(), r)
 			}

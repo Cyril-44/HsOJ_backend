@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	contract "hsoj/api"
 )
 
 var ErrInvalid = errors.New("invalid recaptcha settings")
 var ErrConflict = errors.New("settings changed; reload before saving")
-var ErrNotFound = errors.New("settings revision not found")
 
 type Revision struct {
 	ID         uuid.UUID       `json:"id"`
@@ -25,141 +25,133 @@ type Revision struct {
 	CreatedAt  time.Time       `json:"createdAt"`
 }
 type Service struct {
-	db       *sql.DB
-	mu       sync.Mutex
-	fixtures []Revision
+	db      *sql.DB
+	mu      sync.Mutex
+	current Revision
 }
 
 func New(db *sql.DB) *Service { return &Service{db: db} }
-func Initial() Revision       { return Revision{Enabled: Defaults(), Reason: "initial configuration"} }
-func readRevision(row interface{ Scan(...any) error }) (Revision, error) {
-	var r Revision
-	var raw []byte
-	err := row.Scan(&r.ID, &r.RevisionNo, &raw, &r.ChangedBy, &r.Reason, &r.CreatedAt)
-	if err != nil {
-		return r, err
+
+func operationDefaults() map[string]bool {
+	defaults := map[string]bool{}
+	for _, operation := range contract.Catalog() {
+		if operation.Captcha != nil {
+			defaults[operation.OperationID] = operation.Captcha.DefaultEnabled
+		}
 	}
-	err = json.Unmarshal(raw, &r.Enabled)
-	return r, err
+	return defaults
 }
 
-// normalizeEnabled projects persisted revisions onto the current server-owned
-// catalog. Missing operations inherit their defaults; retired operation IDs no
-// longer participate in policy writes or restore operations.
+func Defaults() map[string]bool { return operationDefaults() }
+
+func Initial() Revision {
+	return Revision{ID: uuid.New(), RevisionNo: 1, Enabled: operationDefaults(), ChangedBy: uuid.Nil, Reason: "initial configuration", CreatedAt: time.Now().UTC()}
+}
+
+// normalizeEnabled accepts the old regex-catalog keys during deployment
+// migration and projects them onto stable operation IDs. New writes only
+// contain operation IDs.
 func normalizeEnabled(enabled map[string]bool) map[string]bool {
-	defaults := Defaults()
+	defaults := operationDefaults()
 	normalized := make(map[string]bool, len(defaults))
-	for id, fallback := range defaults {
-		value, ok := enabled[id]
-		if !ok {
-			value = fallback
+	for _, operation := range contract.Catalog() {
+		if operation.Captcha == nil {
+			continue
 		}
-		normalized[id] = value
+		value, ok := enabled[operation.OperationID]
+		if !ok && operation.LegacyCaptchaID != "" {
+			value, ok = enabled[operation.LegacyCaptchaID]
+		}
+		if !ok {
+			value = defaults[operation.OperationID]
+		}
+		normalized[operation.OperationID] = value
 	}
 	return normalized
 }
 
 const columns = `id,revision_no,enabled,changed_by,reason,created_at`
 
+func readRevision(row interface{ Scan(...any) error }) (Revision, error) {
+	var revision Revision
+	var raw []byte
+	err := row.Scan(&revision.ID, &revision.RevisionNo, &raw, &revision.ChangedBy, &revision.Reason, &revision.CreatedAt)
+	if err != nil {
+		return revision, err
+	}
+	err = json.Unmarshal(raw, &revision.Enabled)
+	if err == nil {
+		revision.Enabled = normalizeEnabled(revision.Enabled)
+	}
+	return revision, err
+}
+
 func (s *Service) Current(ctx context.Context) (Revision, error) {
 	if s.db != nil {
-		r, err := readRevision(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM auth.recaptcha_settings ORDER BY revision_no DESC LIMIT 1`))
+		revision, err := readRevision(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM auth.recaptcha_settings LIMIT 1`))
 		if err == sql.ErrNoRows {
-			return Initial(), nil
+			initial := Initial()
+			raw, marshalErr := json.Marshal(initial.Enabled)
+			if marshalErr != nil {
+				return Revision{}, marshalErr
+			}
+			_, insertErr := s.db.ExecContext(ctx, `INSERT INTO auth.recaptcha_settings(`+columns+`) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(singleton) DO NOTHING`, initial.ID, initial.RevisionNo, raw, initial.ChangedBy, initial.Reason, initial.CreatedAt)
+			if insertErr != nil {
+				return Revision{}, insertErr
+			}
+			return readRevision(s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM auth.recaptcha_settings LIMIT 1`))
 		}
-		if err == nil {
-			r.Enabled = normalizeEnabled(r.Enabled)
-		}
-		return r, err
+		return revision, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.fixtures) == 0 {
-		return Initial(), nil
+	if s.current.RevisionNo == 0 {
+		s.current = Initial()
 	}
-	r := copyRevision(s.fixtures[len(s.fixtures)-1])
-	r.Enabled = normalizeEnabled(r.Enabled)
-	return r, nil
+	return copyRevision(s.current), nil
 }
-func copyRevision(r Revision) Revision {
-	m := map[string]bool{}
-	for k, v := range r.Enabled {
-		m[k] = v
+
+func copyRevision(revision Revision) Revision {
+	revision.Enabled = normalizeEnabled(revision.Enabled)
+	return revision
+}
+
+func validateEnabled(enabled map[string]bool) bool {
+	defaults := operationDefaults()
+	if len(enabled) != len(defaults) {
+		return false
 	}
-	r.Enabled = m
-	return r
-}
-func (s *Service) History(ctx context.Context) ([]Revision, error) {
-	if s.db == nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		out := []Revision{}
-		for i := len(s.fixtures) - 1; i >= 0; i-- {
-			out = append(out, copyRevision(s.fixtures[i]))
+	for id := range enabled {
+		if _, ok := defaults[id]; !ok {
+			return false
 		}
-		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM auth.recaptcha_settings ORDER BY revision_no DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Revision{}
-	for rows.Next() {
-		r, err := readRevision(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return true
 }
-func (s *Service) Update(ctx context.Context, actor uuid.UUID, enabled map[string]bool, base int, reason string, restoreID *uuid.UUID) (Revision, error) {
-	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
+
+// Update changes the singleton policy row after comparing the caller's base
+// revision. The revision number is monotonic; prior values are retained only
+// in audit events where configured, not as a settings history table.
+func (s *Service) Update(ctx context.Context, actor uuid.UUID, enabled map[string]bool, base int, reason string) (Revision, error) {
+	if strings.TrimSpace(reason) == "" || len(reason) > 2048 || !validateEnabled(enabled) {
 		return Revision{}, ErrInvalid
 	}
-	if restoreID == nil {
-		d := Defaults()
-		if len(enabled) != len(d) {
-			return Revision{}, ErrInvalid
-		}
-		for k := range enabled {
-			if _, ok := d[k]; !ok {
-				return Revision{}, ErrInvalid
-			}
-		}
-	}
+	enabled = normalizeEnabled(enabled)
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if base != len(s.fixtures) {
+		if s.current.RevisionNo == 0 {
+			s.current = Initial()
+		}
+		current := s.current.RevisionNo
+		if current != base {
 			return Revision{}, ErrConflict
 		}
-		if restoreID != nil {
-			found := false
-			for _, r := range s.fixtures {
-				if r.ID == *restoreID {
-					enabled = normalizeEnabled(r.Enabled)
-					found = true
-					break
-				}
-			}
-			if !found {
-				return Revision{}, ErrNotFound
-			}
-		}
-		if len(s.fixtures) == 0 {
-			initial := Initial()
-			initial.ID = uuid.New()
-			initial.RevisionNo = 1
-			initial.CreatedAt = time.Now().UTC()
-			s.fixtures = append(s.fixtures, initial)
-			base = 1
-		}
-		r := copyRevision(Revision{uuid.New(), base + 1, enabled, actor, strings.TrimSpace(reason), time.Now().UTC()})
-		s.fixtures = append(s.fixtures, r)
-		return copyRevision(r), nil
+		revision := Revision{ID: uuid.New(), RevisionNo: current + 1, Enabled: enabled, ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: time.Now().UTC()}
+		s.current = copyRevision(revision)
+		return revision, nil
 	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Revision{}, err
@@ -169,43 +161,36 @@ func (s *Service) Update(ctx context.Context, actor uuid.UUID, enabled map[strin
 		return Revision{}, err
 	}
 	var current int
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM auth.recaptcha_settings`).Scan(&current); err != nil {
+	err = tx.QueryRowContext(ctx, `SELECT revision_no FROM auth.recaptcha_settings LIMIT 1 FOR UPDATE`).Scan(&current)
+	if err == sql.ErrNoRows {
+		initial := Initial()
+		initialJSON, marshalErr := json.Marshal(initial.Enabled)
+		if marshalErr != nil {
+			return Revision{}, marshalErr
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO auth.recaptcha_settings(`+columns+`) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(singleton) DO NOTHING`, initial.ID, initial.RevisionNo, initialJSON, initial.ChangedBy, initial.Reason, initial.CreatedAt); err != nil {
+			return Revision{}, err
+		}
+		if err = tx.QueryRowContext(ctx, `SELECT revision_no FROM auth.recaptcha_settings LIMIT 1 FOR UPDATE`).Scan(&current); err != nil {
+			return Revision{}, err
+		}
+	} else if err != nil {
 		return Revision{}, err
 	}
-	if base != current {
+	if current != base {
 		return Revision{}, ErrConflict
 	}
-	action := "recaptcha_settings_update"
-	if restoreID != nil {
-		old, err := readRevision(tx.QueryRowContext(ctx, `SELECT `+columns+` FROM auth.recaptcha_settings WHERE id=$1`, *restoreID))
-		if err == sql.ErrNoRows {
-			return Revision{}, ErrNotFound
-		}
-		if err != nil {
-			return Revision{}, err
-		}
-		enabled = old.Enabled
-		enabled = normalizeEnabled(enabled)
-		action = "recaptcha_settings_restore"
-	}
-	if current == 0 {
-		initial := Initial()
-		raw, _ := json.Marshal(initial.Enabled)
-		if _, err = tx.ExecContext(ctx, `INSERT INTO auth.recaptcha_settings(`+columns+`) VALUES($1,1,$2,$3,$4,$5)`, uuid.New(), raw, uuid.Nil, initial.Reason, time.Now().UTC()); err != nil {
-			return Revision{}, err
-		}
-		current = 1
-	}
-	r := Revision{uuid.New(), current + 1, enabled, actor, strings.TrimSpace(reason), time.Now().UTC()}
+	revision := Revision{ID: uuid.New(), RevisionNo: current + 1, Enabled: enabled, ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: time.Now().UTC()}
 	raw, err := json.Marshal(enabled)
 	if err != nil {
 		return Revision{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO auth.recaptcha_settings(`+columns+`) VALUES($1,$2,$3,$4,$5,$6)`, r.ID, r.RevisionNo, raw, actor, r.Reason, r.CreatedAt); err != nil {
+	_, err = tx.ExecContext(ctx, `UPDATE auth.recaptcha_settings SET id=$1,revision_no=$2,enabled=$3,changed_by=$4,reason=$5,created_at=$6`, revision.ID, revision.RevisionNo, raw, actor, revision.Reason, revision.CreatedAt)
+	if err != nil {
 		return Revision{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'admin',$2,$3,'recaptcha_settings',$4,'reCAPTCHA verification policy',$5,jsonb_build_object('revisionNo',$6::int))`, uuid.New(), action, actor, r.ID.String(), r.Reason, r.RevisionNo); err != nil {
+	if err = tx.Commit(); err != nil {
 		return Revision{}, err
 	}
-	return r, tx.Commit()
+	return revision, nil
 }

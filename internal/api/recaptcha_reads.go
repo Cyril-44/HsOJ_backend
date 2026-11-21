@@ -9,7 +9,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 	"hsoj/internal/platform/httpx"
-	"hsoj/internal/recaptcha"
 )
 
 type readProof struct {
@@ -63,10 +62,14 @@ func (s *Server) recaptchaReadProof(w http.ResponseWriter, r *http.Request) {
 // Category-dependent file gates retain the asset exemption after authorization.
 func (s *Server) protectApiRecaptcha(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		deferredFileGate := path == "/files" || path == "/files/upload" || path == "/files/import" || (r.Method == "GET" && strings.HasSuffix(path, "/raw"))
-		if op := recaptcha.Match(r.Method, path); op != nil && !deferredFileGate {
-			s.requireRecaptcha(op.Action, op.Version == 3)(next).ServeHTTP(w, r)
+		operation, ok := requestOperation(r)
+		route := chi.RouteContext(r.Context())
+		if route != nil && route.RoutePattern() != "" && !ok {
+			httpx.Fail(w, r, http.StatusServiceUnavailable, "recaptcha_policy_unavailable", "request operation is missing from the verification catalog", nil)
+			return
+		}
+		if ok && operation.Captcha != nil && operation.Captcha.Availability != "conditional" {
+			s.requireRecaptcha(operation.Captcha.Action, operation.Captcha.Version == 3)(next).ServeHTTP(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)

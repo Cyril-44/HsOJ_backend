@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 var (
@@ -35,8 +35,8 @@ var (
 
 // Permissions is the domain evaluation surface; *domain.Service satisfies it.
 type Permissions interface {
-	Authorized(actor, domainID uuid.UUID, permission domain.Permission) bool
-	AllowedByDefault(actor, domainID uuid.UUID, permission domain.Permission) bool
+	Authorized(actor, teamID uuid.UUID, permission teamModel.Permission) bool
+	AllowedByDefault(actor, teamID uuid.UUID, permission teamModel.Permission) bool
 	IsPlatformAdmin(actor uuid.UUID) bool
 }
 
@@ -49,7 +49,7 @@ type Visibility string
 
 const (
 	VisibilityPublic  Visibility = "public"  // visible site-wide
-	VisibilityDomain  Visibility = "domain"  // visible inside the owning domain
+	VisibilityTeam    Visibility = "team"    // visible inside the owning team
 	VisibilityPrivate Visibility = "private" // author only
 )
 
@@ -176,7 +176,7 @@ func validBody(body string) bool {
 }
 
 func validVisibility(v Visibility) bool {
-	return v == VisibilityPublic || v == VisibilityDomain || v == VisibilityPrivate
+	return v == VisibilityPublic || v == VisibilityTeam || v == VisibilityPrivate
 }
 
 func validModerationState(state ModerationState) bool {
@@ -195,7 +195,7 @@ func optionalReason(reason string) bool { return len(strings.TrimSpace(reason)) 
 
 type Post struct {
 	ID                uuid.UUID       `json:"id"`
-	DomainID          uuid.UUID       `json:"domainId"`
+	TeamID            uuid.UUID       `json:"teamId"`
 	AuthorID          uuid.UUID       `json:"authorId"`
 	Slug              string          `json:"slug"`
 	Title             string          `json:"title"`
@@ -224,7 +224,6 @@ type PostRevision struct {
 	RevisionNo int           `json:"revisionNo"`
 	Title      string        `json:"title"`
 	Body       string        `json:"body"`
-	Visibility Visibility    `json:"visibility"`
 	State      RevisionState `json:"state"`
 	ChangedBy  uuid.UUID     `json:"changedBy"`
 	Reason     string        `json:"reason,omitempty"`
@@ -237,7 +236,7 @@ type storedPost struct {
 }
 
 type PostInput struct {
-	DomainID   uuid.UUID
+	TeamID     uuid.UUID
 	Slug       string
 	Title      string
 	Body       string
@@ -271,8 +270,8 @@ func NewService(permissions Permissions, names Names) *Service {
 		names:        names,
 		posts:        map[uuid.UUID]*storedPost{},
 		postBySlug:   map[string]uuid.UUID{},
-		commentStore: newReplyStore(domain.PermBlogModerate, EntityComment),
-		floorStore:   newReplyStore(domain.PermDiscussionModerate, EntityDiscussionPost),
+		commentStore: newReplyStore(teamModel.PermBlogModerate, EntityComment),
+		floorStore:   newReplyStore(teamModel.PermDiscussionModerate, EntityDiscussionPost),
 		discussions:  map[uuid.UUID]*storedDiscussion{},
 	}
 }
@@ -292,7 +291,7 @@ type PostSettings struct {
 
 type PostQuery struct {
 	ListQuery
-	DomainID      *uuid.UUID
+	TeamID        *uuid.UUID
 	Visibility    *Visibility
 	CreatedFrom   *time.Time
 	CreatedBefore *time.Time
@@ -322,28 +321,28 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 		!validBody(input.Body) || !validVisibility(input.Visibility) {
 		return Post{}, nil, ErrInvalidInput
 	}
-	if input.DomainID == uuid.Nil {
-		input.DomainID = domain.GlobalDomainID
+	if input.TeamID == uuid.Nil {
+		input.TeamID = uuid.Nil
 	}
 	// Tier gate: personal blogs in the global domain default-allow for active
 	// users (explicit deny overrides still block); team-domain blogs require
 	// the blog.create role bit.
-	if input.DomainID == domain.GlobalDomainID {
-		if !s.permissions.AllowedByDefault(actor, input.DomainID, domain.PermBlogCreate) {
+	if input.TeamID == uuid.Nil {
+		if !s.permissions.AllowedByDefault(actor, input.TeamID, teamModel.PermBlogCreate) {
 			return Post{}, nil, ErrForbidden
 		}
-	} else if !s.permissions.Authorized(actor, input.DomainID, domain.PermBlogCreate) {
+	} else if !s.permissions.Authorized(actor, input.TeamID, teamModel.PermBlogCreate) {
 		return Post{}, nil, ErrForbidden
 	}
 	now := time.Now().UTC()
 	revision := PostRevision{
 		ID: uuid.New(), RevisionNo: 1, Title: input.Title, Body: input.Body,
-		Visibility: input.Visibility, State: StateActive, ChangedBy: actor,
+		State: StateActive, ChangedBy: actor,
 		Reason: "create", CreatedAt: now,
 	}
 	stored := &storedPost{
 		Post: Post{
-			ID: uuid.New(), DomainID: input.DomainID, AuthorID: actor, Slug: input.Slug,
+			ID: uuid.New(), TeamID: input.TeamID, AuthorID: actor, Slug: input.Slug,
 			Title: input.Title, Body: input.Body, Visibility: input.Visibility,
 			ModerationState: ModerationPublished, CurrentRevisionID: revision.ID,
 			RevisionNo: 1, CreatedAt: now, UpdatedAt: now,
@@ -358,7 +357,7 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 	s.posts[stored.ID] = stored
 	s.postBySlug[input.Slug] = stored.ID
 	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionCreate, actor, "create", map[string]any{
-		"visibility": stored.Visibility, "domainId": stored.DomainID,
+		"visibility": stored.Visibility, "teamId": stored.TeamID,
 	})
 	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 }
@@ -427,21 +426,32 @@ func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (P
 	if update.Body != nil {
 		next.Body = *update.Body
 	}
+	visibility := stored.Visibility
 	if update.Visibility != nil {
-		next.Visibility = *update.Visibility
+		visibility = *update.Visibility
 	}
-	if !validTitle(next.Title) || !validBody(next.Body) || !validVisibility(next.Visibility) {
+	if !validTitle(next.Title) || !validBody(next.Body) || !validVisibility(visibility) {
 		return Post{}, nil, ErrInvalidInput
 	}
+	contentChanged := next.Title != stored.Title || next.Body != stored.Body
+	visibilityChanged := visibility != stored.Visibility
+	if !contentChanged && !visibilityChanged {
+		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	}
 	now := time.Now().UTC()
+	stored.Visibility = visibility
+	if !contentChanged {
+		stored.UpdatedAt = now
+		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	}
 	revision := PostRevision{
 		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: next.Title,
-		Body: next.Body, Visibility: next.Visibility, State: StateActive,
+		Body: next.Body, State: StateActive,
 		ChangedBy: actor, Reason: strings.TrimSpace(update.Reason), CreatedAt: now,
 	}
 	stored.revisions[len(stored.revisions)-1].State = StateSuperseded
 	stored.revisions = append(stored.revisions, revision)
-	stored.Title, stored.Body, stored.Visibility = revision.Title, revision.Body, revision.Visibility
+	stored.Title, stored.Body = revision.Title, revision.Body
 	stored.CurrentRevisionID = revision.ID
 	stored.RevisionNo = revision.RevisionNo
 	stored.UpdatedAt = now
@@ -527,7 +537,7 @@ func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []Pos
 	last := stored.revisions[len(stored.revisions)-1]
 	revision := PostRevision{
 		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: last.Title,
-		Body: last.Body, Visibility: last.Visibility, State: StateActive,
+		Body: last.Body, State: StateActive,
 		ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
 	}
 	stored.revisions = append(stored.revisions, revision)
@@ -579,12 +589,12 @@ func (s *Service) RestorePostRevision(actor uuid.UUID, slug string, revisionID u
 		now := time.Now().UTC()
 		revision := PostRevision{
 			ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: historical.Title,
-			Body: historical.Body, Visibility: historical.Visibility, State: StateActive,
+			Body: historical.Body, State: StateActive,
 			ChangedBy: actor, Reason: strings.TrimSpace(reason), CreatedAt: now,
 		}
 		stored.revisions[len(stored.revisions)-1].State = StateSuperseded
 		stored.revisions = append(stored.revisions, revision)
-		stored.Title, stored.Body, stored.Visibility = revision.Title, revision.Body, revision.Visibility
+		stored.Title, stored.Body = revision.Title, revision.Body
 		stored.CurrentRevisionID = revision.ID
 		stored.RevisionNo = revision.RevisionNo
 		stored.DeletedAt = nil
@@ -623,15 +633,15 @@ func (s *Service) ModeratePost(actor uuid.UUID, slug string, state ModerationSta
 	if err != nil {
 		return Post{}, err
 	}
-	if !s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate) {
+	if !s.permissions.Authorized(actor, stored.TeamID, teamModel.PermBlogModerate) {
 		return Post{}, ErrForbidden
+	}
+	if stored.ModerationState == state {
+		return stored.Post, nil
 	}
 	now := time.Now().UTC()
 	stored.ModerationState = state
 	stored.UpdatedAt = now
-	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionModerate, actor, reason, map[string]any{
-		"state": state,
-	})
 	return stored.Post, nil
 }
 
@@ -663,11 +673,11 @@ func (s *Service) SetPostExposure(actor uuid.UUID, slug string, exposed bool, re
 	if !s.permissions.IsPlatformAdmin(actor) {
 		return Post{}, ErrForbidden
 	}
+	if stored.IsGloballyExposed == exposed {
+		return stored.Post, nil
+	}
 	stored.IsGloballyExposed = exposed
 	stored.UpdatedAt = time.Now().UTC()
-	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionExpose, actor, reason, map[string]any{
-		"exposed": exposed,
-	})
 	return stored.Post, nil
 }
 
@@ -709,20 +719,10 @@ func (s *Service) applyPostSettings(actor uuid.UUID, slug string, settings PostS
 	changed := false
 	if settings.Pinned != nil && stored.IsPinned != *settings.Pinned {
 		stored.IsPinned = *settings.Pinned
-		action := ActionPin
-		if !*settings.Pinned {
-			action = ActionUnpin
-		}
-		s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, action, actor, settings.Reason, nil)
 		changed = true
 	}
 	if settings.CommentsLocked != nil && stored.CommentsLocked != *settings.CommentsLocked {
 		stored.CommentsLocked = *settings.CommentsLocked
-		action := ActionLock
-		if !*settings.CommentsLocked {
-			action = ActionUnlock
-		}
-		s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, action, actor, settings.Reason, nil)
 		changed = true
 	}
 	if changed {
@@ -819,7 +819,7 @@ func (s *Service) postListableLocked(actor uuid.UUID, stored *storedPost, query 
 	if !s.canReadPostLocked(actor, stored) {
 		return false
 	}
-	if query.DomainID != nil && *query.DomainID != stored.DomainID {
+	if query.TeamID != nil && *query.TeamID != stored.TeamID {
 		return false
 	}
 	if query.AuthorID != uuid.Nil && query.AuthorID != stored.AuthorID {
@@ -845,20 +845,20 @@ func (s *Service) canReadPostLocked(actor uuid.UUID, stored *storedPost) bool {
 	}
 	// Retracted blogs stay visible to their author and moderators only.
 	if stored.DeletedAt != nil {
-		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+		return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermBlogModerate)
 	}
 	if stored.ModerationState != ModerationPublished {
 		// Hidden/removed blogs stay visible to moderators only.
-		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+		return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermBlogModerate)
 	}
 	switch stored.Visibility {
 	case VisibilityPublic:
 		return true
-	case VisibilityDomain:
+	case VisibilityTeam:
 		if stored.IsGloballyExposed {
 			return true
 		}
-		return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogView)
+		return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermBlogView)
 	default:
 		return false
 	}
@@ -868,7 +868,7 @@ func (s *Service) canManagePostLocked(actor uuid.UUID, stored *storedPost) bool 
 	if actor == stored.AuthorID {
 		return true
 	}
-	return s.permissions.Authorized(actor, stored.DomainID, domain.PermBlogModerate)
+	return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermBlogModerate)
 }
 
 func (s *Service) postBySlugLocked(slug string) (*storedPost, error) {

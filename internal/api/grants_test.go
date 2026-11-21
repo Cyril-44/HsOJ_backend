@@ -87,7 +87,7 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	if err := form.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodPost, "/files/upload", body)
+	r := httptest.NewRequest(http.MethodPost, "/personal/files/upload", body)
 	r.Header.Set("Authorization", "Bearer "+editorToken)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	w := httptest.NewRecorder()
@@ -100,7 +100,7 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := doJSON(t, s, http.MethodGet, "/files/"+file.ID+"/raw", editorToken, ""); w.Code != http.StatusOK || w.Body.String() != "private data" {
+	if w := doJSON(t, s, http.MethodGet, "/personal/files/"+file.ID+"/raw", editorToken, ""); w.Code != http.StatusOK || w.Body.String() != "private data" {
 		t.Fatalf("editor file download: %d %s", w.Code, w.Body.String())
 	}
 	// View permission alone must not expose private test files.
@@ -116,7 +116,7 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if w := doJSON(t, s, http.MethodGet, "/files/"+file.ID+"/raw", editorToken, ""); w.Code != http.StatusForbidden {
+	if w := doJSON(t, s, http.MethodGet, "/personal/files/"+file.ID+"/raw", editorToken, ""); w.Code != http.StatusForbidden {
 		t.Fatalf("viewer file download: %d %s", w.Code, w.Body.String())
 	}
 }

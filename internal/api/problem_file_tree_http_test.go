@@ -53,7 +53,8 @@ func TestProblemUploadHistoryChangesStayWithinGroupedOperation(t *testing.T) {
 		}
 	}
 	for _, revision := range grouped {
-		response := doJSON(t, s, http.MethodGet, "/problems/"+slug+"/history/"+revision.ID.String()+"/files", token, "")
+		sectionID := testdataSectionRevisionID(t, s, owner, slug, revision.ID)
+		response := doJSON(t, s, http.MethodGet, "/problems/"+slug+"/history/testdata/"+sectionID.String()+"/files", token, "")
 		if response.Code != http.StatusOK {
 			t.Fatalf("history files: %d %s", response.Code, response.Body.String())
 		}
@@ -163,7 +164,7 @@ func TestProblemFileTreeHTTPOperationsAndSelectedRestore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return snapshot.Version
+		return snapshot.SectionVersions.Testdata
 	}
 	postOperation := func(operation storage.TreeOperation, version int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -254,8 +255,9 @@ func TestProblemFileTreeHTTPOperationsAndSelectedRestore(t *testing.T) {
 		t.Fatalf("delete revision unavailable: %+v %v", deletedHistory, err)
 	}
 	deleteRevision := deletedHistory.Items[0].ID
+	deleteSectionID := testdataSectionRevisionID(t, s, owner, slug, deleteRevision)
 	w = problemTreeHTTPWrite(t, s, http.MethodPost,
-		"/problems/"+slug+"/history/"+deleteRevision.String()+"/files/restore", token, currentVersion(),
+		"/problems/"+slug+"/history/testdata/"+deleteSectionID.String()+"/files/restore", token, currentVersion(),
 		map[string]any{"paths": []string{"cases/input.in"}, "source": "before", "reason": "restore selected fixture"})
 	if w.Code != http.StatusOK {
 		t.Fatalf("selected historical file restore: %d %s", w.Code, w.Body.String())
@@ -287,8 +289,9 @@ func TestProblemFileTreeHTTPOperationsAndSelectedRestore(t *testing.T) {
 		t.Fatalf("foreign fixture history missing: %+v %v", foreignHistory, err)
 	}
 	beforeForeignAttempt := len(s.storageService.ProblemFiles(slug))
+	foreignSectionID := testdataSectionRevisionID(t, s, owner, other, foreignHistory.Items[0].ID)
 	w = problemTreeHTTPWrite(t, s, http.MethodPost,
-		"/problems/"+slug+"/history/"+foreignHistory.Items[0].ID.String()+"/files/restore", token, currentVersion(),
+		"/problems/"+slug+"/history/testdata/"+foreignSectionID.String()+"/files/restore", token, currentVersion(),
 		map[string]any{"paths": []string{"foreign.in"}, "source": "before"})
 	if w.Code != http.StatusNotFound || len(s.storageService.ProblemFiles(slug)) != beforeForeignAttempt {
 		t.Fatalf("foreign history revision crossed problem boundary: %d %s", w.Code, w.Body.String())
@@ -331,18 +334,19 @@ func TestProblemFileTreeHTTPRejectsInvalidHistoryKinds(t *testing.T) {
 	if err := s.storageService.DeleteProblemFiles(context.Background(), owner, slug, []string{input.ID}, "delete fixture", nil); err != nil {
 		t.Fatal(err)
 	}
-	// The published revision belongs to this slug but is not a file-operation
-	// snapshot and must not be accepted as selected-file restore source.
-	detail, err := s.problemService.SystemProblem(slug)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The initial testdata section belongs to this slug but is not a file
+	// operation and must not be accepted as a selected-file restore source.
 	version, err := s.problemService.Editor(owner, slug)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sectionHistory, err := s.problemService.SectionHistory(owner, slug, "testdata", 1, 20)
+	if err != nil || len(sectionHistory.Items) == 0 {
+		t.Fatal("testdata history unavailable", err)
+	}
+	initialSectionID := sectionHistory.Items[len(sectionHistory.Items)-1].ID
 	w := problemTreeHTTPWrite(t, s, http.MethodPost,
-		"/problems/"+slug+"/history/"+detail.PublishedRevisionID.String()+"/files/restore", token, version.Version,
+		"/problems/"+slug+"/history/testdata/"+initialSectionID.String()+"/files/restore", token, version.SectionVersions.Testdata,
 		map[string]any{"paths": []string{"input.in"}, "source": "after"})
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("non-file history entry was accepted as file restore source: %d %s", w.Code, w.Body.String())

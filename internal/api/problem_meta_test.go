@@ -21,7 +21,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "stats-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Stats"}}, TypeCode: "traditional",
 		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
-		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestProblemStatsAndMyStatus(t *testing.T) {
 	otherID, _ := fixUser(t, s, "stats-other@hsoj.local")
 	if _, err := s.problemService.CreateProblem(otherID, problem.ProblemInput{
 		Slug: "stats-quiet", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Quiet"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestProblemBankFilter(t *testing.T) {
 	}
 	_, ownerToken := fixUser(t, s, "bankfilter-owner@hsoj.local")
 
-	created := doJSON(t, s, http.MethodPost, "/problem-banks", adminToken,
+	created := doJSON(t, s, http.MethodPost, "/admin/problem-banks", adminToken,
 		`{"slug":"topcoder","displayName":"TopCoder","kind":"local","adapter":"builtin"}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create bank: %d %s", created.Code, created.Body.String())
@@ -246,7 +246,7 @@ func TestProblemBankFilter(t *testing.T) {
 		{"loose-task", ""},
 	} {
 		body := `{"slug":"` + tc.slug + `","branches":[{"branch":"en-US","title":"` + tc.slug + `"}],"typeCode":"traditional",
-			"grants":[{"subjectKind":"domain","subjectId":"00000000-0000-0000-0000-000000000000","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144`
+			"grants":[{"subjectKind":"sitewide","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144`
 		if tc.bankID != "" {
 			body += `,"bankId":"` + tc.bankID + `"`
 		}
@@ -278,7 +278,7 @@ func TestAdminProblemBankManagement(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, userToken := fixUser(t, s, "bankmanage-user@hsoj.local")
-	created := doJSON(t, s, http.MethodPost, "/problem-banks", adminToken, `{"slug":"archive","displayName":"Archive","adapter":"builtin","reason":"initial bank"}`)
+	created := doJSON(t, s, http.MethodPost, "/admin/problem-banks", adminToken, `{"slug":"archive","displayName":"Archive","adapter":"builtin","reason":"initial bank"}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create bank: %d %s", created.Code, created.Body.String())
 	}
@@ -302,7 +302,7 @@ func TestAdminProblemBankManagement(t *testing.T) {
 	if res := doJSON(t, s, http.MethodPatch, "/admin/problem-banks/"+primary.ID.String(), adminToken, `{"isEnabled":false,"reason":"attempt primary disable"}`); res.Code != http.StatusBadRequest {
 		t.Fatalf("primary bank disable must fail: %d %s", res.Code, res.Body.String())
 	}
-	list := doJSON(t, s, http.MethodGet, "/problem-banks", adminToken, "")
+	list := doJSON(t, s, http.MethodGet, "/problems/catalog/banks", adminToken, "")
 	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), `"slug":"archive"`) || !strings.Contains(list.Body.String(), `"isEnabled":false`) {
 		t.Fatalf("disabled bank should remain listed: %d %s", list.Code, list.Body.String())
 	}
@@ -316,7 +316,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "langpin-owner@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "langpin-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "LangPin"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Languages: []problem.ProblemLanguage{
 			{Language: "cpp", Version: "17", Options: "-O2 -march=native", Template: "class X {};"},
 			{Language: "java", Version: "17"},
@@ -379,7 +379,7 @@ func TestProblemLanguagePinning(t *testing.T) {
 	} {
 		if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 			Slug: "langpin-bad-" + name, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Bad"}}, TypeCode: "traditional",
-			Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+			Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 			Languages: langs,
 		}); err == nil {
 			t.Fatalf("%s languages must be rejected", name)

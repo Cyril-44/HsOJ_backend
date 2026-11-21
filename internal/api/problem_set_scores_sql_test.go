@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLProblemSetScores(t *testing.T) {
@@ -28,17 +28,17 @@ func TestSQLProblemSetScores(t *testing.T) {
 	if _, err := s.stateStore.DB.Exec(`UPDATE auth.users SET role='admin' WHERE id=$1`, admin); err != nil {
 		t.Fatal(err)
 	}
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "score fixture", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "score fixture", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.domainService.JoinByUUID(member, team.ID, "", ""); err != nil {
+	if _, err = s.teamService.JoinByUUID(member, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.domainService.JoinByUUID(departed, team.ID, "", ""); err != nil {
+	if _, err = s.teamService.JoinByUUID(departed, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.stateStore.DB.Exec(`UPDATE domain.members SET deleted_at=now() WHERE parent_id=$1 AND id=$2`, team.ID.String(), departed.String()); err != nil {
+	if _, err = s.stateStore.DB.Exec(`UPDATE team.members SET deleted_at=now() WHERE parent_id=$1 AND id=$2`, team.ID.String(), departed.String()); err != nil {
 		t.Fatal(err)
 	}
 	p1, err := s.problemService.CreateProblem(owner, problem.ProblemInput{Slug: "set-score-a-" + uuid.NewString()[:8], Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "A"}}, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144, Grants: testProblemGrants(true, uuid.Nil)})

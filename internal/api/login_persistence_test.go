@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -127,7 +126,7 @@ func TestRefreshRetriesUseTheSameCookieAndLogoutRevokesIt(t *testing.T) {
 	}
 }
 
-func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
+func TestLoginSettingsCurrentValueAndSessionSurviveRestart(t *testing.T) {
 	s := loginPersistenceServer()
 	admin, access, _ := s.auth.Register("settings@example.com", "password1234", "Admin")
 	_, plain := fixUser(t, s, "plain-settings@example.com")
@@ -135,7 +134,7 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 	if initial.PersistenceDays != 30 {
 		t.Fatal("default persistence must be 30 days")
 	}
-	for _, path := range []string{"/admin/auth/settings", "/admin/auth/settings/revisions"} {
+	for _, path := range []string{"/admin/auth/settings"} {
 		if record := doJSON(t, s, http.MethodGet, path, plain, ""); record.Code != http.StatusForbidden {
 			t.Fatal("plain user accessed login settings")
 		}
@@ -156,29 +155,8 @@ func TestLoginSettingsHistoryAndSessionSurviveRestart(t *testing.T) {
 	}
 	refresh = w.Result().Cookies()[0]
 	restarted := s // SQL restart coverage lives in ci/integration/sessions_test.go.
-	w = doJSON(t, restarted, http.MethodPost, "/admin/auth/settings/revisions/"+initial.ID.String()+"/restore", access, `{"expectedRevision":2,"reason":"restore defaults"}`)
+	w = doJSON(t, restarted, http.MethodPatch, "/admin/auth/settings", access, `{"persistenceDays":30,"registrationEnabled":true,"expectedRevision":2,"reason":"restore defaults"}`)
 	if w.Code != http.StatusOK || restarted.auth.LoginSettings().PersistenceDays != 30 {
-		t.Fatalf("restore: %d %s", w.Code, w.Body.String())
-	}
-	history := restarted.auth.LoginSettingsHistory()
-	if len(history) != 3 || history[0].RevisionNo != 3 || history[1].PersistenceDays != 7 {
-		t.Fatal("restore rewrote settings history")
-	}
-	w = doJSON(t, restarted, http.MethodGet, "/admin/logs?sources=admin", access, "")
-	var envelope struct {
-		Data struct {
-			Items []struct {
-				Action   string `json:"action"`
-				TargetID string `json:"targetId"`
-			} `json:"items"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
-		t.Fatal(err)
-	}
-	if len(envelope.Data.Items) != 2 ||
-		envelope.Data.Items[0].Action != "login_settings_restore" || envelope.Data.Items[0].TargetID == "" ||
-		envelope.Data.Items[1].Action != "login_settings_update" || envelope.Data.Items[1].TargetID == "" {
-		t.Fatalf("audit history lost across restart: %s", w.Body.String())
+		t.Fatalf("settings update: %d %s", w.Code, w.Body.String())
 	}
 }

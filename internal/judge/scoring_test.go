@@ -48,7 +48,7 @@ func scoredProblems(t *testing.T, service *Service, owner uuid.UUID, slug, probl
 	created, err := store.CreateProblem(owner, problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Scored " + slug}}, TypeCode: problemType,
 		Languages:  append(problem.DefaultProblemLanguages(), problem.ProblemLanguage{Language: "python", Version: "3"}),
-		TypeConfig: typeConfig, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
+		TypeConfig: typeConfig, Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {

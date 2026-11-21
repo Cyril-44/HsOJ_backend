@@ -6,21 +6,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 type AccessSummary struct {
 	Sitewide   bool        `json:"sitewide"`
-	Domains    []uuid.UUID `json:"domains"`
+	Teams      []uuid.UUID `json:"teams"`
 	UserCount  int         `json:"userCount"`
 	HasDenials bool        `json:"hasDenials"`
 }
 
 func (s *Service) matchesScope(actor uuid.UUID, p *storedProblem, f ListFilter) bool {
-	if f.DomainID != nil {
+	if f.TeamID != nil {
 		found := false
 		for _, g := range p.grants {
-			if g.Subject == SubjectDomain && g.SubjectID == *f.DomainID && g.Effect == EffectAllow && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now())) {
+			if g.Subject == SubjectTeam && g.SubjectID == *f.TeamID && g.Effect == EffectAllow && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now())) {
 				found = true
 				break
 			}
@@ -47,7 +47,7 @@ func (s *Service) matchesScope(actor uuid.UUID, p *storedProblem, f ListFilter) 
 		}
 		roles := s.membershipRoles(actor)
 		for _, g := range p.grants {
-			if g.Effect == EffectAllow && !(g.Subject == SubjectDomain && g.SubjectID == uuid.Nil) && grantApplies(g, actor, roles, time.Now()) {
+			if g.Effect == EffectAllow && g.Subject != SubjectSitewide && grantApplies(g, actor, roles, time.Now()) {
 				return true
 			}
 		}
@@ -59,50 +59,50 @@ func (s *Service) matchesScope(actor uuid.UUID, p *storedProblem, f ListFilter) 
 	}
 }
 
-func validDomainRoles(roles []domain.Role) bool {
-	seen := map[domain.Role]bool{}
+func validTeamRoles(roles []teamModel.Role) bool {
+	seen := map[teamModel.Role]bool{}
 	for _, role := range roles {
 		if seen[role] {
 			return false
 		}
 		seen[role] = true
-		if role != domain.RoleMember && role != domain.RoleAdmin && role != domain.RoleSuperAdmin && role != domain.RoleOwner {
+		if role != teamModel.RoleMember && role != teamModel.RoleAdmin && role != teamModel.RoleSuperAdmin && role != teamModel.RoleOwner {
 			return false
 		}
 	}
 	return true
 }
 
-func (s *Service) membershipRoles(actor uuid.UUID) map[uuid.UUID]domain.Role {
+func (s *Service) membershipRoles(actor uuid.UUID) map[uuid.UUID]teamModel.Role {
 	if directory, ok := s.identities.(interface {
-		DomainRolesForUser(uuid.UUID) map[uuid.UUID]domain.Role
+		TeamRolesForUser(uuid.UUID) map[uuid.UUID]teamModel.Role
 	}); ok {
-		return directory.DomainRolesForUser(actor)
+		return directory.TeamRolesForUser(actor)
 	}
-	out := map[uuid.UUID]domain.Role{}
+	out := map[uuid.UUID]teamModel.Role{}
 	if s.identities != nil {
 		for _, id := range s.identities.TeamIDsForUser(actor) {
-			out[id] = domain.RoleMember
+			out[id] = teamModel.RoleMember
 		}
 	}
 	return out
 }
 
-func grantApplies(g Grant, actor uuid.UUID, roles map[uuid.UUID]domain.Role, now time.Time) bool {
+func grantApplies(g Grant, actor uuid.UUID, roles map[uuid.UUID]teamModel.Role, now time.Time) bool {
 	if g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
 		return false
 	}
 	if g.Subject == SubjectUser {
 		return g.SubjectID == actor
 	}
-	if g.Subject != SubjectDomain {
+	if g.Subject == SubjectSitewide {
+		return len(g.TeamRoles) == 0
+	}
+	if g.Subject != SubjectTeam {
 		return false
 	}
-	if g.SubjectID == domain.GlobalDomainID {
-		return len(g.DomainRoles) == 0
-	}
 	role, member := roles[g.SubjectID]
-	return member && (len(g.DomainRoles) == 0 || slices.Contains(g.DomainRoles, role))
+	return member && (len(g.TeamRoles) == 0 || slices.Contains(g.TeamRoles, role))
 }
 
 func (s *Service) explicitDenialLocked(actor uuid.UUID, p *storedProblem, permission Permission) bool {
@@ -119,8 +119,8 @@ func (s *Service) explicitDenialLocked(actor uuid.UUID, p *storedProblem, permis
 }
 
 func (s *Service) accessSummaryLocked(p *storedProblem) *AccessSummary {
-	out := &AccessSummary{Domains: []uuid.UUID{}}
-	domains, users := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+	out := &AccessSummary{Teams: []uuid.UUID{}}
+	teams, users := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
 	for _, g := range p.grants {
 		if g.ExpiresAt != nil && !g.ExpiresAt.After(time.Now()) {
 			continue
@@ -129,27 +129,25 @@ func (s *Service) accessSummaryLocked(p *storedProblem) *AccessSummary {
 			out.HasDenials = true
 			continue
 		}
-		if g.Subject == SubjectDomain {
-			if g.SubjectID == domain.GlobalDomainID {
-				out.Sitewide = true
-			} else {
-				domains[g.SubjectID] = true
-			}
+		if g.Subject == SubjectSitewide {
+			out.Sitewide = true
+		} else if g.Subject == SubjectTeam {
+			teams[g.SubjectID] = true
 		} else if g.Subject == SubjectUser && g.SubjectID != p.OwnerID {
 			users[g.SubjectID] = true
 		}
 	}
-	// A root-domain view denial excludes every regular user.
+	// A sitewide view denial excludes every regular user.
 	for _, g := range p.grants {
-		if g.Subject == SubjectDomain && g.SubjectID == domain.GlobalDomainID && g.Effect == EffectDeny && g.Permission == PermissionView && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now())) {
+		if g.Subject == SubjectSitewide && g.Effect == EffectDeny && g.Permission == PermissionView && (g.ExpiresAt == nil || g.ExpiresAt.After(time.Now())) {
 			out.Sitewide = false
-			domains, users = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+			teams, users = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
 		}
 	}
-	for id := range domains {
-		out.Domains = append(out.Domains, id)
+	for id := range teams {
+		out.Teams = append(out.Teams, id)
 	}
-	slices.SortFunc(out.Domains, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+	slices.SortFunc(out.Teams, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
 	out.UserCount = len(users)
 	return out
 }

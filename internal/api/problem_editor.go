@@ -52,38 +52,50 @@ func (s *Server) problemHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.Write(w, r, 200, data)
 }
-func (s *Server) problemHistoryDetail(w http.ResponseWriter, r *http.Request) {
+
+func (s *Server) problemSectionHistory(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
-	id, err := uuid.Parse(chi.URLParam(r, "revisionId"))
-	if err != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid revision ID", nil)
-		return
-	}
-	data, err := s.problemService.HistoryDetail(actor.ID, chi.URLParam(r, "slug"), id)
+	page, size := parsePageParams(r, 20, 100)
+	data, err := s.problemService.SectionHistory(actor.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "section"), page, size)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, 200, data)
+	httpx.Write(w, r, http.StatusOK, data)
 }
-func (s *Server) restoreProblemHistory(w http.ResponseWriter, r *http.Request) {
+
+func (s *Server) problemSectionHistoryDetail(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "revisionId"))
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid revision ID", nil)
+		return
+	}
+	data, err := s.problemService.SectionHistoryDetail(actor.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "section"), id)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, data)
+}
+
+func (s *Server) restoreProblemSection(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "revisionId"))
 	var input struct {
-		ExpectedRevision int      `json:"expectedRevision"`
-		Modules          []string `json:"modules"`
-		Reason           string   `json:"reason"`
+		ExpectedRevision int    `json:"expectedRevision"`
+		Reason           string `json:"reason"`
 	}
 	if err != nil || decode(r, &input) != nil {
-		httpx.Fail(w, r, 400, "invalid_input", "invalid restore request", nil)
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid section restore request", nil)
 		return
 	}
-	data, err := s.problemService.RestoreEditor(actor.ID, chi.URLParam(r, "slug"), id, input.ExpectedRevision, input.Modules, input.Reason)
+	data, err := s.problemService.RestoreSection(actor.ID, chi.URLParam(r, "slug"), chi.URLParam(r, "section"), id, input.ExpectedRevision, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, 200, data)
+	httpx.Write(w, r, http.StatusOK, data)
 }
 func (s *Server) publishProblemEditor(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
@@ -108,6 +120,11 @@ func (s *Server) problemHistoryFiles(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "revisionId"))
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid revision ID", nil)
+		return
+	}
+	id, err = s.problemFileHistorySourceRevision(actor.ID, chi.URLParam(r, "slug"), id)
+	if err != nil {
+		s.writeProblemError(w, r, err)
 		return
 	}
 	revision, prior, err := s.problemService.FileHistoryReferences(actor.ID, chi.URLParam(r, "slug"), id)
@@ -155,4 +172,15 @@ func (s *Server) problemHistoryFiles(w http.ResponseWriter, r *http.Request) {
 		changes = storage.ProblemFileChanges(files, after)
 	}
 	httpx.Write(w, r, 200, map[string]any{"items": files, "changes": changes, "revision": revision.RevisionNo, "source": source})
+}
+
+func (s *Server) problemFileHistorySourceRevision(actor uuid.UUID, slug string, id uuid.UUID) (uuid.UUID, error) {
+	section, err := s.problemService.SectionHistoryDetail(actor, slug, "testdata", id)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if section.SourceRevisionID == uuid.Nil {
+		return uuid.Nil, problem.ErrNotFound
+	}
+	return section.SourceRevisionID, nil
 }

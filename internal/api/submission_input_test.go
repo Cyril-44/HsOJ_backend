@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func answerRequest(t *testing.T, path, token, metadata string, files []judge.AnswerInput) *http.Request {
@@ -44,7 +44,7 @@ func TestAnswerSubmissionMultipartAndPublicFileNames(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "answer-upload@example.com")
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "answer-upload", TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
+		Slug: "answer-upload", TypeCode: "output_only", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:  []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Output files"}},
 		Languages: []problem.ProblemLanguage{}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -101,22 +101,22 @@ func TestAnswerSubmissionMultipartAndPublicFileNames(t *testing.T) {
 			t.Fatalf("invalid batch accepted: %d %s", record.Code, record.Body.String())
 		}
 	}
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Answer team", IsPublic: true, JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "Answer team", IsPublic: true, JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	contest, err := s.domainService.CreateContest(owner, domain.ContestInput{
-		DomainID: team.ID, Name: "Answer contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: domain.FormatFullyOpen,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: created.Slug, Points: 100}},
+	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
+		TeamID: team.ID, Name: "Answer contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: teamModel.FormatFullyOpen,
+		Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: created.Slug, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	participant, participantToken := fixUser(t, s, "answer-contest@example.com")
-	if _, err := s.domainService.JoinByUUID(participant, team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(participant, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(participant, contest.ID); err != nil {
+	if err := s.teamService.Register(participant, contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	contestDetail := doJSON(t, s, http.MethodGet, "/contests/"+contest.ID.String()+"/problems/A", participantToken, "")

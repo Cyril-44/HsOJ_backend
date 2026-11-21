@@ -50,7 +50,7 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 		if p == nil || !s.canLocked(actor, p, PermissionEdit) {
 			return 0, false, ErrNotFound
 		}
-		if expectedRevision > 0 && p.Current().RevisionNo != expectedRevision {
+		if expectedRevision > 0 && p.sectionVersions().Testdata != expectedRevision {
 			return 0, true, nil
 		}
 		r := cloneRevision(p.Current())
@@ -67,7 +67,7 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 		if _, err := s.commitRevisionLocked(actor, p, r); err != nil {
 			return 0, false, err
 		}
-		return r.RevisionNo, false, nil
+		return p.sectionVersions().Testdata, false, nil
 	}
 	if !s.CanInTransaction(tx, actor, slug, PermissionEdit) {
 		return 0, false, ErrNotFound
@@ -80,7 +80,11 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 	if err != nil {
 		return 0, false, err
 	}
-	if expectedRevision > 0 && r.RevisionNo != expectedRevision {
+	var currentSectionVersion int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM problem.section_revisions WHERE problem_id=$1 AND section='testdata'`, problemID).Scan(&currentSectionVersion); err != nil {
+		return 0, false, err
+	}
+	if expectedRevision > 0 && currentSectionVersion != expectedRevision {
 		return 0, true, nil
 	}
 	r.ID = uuid.New()
@@ -99,12 +103,29 @@ func (s *Service) RecordFileRevision(ctx context.Context, tx *sql.Tx, actor uuid
 	if _, err := tx.ExecContext(ctx, `UPDATE problem.problems SET current_revision_id=$2,updated_at=$3 WHERE id=$1`, problemID, r.ID, r.CreatedAt); err != nil {
 		return 0, false, err
 	}
+	var draft any
+	if r.TestdataID != uuid.Nil {
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, `SELECT draft FROM problem.testdata WHERE problem_id=$1 AND id=$2`, problemID, r.TestdataID).Scan(&raw); err == nil {
+			draft = json.RawMessage(raw)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
+	}
+	payload, err := json.Marshal(map[string]any{"testdataRevisionId": r.TestdataID, "fileManifestId": manifest, "draft": draft})
+	if err != nil {
+		return 0, false, err
+	}
+	sectionVersion := currentSectionVersion + 1
+	if _, err := tx.ExecContext(ctx, `INSERT INTO problem.section_revisions(id,problem_id,section,revision_no,source_revision_id,created_by,reason,created_at,data) VALUES($1,$2,'testdata',$3,$4,$5,$6,$7,$8)`, uuid.New(), problemID, sectionVersion, r.ID, actor, reason, r.CreatedAt, payload); err != nil {
+		return 0, false, err
+	}
 	before, _ := json.Marshal(map[string]any{"currentRevisionId": head})
 	after, _ := json.Marshal(map[string]any{"currentRevisionId": r.ID})
 	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason) VALUES($1,'problem.problems','',$2,$3,$4,$5,$6,$7)`, operation, problemID.String(), before, after, actor, r.Action, reason); err != nil {
 		return 0, false, err
 	}
-	return r.RevisionNo, false, nil
+	return sectionVersion, false, nil
 }
 
 func (s *Service) CurrentFileManifest(slug string) uuid.UUID {

@@ -1,11 +1,15 @@
 package problem
 
 import (
+	"database/sql"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
+
+var statementAssetURI = regexp.MustCompile(`/assets/([^\s()<>"']+)`)
 
 // StatementSample keeps input/output verbatim, including empty strings and
 // trailing newlines. Pointers distinguish an empty value from a missing field.
@@ -30,6 +34,94 @@ func (s *Service) SetStatementPDFValidator(validate func(uuid.UUID) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.statementPDFValidator = validate
+}
+
+// SetStatementAttachmentValidator checks each PDF and markdown asset reference
+// against the exact problem binding. allowOwned is true only while creating a
+// new problem; such references must be owned by the creating actor and are
+// bound atomically by StatementAttachmentBinder.
+func (s *Service) SetStatementAttachmentValidator(validate func(actor uuid.UUID, slug string, id uuid.UUID, allowOwned bool) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statementAttachmentValidator = validate
+}
+
+// SetStatementAttachmentBinder persists new-problem asset bindings inside the
+// same transaction as its first revision. tx is nil for in-memory service mode.
+func (s *Service) SetStatementAttachmentBinder(bind func(tx *sql.Tx, actor, problemID uuid.UUID, slug string, ids []uuid.UUID) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statementAttachmentBinder = bind
+}
+
+func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
+	seen := map[uuid.UUID]bool{}
+	ids := []uuid.UUID{}
+	add := func(id uuid.UUID) error {
+		if id == uuid.Nil {
+			return ErrInvalidInput
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		return nil
+	}
+	for _, branch := range branches {
+		if branch.PDFFileID != nil {
+			if err := add(*branch.PDFFileID); err != nil {
+				return nil, err
+			}
+		}
+		texts := []string{branch.Statement}
+		for _, section := range branch.Sections {
+			texts = append(texts, section.Markdown)
+			if section.PDFFileID != nil {
+				if err := add(*section.PDFFileID); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, source := range texts {
+			for _, match := range statementAssetURI.FindAllStringSubmatchIndex(source, -1) {
+				start, end := match[0], match[1]
+				if start > 0 && !strings.ContainsRune(" \t\r\n([=\"'", rune(source[start-1])) {
+					return nil, ErrInvalidInput
+				}
+				rawID := source[match[2]:match[3]]
+				id, err := uuid.Parse(rawID)
+				if err != nil || id.String() != strings.ToLower(rawID) {
+					return nil, ErrInvalidInput
+				}
+				if end < len(source) {
+					after := source[end]
+					if after == '-' || after == '_' || after == '.' || after >= '0' && after <= '9' || after >= 'a' && after <= 'z' || after >= 'A' && after <= 'Z' {
+						return nil, ErrInvalidInput
+					}
+				}
+				if err := add(id); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+func (s *Service) validateStatementAttachments(actor uuid.UUID, slug string, branches []LocalizedContent, allowOwned bool) ([]uuid.UUID, error) {
+	ids, err := statementAttachmentIDs(branches)
+	if err != nil {
+		return nil, err
+	}
+	if s.statementAttachmentValidator == nil {
+		return ids, nil
+	}
+	for _, id := range ids {
+		if err := s.statementAttachmentValidator(actor, slug, id, allowOwned); err != nil {
+			return nil, ErrInvalidInput
+		}
+	}
+	return ids, nil
 }
 
 func (s *Service) normalizeBranches(in []LocalizedContent) ([]LocalizedContent, error) {

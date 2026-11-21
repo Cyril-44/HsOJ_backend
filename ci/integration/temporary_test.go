@@ -9,10 +9,10 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type temporaryObjects map[string]struct {
@@ -65,7 +65,7 @@ func testSQLTemporarySubmission(t *testing.T, inline bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestSQLProblemSubmissionMetricPagesUseCurrentRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestSQLProblemSubmissionMetricPagesUseCurrentRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "metric-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Metric pages"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Metric pages"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}

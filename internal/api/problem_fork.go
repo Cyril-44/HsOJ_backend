@@ -9,15 +9,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
+	teamModel "hsoj/internal/team"
 )
 
 func (s *Server) forkProblem(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
-	if !s.domainService.AllowedByDefault(actor.ID, domain.GlobalDomainID, domain.PermProblemCreate) {
+	if !s.teamService.AllowedByDefault(actor.ID, uuid.Nil, teamModel.PermProblemCreate) {
 		httpx.Fail(w, r, 403, "forbidden", "problem creation permission denied", nil)
 		return
 	}

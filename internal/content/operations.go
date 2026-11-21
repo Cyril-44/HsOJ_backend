@@ -130,7 +130,7 @@ func (s *Service) ReplyOperations(store *replyStore, actor, replyID uuid.UUID) (
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.teamID, store.moderatePermission) {
 		return nil, ErrForbidden
 	}
 	return s.operationsForLocked(store.entityType, replyID), nil

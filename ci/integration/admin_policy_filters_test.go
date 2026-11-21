@@ -9,14 +9,15 @@ import (
 
 	"github.com/google/uuid"
 
+	contract "hsoj/api"
 	"hsoj/internal/audit"
 	"hsoj/internal/recaptcha"
 	"hsoj/internal/store"
 )
 
-func TestSQLRecaptchaRevisionsAndHistoryFilters(t *testing.T) {
+func TestSQLRecaptchaCurrentCASAndHistoryFilters(t *testing.T) {
 	if os.Getenv("LIVE_DATABASE_URL") == "" {
-		t.Skip("run with ci/postgres.sh")
+		t.Skip("run with ci/postgres.py isolated LIVE_DATABASE_URL")
 	}
 	db, err := store.Open(os.Getenv("LIVE_DATABASE_URL"))
 	if err != nil {
@@ -31,38 +32,26 @@ func TestSQLRecaptchaRevisionsAndHistoryFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	flags := recaptcha.Defaults()
-	flags["login"] = false
-	saved, err := first.Update(ctx, actor, flags, before.RevisionNo, "SQL configurable operations", nil)
+	login, ok := contract.Match("POST", "/auth/login")
+	if !ok {
+		t.Fatal("login missing from catalog")
+	}
+	flags[login.OperationID] = false
+	saved, err := first.Update(ctx, actor, flags, before.RevisionNo, "SQL configurable operations")
 	if err != nil {
 		t.Fatal(err)
 	}
 	read, err := second.Current(ctx)
-	if err != nil || read.ID != saved.ID || read.Enabled["login"] {
+	if err != nil || read.ID != saved.ID || read.Enabled[login.OperationID] {
 		t.Fatalf("cross-instance policy: %+v %v", read, err)
 	}
-	if _, err = second.Update(ctx, actor, flags, before.RevisionNo, "stale overwrite", nil); !errors.Is(err, recaptcha.ErrConflict) {
+	if _, err = second.Update(ctx, actor, flags, before.RevisionNo, "stale overwrite"); !errors.Is(err, recaptcha.ErrConflict) {
 		t.Fatalf("concurrency: %v", err)
 	}
-	history, err := second.History(ctx)
-	if err != nil || len(history) < 2 {
-		t.Fatalf("baseline not retained: %+v %v", history, err)
+	var rows int
+	if err = db.DB.QueryRow(`SELECT count(*) FROM auth.recaptcha_settings`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("settings rows=%d err=%v", rows, err)
 	}
-	original := history[len(history)-1]
-	restored, err := second.Update(ctx, actor, nil, saved.RevisionNo, "restore default revision", &original.ID)
-	if err != nil || !restored.Enabled["login"] {
-		t.Fatalf("restore: %+v %v", restored, err)
-	}
-	if _, err = db.DB.Exec(`UPDATE auth.recaptcha_settings SET enabled='{}' WHERE id=$1`, saved.ID); err == nil {
-		t.Fatal("immutable policy was updated")
-	}
-	if _, err = db.DB.Exec(`DELETE FROM auth.recaptcha_settings WHERE id=$1`, saved.ID); err == nil {
-		t.Fatal("immutable policy was deleted")
-	}
-	var changes int
-	if err = db.DB.QueryRow(`SELECT count(*) FROM audit.events WHERE actor_id=$1 AND action IN ('recaptcha_settings_update','recaptcha_settings_restore')`, actor).Scan(&changes); err != nil || changes != 2 {
-		t.Fatalf("audit: %d %v", changes, err)
-	}
-
 	at := time.Date(2026, 2, 3, 12, 0, 0, 0, time.UTC)
 	end := at.Add(time.Second)
 	logs := audit.NewWithDB(db.DB)
@@ -84,7 +73,7 @@ func TestSQLRecaptchaRevisionsAndHistoryFilters(t *testing.T) {
 		t.Fatalf("SQL log filters: %+v %d", items, total)
 	}
 	id := uuid.New()
-	for _, table := range []string{"problem.tags", "domain.members", "translate.config"} {
+	for _, table := range []string{"problem.tags", "team.user_overrides", "translate.config"} {
 		_, err = db.DB.Exec(`INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,after_data,actor_id,action,reason,occurred_at) VALUES($1,$2,'',$3,'{}',$4,'SharedCode','whole operation',$5)`, id, table, uuid.NewString(), actor, at)
 		if err != nil {
 			t.Fatal(err)

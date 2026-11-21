@@ -46,7 +46,7 @@ func TestReadOnlyAuthRoutesDoNotRequireCaptcha(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("authenticated read status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	req = httptest.NewRequest(http.MethodGet, "/auth/profile/revisions", nil)
+	req = httptest.NewRequest(http.MethodGet, "/personal/profile/revisions", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 
@@ -62,7 +62,7 @@ func TestIdempotencyKeyReplaysExactWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPatch, "/auth/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
+	request := httptest.NewRequest(http.MethodPatch, "/personal/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Idempotency-Key", "preferences-once")
 	record := httptest.NewRecorder()
@@ -72,7 +72,7 @@ func TestIdempotencyKeyReplaysExactWrite(t *testing.T) {
 		t.Fatalf("first preference write: %d %s", record.Code, record.Body.String())
 	}
 	first := record.Body.String()
-	request = httptest.NewRequest(http.MethodPatch, "/auth/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
+	request = httptest.NewRequest(http.MethodPatch, "/personal/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Idempotency-Key", "preferences-once")
 	record = httptest.NewRecorder()
@@ -81,7 +81,7 @@ func TestIdempotencyKeyReplaysExactWrite(t *testing.T) {
 	if record.Code != http.StatusOK || record.Body.String() != first || record.Header().Get("X-Idempotent-Replay") != "true" {
 		t.Fatalf("idempotent replay: %d %s", record.Code, record.Body.String())
 	}
-	request = httptest.NewRequest(http.MethodPatch, "/auth/preferences", strings.NewReader(`{"preferredLocale":"en-US"}`))
+	request = httptest.NewRequest(http.MethodPatch, "/personal/preferences", strings.NewReader(`{"preferredLocale":"en-US"}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Idempotency-Key", "preferences-once")
 	record = httptest.NewRecorder()
@@ -98,7 +98,7 @@ func TestProfileEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPatch, "/auth/profile", strings.NewReader(`{"displayName":"Updated","bio":"Public bio","signature":"personal signature"}`))
+	req := httptest.NewRequest(http.MethodPatch, "/personal/profile", strings.NewReader(`{"displayName":"Updated","bio":"Public bio","signature":"personal signature"}`))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 
@@ -132,7 +132,7 @@ func TestProfileEndpoints(t *testing.T) {
 		t.Fatalf("public profile exposed private account data: %s", rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/auth/profile/revisions", nil)
+	req = httptest.NewRequest(http.MethodGet, "/personal/profile/revisions", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 
@@ -150,7 +150,7 @@ func TestProfileEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil || len(history.Data.Items) != 2 {
 		t.Fatalf("unexpected profile history: %s (%v)", rec.Body.String(), err)
 	}
-	req = httptest.NewRequest(http.MethodPost, "/auth/profile/revisions/"+history.Data.Items[0].ID+"/restore", strings.NewReader(`{"reason":"restore profile regression"}`))
+	req = httptest.NewRequest(http.MethodPost, "/personal/profile/revisions/"+history.Data.Items[0].ID+"/restore", strings.NewReader(`{"reason":"restore profile regression"}`))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 
@@ -182,7 +182,7 @@ func TestPreferenceAndSecurityEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPatch, "/auth/preferences", strings.NewReader(`{"preferredLocale":"en-US"}`))
+	req := httptest.NewRequest(http.MethodPatch, "/personal/preferences", strings.NewReader(`{"preferredLocale":"en-US"}`))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 
@@ -237,7 +237,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "submission-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Submission"}}, TypeCode: "traditional",
 		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
-		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestSubmissionHistoryResultAndPermissions(t *testing.T) {
 
 	var request *http.Request
 	var record *httptest.ResponseRecorder
-	request = httptest.NewRequest(http.MethodPatch, "/auth/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
+	request = httptest.NewRequest(http.MethodPatch, "/personal/preferences", strings.NewReader(`{"defaultCodeOpen":true}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	record = httptest.NewRecorder()
 
@@ -375,7 +375,7 @@ func TestTeamSubmissionInternalSourceAccess(t *testing.T) {
 	created, err := s.problemService.CreateProblem(owner.ID, problem.ProblemInput{
 		Slug: "team-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}}, TypeCode: "traditional",
 		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
-		Grants:    []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants:    []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)

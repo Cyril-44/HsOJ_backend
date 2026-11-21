@@ -12,8 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
-
-	"hsoj/internal/audit"
 )
 
 func (s *Service) sqlRegisterSession(ctx context.Context, req AuthRequest, email, password, name string) (IssuedSession, error) {
@@ -93,17 +91,23 @@ func (s *Service) sqlRegisterRequest(ctx context.Context, req AuthRequest, email
 	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.profile_revisions(id,user_id,revision_no,data) VALUES($1,$2,1,$3)`, revision.ID, u.ID, raw); err != nil {
 		return IssuedSession{}, err
 	}
+	preferences := PreferencesRevision{
+		ID: uuid.New(), RevisionNo: 1,
+		Preferences: Preferences{PreferredLocale: u.PreferredLocale, DefaultCodeOpen: u.DefaultCodeOpen},
+		ChangedBy:   u.ID, Reason: "register", CreatedAt: profile.UpdatedAt,
+	}
+	raw, err = json.Marshal(preferences)
+	if err != nil {
+		return IssuedSession{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.preference_revisions(id,user_id,revision_no,data) VALUES($1,$2,1,$3)`, preferences.ID, u.ID, raw); err != nil {
+		return IssuedSession{}, err
+	}
 	result := IssuedSession{User: u, AccessToken: s.Refresh(u)}
 	if record {
 		result.RefreshTTL = time.Duration(days) * 24 * time.Hour
 		result.RefreshToken, err = s.insertSessionTx(ctx, tx, u, result.RefreshTTL)
 		if err != nil {
-			return IssuedSession{}, err
-		}
-		if err := insertAuthEvent(ctx, tx, "register_success", u.ID, req, "register", ""); err != nil {
-			return IssuedSession{}, err
-		}
-		if err := insertAuthEvent(ctx, tx, "access_token_issued", u.ID, req, "register", ""); err != nil {
 			return IssuedSession{}, err
 		}
 	}
@@ -124,22 +128,12 @@ func (s *Service) sqlLoginRequest(ctx context.Context, req AuthRequest, email, p
 	loginEmail := strings.ToLower(strings.TrimSpace(email))
 	user, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM auth.users WHERE email=$1`, loginEmail))
 	if errors.Is(err, sql.ErrNoRows) {
-		if record {
-			if auditErr := s.recordLoginFailure(ctx, req); auditErr != nil {
-				return IssuedSession{}, auditErr
-			}
-		}
 		return IssuedSession{}, ErrUnauthorized
 	}
 	if err != nil {
 		return IssuedSession{}, err
 	}
 	if !user.user.IsActive || bcrypt.CompareHashAndPassword(user.hash, []byte(password)) != nil {
-		if record {
-			if auditErr := s.recordLoginFailure(ctx, req); auditErr != nil {
-				return IssuedSession{}, auditErr
-			}
-		}
 		return IssuedSession{}, ErrUnauthorized
 	}
 	verifiedID := user.user.ID
@@ -153,28 +147,12 @@ func (s *Service) sqlLoginRequest(ctx context.Context, req AuthRequest, email, p
 	defer tx.Rollback()
 	locked, err := scanAccount(tx.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM auth.users WHERE id=$1 FOR UPDATE`, verifiedID))
 	if errors.Is(err, sql.ErrNoRows) {
-		if record {
-			if auditErr := insertAuthEvent(ctx, tx, "login_failure", uuid.Nil, req, "login", ""); auditErr != nil {
-				return IssuedSession{}, auditErr
-			}
-			if commitErr := tx.Commit(); commitErr != nil {
-				return IssuedSession{}, commitErr
-			}
-		}
 		return IssuedSession{}, ErrUnauthorized
 	}
 	if err != nil {
 		return IssuedSession{}, err
 	}
 	if !locked.user.IsActive || locked.user.Email != verifiedEmail || locked.user.Email != loginEmail || !bytes.Equal(locked.hash, verifiedHash) {
-		if record {
-			if err := insertAuthEvent(ctx, tx, "login_failure", uuid.Nil, req, "login", ""); err != nil {
-				return IssuedSession{}, err
-			}
-			if err := tx.Commit(); err != nil {
-				return IssuedSession{}, err
-			}
-		}
 		return IssuedSession{}, ErrUnauthorized
 	}
 	user = locked
@@ -189,29 +167,11 @@ func (s *Service) sqlLoginRequest(ctx context.Context, req AuthRequest, email, p
 		if err != nil {
 			return IssuedSession{}, err
 		}
-		if err := insertAuthEvent(ctx, tx, "login_success", user.user.ID, req, "login", ""); err != nil {
-			return IssuedSession{}, err
-		}
-		if err := insertAuthEvent(ctx, tx, "access_token_issued", user.user.ID, req, "login", ""); err != nil {
-			return IssuedSession{}, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return IssuedSession{}, err
 	}
 	return result, nil
-}
-
-func (s *Service) recordLoginFailure(ctx context.Context, req AuthRequest) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := insertAuthEvent(ctx, tx, "login_failure", uuid.Nil, req, "login", ""); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 func (s *Service) sqlRefreshSession(ctx context.Context, req AuthRequest, refreshToken string) (IssuedSession, error) {
@@ -243,35 +203,4 @@ func (s *Service) insertSessionTx(ctx context.Context, tx *sql.Tx, user User, tt
 		return "", err
 	}
 	return token, nil
-}
-
-func insertAuthEvent(ctx context.Context, tx *sql.Tx, action string, actor uuid.UUID, req AuthRequest, flow, rotation string) error {
-	detail := map[string]any{"ip": req.IP, "flow": flow}
-	if rotation != "" {
-		detail["rotation"] = rotation
-	}
-	event := audit.Event{
-		Source: audit.SourceAuth, Action: action, ActorID: actor,
-		Summary: authEventSummary(action), Detail: detail,
-	}
-	if actor != uuid.Nil {
-		event.TargetType = "user"
-		event.TargetID = actor.String()
-	}
-	return audit.InsertTx(ctx, tx, event)
-}
-
-func authEventSummary(action string) string {
-	switch action {
-	case "register_success":
-		return "用户注册成功"
-	case "login_success":
-		return "用户登录成功"
-	case "login_failure":
-		return "用户登录失败"
-	case "access_token_issued":
-		return "已签发访问令牌"
-	default:
-		return "认证事件"
-	}
 }

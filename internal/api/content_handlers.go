@@ -84,18 +84,6 @@ func parseRevisionNo(w http.ResponseWriter, r *http.Request) (int, bool) {
 	return n, true
 }
 
-func optionalDomainID(r *http.Request, name string) (uuid.UUID, bool) {
-	raw := r.URL.Query().Get(name)
-	if raw == "" {
-		return uuid.Nil, false
-	}
-	id, err := parseDomainID(raw)
-	if err != nil {
-		return uuid.Nil, false
-	}
-	return id, true
-}
-
 // ---------------------------------------------------------------------------
 // Blogs
 
@@ -108,8 +96,13 @@ func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", dateErr.Error(), nil)
 		return
 	}
-	if id, ok := optionalDomainID(r, "domainId"); ok {
-		query.DomainID = &id
+	if raw := r.URL.Query().Get("teamId"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
+			return
+		}
+		query.TeamID = &id
 	}
 	if raw := r.URL.Query().Get("visibility"); raw != "" {
 		visibility := content.Visibility(raw)
@@ -126,23 +119,22 @@ func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		DomainID   string `json:"domainId"`
-		Slug       string `json:"slug"`
-		Title      string `json:"title"`
-		Body       string `json:"body"`
-		Visibility string `json:"visibility"`
+		TeamID     *uuid.UUID `json:"teamId"`
+		Slug       string     `json:"slug"`
+		Title      string     `json:"title"`
+		Body       string     `json:"body"`
+		Visibility string     `json:"visibility"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid blog request", nil)
 		return
 	}
-	domainID, err := parseDomainID(input.DomainID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
-		return
+	teamID := uuid.Nil
+	if input.TeamID != nil {
+		teamID = *input.TeamID
 	}
 	post, revisions, err := s.contentService.CreatePost(u.ID, content.PostInput{
-		DomainID: domainID, Slug: input.Slug, Title: input.Title,
+		TeamID: teamID, Slug: input.Slug, Title: input.Title,
 		Body: input.Body, Visibility: content.Visibility(input.Visibility),
 	})
 	if err != nil {
@@ -346,6 +338,9 @@ func (s *Server) getComment(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, id, false) {
+		return
+	}
 	view, err := s.contentService.Comment(u.ID, id)
 	if err != nil {
 		s.writeContentError(w, r, err)
@@ -385,6 +380,9 @@ func (s *Server) deleteComment(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, commentID, false) {
+		return
+	}
 	var input struct {
 		Reason string `json:"reason"`
 	}
@@ -404,6 +402,9 @@ func (s *Server) restoreComment(w http.ResponseWriter, r *http.Request) {
 	commentID, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, commentID, false) {
 		return
 	}
 	var input struct {
@@ -428,6 +429,9 @@ func (s *Server) commentRevisions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, commentID, false) {
+		return
+	}
 	page, size := parsePageParams(r, 20, 100)
 	history, err := s.contentService.ReplyRevisionPage(u.ID, commentID, false, page, size)
 	if err != nil {
@@ -442,6 +446,9 @@ func (s *Server) commentRevision(w http.ResponseWriter, r *http.Request) {
 	id, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid comment id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, id, false) {
 		return
 	}
 	n, ok := parseRevisionNo(w, r)
@@ -470,6 +477,10 @@ func (s *Server) updateReply(w http.ResponseWriter, r *http.Request, run func(ac
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reply id", nil)
 		return
 	}
+	floor := chi.URLParam(r, "discussionId") != ""
+	if !s.requireReplyRouteParent(w, r, u.ID, replyID, floor) {
+		return
+	}
 	var input struct {
 		Body   string `json:"body"`
 		Reason string `json:"reason"`
@@ -491,6 +502,10 @@ func (s *Server) restoreReplyRevision(w http.ResponseWriter, r *http.Request, ru
 	replyID, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reply id", nil)
+		return
+	}
+	floor := chi.URLParam(r, "discussionId") != ""
+	if !s.requireReplyRouteParent(w, r, u.ID, replyID, floor) {
 		return
 	}
 	revisionID, err := uuid.Parse(chi.URLParam(r, "revisionId"))
@@ -525,8 +540,13 @@ func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", dateErr.Error(), nil)
 		return
 	}
-	if id, ok := optionalDomainID(r, "domainId"); ok {
-		query.DomainID = &id
+	if raw := r.URL.Query().Get("teamId"); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
+			return
+		}
+		query.TeamID = &id
 	}
 	if raw := r.URL.Query().Get("pinned"); raw != "" {
 		pinned := raw == "true"
@@ -543,21 +563,20 @@ func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createDiscussion(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		DomainID string `json:"domainId"`
-		Title    string `json:"title"`
-		Body     string `json:"body"`
+		TeamID *uuid.UUID `json:"teamId"`
+		Title  string     `json:"title"`
+		Body   string     `json:"body"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid discussion request", nil)
 		return
 	}
-	domainID, err := parseDomainID(input.DomainID)
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domainId", nil)
-		return
+	teamID := uuid.Nil
+	if input.TeamID != nil {
+		teamID = *input.TeamID
 	}
 	discussion, revisions, err := s.contentService.CreateDiscussion(u.ID, content.DiscussionInput{
-		DomainID: domainID, Title: input.Title, Body: input.Body,
+		TeamID: teamID, Title: input.Title, Body: input.Body,
 	})
 	if err != nil {
 		s.writeContentError(w, r, err)
@@ -816,6 +835,9 @@ func (s *Server) getFloor(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, id, true) {
+		return
+	}
 	view, err := s.contentService.Floor(u.ID, id)
 	if err != nil {
 		s.writeContentError(w, r, err)
@@ -882,6 +904,9 @@ func (s *Server) commentOperations(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid comment id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, replyID, false) {
+		return
+	}
 	operations, err := s.contentService.CommentOperations(u.ID, replyID)
 	if err != nil {
 		s.writeContentError(w, r, err)
@@ -895,6 +920,9 @@ func (s *Server) floorOperations(w http.ResponseWriter, r *http.Request) {
 	replyID, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid floor id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, replyID, true) {
 		return
 	}
 	operations, err := s.contentService.FloorOperations(u.ID, replyID)
@@ -918,6 +946,9 @@ func (s *Server) deleteFloor(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, floorID, true) {
+		return
+	}
 	var input struct {
 		Reason string `json:"reason"`
 	}
@@ -937,6 +968,9 @@ func (s *Server) restoreFloor(w http.ResponseWriter, r *http.Request) {
 	floorID, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, floorID, true) {
 		return
 	}
 	var input struct {
@@ -961,6 +995,9 @@ func (s *Server) floorRevisions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
 		return
 	}
+	if !s.requireReplyRouteParent(w, r, u.ID, floorID, true) {
+		return
+	}
 	page, size := parsePageParams(r, 20, 100)
 	history, err := s.contentService.ReplyRevisionPage(u.ID, floorID, true, page, size)
 	if err != nil {
@@ -975,6 +1012,9 @@ func (s *Server) floorRevision(w http.ResponseWriter, r *http.Request) {
 	id, err := pathUUID(r, "id")
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid floor id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, id, true) {
 		return
 	}
 	n, ok := parseRevisionNo(w, r)
@@ -993,4 +1033,33 @@ func (s *Server) restoreFloorRevision(w http.ResponseWriter, r *http.Request) {
 	s.restoreReplyRevision(w, r, func(actor, id, revisionID uuid.UUID, reason string) (any, error) {
 		return s.contentService.RestoreFloorRevision(actor, id, revisionID, reason)
 	})
+}
+
+// validateReplyRouteParent binds the reply ID to the parent named in the URL.
+// The content service then performs the usual current-parent visibility and
+// mutation checks against that same immutable target.
+func (s *Server) validateReplyRouteParent(r *http.Request, actor, replyID uuid.UUID, floor bool) error {
+	if floor {
+		target, err := uuid.Parse(chi.URLParam(r, "discussionId"))
+		if err != nil {
+			return content.ErrNotFound
+		}
+		if _, err = s.contentService.DiscussionCurrent(actor, target); err != nil {
+			return err
+		}
+		return s.contentService.ReplyBelongsTo(replyID, target, true)
+	}
+	post, err := s.contentService.PostCurrent(actor, chi.URLParam(r, "slug"))
+	if err != nil {
+		return err
+	}
+	return s.contentService.ReplyBelongsTo(replyID, post.ID, false)
+}
+
+func (s *Server) requireReplyRouteParent(w http.ResponseWriter, r *http.Request, actor, replyID uuid.UUID, floor bool) bool {
+	if err := s.validateReplyRouteParent(r, actor, replyID, floor); err != nil {
+		s.writeContentError(w, r, err)
+		return false
+	}
+	return true
 }

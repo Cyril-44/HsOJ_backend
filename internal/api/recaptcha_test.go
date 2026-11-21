@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/storage"
+	teamModel "hsoj/internal/team"
 )
 
 func TestRecaptchaVersionCredentialsAndProxy(t *testing.T) {
@@ -243,8 +243,8 @@ func TestSessionEndpointsCaptchaxExempt(t *testing.T) {
 	}
 }
 
-// domain_admin verifies v3 tokens (the frontend signs v3), /admin users
-// carries the admin v3 policy, and file raw reads are bearer-only.
+// Team profile and admin user reads use their operation-specific v3 actions.
+// Generic raw downloads exempt asset records after category authorization.
 func TestRecaptchaPolicyAlignment(t *testing.T) {
 	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -263,15 +263,15 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 	})
 	sinkBootstrapAdmin(t, s)
 	teamOwnerID, teamOwnerToken := fixUser(t, s, "policy-owner@hsoj.local")
-	team, err := s.domainService.CreateTeam(teamOwnerID, domain.TeamInput{Name: "PolicyTeam", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(teamOwnerID, teamModel.TeamInput{Name: "PolicyTeam", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// PATCH /domains/{id}/profile with a v3 token passes.
-	patch := httptest.NewRequest(http.MethodPatch, "/domains/"+team.ID.String()+"/profile", strings.NewReader(`{"description":"v3 aligned"}`))
+	// PATCH /teams/{teamId}/profile with a v3 token passes.
+	patch := httptest.NewRequest(http.MethodPatch, "/teams/"+team.ID.String()+"/profile", strings.NewReader(`{"description":"v3 aligned","reason":"profile update"}`))
 	patch.Header.Set("Authorization", "Bearer "+teamOwnerToken)
-	patch.Header.Set("X-Recaptcha-Token", "domain_admin")
+	patch.Header.Set("X-Recaptcha-Token", "team_admin")
 	patchRec := httptest.NewRecorder()
 
 	s.Router().ServeHTTP(patchRec, patch)
@@ -304,20 +304,19 @@ func TestRecaptchaPolicyAlignment(t *testing.T) {
 		t.Fatalf("admin without token must fail closed: %d", bareRec.Code)
 	}
 
-	// /files/{id}/raw 下载读取仍为 bearer-only（无验证码）——download-policy
-	// 管理端点已随测试点编辑框的下载策略 UI 移除。
+	// Asset bytes remain exempt after the raw route resolves the file category.
 	owner, fileOwnerToken := fixUser(t, s, "policy-file-owner@hsoj.local")
-	record, err := s.storageService.Put(context.Background(), storage.TestData, owner, "policy-task", "x", "text/plain")
+	record, err := s.storageService.Put(context.Background(), storage.Assets, owner, "", "asset bytes", "text/plain")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := httptest.NewRequest(http.MethodGet, "/files/"+record.ID+"/raw", nil)
+	raw := httptest.NewRequest(http.MethodGet, "/personal/files/"+record.ID+"/raw", nil)
 	raw.Header.Set("Authorization", "Bearer "+fileOwnerToken)
 	rawRec := httptest.NewRecorder()
 
 	s.Router().ServeHTTP(rawRec, raw)
-	if rawRec.Code == http.StatusForbidden && strings.Contains(rawRec.Body.String(), "recaptcha") {
-		t.Fatalf("file raw read must be bearer-only: %d %s", rawRec.Code, rawRec.Body.String())
+	if rawRec.Code != http.StatusOK || rawRec.Body.String() != "asset bytes" {
+		t.Fatalf("asset raw read should remain CAPTCHA-exempt: %d %s", rawRec.Code, rawRec.Body.String())
 	}
 }
 

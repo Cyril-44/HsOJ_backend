@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 // This fixture is intentionally SQL-sized: many historical revisions and ACL
@@ -39,7 +39,7 @@ func TestSQLWorkspaceDirectoryScale(t *testing.T) {
 		return u
 	}
 	owner, reader := register("Scale Owner"), register("Scale Reader")
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(database.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -76,11 +76,11 @@ func TestSQLWorkspaceDirectoryScale(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at)SELECT acl,id,1,$1,'scale audience',now()FROM model_scale`, owner.ID); err != nil {
 		t.Fatal(err)
 	}
-	// 120,000 ACL entries, including irrelevant domains and exact role filters.
-	if _, err := tx.Exec(`CREATE TEMP TABLE model_groups AS SELECT n,gen_random_uuid()::text id FROM generate_series(1,20)n; INSERT INTO domain.domains(parent_id,id,data)SELECT '',id,jsonb_build_object('id',id,'kind','team','name','Scale group')FROM model_groups; INSERT INTO domain.members(parent_id,id,data)SELECT g.id,gen_random_uuid()::text,'"member"'::jsonb FROM model_groups g CROSS JOIN generate_series(1,500);`); err != nil {
+	// 120,000 ACL entries, including irrelevant teams and exact role filters.
+	if _, err := tx.Exec(`CREATE TEMP TABLE model_groups AS SELECT n,gen_random_uuid()::text id FROM generate_series(1,20)n; INSERT INTO team.teams(parent_id,id,data)SELECT '',id,jsonb_build_object('id',id,'name','Scale group')FROM model_groups; INSERT INTO team.members(parent_id,id,data)SELECT g.id,gen_random_uuid()::text,'"member"'::jsonb FROM model_groups g CROSS JOIN generate_series(1,500);`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(`INSERT INTO problem.acl_entries(revision_id,id,domain_id,permission,effect,created_by,created_at)SELECT s.acl,gen_random_uuid(),CASE WHEN g.n=1 THEN '00000000-0000-0000-0000-000000000000'ELSE g.id END,'view','allow',$1,now()FROM model_scale s CROSS JOIN model_groups g`, owner.ID); err != nil {
+	if _, err := tx.Exec(`INSERT INTO problem.acl_entries(revision_id,id,user_id,team_id,sitewide,team_roles,permission,effect,created_by,created_at)SELECT s.acl,gen_random_uuid(),NULL,CASE WHEN g.n=1 THEN NULL ELSE g.id END,g.n=1,CASE WHEN g.n=1 THEN '{}'::text[] ELSE ARRAY['member']::text[] END,'view','allow',$1,now()FROM model_scale s CROSS JOIN model_groups g`, owner.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(`UPDATE problem.problems p SET current_revision_id=s.revision,published_revision_id=s.revision,acl_revision_id=s.acl FROM model_scale s WHERE p.id=s.id`); err != nil {
@@ -89,7 +89,7 @@ func TestSQLWorkspaceDirectoryScale(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.DB.Exec(`ANALYZE problem.problems;ANALYZE problem.revisions;ANALYZE problem.content_versions;ANALYZE problem.acl_entries;ANALYZE domain.members`); err != nil {
+	if _, err := database.DB.Exec(`ANALYZE problem.problems;ANALYZE problem.revisions;ANALYZE problem.content_versions;ANALYZE problem.acl_entries;ANALYZE team.members`); err != nil {
 		t.Fatal(err)
 	}
 	filter := ListFilter{BankID: bank, Scope: "public"}

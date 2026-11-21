@@ -4,13 +4,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	contract "hsoj/api"
 	"hsoj/internal/audit"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/platform/iplocation"
 	"hsoj/internal/storage"
@@ -42,7 +43,7 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	for _, user := range users {
 		ids = append(ids, user.ID)
 	}
-	overrides, defaults, err := s.domainService.PermissionSettingsForUsers(r.Context(), domain.GlobalDomainID, ids)
+	overrides, defaults, err := s.teamService.PermissionSettingsForUsers(r.Context(), uuid.Nil, ids)
 	if err != nil {
 		slog.Error("admin effective permission projection failed", "error", err)
 		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "user list could not be loaded", nil)
@@ -97,18 +98,15 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 500, "internal_error", "password update failed", nil)
 		return
 	}
-	if s.stateStore == nil {
-		s.auditLog.Record(audit.SourceAdmin, "password_reset", actor.ID, "user", target.String(), "管理员修改用户密码", input.Reason, nil)
-	}
 	httpx.Write(w, r, 200, map[string]bool{"passwordChanged": true})
 }
 
 type adminLogItem struct {
-	audit.Event
+	audit.RequestEvent
 	IPLocation *iplocation.Location `json:"ipLocation,omitempty"`
 }
 
-func auditEventIP(event audit.Event) string {
+func requestEventIP(event audit.RequestEvent) string {
 	ip, _ := event.Detail["ip"].(string)
 	return ip
 }
@@ -117,23 +115,103 @@ func auditEventIP(event audit.Event) string {
 // total, optionally filtered to comma-separated source, action, and curated
 // group lists. IP locations are derived only for the returned page.
 func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
-	filter, err := parseLogFilter(r)
+	filter, err := parseRequestLogFilter(r)
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", err.Error(), nil)
 		return
 	}
 	page, pageSize := parsePageParams(r, 50, 100)
-	items, total := s.auditLog.QueryFiltered(filter, page, pageSize)
+	if s.stateStore == nil {
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "database_required", "database is required", nil)
+		return
+	}
+	items, total, err := audit.QueryRequestEvents(r.Context(), s.stateStore.DB, filter, page, pageSize)
+	if err != nil {
+		httpx.Fail(w, r, http.StatusInternalServerError, "database_error", "cannot read operation logs", nil)
+		return
+	}
 	dtoItems := make([]adminLogItem, 0, len(items))
 	for _, item := range items {
-		dto := adminLogItem{Event: item, IPLocation: s.ipLocations.Locate(auditEventIP(item))}
+		dto := adminLogItem{RequestEvent: item, IPLocation: s.ipLocations.Locate(requestEventIP(item))}
 		dtoItems = append(dtoItems, dto)
 	}
+	logCatalog := append(contract.Catalog(), contract.Operation{OperationID: "legacy_event", Family: "legacy"})
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"items": dtoItems, "total": total, "page": page, "pageSize": pageSize,
-		"availableSources": audit.Sources, "availableActions": s.auditLog.ActionOptions(),
-		"availableGroups": audit.Groups,
+		"catalog": logCatalog,
 	})
+}
+
+func (s *Server) auditSettings(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "database_required", "database is required", nil)
+		return
+	}
+	settings, err := audit.LoadSettings(r.Context(), s.stateStore.DB, operationDefaults())
+	if err != nil {
+		httpx.Fail(w, r, 500, "database_error", "cannot read audit settings", nil)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"catalog": contract.Catalog(), "enabled": settings.Enabled, "revisionNo": settings.RevisionNo})
+}
+
+func (s *Server) updateAuditSettings(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		httpx.Fail(w, r, http.StatusServiceUnavailable, "database_required", "database is required", nil)
+		return
+	}
+	var input struct {
+		Catalog    []contract.Operation `json:"catalog"`
+		Enabled    map[string]bool      `json:"enabled"`
+		RevisionNo int64                `json:"revisionNo"`
+	}
+	if decode(r, &input) != nil || input.RevisionNo < 0 || input.Enabled == nil {
+		httpx.Fail(w, r, 400, "invalid_input", "catalog, enabled and revisionNo are required", nil)
+		return
+	}
+	if !samePublicOperationCatalog(input.Catalog, contract.Catalog()) {
+		httpx.Fail(w, r, http.StatusConflict, "catalog_changed", "operation catalog changed; reload and retry", nil)
+		return
+	}
+	known := operationDefaults()
+	for id := range input.Enabled {
+		if _, ok := known[id]; !ok {
+			httpx.Fail(w, r, 400, "invalid_input", "unknown operationId", map[string]any{"operationId": id})
+			return
+		}
+	}
+	for id := range known {
+		if _, ok := input.Enabled[id]; !ok {
+			httpx.Fail(w, r, 400, "invalid_input", "enabled must include every catalog operation", map[string]any{"operationId": id})
+			return
+		}
+	}
+	settings, ok, err := audit.UpdateSettings(r.Context(), s.stateStore.DB, audit.Settings{Enabled: input.Enabled}, input.RevisionNo)
+	if err != nil {
+		httpx.Fail(w, r, 500, "database_error", "cannot update audit settings", nil)
+		return
+	}
+	if !ok {
+		httpx.Fail(w, r, http.StatusConflict, "revision_conflict", "audit settings changed; reload and retry", nil)
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{"catalog": contract.Catalog(), "enabled": settings.Enabled, "revisionNo": settings.RevisionNo})
+}
+
+// LegacyCaptchaID is internal routing metadata and intentionally omitted from
+// JSON. Compare the public catalog fields so a GET/PUT round trip is stable.
+func samePublicOperationCatalog(got, want []contract.Operation) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	public := func(operations []contract.Operation) []contract.Operation {
+		out := append([]contract.Operation(nil), operations...)
+		for i := range out {
+			out[i].LegacyCaptchaID = ""
+		}
+		return out
+	}
+	return reflect.DeepEqual(public(got), public(want))
 }
 
 func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
@@ -165,23 +243,11 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "role must be user, moderator or admin", nil)
 			return
 		}
-		if s.stateStore == nil {
-			s.auditLog.Record(audit.SourceAdmin, "role_change", actor.ID, "user", targetID.String(),
-				"调整用户角色为 "+*input.Role, input.Reason, map[string]any{"role": *input.Role})
-		}
 		slog.Info("admin role changed", "target", targetID, "role", *input.Role, "actor", actor.ID, "reason", input.Reason)
 	} else {
 		if err := s.auth.AdminSetActive(actor.ID, targetID, *input.IsActive, input.Reason); err != nil {
 			httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
 			return
-		}
-		state := "解封用户"
-		if !*input.IsActive {
-			state = "封禁用户"
-		}
-		if s.stateStore == nil {
-			s.auditLog.Record(audit.SourceAdmin, "account_state", actor.ID, "user", targetID.String(),
-				state, input.Reason, map[string]any{"isActive": *input.IsActive})
 		}
 		slog.Info("admin account state changed", "target", targetID, "active", *input.IsActive, "actor", actor.ID, "reason", input.Reason)
 	}

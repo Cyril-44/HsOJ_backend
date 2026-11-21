@@ -8,8 +8,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// Login settings are immutable database revisions. Restoring
-// settings appends a revision; existing cookies expire on their original date.
+// Authentication settings are held as one current row. Each successful CAS
+// increments RevisionNo; the settings table is not a revision history.
 var ErrSettingsConflict = errors.New("authentication settings revision conflict")
 var ErrRegistrationClosed = errors.New("registration is closed")
 
@@ -46,30 +46,16 @@ func (s *Service) LoginSettings() LoginSettingsRevision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initLoginSettingsLocked()
-	return s.loginSettings[len(s.loginSettings)-1]
+	return s.loginSettings
 }
 
 func (s *Service) initLoginSettingsLocked() {
-	if len(s.loginSettings) == 0 {
-		s.loginSettings = []LoginSettingsRevision{{
+	if s.loginSettings.RevisionNo == 0 {
+		s.loginSettings = LoginSettingsRevision{
 			ID: uuid.New(), RevisionNo: 1, PersistenceDays: int(s.refreshTTL / (24 * time.Hour)),
 			RegistrationEnabled: true, Reason: "initial configuration", CreatedAt: time.Now().UTC(),
-		}}
+		}
 	}
-}
-
-func (s *Service) LoginSettingsHistory() []LoginSettingsRevision {
-	if s.db != nil {
-		return s.sqlSettingsHistory()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.initLoginSettingsLocked()
-	out := make([]LoginSettingsRevision, len(s.loginSettings))
-	for i, revision := range s.loginSettings {
-		out[len(out)-1-i] = revision
-	}
-	return out
 }
 
 func (s *Service) UpdateLoginSettings(actor uuid.UUID, input LoginSettingsInput) (LoginSettingsRevision, error) {
@@ -86,40 +72,21 @@ func (s *Service) updateLoginSettingsLocked(actor uuid.UUID, input LoginSettings
 	if acc == nil || !acc.user.IsActive || acc.user.Role != "admin" {
 		return LoginSettingsRevision{}, ErrUnauthorized
 	}
-	if !(input.PersistenceDays > 0 && input.PersistenceDays <= 3650) || strings.TrimSpace(input.Reason) == "" || !validRevisionReason(input.Reason) {
+	if input.PersistenceDays < 1 || input.PersistenceDays > 3650 || strings.TrimSpace(input.Reason) == "" || !validRevisionReason(input.Reason) {
 		return LoginSettingsRevision{}, ErrInvalidProfile
 	}
 	s.initLoginSettingsLocked()
-	if s.loginSettings[len(s.loginSettings)-1].RevisionNo != input.ExpectedRevision {
+	if s.loginSettings.RevisionNo != input.ExpectedRevision {
 		return LoginSettingsRevision{}, ErrSettingsConflict
 	}
 	revision := LoginSettingsRevision{
-		ID: uuid.New(), RevisionNo: len(s.loginSettings) + 1, PersistenceDays: input.PersistenceDays,
-		RegistrationEnabled: input.RegistrationEnabled,
-		ChangedBy:           actor, Reason: strings.TrimSpace(input.Reason), CreatedAt: time.Now().UTC(),
+		ID: uuid.New(), RevisionNo: s.loginSettings.RevisionNo + 1, PersistenceDays: input.PersistenceDays,
+		RegistrationEnabled: input.RegistrationEnabled, ChangedBy: actor,
+		Reason: strings.TrimSpace(input.Reason), CreatedAt: time.Now().UTC(),
 	}
 	s.refreshTTL = time.Duration(input.PersistenceDays) * 24 * time.Hour
-	s.loginSettings = append(s.loginSettings, revision)
+	s.loginSettings = revision
 	return revision, nil
-}
-
-func (s *Service) RestoreLoginSettings(actor, revisionID uuid.UUID, expected int, reason string) (LoginSettingsRevision, error) {
-	if s.db != nil {
-		for _, revision := range s.sqlSettingsHistory() {
-			if revision.ID == revisionID {
-				return s.sqlUpdateSettings(actor, LoginSettingsInput{expected, revision.PersistenceDays, revision.RegistrationEnabled, reason})
-			}
-		}
-		return LoginSettingsRevision{}, ErrInvalidProfile
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, revision := range s.loginSettings {
-		if revision.ID == revisionID {
-			return s.updateLoginSettingsLocked(actor, LoginSettingsInput{expected, revision.PersistenceDays, revision.RegistrationEnabled, reason})
-		}
-	}
-	return LoginSettingsRevision{}, ErrInvalidProfile
 }
 
 func (s *Service) RegistrationEnabled() bool { return s.LoginSettings().RegistrationEnabled }

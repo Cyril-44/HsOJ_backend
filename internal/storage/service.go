@@ -83,14 +83,15 @@ type Service struct {
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
-	files               map[string]*FileRecord
-	drives              map[string]*Drive
-	ownerDrives         map[string]string                // ownerID -> driveID
-	driveSnapshots      map[string]map[int64][]TreeEntry // driveID -> revision -> snapshot (isolated fixtures only)
-	driveHistory        map[string][]DriveHistoryItem    // driveID -> operations (isolated fixtures only)
-	driveShares         map[string]*driveShareState
-	drivePendingUploads map[string]pendingDriveUpload    // isolated fixture fallback; production metadata lives in PostgreSQL
-	problemHistory      map[string][]problemFileSnapshot // isolated fixtures only
+	files                map[string]*FileRecord
+	drives               map[string]*Drive
+	ownerDrives          map[string]string                // ownerID -> driveID
+	driveSnapshots       map[string]map[int64][]TreeEntry // driveID -> revision -> snapshot (isolated fixtures only)
+	driveHistory         map[string][]DriveHistoryItem    // driveID -> operations (isolated fixtures only)
+	driveShares          map[string]*driveShareState
+	drivePendingUploads  map[string]pendingDriveUpload    // isolated fixture fallback; production metadata lives in PostgreSQL
+	problemHistory       map[string][]problemFileSnapshot // isolated fixtures only
+	statementAttachments map[string]map[string]bool       // isolated fixtures only; problem slug -> file id
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for
@@ -104,10 +105,11 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		files: map[string]*FileRecord{}, drives: map[string]*Drive{},
 		ownerDrives:    map[string]string{},
 		driveSnapshots: map[string]map[int64][]TreeEntry{}, driveHistory: map[string][]DriveHistoryItem{},
-		driveShares:         map[string]*driveShareState{},
-		drivePendingUploads: map[string]pendingDriveUpload{},
-		problemHistory:      map[string][]problemFileSnapshot{},
-		durableFallback:     db == nil,
+		driveShares:          map[string]*driveShareState{},
+		drivePendingUploads:  map[string]pendingDriveUpload{},
+		problemHistory:       map[string][]problemFileSnapshot{},
+		statementAttachments: map[string]map[string]bool{},
+		durableFallback:      db == nil,
 	}
 	if s.bucket == "" {
 		s.bucket = DefaultBucket
@@ -156,10 +158,9 @@ func validateDriveSchema(db *sql.DB) error {
 		`SELECT id,drive_id,revision_no,action,actor_id,request_hash,changes FROM storage.drive_operations LIMIT 0`,
 		`SELECT operation_id,owner_id,expected_revision,fingerprint,directory_path,entries,files,expires_at,terminal_hash,terminal_result FROM storage.drive_pending_uploads LIMIT 0`,
 		`SELECT operation_id,entry_id,path,name,kind,file_id,size_bytes,created_at,content_type,checksum,implicit FROM storage.drive_operation_entries LIMIT 0`,
-		`SELECT id,capability_id,drive_id,head_revision_no,created_at FROM storage.drive_shares LIMIT 0`,
-		`SELECT id,share_id,revision_no,actor_id,password_hash,expires_at,revoked_at FROM storage.drive_share_revisions LIMIT 0`,
-		`SELECT revision_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_revision_entries LIMIT 0`,
-		`SELECT revision_id,ordinal,entry_id,path,name,kind,file_count FROM storage.drive_share_revision_selections LIMIT 0`,
+		`SELECT id,capability_id,drive_id,password_hash,expires_at,revoked_at,created_at,updated_at FROM storage.drive_shares LIMIT 0`,
+		`SELECT share_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_files LIMIT 0`,
+		`SELECT share_id,ordinal,entry_id,path,name,kind,file_count FROM storage.drive_share_selections LIMIT 0`,
 		`SELECT share_id,client_key,window_started_at,failed_attempts FROM storage.drive_share_rate_limits LIMIT 0`,
 	}
 	for _, query := range queries {
@@ -171,23 +172,23 @@ func validateDriveSchema(db *sql.DB) error {
 			return fmt.Errorf("initialize personal drive schema: %w", err)
 		}
 	}
-	var canUpdateDrives, canWriteOperations, canWriteEntries, canUpdateShares, canWriteShareRevisions, canWriteShareEntries, canWriteSelections, canUpdateShareLimits, canInsertPending, canUpdatePending, canDeletePending bool
+	var canUpdateDrives, canWriteOperations, canWriteEntries, canInsertShares, canUpdateShares, canWriteShareFiles, canWriteSelections, canUpdateShareLimits, canInsertPending, canUpdatePending, canDeletePending bool
 	if err := db.QueryRow(`SELECT
 	 has_table_privilege(current_user,'storage.drives','UPDATE'),
 	 has_table_privilege(current_user,'storage.drive_operations','INSERT'),
 	 has_table_privilege(current_user,'storage.drive_operation_entries','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_shares','INSERT'),
 	 has_table_privilege(current_user,'storage.drive_shares','UPDATE'),
-	 has_table_privilege(current_user,'storage.drive_share_revisions','INSERT'),
-	 has_table_privilege(current_user,'storage.drive_share_revision_entries','INSERT'),
-	 has_table_privilege(current_user,'storage.drive_share_revision_selections','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_share_files','INSERT'),
+	 has_table_privilege(current_user,'storage.drive_share_selections','INSERT'),
 	 has_table_privilege(current_user,'storage.drive_share_rate_limits','UPDATE'),
 	 has_table_privilege(current_user,'storage.drive_pending_uploads','INSERT'),
 	 has_table_privilege(current_user,'storage.drive_pending_uploads','UPDATE'),
 	 has_table_privilege(current_user,'storage.drive_pending_uploads','DELETE')`).Scan(
-		&canUpdateDrives, &canWriteOperations, &canWriteEntries, &canUpdateShares, &canWriteShareRevisions, &canWriteShareEntries, &canWriteSelections, &canUpdateShareLimits, &canInsertPending, &canUpdatePending, &canDeletePending); err != nil {
+		&canUpdateDrives, &canWriteOperations, &canWriteEntries, &canInsertShares, &canUpdateShares, &canWriteShareFiles, &canWriteSelections, &canUpdateShareLimits, &canInsertPending, &canUpdatePending, &canDeletePending); err != nil {
 		return fmt.Errorf("validate personal drive API grants: %w", err)
 	}
-	if !canUpdateDrives || !canWriteOperations || !canWriteEntries || !canUpdateShares || !canWriteShareRevisions || !canWriteShareEntries || !canWriteSelections || !canUpdateShareLimits || !canInsertPending || !canUpdatePending || !canDeletePending {
+	if !canUpdateDrives || !canWriteOperations || !canWriteEntries || !canInsertShares || !canUpdateShares || !canWriteShareFiles || !canWriteSelections || !canUpdateShareLimits || !canInsertPending || !canUpdatePending || !canDeletePending {
 		return fmt.Errorf("validate personal drive API grants: hsoj_api is missing required INSERT/UPDATE privileges")
 	}
 	var unconverted int

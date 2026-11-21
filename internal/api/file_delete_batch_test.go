@@ -177,7 +177,7 @@ func TestDriveDeleteBatchOneVerificationAndOwnerBoundary(t *testing.T) {
 	}
 	outsider, _ := fixUser(t, s, "other-drive@delete.local")
 	foreign := createDriveFileForTest(t, s, outsider, "private.txt", "private")
-	listed := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	listed := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
 	if listed.Code != http.StatusOK {
 		t.Fatal(listed.Code, listed.Body.String())
 	}
@@ -189,7 +189,7 @@ func TestDriveDeleteBatchOneVerificationAndOwnerBoundary(t *testing.T) {
 	ids = append(ids, foreign.ID)
 	postOperation := func(body string) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, "/drives/me/operations", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/personal/drive/operations", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Recaptcha-Token", "file_write")
@@ -206,7 +206,7 @@ func TestDriveDeleteBatchOneVerificationAndOwnerBoundary(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	listed = requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	listed = requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
 	if !strings.Contains(listed.Body.String(), `"total":20`) {
 		t.Fatalf("foreign selection partially deleted own files: %s", listed.Body.String())
 	}
@@ -220,11 +220,11 @@ func TestDriveDeleteBatchOneVerificationAndOwnerBoundary(t *testing.T) {
 	if w.Code != http.StatusOK || calls.Load()-before != 1 {
 		t.Fatalf("batch: %d %s", w.Code, w.Body.String())
 	}
-	listed = requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	listed = requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
 	if !strings.Contains(listed.Body.String(), `"total":0`) {
 		t.Fatalf("batch delete did not remove all selected entries: %s", listed.Body.String())
 	}
-	history := requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "")
+	history := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/history", token, "")
 	if !strings.Contains(history.Body.String(), `"total":21`) || !strings.Contains(history.Body.String(), `"action":"delete"`) {
 		t.Fatalf("batch must append one whole-drive history operation: %s", history.Body.String())
 	}

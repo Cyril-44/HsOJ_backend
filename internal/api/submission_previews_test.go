@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"hsoj/internal/recaptcha"
+	contract "hsoj/api"
 	"hsoj/internal/storage"
 	"io"
 	"net/http"
@@ -25,7 +25,7 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	owner, token := fixUser(t, s, "case-preview-owner@example.com")
 	_, viewerToken := fixUser(t, s, "case-preview-viewer@example.com")
 	p, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "case-preview", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
+		Slug: "case-preview", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:  []problem.LocalizedContent{{Branch: "Default", Language: "en-US", Title: "Preview"}},
 		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
@@ -121,10 +121,10 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 			t.Fatalf("unrelated case was accepted: %d", r.Code)
 		}
 	}
-	if op := recaptcha.Match("GET", path); op == nil || op.Action != "file_read" {
+	if op, ok := contract.Match("GET", "/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/previews"); !ok || op.Captcha == nil || op.Captcha.Action != "file_read" {
 		t.Fatal("preview lacks reusable read verification")
 	}
-	if op := recaptcha.Match("GET", downloadPath+"input"); op == nil || op.Action != "file_download" {
+	if op, ok := contract.Match("GET", "/submissions/{submissionId}/revisions/{revisionId}/cases/{caseId}/testdata/{kind}"); !ok || op.Captcha == nil || op.Captcha.Action != "file_download" {
 		t.Fatal("submission testcase download lacks file_download verification")
 	}
 }

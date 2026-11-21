@@ -86,7 +86,7 @@ func importFixture(t *testing.T, stub *importStub, captcha bool) (*Server, strin
 
 func importRequest(t *testing.T, s *Server, token, captcha, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest("POST", "/files/import", strings.NewReader(body))
+	r := httptest.NewRequest("POST", "/personal/files/import", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)

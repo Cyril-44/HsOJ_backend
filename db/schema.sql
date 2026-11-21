@@ -6,6 +6,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE SCHEMA IF NOT EXISTS storage;
 CREATE SCHEMA IF NOT EXISTS audit;
+CREATE SCHEMA IF NOT EXISTS site;
 
 
 CREATE TABLE IF NOT EXISTS audit.events (
@@ -18,9 +19,26 @@ CREATE INDEX IF NOT EXISTS audit_events_source_time ON audit.events(source,occur
 CREATE INDEX IF NOT EXISTS audit_events_actor_time ON audit.events(actor_id,occurred_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS audit_events_action_time ON audit.events(source,action,occurred_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS audit_events_target ON audit.events(target_type,target_id,occurred_at DESC);
+CREATE TABLE IF NOT EXISTS audit.request_events (
+ id uuid PRIMARY KEY, operation_id text NOT NULL, type text NOT NULL,
+ detail jsonb NOT NULL DEFAULT '{}'::jsonb, actor_id uuid,
+ status_code integer, occurred_at timestamptz NOT NULL DEFAULT now(), request_id text
+);
+CREATE INDEX IF NOT EXISTS audit_request_events_operation ON audit.request_events(operation_id,occurred_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS audit_request_events_actor ON audit.request_events(actor_id,occurred_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS audit.log_settings (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), enabled jsonb NOT NULL,
+ revision_no bigint NOT NULL CHECK(revision_no>0), updated_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE OR REPLACE FUNCTION audit.reject_history_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'history is immutable: %', TG_TABLE_NAME; END $$;
+CREATE OR REPLACE FUNCTION audit.validated_ip(raw text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+ IF raw IS NULL OR length(raw)>64 THEN RETURN NULL; END IF;
+ RETURN host(raw::inet);
+EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
+END $$;
 CREATE OR REPLACE TRIGGER immutable_audit_events BEFORE UPDATE OR DELETE ON audit.events
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS audit.row_history (
@@ -33,6 +51,8 @@ CREATE INDEX IF NOT EXISTS row_history_entity ON audit.row_history(table_name,pa
 CREATE INDEX IF NOT EXISTS row_history_change ON audit.row_history(change_id,id);
 CREATE OR REPLACE TRIGGER immutable_row_history BEFORE UPDATE OR DELETE ON audit.row_history
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE OR REPLACE TRIGGER immutable_request_events BEFORE UPDATE OR DELETE ON audit.request_events
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 -- Individual entity and relation tables. Complex content/configuration uses
 -- typed JSON values; versions and relations each occupy their own row. There
@@ -41,8 +61,8 @@ DO $$
 DECLARE qualified text; parts text[];
 BEGIN
  FOREACH qualified IN ARRAY ARRAY[
-  'domain.domains','domain.members','domain.blacklists','domain.invites','domain.join_requests',
-  'domain.global_overrides','domain.domain_overrides','domain.contests','domain.participants',
+  'team.teams','team.members','team.blacklists','team.invites','team.join_requests',
+  'team.user_overrides','auth.user_overrides','contest.contests','contest.participants',
   'problem.banks','problem.types','problem.tags',
   'content.posts','content.post_revisions','content.comments','content.comment_revisions','content.discussions','content.discussion_revisions','content.floors','content.floor_revisions','content.operations',
   'translate.tasks','translate.config','judge.submissions','judge.revisions','judge.jobs','judge.artifacts','judge.idempotency','judge.outbox','judge.sample_results'
@@ -53,6 +73,10 @@ BEGIN
   EXECUTE format('CREATE OR REPLACE TRIGGER no_physical_delete BEFORE DELETE ON %I.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',parts[1],parts[2]);
  END LOOP;
 END $$;
+CREATE TABLE IF NOT EXISTS site.homepage (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ data jsonb NOT NULL DEFAULT '{}', updated_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE UNIQUE INDEX IF NOT EXISTS content_slug ON content.posts((data->>'slug')) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS content_post_revisions_page ON content.post_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
 CREATE INDEX IF NOT EXISTS content_discussion_revisions_page ON content.discussion_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
@@ -63,19 +87,13 @@ DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 CREATE TABLE IF NOT EXISTS storage.file_import_domain_revisions (
- revision_no integer PRIMARY KEY CHECK (revision_no > 0),
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ revision_no integer UNIQUE NOT NULL CHECK (revision_no > 0),
  domains text[] NOT NULL CHECK (cardinality(domains) <= 128),
  changed_by uuid NOT NULL,
  reason text NOT NULL DEFAULT '',
  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE OR REPLACE TRIGGER immutable_file_import_domain_revisions
- BEFORE UPDATE OR DELETE ON storage.file_import_domain_revisions
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-INSERT INTO storage.file_import_domain_revisions(revision_no,domains,changed_by,reason)
- VALUES (1, ARRAY['0x0.st','file.io','pixeldrain.com','s.ee','tempfilestorage.link','tfdl.net','tmpfile.link'],
- '00000000-0000-0000-0000-000000000000','Initial external file import host allowlist')
- ON CONFLICT (revision_no) DO NOTHING;
 
 -- Accounts, sessions and profile revisions are queried directly.
 CREATE TABLE IF NOT EXISTS auth.users (
@@ -89,17 +107,22 @@ CREATE TABLE IF NOT EXISTS auth.profile_revisions (
  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  revision_no integer NOT NULL, data jsonb NOT NULL, UNIQUE(user_id,revision_no)
 );
+CREATE TABLE IF NOT EXISTS auth.preference_revisions (
+ id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ revision_no integer NOT NULL CHECK(revision_no>0), data jsonb NOT NULL,
+ UNIQUE(user_id,revision_no)
+);
 CREATE TABLE IF NOT EXISTS auth.login_settings (
- revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ revision_no integer UNIQUE NOT NULL, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
  registration_enabled boolean NOT NULL DEFAULT true,
  changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS auth.recaptcha_settings (
- revision_no integer PRIMARY KEY, id uuid UNIQUE NOT NULL, enabled jsonb NOT NULL,
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ revision_no integer UNIQUE NOT NULL, id uuid UNIQUE NOT NULL, enabled jsonb NOT NULL,
  changed_by uuid NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE OR REPLACE TRIGGER immutable_recaptcha_settings BEFORE UPDATE OR DELETE ON auth.recaptcha_settings
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS auth.sessions (
  token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  expires_at timestamptz NOT NULL, revoked_at timestamptz,
@@ -111,8 +134,9 @@ CREATE TABLE IF NOT EXISTS auth.captcha_verifications (
 );
 CREATE OR REPLACE TRIGGER immutable_auth_profiles BEFORE UPDATE OR DELETE ON auth.profile_revisions
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER immutable_login_settings BEFORE UPDATE OR DELETE ON auth.login_settings
+CREATE OR REPLACE TRIGGER immutable_auth_preferences BEFORE UPDATE OR DELETE ON auth.preference_revisions
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE INDEX IF NOT EXISTS auth_preference_revision_history ON auth.preference_revisions(user_id,revision_no DESC);
 CREATE OR REPLACE TRIGGER immutable_accounts BEFORE DELETE ON auth.users
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
@@ -228,62 +252,43 @@ CREATE OR REPLACE TRIGGER immutable_problem_file_entries BEFORE UPDATE OR DELETE
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 
-CREATE TABLE IF NOT EXISTS auth.account_history (
- revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
- data jsonb NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE OR REPLACE FUNCTION auth.record_account_history() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN INSERT INTO auth.account_history(user_id,data) VALUES(NEW.id,to_jsonb(NEW)); RETURN NEW; END $$;
-CREATE OR REPLACE TRIGGER record_account_history AFTER INSERT OR UPDATE ON auth.users FOR EACH ROW EXECUTE FUNCTION auth.record_account_history();
-CREATE OR REPLACE TRIGGER immutable_account_history BEFORE UPDATE OR DELETE ON auth.account_history FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_drives BEFORE DELETE ON storage.drives FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_drive_operations BEFORE UPDATE OR DELETE ON storage.drive_operations
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_drive_operation_entries BEFORE UPDATE OR DELETE ON storage.drive_operation_entries
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
--- A share pins a selected file/folder expansion to immutable object UUIDs.
--- The share UUID itself is the high-entropy capability; passwords are stored
--- only as bcrypt hashes inside immutable revisions.
+-- Current share settings and immutable pin snapshots; old password hashes and
+-- obsolete settings revisions are excluded during the offline conversion.
 CREATE TABLE IF NOT EXISTS storage.drive_shares (
  id uuid PRIMARY KEY, capability_id uuid NOT NULL UNIQUE,
  drive_id uuid NOT NULL REFERENCES storage.drives(id) ON DELETE RESTRICT,
- head_revision_no integer NOT NULL CHECK(head_revision_no > 0), created_at timestamptz NOT NULL DEFAULT now()
+ password_hash text NOT NULL DEFAULT '', expires_at timestamptz, revoked_at timestamptz,
+ created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS drive_shares_drive ON storage.drive_shares(drive_id,created_at DESC,id);
-CREATE TABLE IF NOT EXISTS storage.drive_share_revisions (
- id uuid PRIMARY KEY, share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
- revision_no integer NOT NULL CHECK(revision_no > 0), actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
- password_hash text NOT NULL DEFAULT '', expires_at timestamptz, revoked_at timestamptz,
- reason text NOT NULL DEFAULT '',
- created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(share_id,revision_no)
-);
-CREATE INDEX IF NOT EXISTS drive_share_revisions_head ON storage.drive_share_revisions(share_id,revision_no DESC);
-CREATE TABLE IF NOT EXISTS storage.drive_share_revision_entries (
- revision_id uuid NOT NULL REFERENCES storage.drive_share_revisions(id) ON DELETE RESTRICT,
+CREATE TABLE IF NOT EXISTS storage.drive_share_files (
+ share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
  ordinal integer NOT NULL CHECK(ordinal > 0), file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
  archive_path text NOT NULL, name text NOT NULL, size_bytes bigint NOT NULL CHECK(size_bytes >= 0),
  content_type text NOT NULL, checksum text NOT NULL,
- PRIMARY KEY(revision_id,ordinal), UNIQUE(revision_id,archive_path)
+ PRIMARY KEY(share_id,ordinal), UNIQUE(share_id,archive_path)
 );
-CREATE TABLE IF NOT EXISTS storage.drive_share_revision_selections (
- revision_id uuid NOT NULL REFERENCES storage.drive_share_revisions(id) ON DELETE RESTRICT,
+CREATE TABLE IF NOT EXISTS storage.drive_share_selections (
+ share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
  ordinal integer NOT NULL CHECK(ordinal > 0), entry_id text NOT NULL, path text NOT NULL,
  name text NOT NULL, kind text NOT NULL CHECK(kind IN ('file','directory')),
  file_count integer NOT NULL CHECK(file_count > 0),
- PRIMARY KEY(revision_id,ordinal), UNIQUE(revision_id,entry_id)
+ PRIMARY KEY(share_id,ordinal), UNIQUE(share_id,entry_id)
 );
 CREATE TABLE IF NOT EXISTS storage.drive_share_rate_limits (
  share_id uuid NOT NULL REFERENCES storage.drive_shares(id) ON DELETE RESTRICT,
  client_key text NOT NULL, window_started_at timestamptz NOT NULL,
- failed_attempts integer NOT NULL CHECK(failed_attempts >= 0),
- PRIMARY KEY(share_id,client_key)
+ failed_attempts integer NOT NULL CHECK(failed_attempts >= 0), PRIMARY KEY(share_id,client_key)
 );
-CREATE OR REPLACE TRIGGER immutable_drive_share_revisions BEFORE UPDATE OR DELETE ON storage.drive_share_revisions
+CREATE OR REPLACE TRIGGER immutable_drive_share_files BEFORE UPDATE OR DELETE ON storage.drive_share_files
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER immutable_drive_share_revision_entries BEFORE UPDATE OR DELETE ON storage.drive_share_revision_entries
- FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER immutable_drive_share_revision_selections BEFORE UPDATE OR DELETE ON storage.drive_share_revision_selections
+CREATE OR REPLACE TRIGGER immutable_drive_share_selections BEFORE UPDATE OR DELETE ON storage.drive_share_selections
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER immutable_captcha_history BEFORE UPDATE OR DELETE ON auth.captcha_verifications FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
@@ -291,7 +296,7 @@ CREATE OR REPLACE TRIGGER no_session_delete BEFORE DELETE ON auth.sessions FOR E
 
 -- Problem ownership, ACL and complete revision manifests are relational.
 CREATE UNIQUE INDEX IF NOT EXISTS problem_bank_identity ON problem.banks(id);
-CREATE UNIQUE INDEX IF NOT EXISTS domain_identity ON domain.domains(id);
+CREATE UNIQUE INDEX IF NOT EXISTS team_identity ON team.teams(id);
 CREATE TABLE problem.problems (
  id uuid PRIMARY KEY, slug text NOT NULL UNIQUE,
  owner_id uuid NOT NULL REFERENCES auth.users(id), bank_id text NOT NULL REFERENCES problem.banks(id),
@@ -323,17 +328,25 @@ CREATE TABLE problem.acl_revisions (
 );
 CREATE TABLE problem.acl_entries (
  revision_id uuid NOT NULL REFERENCES problem.acl_revisions(id), id uuid NOT NULL,
- user_id uuid REFERENCES auth.users(id), domain_id text REFERENCES domain.domains(id), domain_roles text[] NOT NULL DEFAULT '{}',
+ user_id uuid REFERENCES auth.users(id), team_id text REFERENCES team.teams(id), sitewide boolean NOT NULL DEFAULT false, team_roles text[] NOT NULL DEFAULT '{}',
  permission text NOT NULL CHECK(permission IN ('view','edit')), effect text NOT NULL CHECK(effect IN ('allow','deny')),
  expires_at timestamptz, created_by uuid REFERENCES auth.users(id), created_at timestamptz NOT NULL,
- PRIMARY KEY(revision_id,id), CHECK((user_id IS NULL)<>(domain_id IS NULL)),
- CHECK(user_id IS NULL OR cardinality(domain_roles)=0),
- CHECK(domain_id<>'00000000-0000-0000-0000-000000000000' OR cardinality(domain_roles)=0),
- CHECK(domain_roles <@ ARRAY['member','admin','super_admin','owner']::text[])
+ PRIMARY KEY(revision_id,id), CHECK(((user_id IS NOT NULL)::int + (team_id IS NOT NULL)::int + sitewide::int) = 1),
+ CHECK(user_id IS NULL OR cardinality(team_roles)=0),
+ CHECK(team_roles <@ ARRAY['member','admin','super_admin','owner']::text[])
 );
 ALTER TABLE problem.problems ADD FOREIGN KEY(id,current_revision_id) REFERENCES problem.revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
 ALTER TABLE problem.problems ADD FOREIGN KEY(id,published_revision_id) REFERENCES problem.revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
 ALTER TABLE problem.problems ADD FOREIGN KEY(id,acl_revision_id) REFERENCES problem.acl_revisions(problem_id,id) DEFERRABLE INITIALLY DEFERRED;
+CREATE TABLE storage.problem_statement_attachments (
+ problem_id uuid NOT NULL REFERENCES problem.problems(id) ON DELETE RESTRICT,
+ file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT,
+ created_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(problem_id,file_id)
+);
+CREATE INDEX problem_statement_attachments_file ON storage.problem_statement_attachments(file_id);
+CREATE OR REPLACE TRIGGER immutable_problem_statement_attachments BEFORE UPDATE OR DELETE ON storage.problem_statement_attachments
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE FUNCTION problem.reject_owner_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN RAISE EXCEPTION 'problem owner is immutable'; END IF; RETURN NEW; END $$;
 CREATE TRIGGER immutable_problem_owner BEFORE UPDATE ON problem.problems FOR EACH ROW EXECUTE FUNCTION problem.reject_owner_change();
@@ -342,6 +355,24 @@ DO $$ DECLARE name text; BEGIN
   EXECUTE format('CREATE TRIGGER immutable_problem_history BEFORE UPDATE OR DELETE ON problem.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',name);
  END LOOP;
 END $$;
+CREATE TABLE problem.section_revisions (
+ id uuid PRIMARY KEY,
+ problem_id uuid NOT NULL REFERENCES problem.problems(id),
+ section text NOT NULL CHECK(section IN ('statement','config','testdata')),
+ revision_no integer NOT NULL CHECK(revision_no > 0),
+ source_revision_id uuid,
+ created_by uuid REFERENCES auth.users(id),
+ reason text NOT NULL,
+ created_at timestamptz NOT NULL,
+ data jsonb NOT NULL CHECK(jsonb_typeof(data)='object'),
+ UNIQUE(problem_id, section, revision_no),
+ UNIQUE(problem_id, id),
+ FOREIGN KEY(problem_id,source_revision_id) REFERENCES problem.revisions(problem_id,id)
+);
+CREATE INDEX problem_section_revision_history
+ ON problem.section_revisions(problem_id, section, revision_no DESC);
+CREATE TRIGGER immutable_problem_section_history BEFORE UPDATE OR DELETE
+ ON problem.section_revisions FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TRIGGER no_physical_delete BEFORE DELETE ON problem.problems FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE UNIQUE INDEX problem_bank_slug ON problem.banks(lower(data->>'slug')) WHERE deleted_at IS NULL;
 CREATE INDEX problem_bank_directory ON problem.problems(bank_id,slug COLLATE "C") WHERE deleted_at IS NULL;
@@ -349,14 +380,14 @@ CREATE INDEX problem_owner_directory ON problem.problems(owner_id,slug COLLATE "
 CREATE INDEX problem_revision_history ON problem.revisions(problem_id,revision_no DESC);
 CREATE INDEX problem_revision_operation ON problem.revisions(problem_id,operation_id,revision_no DESC);
 CREATE INDEX problem_acl_user ON problem.acl_entries(user_id,revision_id);
-CREATE INDEX problem_acl_domain ON problem.acl_entries(domain_id,revision_id);
+CREATE INDEX problem_acl_team ON problem.acl_entries(team_id,revision_id);
 CREATE INDEX problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
-CREATE INDEX domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX team_member_user ON team.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
 
 -- Problem sets keep immutable metadata snapshots and ordered immutable entries.
 CREATE TABLE problem.sets (
- id uuid PRIMARY KEY, owner_id uuid REFERENCES auth.users(id), team_id text REFERENCES domain.domains(id),
+ id uuid PRIMARY KEY, owner_id uuid REFERENCES auth.users(id), team_id text REFERENCES team.teams(id),
  current_version integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
  CHECK((owner_id IS NULL)<>(team_id IS NULL)), CHECK(team_id IS NULL OR team_id::uuid IS NOT NULL)
 );
@@ -386,62 +417,74 @@ CREATE INDEX judge_submission_contest ON judge.submissions((data->'submission'->
 
 -- Current contest authorization is an immutable ACL revision, independent of rules.
 ALTER TABLE audit.row_history ADD COLUMN IF NOT EXISTS restorable boolean NOT NULL DEFAULT true;
-CREATE UNIQUE INDEX IF NOT EXISTS domain_identity ON domain.domains(id);
-CREATE UNIQUE INDEX IF NOT EXISTS contest_identity ON domain.contests(id);
-CREATE TABLE IF NOT EXISTS domain.contest_acl_revisions (
- id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES domain.contests(id) DEFERRABLE INITIALLY DEFERRED,
+CREATE UNIQUE INDEX IF NOT EXISTS team_identity ON team.teams(id);
+CREATE UNIQUE INDEX IF NOT EXISTS contest_identity ON contest.contests(id);
+CREATE TABLE contest.config_revisions (
+ id uuid PRIMARY KEY,
+ contest_id text NOT NULL REFERENCES contest.contests(id) ON DELETE CASCADE,
+ revision_no integer NOT NULL CHECK(revision_no > 0),
+ data jsonb NOT NULL CHECK(jsonb_typeof(data) = 'object'),
+ actor_id uuid NOT NULL REFERENCES auth.users(id),
+ reason text NOT NULL CHECK(length(btrim(reason)) BETWEEN 1 AND 2048),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(contest_id, revision_no)
+);
+CREATE INDEX contest_config_revisions_page_idx ON contest.config_revisions(contest_id,revision_no DESC);
+CREATE OR REPLACE TRIGGER immutable_contest_config_revisions BEFORE UPDATE OR DELETE ON contest.config_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE TABLE IF NOT EXISTS contest.acl_revisions (
+ id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES contest.contests(id) DEFERRABLE INITIALLY DEFERRED,
  revision_no integer NOT NULL CHECK(revision_no>0), created_by uuid NOT NULL REFERENCES auth.users(id),
  reason text NOT NULL, created_at timestamptz NOT NULL, UNIQUE(contest_id,revision_no)
 );
-CREATE TABLE IF NOT EXISTS domain.contest_acl_entries (
- revision_id uuid NOT NULL REFERENCES domain.contest_acl_revisions(id), id uuid NOT NULL,
- user_id uuid REFERENCES auth.users(id), domain_id text REFERENCES domain.domains(id),
- domain_roles text[] NOT NULL DEFAULT '{}', permission text NOT NULL CHECK(permission IN ('view','edit')),
+CREATE TABLE IF NOT EXISTS contest.acl_entries (
+ revision_id uuid NOT NULL REFERENCES contest.acl_revisions(id), id uuid NOT NULL,
+ user_id uuid REFERENCES auth.users(id), team_id text REFERENCES team.teams(id), sitewide boolean NOT NULL DEFAULT false,
+ team_roles text[] NOT NULL DEFAULT '{}', permission text NOT NULL CHECK(permission IN ('view','edit')),
  effect text NOT NULL CHECK(effect IN ('allow','deny')), expires_at timestamptz,
  created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL,
- PRIMARY KEY(revision_id,id), CHECK((user_id IS NULL)<>(domain_id IS NULL)),
- CHECK(user_id IS NULL OR cardinality(domain_roles)=0),
- CHECK(domain_id<>'00000000-0000-0000-0000-000000000000' OR cardinality(domain_roles)=0),
- CHECK(domain_roles <@ ARRAY['member','admin','super_admin','owner']::text[])
+ PRIMARY KEY(revision_id,id), CHECK(((user_id IS NOT NULL)::int + (team_id IS NOT NULL)::int + sitewide::int) = 1),
+ CHECK(user_id IS NULL OR cardinality(team_roles)=0),
+ CHECK(team_roles <@ ARRAY['member','admin','super_admin','owner']::text[])
 );
-CREATE INDEX IF NOT EXISTS contest_acl_history ON domain.contest_acl_revisions(contest_id,revision_no DESC);
-CREATE INDEX IF NOT EXISTS contest_acl_users ON domain.contest_acl_entries(user_id,revision_id);
-CREATE INDEX IF NOT EXISTS contest_acl_domains ON domain.contest_acl_entries(domain_id,revision_id);
-CREATE TABLE IF NOT EXISTS domain.contest_invitations (
- id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES domain.contests(id), current_revision_id uuid NOT NULL,
+CREATE INDEX IF NOT EXISTS contest_acl_history ON contest.acl_revisions(contest_id,revision_no DESC);
+CREATE INDEX IF NOT EXISTS contest_acl_users ON contest.acl_entries(user_id,revision_id);
+CREATE INDEX IF NOT EXISTS contest_acl_teams ON contest.acl_entries(team_id,revision_id);
+CREATE TABLE IF NOT EXISTS contest.invitations (
+ id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES contest.contests(id), current_revision_id uuid NOT NULL,
  created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL
 );
-CREATE TABLE IF NOT EXISTS domain.contest_invitation_revisions (
- id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES domain.contest_invitations(id) DEFERRABLE INITIALLY DEFERRED,
+CREATE TABLE IF NOT EXISTS contest.invitation_revisions (
+ id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES contest.invitations(id) DEFERRABLE INITIALLY DEFERRED,
  revision_no integer NOT NULL CHECK(revision_no>0), password_hash text NOT NULL,
  disabled boolean NOT NULL, expires_at timestamptz, changed_by uuid NOT NULL REFERENCES auth.users(id),
  reason text NOT NULL, created_at timestamptz NOT NULL, UNIQUE(invitation_id,revision_no)
 );
 DO $$ BEGIN
- ALTER TABLE domain.contest_invitations ADD CONSTRAINT contest_invitation_head FOREIGN KEY(current_revision_id) REFERENCES domain.contest_invitation_revisions(id) DEFERRABLE INITIALLY DEFERRED;
+ ALTER TABLE contest.invitations ADD CONSTRAINT contest_invitation_head FOREIGN KEY(current_revision_id) REFERENCES contest.invitation_revisions(id) DEFERRABLE INITIALLY DEFERRED;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-CREATE TABLE IF NOT EXISTS domain.contest_invitation_acceptances (
- id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES domain.contest_invitations(id),
+CREATE TABLE IF NOT EXISTS contest.invitation_acceptances (
+ id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES contest.invitations(id),
  user_id uuid NOT NULL REFERENCES auth.users(id), accepted_at timestamptz NOT NULL,
  UNIQUE(invitation_id,user_id)
 );
-CREATE INDEX IF NOT EXISTS contest_invitation_contest ON domain.contest_invitations(contest_id);
-CREATE INDEX IF NOT EXISTS contest_invitation_actor ON domain.contest_invitation_acceptances(user_id,invitation_id);
-CREATE OR REPLACE FUNCTION domain.reject_contest_author_change() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE INDEX IF NOT EXISTS contest_invitation_contest ON contest.invitations(contest_id);
+CREATE INDEX IF NOT EXISTS contest_invitation_actor ON contest.invitation_acceptances(user_id,invitation_id);
+CREATE OR REPLACE FUNCTION contest.reject_contest_author_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN IF NEW.data->>'createdBy' IS DISTINCT FROM OLD.data->>'createdBy' THEN RAISE EXCEPTION 'contest author is immutable'; END IF; RETURN NEW; END $$;
-CREATE OR REPLACE TRIGGER immutable_contest_author BEFORE UPDATE ON domain.contests FOR EACH ROW EXECUTE FUNCTION domain.reject_contest_author_change();
+CREATE OR REPLACE TRIGGER immutable_contest_author BEFORE UPDATE ON contest.contests FOR EACH ROW EXECUTE FUNCTION contest.reject_contest_author_change();
 DO $$ DECLARE name text; BEGIN
- FOREACH name IN ARRAY ARRAY['contest_acl_revisions','contest_acl_entries','contest_invitation_revisions','contest_invitation_acceptances'] LOOP
- EXECUTE format('CREATE OR REPLACE TRIGGER immutable_history BEFORE UPDATE OR DELETE ON domain.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',name);
+ FOREACH name IN ARRAY ARRAY['acl_revisions','acl_entries','invitation_revisions','invitation_acceptances'] LOOP
+ EXECUTE format('CREATE OR REPLACE TRIGGER immutable_history BEFORE UPDATE OR DELETE ON contest.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',name);
  END LOOP;
 END $$;
-CREATE OR REPLACE TRIGGER no_invitation_delete BEFORE DELETE ON domain.contest_invitations FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE TABLE IF NOT EXISTS domain.contest_invitation_attempts (
- id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES domain.contest_invitations(id),
+CREATE OR REPLACE TRIGGER no_invitation_delete BEFORE DELETE ON contest.invitations FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE TABLE IF NOT EXISTS contest.invitation_attempts (
+ id uuid PRIMARY KEY, invitation_id uuid NOT NULL REFERENCES contest.invitations(id),
  user_id uuid NOT NULL REFERENCES auth.users(id), successful boolean NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS contest_invitation_rate ON domain.contest_invitation_attempts(invitation_id,user_id,occurred_at DESC);
-CREATE OR REPLACE TRIGGER immutable_invitation_attempts BEFORE UPDATE OR DELETE ON domain.contest_invitation_attempts FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+CREATE INDEX IF NOT EXISTS contest_invitation_rate ON contest.invitation_attempts(invitation_id,user_id,occurred_at DESC);
+CREATE OR REPLACE TRIGGER immutable_invitation_attempts BEFORE UPDATE OR DELETE ON contest.invitation_attempts FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
 -- Social modules: immutable Markdown documents, team invitations and direct chat.
 CREATE SCHEMA IF NOT EXISTS community;
@@ -479,11 +522,13 @@ CREATE OR REPLACE TRIGGER retain_favorites BEFORE DELETE ON community.favorites
 CREATE TABLE IF NOT EXISTS content.pastes (
  id uuid PRIMARY KEY, owner_id uuid NOT NULL REFERENCES auth.users(id),
  revision_no integer NOT NULL CHECK (revision_no > 0),
+ is_public boolean NOT NULL DEFAULT false,
  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
- deleted_at timestamptz, deleted_by uuid REFERENCES auth.users(id)
+ deleted_at timestamptz, deleted_by uuid REFERENCES auth.users(id), deleted_reason text NOT NULL DEFAULT ''
 );
 ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES auth.users(id);
+ALTER TABLE content.pastes ADD COLUMN IF NOT EXISTS deleted_reason text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS content.paste_revisions (
  paste_id uuid NOT NULL REFERENCES content.pastes(id), revision_no integer NOT NULL,
  body text NOT NULL CHECK (octet_length(body) BETWEEN 1 AND 1048576),
@@ -500,24 +545,27 @@ BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN RAISE EXCEPTION 'paste 
 CREATE OR REPLACE TRIGGER paste_owner BEFORE UPDATE ON content.pastes
  FOR EACH ROW EXECUTE FUNCTION content.keep_paste_owner();
 
-CREATE TABLE IF NOT EXISTS domain.team_invitations (
+CREATE TABLE IF NOT EXISTS team.invitations (
  id uuid PRIMARY KEY, team_id text NOT NULL, domain_parent text NOT NULL DEFAULT '' CHECK(domain_parent=''),
- created_by uuid NOT NULL REFERENCES auth.users(id), revision_no integer NOT NULL DEFAULT 1,
- uses integer NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(),
- FOREIGN KEY(domain_parent,team_id) REFERENCES domain.domains(parent_id,id)
-);
-CREATE TABLE IF NOT EXISTS domain.team_invitation_revisions (
- invitation_id uuid NOT NULL REFERENCES domain.team_invitations(id), revision_no integer NOT NULL,
+ created_by uuid NOT NULL REFERENCES auth.users(id), version integer NOT NULL DEFAULT 1 CHECK(version>0),
  enabled boolean NOT NULL DEFAULT true, max_uses integer NOT NULL DEFAULT 1 CHECK(max_uses BETWEEN 1 AND 10000),
- expires_at timestamptz NOT NULL, changed_by uuid NOT NULL REFERENCES auth.users(id),
- created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(invitation_id,revision_no)
+ expires_at timestamptz NOT NULL, uses integer NOT NULL DEFAULT 0 CHECK(uses>=0), created_at timestamptz NOT NULL DEFAULT now(),
+ FOREIGN KEY(domain_parent,team_id) REFERENCES team.teams(parent_id,id)
 );
-CREATE INDEX IF NOT EXISTS team_invitations_team ON domain.team_invitations(team_id,created_at DESC,id);
-CREATE OR REPLACE TRIGGER immutable_team_invitation_revisions BEFORE UPDATE OR DELETE ON domain.team_invitation_revisions
+CREATE INDEX IF NOT EXISTS team_invitations_team ON team.invitations(team_id,created_at DESC,id);
+CREATE TABLE team.profile_revisions (
+ id uuid PRIMARY KEY, team_id text NOT NULL REFERENCES team.teams(id),
+ revision_no integer NOT NULL CHECK(revision_no > 0),
+ data jsonb NOT NULL CHECK(jsonb_typeof(data)='object'),
+ created_by uuid NOT NULL REFERENCES auth.users(id), reason text NOT NULL,
+ created_at timestamptz NOT NULL, UNIQUE(team_id,revision_no)
+);
+CREATE INDEX team_profile_revisions_page ON team.profile_revisions(team_id,revision_no DESC);
+CREATE OR REPLACE TRIGGER immutable_team_profile_revisions BEFORE UPDATE OR DELETE ON team.profile_revisions
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE OR REPLACE TRIGGER retain_team_invitations BEFORE DELETE ON domain.team_invitations
+CREATE OR REPLACE TRIGGER retain_team_invitations BEFORE DELETE ON team.invitations
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE INDEX IF NOT EXISTS pending_team_requests ON domain.join_requests(parent_id,(data->>'status'),(data->>'createdAt') DESC)
+CREATE INDEX IF NOT EXISTS pending_team_requests ON team.join_requests(parent_id,(data->>'status'),(data->>'createdAt') DESC)
  WHERE deleted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS community.chat_conversations (
@@ -544,10 +592,5 @@ CREATE OR REPLACE TRIGGER retain_chat_conversations BEFORE DELETE ON community.c
 DO $$ BEGIN
  ALTER TABLE content.pastes ADD CONSTRAINT paste_current_revision
  FOREIGN KEY(id,revision_no) REFERENCES content.paste_revisions(paste_id,revision_no)
- DEFERRABLE INITIALLY DEFERRED;
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN
- ALTER TABLE domain.team_invitations ADD CONSTRAINT team_invitation_current_revision
- FOREIGN KEY(id,revision_no) REFERENCES domain.team_invitation_revisions(invitation_id,revision_no)
  DEFERRABLE INITIALLY DEFERRED;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;

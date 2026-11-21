@@ -23,6 +23,9 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	defer db.DB.Close()
 	const accessSecret = "isolated-sql-access-secret-32-bytes"
 	const refreshSecret = "isolated-sql-refresh-secret-32-bytes"
+	if _, err := db.DB.Exec(`DELETE FROM auth.login_settings`); err != nil {
+		t.Fatal(err)
+	}
 	open := func() *auth.Service {
 		s := auth.New(accessSecret, refreshSecret, time.Minute, 30*24*time.Hour)
 		if err := s.UseDatabase(db.DB); err != nil {
@@ -30,6 +33,35 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 		}
 		return s
 	}
+	assertSingleLoginSettingsRow := func() {
+		t.Helper()
+		var count int
+		if err := db.DB.QueryRow(`SELECT count(*) FROM auth.login_settings`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("login settings rows=%d, want one current row", count)
+		}
+	}
+	const startupCount = 8
+	startupErrors := make(chan error, startupCount)
+	var startup sync.WaitGroup
+	for i := 0; i < startupCount; i++ {
+		startup.Add(1)
+		go func() {
+			defer startup.Done()
+			service := auth.New(accessSecret, refreshSecret, time.Minute, 30*24*time.Hour)
+			startupErrors <- service.UseDatabase(db.DB)
+		}()
+	}
+	startup.Wait()
+	close(startupErrors)
+	for err := range startupErrors {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSingleLoginSettingsRow()
 	first := open()
 	second := open()
 	u, _, err := first.Register(uuid.NewString()+"@example.com", "test-password-123", "SQL owner")
@@ -46,13 +78,13 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 		t.Fatal("role change hidden in a service cache")
 	}
 	original := first.LoginSettings()
-	settingsHistoryCount := len(first.LoginSettingsHistory())
 	if original.PersistenceDays != 30 {
 		t.Fatalf("default=%d", original.PersistenceDays)
 	}
 	if _, err := first.UpdateLoginSettings(u.ID, auth.LoginSettingsInput{ExpectedRevision: original.RevisionNo, PersistenceDays: 7, RegistrationEnabled: true, Reason: "integration settings"}); err != nil {
 		t.Fatal(err)
 	}
+	assertSingleLoginSettingsRow()
 	if second.RefreshTTL() != 7*24*time.Hour {
 		t.Fatal("settings hidden in a service cache")
 	}
@@ -61,6 +93,29 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if err := changedKey.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
+	if settings := changedKey.LoginSettings(); settings.PersistenceDays != 7 {
+		t.Fatalf("reopening at revision %d reset current settings: %+v", settings.RevisionNo, settings)
+	}
+	assertSingleLoginSettingsRow()
+	const concurrentOpenCount = 8
+	openErrors := make(chan error, concurrentOpenCount)
+	var openWait sync.WaitGroup
+	for i := 0; i < concurrentOpenCount; i++ {
+		openWait.Add(1)
+		go func() {
+			defer openWait.Done()
+			service := auth.New(accessSecret, refreshSecret, time.Minute, 30*24*time.Hour)
+			openErrors <- service.UseDatabase(db.DB)
+		}()
+	}
+	openWait.Wait()
+	close(openErrors)
+	for err := range openErrors {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSingleLoginSettingsRow()
 	if _, _, err := changedKey.RotateRefreshToken(token); err == nil {
 		t.Fatal("a changed refresh secret must reject old credentials")
 	}
@@ -120,11 +175,12 @@ func TestSQLAccountsSessionsAndSettingsAcrossInstances(t *testing.T) {
 	if history, ok := first.ProfileHistory(u.ID); !ok || len(history) != 3 {
 		t.Fatal("restore rewrote history")
 	}
-	if _, err := second.RestoreLoginSettings(u.ID, original.ID, second.LoginSettings().RevisionNo, "restore default"); err != nil {
+	currentSettings := second.LoginSettings()
+	if _, err := second.UpdateLoginSettings(u.ID, auth.LoginSettingsInput{ExpectedRevision: currentSettings.RevisionNo, PersistenceDays: original.PersistenceDays, RegistrationEnabled: original.RegistrationEnabled, Reason: "restore default"}); err != nil {
 		t.Fatal(err)
 	}
-	if first.RefreshTTL() != 30*24*time.Hour || len(first.LoginSettingsHistory()) != settingsHistoryCount+2 {
-		t.Fatal("settings restore rewrote history")
+	if first.RefreshTTL() != 30*24*time.Hour || first.LoginSettings().RevisionNo != currentSettings.RevisionNo+1 {
+		t.Fatal("current settings update was not visible across service instances")
 	}
 	if err := second.SetActive(u.ID, false); err != nil {
 		t.Fatal(err)

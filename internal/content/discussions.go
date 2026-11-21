@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 // Discussions are tieba-style threads: the OP (楼主) opens the thread and
@@ -16,7 +16,7 @@ import (
 
 type Discussion struct {
 	ID                uuid.UUID       `json:"id"`
-	DomainID          uuid.UUID       `json:"domainId"`
+	TeamID            uuid.UUID       `json:"teamId"`
 	AuthorID          uuid.UUID       `json:"authorId"`
 	Title             string          `json:"title"`
 	Body              string          `json:"body"`
@@ -53,9 +53,9 @@ type storedDiscussion struct {
 }
 
 type DiscussionInput struct {
-	DomainID uuid.UUID
-	Title    string
-	Body     string
+	TeamID uuid.UUID
+	Title  string
+	Body   string
 }
 
 type DiscussionUpdate struct {
@@ -66,7 +66,7 @@ type DiscussionUpdate struct {
 
 type DiscussionQuery struct {
 	ListQuery
-	DomainID      *uuid.UUID
+	TeamID        *uuid.UUID
 	Pinned        *bool
 	CreatedFrom   *time.Time
 	CreatedBefore *time.Time
@@ -91,16 +91,16 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 	if actor == uuid.Nil || !validTitle(input.Title) || !validBody(input.Body) {
 		return Discussion{}, nil, ErrInvalidInput
 	}
-	if input.DomainID == uuid.Nil {
-		input.DomainID = domain.GlobalDomainID
+	if input.TeamID == uuid.Nil {
+		input.TeamID = uuid.Nil
 	}
 	// Tier gate mirrors blogs: global-domain threads are personal-scope
 	// (default-allow), team-domain threads need discussion.create.
-	if input.DomainID == domain.GlobalDomainID {
-		if !s.permissions.AllowedByDefault(actor, input.DomainID, domain.PermDiscussionCreate) {
+	if input.TeamID == uuid.Nil {
+		if !s.permissions.AllowedByDefault(actor, input.TeamID, teamModel.PermDiscussionCreate) {
 			return Discussion{}, nil, ErrForbidden
 		}
-	} else if !s.permissions.Authorized(actor, input.DomainID, domain.PermDiscussionCreate) {
+	} else if !s.permissions.Authorized(actor, input.TeamID, teamModel.PermDiscussionCreate) {
 		return Discussion{}, nil, ErrForbidden
 	}
 	now := time.Now().UTC()
@@ -110,7 +110,7 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 	}
 	stored := &storedDiscussion{
 		Discussion: Discussion{
-			ID: uuid.New(), DomainID: input.DomainID, AuthorID: actor,
+			ID: uuid.New(), TeamID: input.TeamID, AuthorID: actor,
 			Title: input.Title, Body: input.Body, ModerationState: ModerationPublished,
 			CurrentRevisionID: revision.ID, RevisionNo: 1, CreatedAt: now, UpdatedAt: now,
 		},
@@ -120,7 +120,7 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 	defer s.mu.Unlock()
 	s.discussions[stored.ID] = stored
 	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionCreate, actor, "create", map[string]any{
-		"domainId": stored.DomainID,
+		"teamId": stored.TeamID,
 	})
 	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 }
@@ -185,6 +185,9 @@ func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update Discuss
 	}
 	if !validTitle(next.Title) || !validBody(next.Body) {
 		return Discussion{}, nil, ErrInvalidInput
+	}
+	if next.Title == stored.Title && next.Body == stored.Body {
+		return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 	}
 	now := time.Now().UTC()
 	revision := DiscussionRevision{
@@ -371,17 +374,15 @@ func (s *Service) SetDiscussionLock(actor, discussionID uuid.UUID, locked bool, 
 	if !ok {
 		return Discussion{}, ErrNotFound
 	}
-	if !s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionModerate) {
+	if !s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionModerate) {
 		return Discussion{}, ErrForbidden
+	}
+	if stored.IsLocked == locked {
+		return stored.Discussion, nil
 	}
 	now := time.Now().UTC()
 	stored.IsLocked = locked
 	stored.UpdatedAt = now
-	action := ActionLock
-	if !locked {
-		action = ActionUnlock
-	}
-	s.recordOperationLocked(EntityDiscussion, stored.ID, "", action, actor, reason, nil)
 	return stored.Discussion, nil
 }
 
@@ -408,17 +409,15 @@ func (s *Service) SetDiscussionPin(actor, discussionID uuid.UUID, pinned bool, r
 	if !ok {
 		return Discussion{}, ErrNotFound
 	}
-	if !s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionModerate) {
+	if !s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionModerate) {
 		return Discussion{}, ErrForbidden
+	}
+	if stored.IsPinned == pinned {
+		return stored.Discussion, nil
 	}
 	now := time.Now().UTC()
 	stored.IsPinned = pinned
 	stored.UpdatedAt = now
-	action := ActionPin
-	if !pinned {
-		action = ActionUnpin
-	}
-	s.recordOperationLocked(EntityDiscussion, stored.ID, "", action, actor, reason, nil)
 	return stored.Discussion, nil
 }
 
@@ -445,15 +444,15 @@ func (s *Service) ModerateDiscussion(actor, discussionID uuid.UUID, state Modera
 	if !ok {
 		return Discussion{}, ErrNotFound
 	}
-	if !s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionModerate) {
+	if !s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionModerate) {
 		return Discussion{}, ErrForbidden
+	}
+	if stored.ModerationState == state {
+		return stored.Discussion, nil
 	}
 	now := time.Now().UTC()
 	stored.ModerationState = state
 	stored.UpdatedAt = now
-	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionModerate, actor, reason, map[string]any{
-		"state": state,
-	})
 	return stored.Discussion, nil
 }
 
@@ -483,7 +482,7 @@ func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page,
 		if !s.canReadDiscussionLocked(actor, stored) {
 			continue
 		}
-		if query.DomainID != nil && *query.DomainID != stored.DomainID {
+		if query.TeamID != nil && *query.TeamID != stored.TeamID {
 			continue
 		}
 		if query.AuthorID != uuid.Nil && query.AuthorID != stored.AuthorID {
@@ -556,19 +555,19 @@ func (s *Service) canReadDiscussionLocked(actor uuid.UUID, stored *storedDiscuss
 		return true
 	}
 	if stored.ModerationState != ModerationPublished {
-		return s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionModerate)
+		return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionModerate)
 	}
-	if stored.DomainID == domain.GlobalDomainID {
-		return s.permissions.AllowedByDefault(actor, stored.DomainID, domain.PermDiscussionView)
+	if stored.TeamID == uuid.Nil {
+		return s.permissions.AllowedByDefault(actor, stored.TeamID, teamModel.PermDiscussionView)
 	}
-	return s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionView)
+	return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionView)
 }
 
 func (s *Service) canManageDiscussionLocked(actor uuid.UUID, stored *storedDiscussion) bool {
 	if actor == stored.AuthorID {
 		return true
 	}
-	return s.permissions.Authorized(actor, stored.DomainID, domain.PermDiscussionModerate)
+	return s.permissions.Authorized(actor, stored.TeamID, teamModel.PermDiscussionModerate)
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +596,7 @@ func (s *Service) CreateFloor(actor, discussionID, parentID uuid.UUID, body stri
 		s.mu.RUnlock()
 		return ReplyView{}, ErrNotFound
 	}
-	domainID := stored.DomainID
+	teamID := stored.TeamID
 	authorID := stored.AuthorID
 	retracted := stored.DeletedAt != nil
 	locked := stored.IsLocked
@@ -613,14 +612,14 @@ func (s *Service) CreateFloor(actor, discussionID, parentID uuid.UUID, body stri
 	if locked {
 		return ReplyView{}, ErrLocked
 	}
-	if domainID == domain.GlobalDomainID {
-		if !s.permissions.AllowedByDefault(actor, domainID, domain.PermDiscussionReply) {
+	if teamID == uuid.Nil {
+		if !s.permissions.AllowedByDefault(actor, teamID, teamModel.PermDiscussionReply) {
 			return ReplyView{}, ErrForbidden
 		}
-	} else if !s.permissions.Authorized(actor, domainID, domain.PermDiscussionReply) {
+	} else if !s.permissions.Authorized(actor, teamID, teamModel.PermDiscussionReply) {
 		return ReplyView{}, ErrForbidden
 	}
-	view, err := s.createReply(&s.floorStore, actor, domainID, discussionID, parentID, body)
+	view, err := s.createReply(&s.floorStore, actor, teamID, discussionID, parentID, body)
 	if err != nil {
 		return ReplyView{}, err
 	}
@@ -798,7 +797,7 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 		s.mu.RUnlock()
 		return ReplyView{}, err
 	}
-	domainID, authorID := stored.DomainID, stored.AuthorID
+	teamID, authorID := stored.TeamID, stored.AuthorID
 	retracted := stored.DeletedAt != nil
 	moderated := stored.ModerationState != ModerationPublished
 	commentsLocked := stored.CommentsLocked
@@ -813,11 +812,11 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 	if commentsLocked {
 		return ReplyView{}, ErrCommentsLocked
 	}
-	if domainID == domain.GlobalDomainID {
-		if !s.permissions.AllowedByDefault(actor, domainID, domain.PermBlogComment) {
+	if teamID == uuid.Nil {
+		if !s.permissions.AllowedByDefault(actor, teamID, teamModel.PermBlogComment) {
 			return ReplyView{}, ErrForbidden
 		}
-	} else if !s.permissions.Authorized(actor, domainID, domain.PermBlogComment) {
+	} else if !s.permissions.Authorized(actor, teamID, teamModel.PermBlogComment) {
 		return ReplyView{}, ErrForbidden
 	}
 	s.mu.Lock()
@@ -837,7 +836,7 @@ func (s *Service) CreateComment(actor uuid.UUID, slug string, parentID uuid.UUID
 	if stored.CommentsLocked {
 		return ReplyView{}, ErrCommentsLocked
 	}
-	view, err := s.createReplyLocked(&s.commentStore, actor, domainID, stored.ID, parentID, body)
+	view, err := s.createReplyLocked(&s.commentStore, actor, teamID, stored.ID, parentID, body)
 	if err != nil {
 		return ReplyView{}, err
 	}

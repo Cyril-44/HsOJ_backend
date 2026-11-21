@@ -39,6 +39,434 @@ type HistoryDetail struct {
 	Testdata   *TestdataDraft    `json:"testdata,omitempty"`
 }
 
+// SectionRevision is an immutable independent snapshot for one editor section.
+// Data contains UUID references to immutable file manifests, never file bytes.
+type SectionRevision struct {
+	ID               uuid.UUID       `json:"id"`
+	Section          string          `json:"section"`
+	Version          int             `json:"version"`
+	SourceRevisionID uuid.UUID       `json:"sourceRevisionId"`
+	CreatedBy        uuid.UUID       `json:"createdBy"`
+	Reason           string          `json:"reason"`
+	CreatedAt        time.Time       `json:"createdAt"`
+	Data             json.RawMessage `json:"data"`
+}
+
+type SectionHistoryPage struct {
+	Items    []SectionRevision `json:"items"`
+	Total    int               `json:"total"`
+	Page     int               `json:"page"`
+	PageSize int               `json:"pageSize"`
+	Section  string            `json:"section"`
+}
+
+func validDraftSection(section string) bool {
+	return section == "statement" || section == "config" || section == "testdata" || section == "acl"
+}
+
+func appendSectionRevision(p *storedProblem, section string, source uuid.UUID, actor uuid.UUID, reason string, now time.Time, data any) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	version := 1
+	for _, prior := range p.sectionHistory {
+		if prior.Section == section && prior.Version >= version {
+			version = prior.Version + 1
+		}
+	}
+	p.sectionHistory = append(p.sectionHistory, SectionRevision{ID: uuid.New(), Section: section, Version: version, SourceRevisionID: source, CreatedBy: actor, Reason: reason, CreatedAt: now, Data: raw})
+	return nil
+}
+
+func (p *storedProblem) sectionVersions() SectionVersions {
+	v := SectionVersions{ACL: p.aclVersion()}
+	for _, r := range p.sectionHistory {
+		switch r.Section {
+		case "statement":
+			if r.Version > v.Statement {
+				v.Statement = r.Version
+			}
+		case "config":
+			if r.Version > v.Config {
+				v.Config = r.Version
+			}
+		case "testdata":
+			if r.Version > v.Testdata {
+				v.Testdata = r.Version
+			}
+		}
+	}
+	return v
+}
+
+func sectionData(p *storedProblem, section string) any {
+	r := p.Current()
+	switch section {
+	case "statement":
+		return map[string]any{"branches": r.Branches}
+	case "config":
+		meta, langs := p.meta, p.Languages
+		if r.metadata != nil {
+			meta, langs = r.metadata.Meta, r.metadata.Languages
+		}
+		return map[string]any{"bankId": p.BankID, "typeCode": r.TypeCode, "typeConfig": r.TypeConfig, "timeLimitMs": r.TimeLimitMS, "memoryLimitKb": r.MemoryLimitKB, "tags": meta.TagNames, "difficulty": meta.Difficulty, "languages": langs}
+	case "testdata":
+		var draft any
+		if d, ok := p.draftHistoryLast(); ok {
+			draft = d
+		}
+		return map[string]any{"testdataRevisionId": r.TestdataID, "fileManifestId": r.FileManifestID, "draft": draft}
+	default:
+		return nil
+	}
+}
+
+func (p *storedProblem) draftHistoryLast() (storedDraft, bool) {
+	if len(p.draftHistory) == 0 {
+		return storedDraft{}, false
+	}
+	return p.draftHistory[len(p.draftHistory)-1], true
+}
+
+func (s *Service) SectionHistory(actor uuid.UUID, slug, section string, page, size int) (SectionHistoryPage, error) {
+	out := SectionHistoryPage{Items: []SectionRevision{}, Page: page, PageSize: size, Section: section}
+	if !validDraftSection(section) {
+		return out, ErrInvalidInput
+	}
+	permission := PermissionEdit
+	if section == "acl" {
+		permission = PermissionManage
+	}
+	if s.db != nil {
+		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return out, err
+		}
+		defer tx.Rollback()
+		if !s.CanInTransaction(tx, actor, slug, permission) {
+			return out, ErrNotFound
+		}
+		if section == "acl" {
+			if err := tx.QueryRow(`SELECT count(*) FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1`, slug).Scan(&out.Total); err != nil {
+				return out, err
+			}
+			rows, err := tx.Query(`SELECT a.id,a.revision_no,COALESCE(a.created_by,'`+zeroID+`'),a.reason,a.created_at,a.testdata_downloads_enabled FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
+			if err != nil {
+				return out, err
+			}
+			for rows.Next() {
+				var a ACLRevision
+				if err := rows.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
+					rows.Close()
+					return out, err
+				}
+				raw, e := json.Marshal(a)
+				if e != nil {
+					rows.Close()
+					return out, e
+				}
+				out.Items = append(out.Items, SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw})
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return out, err
+			}
+			return out, tx.Commit()
+		}
+		if err := tx.QueryRow(`SELECT count(*) FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND h.section=$2`, slug, section).Scan(&out.Total); err != nil {
+			return out, err
+		}
+		rows, err := tx.Query(`SELECT h.id,h.section,h.revision_no,h.source_revision_id,COALESCE(h.created_by,'`+zeroID+`'),h.reason,h.created_at,h.data FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND h.section=$2 ORDER BY h.revision_no DESC LIMIT $3 OFFSET $4`, slug, section, size, (page-1)*size)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var r SectionRevision
+			var source uuid.NullUUID
+			var raw []byte
+			if err := rows.Scan(&r.ID, &r.Section, &r.Version, &source, &r.CreatedBy, &r.Reason, &r.CreatedAt, &raw); err != nil {
+				return out, err
+			}
+			r.Data = json.RawMessage(raw)
+			if source.Valid {
+				r.SourceRevisionID = source.UUID
+			}
+			out.Items = append(out.Items, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return out, err
+		}
+		rows.Close()
+		return out, tx.Commit()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, permission) {
+		return out, ErrNotFound
+	}
+	if section == "acl" {
+		all := append([]ACLRevision{}, p.aclHistory...)
+		sort.Slice(all, func(i, j int) bool { return all[i].RevisionNo > all[j].RevisionNo })
+		out.Total = len(all)
+		start := min((page-1)*size, len(all))
+		for _, a := range all[start:min(start+size, len(all))] {
+			raw, e := json.Marshal(a)
+			if e != nil {
+				return out, e
+			}
+			out.Items = append(out.Items, SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw})
+		}
+		return out, nil
+	}
+	all := []SectionRevision{}
+	for _, r := range p.sectionHistory {
+		if r.Section == section {
+			all = append(all, r)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Version > all[j].Version })
+	out.Total = len(all)
+	start := min((page-1)*size, len(all))
+	out.Items = all[start:min(start+size, len(all))]
+	return out, nil
+}
+
+func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id uuid.UUID) (SectionRevision, error) {
+	if !validDraftSection(section) {
+		return SectionRevision{}, ErrInvalidInput
+	}
+	permission := PermissionEdit
+	if section == "acl" {
+		permission = PermissionManage
+	}
+	if s.db != nil {
+		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return SectionRevision{}, err
+		}
+		defer tx.Rollback()
+		if !s.CanInTransaction(tx, actor, slug, permission) {
+			return SectionRevision{}, ErrNotFound
+		}
+		if section == "acl" {
+			var problemID uuid.UUID
+			if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1`, slug).Scan(&problemID); err != nil {
+				return SectionRevision{}, err
+			}
+			a, err := readACL(tx, problemID, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return SectionRevision{}, ErrNotFound
+			}
+			if err != nil {
+				return SectionRevision{}, err
+			}
+			raw, e := json.Marshal(a)
+			if e != nil {
+				return SectionRevision{}, e
+			}
+			r := SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}
+			return r, tx.Commit()
+		}
+		var r SectionRevision
+		var raw []byte
+		err = tx.QueryRow(`SELECT h.id,h.section,h.revision_no,COALESCE(h.source_revision_id,'`+zeroID+`'),COALESCE(h.created_by,'`+zeroID+`'),h.reason,h.created_at,h.data FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND h.section=$2 AND h.id=$3`, slug, section, id).Scan(&r.ID, &r.Section, &r.Version, &r.SourceRevisionID, &r.CreatedBy, &r.Reason, &r.CreatedAt, &raw)
+		r.Data = json.RawMessage(raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return SectionRevision{}, ErrNotFound
+		}
+		if err != nil {
+			return r, err
+		}
+		return r, tx.Commit()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, permission) {
+		return SectionRevision{}, ErrNotFound
+	}
+	if section == "acl" {
+		for _, a := range p.aclHistory {
+			if a.ID == id {
+				raw, e := json.Marshal(a)
+				if e != nil {
+					return SectionRevision{}, e
+				}
+				return SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}, nil
+			}
+		}
+		return SectionRevision{}, ErrNotFound
+	}
+	for _, r := range p.sectionHistory {
+		if r.ID == id && r.Section == section {
+			return r, nil
+		}
+	}
+	return SectionRevision{}, ErrNotFound
+}
+
+func (s *Service) RestoreSection(actor uuid.UUID, slug, section string, id uuid.UUID, expected int, reason string) (EditorAcknowledgement, error) {
+	if !validDraftSection(section) || expected < 0 || !validRevisionReason(reason) {
+		return EditorAcknowledgement{}, ErrInvalidInput
+	}
+	if section == "acl" {
+		if expected < 1 {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		if _, err := s.RestoreACL(actor, slug, id, expected, reason); err != nil {
+			return EditorAcknowledgement{}, err
+		}
+		if s.db != nil {
+			snapshot, err := s.Editor(actor, slug)
+			if err != nil {
+				return EditorAcknowledgement{}, err
+			}
+			return EditorAcknowledgement{Version: snapshot.Version, SectionVersions: snapshot.SectionVersions, RevisionID: snapshot.CurrentRevision.ID, PublishedRevisionID: snapshot.PublishedRevisionID, UpdatedAt: snapshot.UpdatedAt}, nil
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		p := s.problemBySlugLocked(slug)
+		if p == nil {
+			return EditorAcknowledgement{}, ErrNotFound
+		}
+		return ack(p), nil
+	}
+	if expected < 1 {
+		return EditorAcknowledgement{}, ErrInvalidInput
+	}
+	if s.db != nil {
+		var out EditorAcknowledgement
+		err := s.runDatabase(slug, actor, true, "RestoreSection", reason, func(next *Service) error {
+			var err error
+			out, err = next.RestoreSection(actor, slug, section, id, expected, reason)
+			return err
+		})
+		return out, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
+		return EditorAcknowledgement{}, ErrNotFound
+	}
+	if p.sectionVersions().get(section) != expected {
+		return EditorAcknowledgement{}, ErrRevisionConflict
+	}
+	var target SectionRevision
+	if s.transaction != nil {
+		var raw []byte
+		err := s.transaction.QueryRow(`SELECT id,section,revision_no,COALESCE(source_revision_id,'`+zeroID+`'),COALESCE(created_by,'`+zeroID+`'),reason,created_at,data FROM problem.section_revisions WHERE problem_id=$1 AND section=$2 AND id=$3`, p.ID, section, id).Scan(&target.ID, &target.Section, &target.Version, &target.SourceRevisionID, &target.CreatedBy, &target.Reason, &target.CreatedAt, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return EditorAcknowledgement{}, ErrNotFound
+		}
+		if err != nil {
+			return EditorAcknowledgement{}, err
+		}
+		target.Data = json.RawMessage(raw)
+	} else {
+		found := false
+		for i := range p.sectionHistory {
+			if p.sectionHistory[i].ID == id && p.sectionHistory[i].Section == section {
+				target = p.sectionHistory[i]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return EditorAcknowledgement{}, ErrNotFound
+		}
+	}
+	r := cloneRevision(p.Current())
+	switch section {
+	case "statement":
+		var data struct {
+			Branches []LocalizedContent `json:"branches"`
+		}
+		if err := json.Unmarshal(target.Data, &data); err != nil {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		branches, err := s.normalizeBranches(data.Branches)
+		if err != nil {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		if _, err := s.validateStatementAttachments(actor, slug, branches, false); err != nil {
+			return EditorAcknowledgement{}, err
+		}
+		r.Branches = branches
+	case "config":
+		var data struct {
+			BankID        uuid.UUID         `json:"bankId"`
+			TypeCode      string            `json:"typeCode"`
+			TypeConfig    map[string]any    `json:"typeConfig"`
+			TimeLimitMS   int               `json:"timeLimitMs"`
+			MemoryLimitKB int               `json:"memoryLimitKb"`
+			Tags          []string          `json:"tags"`
+			Difficulty    Difficulty        `json:"difficulty"`
+			Languages     []ProblemLanguage `json:"languages"`
+		}
+		if err := json.Unmarshal(target.Data, &data); err != nil {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		if data.BankID != p.BankID || !s.validTypeLocked(data.TypeCode, data.TypeConfig) || !validLimits(data.TimeLimitMS, data.MemoryLimitKB) || !validDifficulty(data.Difficulty) || ValidateProblemLanguages(data.Languages) != nil || len(data.Tags) > MaxTagsPerProblem {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		names := make([]string, 0, len(data.Tags))
+		seen := map[string]bool{}
+		for _, raw := range data.Tags {
+			name, err := normalizeTagName(raw)
+			if err != nil || seen[strings.ToLower(name)] {
+				return EditorAcknowledgement{}, ErrInvalidInput
+			}
+			seen[strings.ToLower(name)] = true
+			names = append(names, s.ensureTagLocked(name))
+		}
+		r.TypeCode = data.TypeCode
+		r.TypeConfig = cloneMap(data.TypeConfig)
+		r.TimeLimitMS = data.TimeLimitMS
+		r.MemoryLimitKB = data.MemoryLimitKB
+		meta := cloneMetadata(metadataOf(p))
+		meta.Meta.TagNames = names
+		meta.Meta.Difficulty = data.Difficulty
+		r.metadata = meta
+		p.Languages = append([]ProblemLanguage{}, data.Languages...)
+	case "testdata":
+		var data struct {
+			TestdataRevisionID uuid.UUID       `json:"testdataRevisionId"`
+			FileManifestID     uuid.UUID       `json:"fileManifestId"`
+			Draft              json.RawMessage `json:"draft"`
+		}
+		if err := json.Unmarshal(target.Data, &data); err != nil {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		if data.TestdataRevisionID != uuid.Nil {
+			var d storedDraft
+			if len(data.Draft) == 0 || json.Unmarshal(data.Draft, &d) != nil {
+				return EditorAcknowledgement{}, ErrInvalidInput
+			}
+			p.draftHistory = append(p.draftHistory, d)
+		}
+		r.TestdataID = data.TestdataRevisionID
+		r.FileManifestID = data.FileManifestID
+	}
+	r.ID = uuid.New()
+	r.RevisionNo = p.nextRevisionNo()
+	r.State = StateDraft
+	r.PublishedAt = nil
+	r.CreatedBy = actor
+	r.CreatedAt = time.Now().UTC()
+	r.Reason = strings.TrimSpace(reason)
+	r.Action = "restore_" + section
+	r.OperationID = uuid.New()
+	if _, err := s.commitRevisionLocked(actor, p, r); err != nil {
+		return EditorAcknowledgement{}, err
+	}
+	return ack(p), nil
+}
+
 func (s *Service) History(actor uuid.UUID, slug, kind string, page, size int) (HistoryPage, error) {
 	out := HistoryPage{Items: []HistoryEntry{}, Page: page, PageSize: size}
 	if !s.Can(actor, slug, PermissionEdit) {
@@ -268,6 +696,9 @@ func (s *Service) RestoreEditor(actor uuid.UUID, slug string, id uuid.UUID, expe
 	if selected["statement"] {
 		branches, err := s.normalizeBranches(r.Branches)
 		if err != nil {
+			return EditorAcknowledgement{}, err
+		}
+		if _, err := s.validateStatementAttachments(actor, slug, branches, false); err != nil {
 			return EditorAcknowledgement{}, err
 		}
 		r.Branches = branches

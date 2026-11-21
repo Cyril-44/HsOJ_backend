@@ -3,20 +3,22 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
-	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
-
+	contract "hsoj/api"
 	"hsoj/internal/recaptcha"
 	"hsoj/internal/store"
 )
 
-func TestSQLRecaptchaOldCatalogSaveAndRestore(t *testing.T) {
+func TestSQLRecaptchaPolicyIsOneCASCurrentRow(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("run with ci/postgres.sh")
+		t.Skip("run with the isolated LIVE_DATABASE_URL fixture")
 	}
 	db, err := store.Open(dsn)
 	if err != nil {
@@ -24,124 +26,101 @@ func TestSQLRecaptchaOldCatalogSaveAndRestore(t *testing.T) {
 	}
 	defer db.DB.Close()
 	ctx := context.Background()
-	service := recaptcha.New(db.DB)
-	before, err := service.Current(ctx)
+	var expectedRevision int
+	if err := db.DB.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no), 0) FROM auth.recaptcha_settings`).Scan(&expectedRevision); err != nil {
+		t.Fatal(err)
+	}
+	first, second := recaptcha.New(db.DB), recaptcha.New(db.DB)
+	start := make(chan struct{})
+	currentResult := make(chan error, 1)
+	updateResult := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := first.Current(ctx)
+		currentResult <- err
+	}()
+	go func() {
+		<-start
+		_, err := second.Update(ctx, uuid.New(), recaptcha.Initial().Enabled, expectedRevision, "initialize policy during update")
+		updateResult <- err
+	}()
+	close(start)
+	if err := <-currentResult; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updateResult; err != nil {
+		t.Fatal(err)
+	}
+	before, err := first.Current(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// These IDs existed in older catalog revisions and have since been retired.
-	// Preserve both explicit false and true choices in the historical JSON.
-	oldEnabled := map[string]bool{
-		"login":             true,
-		"register":          false,
-		"submission_create": true,
-		"problem_branches":  true,
-		"testdata_edit":     false,
+	if before.RevisionNo != expectedRevision+1 {
+		t.Fatalf("concurrent initialization/update revision=%d, want %d", before.RevisionNo, expectedRevision+1)
 	}
-	oldID := uuid.New()
-	oldRevisionNo := before.RevisionNo + 1
-	oldJSON, err := json.Marshal(oldEnabled)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.DB.ExecContext(ctx, `INSERT INTO auth.recaptcha_settings(id,revision_no,enabled,changed_by,reason) VALUES($1,$2,$3,$4,'pre-catalog fixture')`, oldID, oldRevisionNo, oldJSON, uuid.Nil); err != nil {
-		t.Fatal(err)
-	}
-	var immutableBefore []byte
-	if err = db.DB.QueryRowContext(ctx, `SELECT enabled FROM auth.recaptcha_settings WHERE id=$1`, oldID).Scan(&immutableBefore); err != nil {
-		t.Fatal(err)
-	}
-
-	current, err := service.Current(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.ID != oldID || len(current.Enabled) != len(recaptcha.Catalog) {
-		t.Fatalf("current revision projection: id=%s keys=%d catalog=%d", current.ID, len(current.Enabled), len(recaptcha.Catalog))
-	}
-	history, err := service.History(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var historical recaptcha.Revision
-	for _, revision := range history {
-		if revision.ID == oldID {
-			historical = revision
+	var operationID string
+	for _, operation := range contract.Catalog() {
+		if operation.Captcha != nil {
+			operationID = operation.OperationID
 			break
 		}
 	}
-	if historical.ID != oldID || !reflect.DeepEqual(historical.Enabled, oldEnabled) {
-		t.Fatalf("immutable history lost original retired selections: %+v", historical.Enabled)
+	if operationID == "" {
+		t.Fatal("catalog has no configurable operation")
 	}
-	if !current.Enabled["login"] || current.Enabled["register"] || !current.Enabled["submission_create"] || current.Enabled["file_share_download"] != recaptcha.Defaults()["file_share_download"] {
-		t.Fatalf("projection lost explicit state or new default: login=%v register=%v submission=%v new=%v", current.Enabled["login"], current.Enabled["register"], current.Enabled["submission_create"], current.Enabled["file_share_download"])
+	flags := make(map[string]bool, len(before.Enabled))
+	for id, enabled := range before.Enabled {
+		flags[id] = enabled
 	}
-	for _, retired := range []string{"problem_branches", "testdata_edit"} {
-		if _, ok := current.Enabled[retired]; ok {
-			t.Fatalf("retired operation %q survived projection", retired)
-		}
-	}
-
+	flags[operationID] = !flags[operationID]
 	actor := uuid.New()
-	selection := make(map[string]bool, len(current.Enabled))
-	for id, enabled := range current.Enabled {
-		selection[id] = enabled
-	}
-	selection["register"] = true
-	saved, err := service.Update(ctx, actor, selection, current.RevisionNo, "save projected catalog", nil)
-	if err != nil {
-		t.Fatalf("save returned current catalog: %v", err)
-	}
-	restored, err := service.Update(ctx, actor, nil, saved.RevisionNo, "restore old catalog revision", &oldID)
-	if err != nil {
-		t.Fatalf("restore old revision: %v", err)
-	}
-	if !restored.Enabled["login"] || restored.Enabled["register"] || !restored.Enabled["submission_create"] || restored.Enabled["file_share_download"] != recaptcha.Defaults()["file_share_download"] {
-		t.Fatalf("restored current policy lost selection/default: %+v", restored.Enabled)
-	}
-
-	for _, revisionID := range []uuid.UUID{saved.ID, restored.ID} {
-		var raw []byte
-		if err = db.DB.QueryRowContext(ctx, `SELECT enabled FROM auth.recaptcha_settings WHERE id=$1`, revisionID).Scan(&raw); err != nil {
-			t.Fatal(err)
-		}
-		var persisted map[string]bool
-		if err = json.Unmarshal(raw, &persisted); err != nil {
-			t.Fatal(err)
-		}
-		if len(persisted) != len(recaptcha.Catalog) {
-			t.Fatalf("revision %s persisted %d keys; want %d", revisionID, len(persisted), len(recaptcha.Catalog))
-		}
-		for id := range persisted {
-			if recaptchaOperation(id) == nil {
-				t.Fatalf("revision %s persisted non-catalog ID %q", revisionID, id)
+	var saved recaptcha.Revision
+	var saveMu sync.Mutex
+	var successful atomic.Int32
+	var wait sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wait.Add(1)
+		go func(i int) {
+			defer wait.Done()
+			service := first
+			if i%2 == 1 {
+				service = second
 			}
-		}
+			revision, updateErr := service.Update(ctx, actor, flags, before.RevisionNo, "integration policy update")
+			if updateErr == nil {
+				successful.Add(1)
+				saveMu.Lock()
+				saved = revision
+				saveMu.Unlock()
+			} else if !errors.Is(updateErr, recaptcha.ErrConflict) {
+				t.Errorf("unexpected concurrent update error: %v", updateErr)
+			}
+		}(i)
 	}
-	var immutableAfter []byte
-	if err = db.DB.QueryRowContext(ctx, `SELECT enabled FROM auth.recaptcha_settings WHERE id=$1`, oldID).Scan(&immutableAfter); err != nil {
+	wait.Wait()
+	if successful.Load() != 1 {
+		t.Fatalf("successful concurrent writes = %d, want 1", successful.Load())
+	}
+	read, err := second.Current(ctx)
+	if err != nil || read.ID != saved.ID || read.RevisionNo != saved.RevisionNo || read.Enabled[operationID] != flags[operationID] {
+		t.Fatalf("cross-instance current policy: %+v %v", read, err)
+	}
+	if _, err = second.Update(ctx, actor, flags, before.RevisionNo, "stale update"); !errors.Is(err, recaptcha.ErrConflict) {
+		t.Fatalf("stale write: %v", err)
+	}
+	var rows int
+	if err = db.DB.QueryRowContext(ctx, `SELECT count(*) FROM auth.recaptcha_settings`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("settings rows = %d, err = %v", rows, err)
+	}
+	var raw []byte
+	if err = db.DB.QueryRowContext(ctx, `SELECT enabled FROM auth.recaptcha_settings LIMIT 1`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	if string(immutableBefore) != string(immutableAfter) {
-		t.Fatalf("old persisted JSON changed: before=%s after=%s", immutableBefore, immutableAfter)
-	}
-	history, err = service.History(ctx)
-	if err != nil {
+	var stored map[string]bool
+	if err = json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	for _, revision := range history {
-		if revision.ID == oldID && !reflect.DeepEqual(revision.Enabled, oldEnabled) {
-			t.Fatalf("old history was not preserved after restore: %+v", revision.Enabled)
-		}
+	if len(stored) != len(flags) || stored[operationID] != flags[operationID] {
+		t.Fatalf("persisted canonical policy: %d keys, operation=%v", len(stored), stored[operationID])
 	}
-}
-
-func recaptchaOperation(id string) *recaptcha.Operation {
-	for i := range recaptcha.Catalog {
-		if recaptcha.Catalog[i].ID == id {
-			return &recaptcha.Catalog[i]
-		}
-	}
-	return nil
 }

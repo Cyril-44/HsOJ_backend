@@ -25,7 +25,7 @@ func TestCanceledUploadQueueWaitReturnsUncachedServiceUnavailable(t *testing.T) 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/drives/me/entries", strings.NewReader(`{"expectedRevision":0,"files":[{"name":"queued.txt","content":"bytes"}]}`))
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/personal/drive/entries", strings.NewReader(`{"expectedRevision":0,"files":[{"name":"queued.txt","content":"bytes"}]}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Idempotency-Key", "queue-cancel-once")

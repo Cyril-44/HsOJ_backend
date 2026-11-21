@@ -11,10 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
 	"hsoj/internal/social"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLUnifiedTrashLifecycle(t *testing.T) {
@@ -153,13 +153,13 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	if blogs.Total != 1 || blogs.Items[0]["id"] != post.ID.String() || blogs.Items[0]["deletedBy"] != ownerID.String() {
 		t.Fatalf("blog trash listing: %+v", blogs)
 	}
-	req(http.MethodPost, "/posts/"+post.Slug+"/restore", ownerToken, map[string]string{"reason": "owner bypass"}, 403)
+	req(http.MethodPost, "/blogs/"+post.Slug+"/restore", ownerToken, map[string]string{"reason": "owner bypass"}, 403)
 	restore("blogs", post.ID, "admin blog restore", 0)
 	if _, err = s.contentService.PostRevisionPage(ownerID, post.Slug, 1, 20); err != nil {
 		t.Fatalf("blog history missing after restore: %v", err)
 	}
 
-	disc, _, err := s.contentService.CreateDiscussion(ownerID, content.DiscussionInput{DomainID: domain.GlobalDomainID, Title: "SQL trash discussion", Body: "retained OP"})
+	disc, _, err := s.contentService.CreateDiscussion(ownerID, content.DiscussionInput{TeamID: uuid.Nil, Title: "SQL trash discussion", Body: "retained OP"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,8 +175,8 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatalf("discussion history missing after restore: %v", err)
 	}
 
-	// Problem uses its established revision-backed recycle page, while contest
-	// metadata comes from the immutable deletion audit event.
+	// Problem uses its established revision-backed recycle page. Contest delete
+	// metadata is persisted in the current contest snapshot and audited immutably.
 	slug := "trash-sql-" + uuid.NewString()[:8]
 	if _, err = s.problemService.CreateProblem(ownerID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL trash problem"}}, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144}); err != nil {
 		t.Fatal(err)
@@ -197,11 +197,11 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatalf("problem not restored: %v", err)
 	}
 
-	contest, err := s.domainService.CreateContest(adminID, domain.ContestInput{Name: "SQL trash contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	contest, err := s.teamService.CreateContest(adminID, teamModel.ContestInput{Name: "SQL trash contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.domainService.DeleteContest(adminID, contest.ID, "contest delete reason"); err != nil {
+	if err = s.teamService.DeleteContest(adminID, contest.ID, "contest delete reason"); err != nil {
 		t.Fatal(err)
 	}
 	contests := listing("contests", "SQL trash contest", 1, 1)
@@ -210,7 +210,11 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	}
 	restore("contests", contest.ID, "admin contest restore", 0)
 	var deletedAt string
-	if err = s.stateStore.DB.QueryRow(`SELECT COALESCE(data->>'deletedAt','') FROM domain.contests WHERE id=$1`, contest.ID.String()).Scan(&deletedAt); err != nil || deletedAt != "" {
+	if err = s.stateStore.DB.QueryRow(`SELECT COALESCE(data->>'deletedAt','') FROM contest.contests WHERE id=$1`, contest.ID.String()).Scan(&deletedAt); err != nil || deletedAt != "" {
 		t.Fatalf("contest not restored: deletedAt=%v err=%v", deletedAt, err)
+	}
+	var deletedBy, deletedReason string
+	if err = s.stateStore.DB.QueryRow(`SELECT COALESCE(data->>'deletedBy',''),COALESCE(data->>'deletedReason','') FROM contest.contests WHERE id=$1`, contest.ID.String()).Scan(&deletedBy, &deletedReason); err != nil || deletedBy != "" || deletedReason != "" {
+		t.Fatalf("contest deletion metadata not cleared: deletedBy=%s deletedReason=%s err=%v", deletedBy, deletedReason, err)
 	}
 }

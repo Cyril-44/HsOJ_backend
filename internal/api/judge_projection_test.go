@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"hsoj/internal/domain"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 // Reader responses (detail, revisions, list) must never carry secret code
@@ -30,7 +30,7 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 			"headers":[{"name":"lib.h","source":{"text":"SECRET-HEADER"}}],
 			"wrap":{"prepend":{"text":"SECRET-PREPEND"}}
 		},
-		"grants":[{"subjectKind":"domain","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144
+		"grants":[{"subjectKind":"sitewide","permission":"view","effect":"allow"}],"timeLimitMs":1000,"memoryLimitKb":262144
 	}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create problem: %d %s", created.Code, created.Body.String())
@@ -108,7 +108,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assetsUpload := doJSON(t, s, http.MethodPost, "/files", ownerToken,
+	assetsUpload := doJSON(t, s, http.MethodPost, "/personal/files", ownerToken,
 		`{"category":"assets","contentType":"text/x-c++src","content":"LEAKED-CHECKER"}`)
 	if assetsUpload.Code != http.StatusCreated {
 		t.Fatalf("assets upload: %d %s", assetsUpload.Code, assetsUpload.Body.String())
@@ -133,7 +133,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	part, _ := otherForm.CreateFormFile("file", "other-checker.cpp")
 	io.WriteString(part, "OTHERS-CHECKER")
 	otherForm.Close()
-	otherReq := httptest.NewRequest(http.MethodPost, "/files/upload", otherBody)
+	otherReq := httptest.NewRequest(http.MethodPost, "/personal/files/upload", otherBody)
 	otherReq.Header.Set("Content-Type", otherForm.FormDataContentType())
 	otherReq.Header.Set("Authorization", "Bearer "+ownerToken)
 	otherReq.Header.Set("X-Recaptcha-Token", "file_write-t")
@@ -165,7 +165,7 @@ func TestJudgeConfigRejectsDownloadableSources(t *testing.T) {
 	ownPart, _ := ownForm.CreateFormFile("file", "own-checker.cpp")
 	io.WriteString(ownPart, "OWN-CHECKER")
 	ownForm.Close()
-	ownReq := httptest.NewRequest(http.MethodPost, "/files/upload", ownBody)
+	ownReq := httptest.NewRequest(http.MethodPost, "/personal/files/upload", ownBody)
 	ownReq.Header.Set("Content-Type", ownForm.FormDataContentType())
 	ownReq.Header.Set("Authorization", "Bearer "+ownerToken)
 	ownReq.Header.Set("X-Recaptcha-Token", "file_write-t")
@@ -200,11 +200,11 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	outsiderID, outsiderToken := fixUser(t, s, "cfg-outsider@hsoj.local")
 	_ = outsiderID
 
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "CfgTeam", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "CfgTeam", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.domainService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -226,16 +226,16 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	runningContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
-		DomainID: team.ID, Name: "Cfg Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
+	runningContest, err := s.teamService.CreateContest(ownerID, teamModel.ContestInput{
+		TeamID: team.ID, Name: "Cfg Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+		Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	futureContest, err := s.domainService.CreateContest(ownerID, domain.ContestInput{
-		DomainID: team.ID, Name: "Cfg Future Cup", StartsAt: now.Add(time.Hour), EndsAt: now.Add(2 * time.Hour),
-		Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
+	futureContest, err := s.teamService.CreateContest(ownerID, teamModel.ContestInput{
+		TeamID: team.ID, Name: "Cfg Future Cup", StartsAt: now.Add(time.Hour), EndsAt: now.Add(2 * time.Hour),
+		Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "cfg-contest-task", Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +253,7 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	if record := doJSON(t, s, http.MethodGet, path, memberToken, ""); record.Code != http.StatusOK {
 		t.Fatalf("unregistered read: %d %s", record.Code, record.Body.String())
 	}
-	if err := s.domainService.Register(memberID, runningContest.ID); err != nil {
+	if err := s.teamService.Register(memberID, runningContest.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -280,13 +280,13 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 
 	// A direct view denial overrides team membership and prior registration.
 	observerID, observerToken := fixUser(t, s, "cfg-observer@hsoj.local")
-	if _, err := s.domainService.JoinByUUID(observerID, team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(observerID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(observerID, runningContest.ID); err != nil {
+	if err := s.teamService.Register(observerID, runningContest.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.domainService.BatchContestGrants(ownerID, runningContest.ID, domain.ContestACLChange{ExpectedRevision: 1, Subjects: []domain.ContestGrantSubject{{Kind: "user", ID: observerID}}, Permissions: []string{"view"}, Effect: "deny", Reason: "revoke access"}); err != nil {
+	if _, err := s.teamService.BatchContestGrants(ownerID, runningContest.ID, teamModel.ContestACLChange{ExpectedRevision: 1, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: observerID}}, Permissions: []string{"view"}, Effect: "deny", Reason: "revoke access"}); err != nil {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodGet, path, observerToken, ""); record.Code != http.StatusNotFound {
@@ -296,7 +296,7 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 	// Outside the window: contestants are blocked, the contest manager and a
 	// platform admin are not.
 	futurePath := "/contests/" + futureContest.ID.String() + "/problems/A"
-	if err := s.domainService.Register(memberID, futureContest.ID); err != nil {
+	if err := s.teamService.Register(memberID, futureContest.ID); err != nil {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodGet, futurePath, memberToken, ""); record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "contest_not_running") {
@@ -320,7 +320,7 @@ func TestContestProblemSubmissionConfigRoute(t *testing.T) {
 		t.Fatalf("upcoming contest must hide linked problem metadata: %d %s", record.Code, record.Body.String())
 	}
 	endedStart, endedAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
-	if _, err := s.domainService.UpdateContest(ownerID, futureContest.ID, domain.ContestUpdate{StartsAt: &endedStart, EndsAt: &endedAt, Reason: "end fixture"}); err != nil {
+	if _, err := s.teamService.UpdateContest(ownerID, futureContest.ID, teamModel.ContestUpdate{StartsAt: &endedStart, EndsAt: &endedAt, Reason: "end fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	endedDetail := doJSON(t, s, http.MethodGet, futureDetailPath, memberToken, "")

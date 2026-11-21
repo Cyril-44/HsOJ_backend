@@ -3,15 +3,12 @@
 package social
 
 import (
-	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -31,7 +28,7 @@ type Service struct {
 func New(db *sql.DB, client *redis.Client) (*Service, error) {
 	name := ""
 	if db != nil {
-		tables := []string{"content.pastes", "content.paste_revisions", "domain.team_invitations", "domain.team_invitation_revisions", "community.chat_conversations", "community.chat_messages", "community.chat_outbox", "community.favorites", "community.favorite_revisions"}
+		tables := []string{"content.pastes", "content.paste_revisions", "team.invitations", "team.teams", "team.members", "team.blacklists", "team.join_requests", "community.chat_conversations", "community.chat_messages", "community.chat_outbox", "community.favorites", "community.favorite_revisions"}
 		var count int
 		if err := db.QueryRow(`SELECT current_database(),(SELECT count(*) FROM unnest($1::text[]) AS t(name) WHERE to_regclass(t.name) IS NOT NULL)`, tables).Scan(&name, &count); err != nil {
 			return nil, err
@@ -82,13 +79,5 @@ func missing(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
-	return err
-}
-func event(ctx context.Context, tx *sql.Tx, actor uuid.UUID, source, action, target string, detail any) error {
-	raw, err := json.Marshal(detail)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,detail) VALUES($1,$2,$3,$4,$2,$5,$3,$6)`, uuid.New(), source, action, actor, target, raw)
 	return err
 }

@@ -3,103 +3,126 @@ package recaptcha
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
+	contract "hsoj/api"
 )
 
-func TestSettingsRestoreAndConflictPreserveHistory(t *testing.T) {
-	s := New(nil)
+func TestSettingsCASChangesOneCurrentValue(t *testing.T) {
+	service := New(nil)
 	ctx := context.Background()
 	actor := uuid.New()
-	flags := Defaults()
-	flags["login"] = false
-	first, err := s.Update(ctx, actor, flags, 0, "disable login checkbox", nil)
+	initial, err := service.Current(ctx)
+	if err != nil || initial.RevisionNo != 1 {
+		t.Fatalf("initial settings: %+v, %v", initial, err)
+	}
+	enabled := Defaults()
+	var selected string
+	for id := range enabled {
+		selected = id
+		break
+	}
+	if selected == "" {
+		t.Fatal("catalog has no CAPTCHA operations")
+	}
+	enabled[selected] = false
+	first, err := service.Update(ctx, actor, enabled, initial.RevisionNo, "disable one operation")
 	if err != nil {
 		t.Fatal(err)
 	}
-	flags["login"] = true
-	current, _ := s.Current(ctx)
-	if current.Enabled["login"] {
-		t.Fatal("caller mutated stored revision")
+	enabled[selected] = true
+	current, err := service.Current(ctx)
+	if err != nil || current.Enabled[selected] {
+		t.Fatalf("caller mutated current value: %+v, %v", current, err)
 	}
-	if _, err = s.Update(ctx, actor, flags, 0, "stale save", nil); !errors.Is(err, ErrConflict) {
+	if current.RevisionNo != 2 {
+		t.Fatalf("first update revision = %d, want 2", current.RevisionNo)
+	}
+	if _, err = service.Update(ctx, actor, Defaults(), initial.RevisionNo, "stale save"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale save: %v", err)
 	}
-	h, _ := s.History(ctx)
-	if len(h) != 2 || !h[1].Enabled["login"] {
-		t.Fatalf("initial policy lost: %+v", h)
+	current.Enabled[selected] = true
+	second, err := service.Update(ctx, actor, current.Enabled, current.RevisionNo, "enable operation")
+	if err != nil || second.RevisionNo != 3 || !second.Enabled[selected] || second.ID == first.ID {
+		t.Fatalf("second update: %+v, %v", second, err)
 	}
-	restored, err := s.Update(ctx, actor, nil, first.RevisionNo, "restore initial", &h[1].ID)
-	if err != nil || !restored.Enabled["login"] {
-		t.Fatalf("restore: %+v %v", restored, err)
-	}
-	h, _ = s.History(ctx)
-	if len(h) != 3 || h[1].Enabled["login"] || restored.ID == h[2].ID {
-		t.Fatal("restore rewrote history")
+	actual, err := service.Current(ctx)
+	if err != nil || actual.RevisionNo != 3 || !actual.Enabled[selected] {
+		t.Fatalf("current value not replaced: %+v, %v", actual, err)
 	}
 }
 
-func TestPersistedPolicyProjectsRetiredAndNewCatalogOperations(t *testing.T) {
-	// This represents a complete revision written before drive_write was added
-	// and legacy_submit was removed. Explicitly disabled and enabled selections
-	// must survive projection, while the new operation uses its catalog default.
-	persisted := map[string]bool{
-		"login":             false,
-		"submission_create": true,
-		"legacy_submit":     true,
-	}
-	got := normalizeEnabled(persisted)
-	if len(got) != len(Catalog) {
-		t.Fatalf("normalized policy has %d keys, want current catalog size %d", len(got), len(Catalog))
-	}
-	if got["login"] || !got["submission_create"] || !got["drive_write"] {
-		t.Fatalf("explicit selections or new default lost: login=%v submission=%v drive_write=%v", got["login"], got["submission_create"], got["drive_write"])
-	}
-	if _, exists := got["legacy_submit"]; exists {
-		t.Fatal("retired operation remains in policy")
-	}
-	for id := range Defaults() {
-		if _, exists := got[id]; !exists {
-			t.Fatalf("current catalog operation %q is missing", id)
+func TestLegacyPolicyProjectsByLegacyCaptchaID(t *testing.T) {
+	var legacyID string
+	for _, operation := range contract.Catalog() {
+		if operation.Captcha != nil && operation.LegacyCaptchaID != "" {
+			legacyID = operation.LegacyCaptchaID
+			break
 		}
 	}
-}
-
-func TestCatalogIsUnambiguousAndKeepsExemptions(t *testing.T) {
-	for _, tc := range []struct {
-		method, path, id string
-		enabled          bool
-	}{
-		{"POST", "/auth/login", "login", true}, {"POST", "/auth/register", "register", true},
-		{"GET", "/problems/p/files", "resource_list", true}, {"POST", "/problems/p/files", "problem_files", true},
-		{"POST", "/problems/p/rejudge", "submission_rejudge", true}, {"POST", "/problems/p/ide/run", "ide_run", false},
-		{"DELETE", "/pastes/p", "paste_write", true},
-		{"POST", "/admin/trash/pastes/p/restore", "trash_restore", true},
-		{"GET", "/admin/logs", "admin_read", false}, {"PUT", "/admin/recaptcha", "recaptcha_settings", true},
-		{"GET", "/files/f/raw", "file_download", true}, {"GET", "/auth/me", "", false},
-		{"POST", "/auth/refresh", "", false}, {"GET", "/domains/0", "", false},
-		{"GET", "/submissions/s/events", "", false}, {"GET", "/domains/d/me", "", false},
-	} {
-		o := Match(tc.method, tc.path)
-		if tc.id == "" {
-			if o != nil {
-				t.Fatalf("exempt: %s", tc.path)
-			}
+	if legacyID == "" {
+		t.Fatal("catalog has no legacy CAPTCHA mapping")
+	}
+	got := normalizeEnabled(map[string]bool{legacyID: false, "retired_operation": true})
+	if len(got) != len(Defaults()) {
+		t.Fatalf("projected %d operation settings, want %d", len(got), len(Defaults()))
+	}
+	for _, operation := range contract.Catalog() {
+		if operation.Captcha == nil {
 			continue
 		}
-		if o == nil || o.ID != tc.id || o.DefaultEnabled != tc.enabled {
-			t.Fatalf("%s => %+v", tc.path, o)
+		want := operation.Captcha.DefaultEnabled
+		if operation.LegacyCaptchaID == legacyID {
+			want = false
+		}
+		if got[operation.OperationID] != want {
+			t.Fatalf("%s selected %v, want %v", operation.OperationID, got[operation.OperationID], want)
 		}
 	}
-	ids := map[string]bool{}
-	for _, o := range Catalog {
-		if ids[o.ID] {
-			t.Fatal("duplicate operation")
-		}
-		ids[o.ID] = true
+	if _, exists := got["retired_operation"]; exists {
+		t.Fatal("retired operation remains in current policy")
 	}
-	if len(Groups) != 9 {
-		t.Fatal("expected nine categories")
+}
+
+func TestSettingsRejectNonOperationSelections(t *testing.T) {
+	service := New(nil)
+	selections := Defaults()
+	selections["wildcard"] = true
+	if _, err := service.Update(context.Background(), uuid.New(), selections, 0, "invalid"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown operation was accepted: %v", err)
+	}
+}
+
+func TestSettingsCompetingCASWritesHaveOneWinner(t *testing.T) {
+	service := New(nil)
+	current, err := service.Current(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	selections := Defaults()
+	var successes atomic.Int32
+	var wait sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			_, updateErr := service.Update(context.Background(), uuid.New(), selections, current.RevisionNo, "competing policy update")
+			if updateErr == nil {
+				successes.Add(1)
+			} else if !errors.Is(updateErr, ErrConflict) {
+				t.Errorf("unexpected update error: %v", updateErr)
+			}
+		}()
+	}
+	wait.Wait()
+	if successes.Load() != 1 {
+		t.Fatalf("successful CAS writes = %d, want 1", successes.Load())
+	}
+	updated, err := service.Current(context.Background())
+	if err != nil || updated.RevisionNo != current.RevisionNo+1 {
+		t.Fatalf("final settings: %+v, %v", updated, err)
 	}
 }

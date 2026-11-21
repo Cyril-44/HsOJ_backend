@@ -87,8 +87,5 @@ func (s *Server) deleteProblemFileSelection(w http.ResponseWriter, r *http.Reque
 		}
 		return
 	}
-	if s.stateStore == nil {
-		s.auditLog.Record("problem", "file_delete", actor.ID, "problem", slug, "hide file selection", reason, map[string]any{"fileIds": ids})
-	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true, "fileIds": ids, "count": len(ids)})
 }

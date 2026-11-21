@@ -17,9 +17,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/social"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLSocialModules(t *testing.T) {
@@ -69,6 +69,15 @@ func TestSQLSocialModules(t *testing.T) {
 		}
 		req("GET", path, viewToken, nil, 404)
 		req("GET", path+"/history/1", viewToken, nil, 404)
+		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 1, IsPublic: true}, 200), &p)
+		if p.Version != 1 || !p.IsPublic {
+			t.Fatal("ACL-only change must update current state without creating a body revision", p)
+		}
+		json.Unmarshal(req("GET", path+"/history", token, nil, 200), &history)
+		if history.Total != 1 {
+			t.Fatal("ACL-only change entered paste content history", history)
+		}
+		req("GET", path, viewToken, nil, 200)
 		req("PATCH", path, viewToken, social.PasteInput{ExpectedVersion: 1, Body: "foreign"}, 403)
 		var freshPublic social.Paste
 		json.Unmarshal(req("POST", "/pastes", token, social.PasteInput{Body: "Public from creation", IsPublic: true, ExpectedVersion: 0}, 200), &freshPublic)
@@ -83,10 +92,10 @@ func TestSQLSocialModules(t *testing.T) {
 		if p.Version != 2 {
 			t.Fatal("unchanged content wrote history")
 		}
-		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 2, Body: "private again"}, 200), &p)
+		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 2, Body: "private again", IsPublic: true}, 200), &p)
 		req("GET", path+"/history/2", viewToken, nil, 404)
 		json.Unmarshal(req("PATCH", path, token, social.PasteInput{ExpectedVersion: 3, RestoreVersion: 1}, 200), &p)
-		if p.Version != 4 || p.Body != "# Private\noriginal" || p.IsPublic {
+		if p.Version != 4 || p.Body != "# Private\noriginal" || !p.IsPublic {
 			t.Fatal("restore overwrote history or privacy", p)
 		}
 		json.Unmarshal(req("GET", path+"/history?pageSize=2&page=1", token, nil, 200), &history)
@@ -104,7 +113,7 @@ func TestSQLSocialModules(t *testing.T) {
 		}
 	})
 	t.Run("team decisions blacklisting and invitation revocation", func(t *testing.T) {
-		team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Application fixture", IsPublic: true, JoinType: domain.JoinInvite})
+		team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "Application fixture", IsPublic: true, JoinType: teamModel.JoinInvite})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +143,7 @@ func TestSQLSocialModules(t *testing.T) {
 		}
 		decide(first, "approved", 404)
 		decide(second, "approved", 200)
-		if !s.domainService.IsMember(team.ID, viewer) {
+		if !s.teamService.IsMember(team.ID, viewer) {
 			t.Fatal("approval did not add membership")
 		}
 		req("GET", base+"/join-requests", viewToken, nil, 200)
@@ -145,10 +154,10 @@ func TestSQLSocialModules(t *testing.T) {
 		var invitation social.Invitation
 		expires := time.Now().UTC().Add(time.Hour)
 		json.Unmarshal(req("POST", base+"/invitations", token, map[string]any{"enabled": true, "maxUses": 1, "expiresAt": expires}, 200), &invitation)
-		link := "/team-invitations/" + invitation.ID.String()
+		link := "/teams/invitations/" + invitation.ID.String()
 		req("GET", link, thirdToken, nil, 200)
 		req("POST", link+"/accept", thirdToken, map[string]any{}, 403)
-		if err = s.domainService.Unblacklist(owner, team.ID, third, "lift fixture ban"); err != nil {
+		if err = s.teamService.Unblacklist(owner, team.ID, third, "lift fixture ban"); err != nil {
 			t.Fatal(err)
 		}
 		req("POST", link+"/accept", thirdToken, map[string]any{}, 200)

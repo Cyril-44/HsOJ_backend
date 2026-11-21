@@ -132,6 +132,11 @@ func (s *Server) problemHistoryRestoreFiles(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
+	revisionID, err = s.problemFileHistorySourceRevision(actor.ID, slug, revisionID)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
 	revision, beforeManifest, err := s.problemService.FileHistoryReferences(actor.ID, slug, revisionID)
 	if err != nil {
 		s.writeProblemError(w, r, err)

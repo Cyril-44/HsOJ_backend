@@ -9,8 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLContentHistoryAndReplyReads(t *testing.T) {
@@ -22,7 +22,7 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	closeFixture(t, s)
 	owner, ownerToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	viewer, viewerToken := fixUser(t, s, uuid.NewString()+"@example.test")
-	post, _, err := s.contentService.CreatePost(owner, content.PostInput{DomainID: domain.GlobalDomainID, Slug: "sql-history-" + uuid.NewString()[:8], Title: "SQL history", Body: "first blog body", Visibility: content.VisibilityPublic})
+	post, _, err := s.contentService.CreatePost(owner, content.PostInput{TeamID: uuid.Nil, Slug: "sql-history-" + uuid.NewString()[:8], Title: "SQL history", Body: "first blog body", Visibility: content.VisibilityPublic})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	if err != nil || current.RevisionNo != 2 {
 		t.Fatalf("current post: %+v %v", current, err)
 	}
-	response := doJSON(t, s, "GET", "/posts/"+post.Slug, viewerToken, "")
+	response := doJSON(t, s, "GET", "/blogs/"+post.Slug, viewerToken, "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), `"revisions":[]`) || strings.Contains(response.Body.String(), "first blog body") {
 		t.Fatalf("current post payload: %d %s", response.Code, response.Body.String())
 	}
@@ -58,7 +58,7 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	if err != nil || old.Body != "first blog body" {
 		t.Fatalf("post revision detail: %+v %v", old, err)
 	}
-	response = doJSON(t, s, "GET", "/posts/"+post.Slug+"/revisions?page=1&pageSize=1", ownerToken, "")
+	response = doJSON(t, s, "GET", "/blogs/"+post.Slug+"/revisions?page=1&pageSize=1", ownerToken, "")
 	if response.Code != 200 || strings.Contains(response.Body.String(), "first blog body") || !strings.Contains(response.Body.String(), `"total":2`) {
 		t.Fatalf("post history metadata route: %d %s", response.Code, response.Body.String())
 	}
@@ -107,30 +107,49 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	if _, err = s.contentService.ReplyRevisionPage(viewer, child.ID, false, maxInt, 100); err != content.ErrInvalidInput {
 		t.Fatalf("overflowing SQL reply page: %v", err)
 	}
-	response = doJSON(t, s, "GET", "/comments/"+child.ID.String()+"/revisions?page=1&pageSize=1", viewerToken, "")
+	response = doJSON(t, s, "GET", "/blogs/"+post.Slug+"/comments/"+child.ID.String()+"/revisions?page=1&pageSize=1", viewerToken, "")
 	if response.Code != 200 || strings.Contains(response.Body.String(), "quoted 'phrase'") || !strings.Contains(response.Body.String(), `"total":2`) {
 		t.Fatalf("reply history metadata route: %d %s", response.Code, response.Body.String())
 	}
-	response = doJSON(t, s, "GET", "/comments/"+child.ID.String()+"/revisions/1", viewerToken, "")
+	response = doJSON(t, s, "GET", "/blogs/"+post.Slug+"/comments/"+child.ID.String()+"/revisions/1", viewerToken, "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "quoted 'phrase' descendant") {
 		t.Fatalf("reply history detail route: %d %s", response.Code, response.Body.String())
 	}
-	response = doJSON(t, s, "GET", "/comments/"+child.ID.String(), viewerToken, "")
+	response = doJSON(t, s, "GET", "/blogs/"+post.Slug+"/comments/"+child.ID.String(), viewerToken, "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), `"parent"`) {
 		t.Fatalf("reply detail route: %d %s", response.Code, response.Body.String())
+	}
+	otherPost, _, err := s.contentService.CreatePost(owner, content.PostInput{TeamID: uuid.Nil, Slug: "other-history-" + uuid.NewString()[:8], Title: "Other", Body: "other", Visibility: content.VisibilityPublic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongComment := "/blogs/" + otherPost.Slug + "/comments/" + child.ID.String()
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", wrongComment, ""},
+		{"PATCH", wrongComment, `{"body":"cross-parent edit"}`},
+		{"DELETE", wrongComment, `{"reason":"cross-parent delete"}`},
+		{"GET", wrongComment + "/revisions", ""},
+		{"GET", wrongComment + "/revisions/1", ""},
+		{"GET", wrongComment + "/operations", ""},
+		{"POST", wrongComment + "/restore", `{"reason":"cross-parent restore"}`},
+		{"POST", wrongComment + "/revisions/not-a-revision-id/restore", `{"reason":"cross-parent revision restore"}`},
+	} {
+		if got := doJSON(t, s, tc.method, tc.path, viewerToken, tc.body); got.Code != 404 {
+			t.Fatalf("cross-parent comment route %s %s: %d %s", tc.method, tc.path, got.Code, got.Body.String())
+		}
 	}
 	rev, err := s.contentService.ReplyRevisionNumber(viewer, child.ID, false, 1)
 	if err != nil || rev.Body != "quoted 'phrase' descendant" {
 		t.Fatalf("reply detail: %+v %v", rev, err)
 	}
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "History visibility " + uuid.NewString(), JoinType: domain.JoinClosed})
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "History visibility " + uuid.NewString(), JoinType: teamModel.JoinClosed})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.domainService.ChangeMemberRole(owner, team.ID, viewer, domain.RoleMember); err != nil {
+	if err = s.teamService.ChangeMemberRole(owner, team.ID, viewer, teamModel.RoleMember); err != nil {
 		t.Fatal(err)
 	}
-	teamPost, _, err := s.contentService.CreatePost(owner, content.PostInput{DomainID: team.ID, Slug: "team-history-" + uuid.NewString()[:8], Title: "Team", Body: "team body", Visibility: content.VisibilityDomain})
+	teamPost, _, err := s.contentService.CreatePost(owner, content.PostInput{TeamID: team.ID, Slug: "team-history-" + uuid.NewString()[:8], Title: "Team", Body: "team body", Visibility: content.VisibilityTeam})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,13 +160,40 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	if _, err = s.contentService.ReplyRevisionPage(viewer, teamReply.ID, false, 1, 20); err != nil {
 		t.Fatalf("current team member history: %v", err)
 	}
-	if err = s.domainService.RemoveMember(owner, team.ID, viewer, "membership ended", false); err != nil {
+	oldTeamRevision, err := s.contentService.PostRevisionNumber(owner, teamPost.Slug, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateVisibility := content.VisibilityPrivate
+	_, teamRevisions, err := s.contentService.UpdatePost(owner, teamPost.Slug, content.PostUpdate{Visibility: &privateVisibility})
+	if err != nil || len(teamRevisions) != 1 {
+		t.Fatalf("visibility-only change added content history: revisions=%d err=%v", len(teamRevisions), err)
+	}
+	if _, err := s.contentService.PostRevisionPage(viewer, teamPost.Slug, 1, 20); err != content.ErrNotFound {
+		t.Fatalf("current private visibility did not gate history: %v", err)
+	}
+	newTeamBody := "new team body"
+	if _, _, err = s.contentService.UpdatePost(owner, teamPost.Slug, content.PostUpdate{Body: &newTeamBody}); err != nil {
+		t.Fatal(err)
+	}
+	teamPost, teamRevisions, err = s.contentService.RestorePostRevision(owner, teamPost.Slug, oldTeamRevision.ID, "restore body")
+	if err != nil || teamPost.Visibility != content.VisibilityPrivate || teamPost.Body != "team body" || len(teamRevisions) != 3 {
+		t.Fatalf("content restore changed current visibility: post=%+v revisions=%d err=%v", teamPost, len(teamRevisions), err)
+	}
+	teamVisibility := content.VisibilityTeam
+	if _, _, err = s.contentService.UpdatePost(owner, teamPost.Slug, content.PostUpdate{Visibility: &teamVisibility}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.contentService.ReplyRevisionPage(viewer, teamReply.ID, false, 1, 20); err != nil {
+		t.Fatalf("team visibility did not restore member access: %v", err)
+	}
+	if err = s.teamService.RemoveMember(owner, team.ID, viewer, "membership ended", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.contentService.ReplyRevisionPage(viewer, teamReply.ID, false, 1, 20); err != content.ErrForbidden {
 		t.Fatalf("former member retained history: %v", err)
 	}
-	privatePost, _, err := s.contentService.CreatePost(owner, content.PostInput{DomainID: domain.GlobalDomainID, Slug: "private-history-" + uuid.NewString()[:8], Title: "Private", Body: "private", Visibility: content.VisibilityPrivate})
+	privatePost, _, err := s.contentService.CreatePost(owner, content.PostInput{TeamID: uuid.Nil, Slug: "private-history-" + uuid.NewString()[:8], Title: "Private", Body: "private", Visibility: content.VisibilityPrivate})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +204,7 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	if _, err = s.contentService.ReplyRevisionPage(viewer, privateReply.ID, false, 1, 20); err != content.ErrForbidden {
 		t.Fatalf("private parent leaked history: %v", err)
 	}
-	disc, _, err := s.contentService.CreateDiscussion(owner, content.DiscussionInput{DomainID: domain.GlobalDomainID, Title: "SQL thread", Body: "OP old body"})
+	disc, _, err := s.contentService.CreateDiscussion(owner, content.DiscussionInput{TeamID: uuid.Nil, Title: "SQL thread", Body: "OP old body"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +235,32 @@ func TestSQLContentHistoryAndReplyReads(t *testing.T) {
 	response = doJSON(t, s, "GET", "/discussions/"+disc.ID.String()+"/revisions/1", viewerToken, "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "OP old body") {
 		t.Fatalf("discussion history detail route: %d %s", response.Code, response.Body.String())
+	}
+	floor, err := s.contentService.CreateFloor(owner, disc.ID, uuid.Nil, "SQL floor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDiscussion, _, err := s.contentService.CreateDiscussion(owner, content.DiscussionInput{TeamID: uuid.Nil, Title: "Other SQL thread", Body: "Other OP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongFloor := "/discussions/" + otherDiscussion.ID.String() + "/replies/" + floor.ID.String()
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", wrongFloor, ""},
+		{"PATCH", wrongFloor, `{"body":"cross-parent edit"}`},
+		{"DELETE", wrongFloor, `{"reason":"cross-parent delete"}`},
+		{"GET", wrongFloor + "/revisions", ""},
+		{"GET", wrongFloor + "/revisions/1", ""},
+		{"GET", wrongFloor + "/operations", ""},
+		{"POST", wrongFloor + "/restore", `{"reason":"cross-parent restore"}`},
+		{"POST", wrongFloor + "/revisions/not-a-revision-id/restore", `{"reason":"cross-parent revision restore"}`},
+	} {
+		if got := doJSON(t, s, tc.method, tc.path, viewerToken, tc.body); got.Code != 404 {
+			t.Fatalf("cross-parent floor route %s %s: %d %s", tc.method, tc.path, got.Code, got.Body.String())
+		}
+	}
+	if got := doJSON(t, s, "GET", "/discussions/"+disc.ID.String()+"/replies/"+floor.ID.String(), viewerToken, ""); got.Code != 200 {
+		t.Fatalf("floor detail at correct parent: %d %s", got.Code, got.Body.String())
 	}
 }
 

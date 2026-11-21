@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/zip"
+	"context"
 	"io"
 	"net/http"
 	"os"
@@ -35,6 +36,12 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 			return record, storage.ErrForbidden
 		}
 		return record, nil
+	}
+	// Statement attachments are served only through a problem-scoped route.
+	// A UUID supplied to the generic raw/batch endpoints must not turn a
+	// problem binding into an implicit public asset grant.
+	if record.Category == storage.Assets && s.storageService.IsProblemBoundStatementAttachment(context.Background(), id) {
+		return record, storage.ErrForbidden
 	}
 	if artifact && bypassOwner {
 		return record, nil

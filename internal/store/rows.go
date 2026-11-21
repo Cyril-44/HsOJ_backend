@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -33,10 +32,17 @@ type Row struct {
 
 var businessTables = map[string]string{
 	"translate.tasks": "problem", "translate.config": "admin",
-	"domain.domains": "team", "domain.members": "permissions", "domain.blacklists": "team", "domain.invites": "team", "domain.join_requests": "team", "domain.global_overrides": "permissions", "domain.domain_overrides": "permissions", "domain.contests": "contest", "domain.participants": "contest",
+	"team.teams": "team", "team.members": "team", "team.blacklists": "team", "team.invites": "team", "team.join_requests": "team", "team.user_overrides": "permissions", "auth.user_overrides": "permissions",
+	"contest.contests": "contest", "contest.participants": "contest",
 	"problem.banks": "problem", "problem.types": "problem", "problem.tags": "problem", "problem.problems": "problem",
 	"content.posts": "blog", "content.post_revisions": "blog", "content.comments": "blog", "content.comment_revisions": "blog", "content.discussions": "blog", "content.discussion_revisions": "blog", "content.floors": "blog", "content.floor_revisions": "blog", "content.operations": "blog",
 	"judge.submissions": "submission", "judge.revisions": "submission", "judge.jobs": "submission", "judge.artifacts": "submission", "judge.idempotency": "submission", "judge.outbox": "submission", "judge.sample_results": "submission",
+}
+
+var noGenericHistory = map[string]bool{
+	"team.teams": true, "team.members": true, "team.blacklists": true,
+	"team.invites": true, "team.join_requests": true, "team.user_overrides": true,
+	"auth.user_overrides": true, "contest.contests": true, "contest.participants": true,
 }
 
 func tableName(table string) string {
@@ -143,6 +149,16 @@ func equalJSON(a, b []byte) bool {
 }
 
 func (u *Unit) Save(rows []Row) error {
+	if err := u.SaveWithinTransaction(rows); err != nil {
+		return err
+	}
+	return u.Tx.Commit()
+}
+
+// SaveWithinTransaction writes current rows and generic history without
+// committing. Callers with dedicated immutable history can insert that
+// history in the same transaction before committing it.
+func (u *Unit) SaveWithinTransaction(rows []Row) error {
 	after := map[string]Row{}
 	for _, r := range rows {
 		after[rowKey(r)] = r
@@ -155,8 +171,10 @@ func (u *Unit) Save(rows []Row) error {
 		if _, err := u.Tx.ExecContext(u.ctx, `INSERT INTO `+tableName(r.Table)+`(parent_id,id,data) VALUES($1,$2,$3) ON CONFLICT(parent_id,id) DO UPDATE SET data=EXCLUDED.data,deleted_at=NULL,updated_at=now()`, r.Parent, r.ID, r.Raw); err != nil {
 			return err
 		}
-		if err := u.record(old, r, !exists, false); err != nil {
-			return err
+		if !noGenericHistory[r.Table] {
+			if err := u.record(old, r, !exists, false); err != nil {
+				return err
+			}
 		}
 	}
 	for key, r := range u.before {
@@ -166,11 +184,13 @@ func (u *Unit) Save(rows []Row) error {
 		if _, err := u.Tx.ExecContext(u.ctx, `UPDATE `+tableName(r.Table)+` SET deleted_at=now(),updated_at=now() WHERE parent_id=$1 AND id=$2`, r.Parent, r.ID); err != nil {
 			return err
 		}
-		if err := u.record(r, Row{Table: r.Table, Parent: r.Parent, ID: r.ID}, false, true); err != nil {
-			return err
+		if !noGenericHistory[r.Table] {
+			if err := u.record(r, Row{Table: r.Table, Parent: r.Parent, ID: r.ID}, false, true); err != nil {
+				return err
+			}
 		}
 	}
-	return u.Tx.Commit()
+	return nil
 }
 
 func (u *Unit) record(before, after Row, created, hidden bool) error {
@@ -185,15 +205,5 @@ func (u *Unit) record(before, after Row, created, hidden bool) error {
 	if err != nil {
 		return err
 	}
-	source := businessTables[after.Table]
-	if source == "submission" || after.Table == "content.operations" {
-		return nil
-	}
-	detailData := map[string]any{"changeId": u.changeID, "before": old, "after": newData}
-	if after.Table == "translate.config" {
-		detailData = map[string]any{"changeId": u.changeID}
-	}
-	detail, _ := json.Marshal(detailData)
-	_, err = u.Tx.ExecContext(u.ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, uuid.New(), source, u.action, u.actor, after.Table, after.ID, fmt.Sprintf("%s %s", u.action, after.Table), u.reason, detail)
-	return err
+	return nil
 }

@@ -59,14 +59,14 @@ func TestReadIndexesInstallWithOwnerAndCheckWithoutDDL(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() {
-			if _, err := db.DB.Exec(`REVOKE USAGE ON SCHEMA problem,domain,judge,content FROM ` + role); err != nil {
+			if _, err := db.DB.Exec(`REVOKE USAGE ON SCHEMA problem,team,judge,content FROM ` + role); err != nil {
 				t.Error(err)
 			}
 			if _, err := db.DB.Exec(`DROP ROLE ` + role); err != nil {
 				t.Error(err)
 			}
 		}()
-		if _, err := db.DB.ExecContext(ctx, `GRANT USAGE ON SCHEMA problem,domain,judge,content TO `+role); err != nil {
+		if _, err := db.DB.ExecContext(ctx, `GRANT USAGE ON SCHEMA problem,team,judge,content TO `+role); err != nil {
 			t.Fatal(err)
 		}
 		limited, err := store.Open(dsn)

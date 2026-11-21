@@ -16,9 +16,9 @@ import (
 	"github.com/google/uuid"
 	"hsoj/ci/testutil"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 	"hsoj/internal/translate"
 )
 
@@ -46,7 +46,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 		t.Run(source.StatementMode, func(t *testing.T) {
 			slug := "translation-" + uuid.NewString()
 			slugs[i] = slug
-			created, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+			created, err := writer.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{source}, TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 			if err != nil {
 				t.Fatal(err)
 			}

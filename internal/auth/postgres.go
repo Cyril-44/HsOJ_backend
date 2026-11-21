@@ -27,7 +27,7 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 		return err
 	}
 	check.Close()
-	_, err = db.Exec(`INSERT INTO auth.login_settings(revision_no,id,persistence_days,changed_by,reason) VALUES(1,$1,$2,$3,'initial configuration') ON CONFLICT(revision_no) DO NOTHING`, uuid.New(), int(s.refreshTTL/(24*time.Hour)), uuid.Nil)
+	_, err = db.Exec(`INSERT INTO auth.login_settings(revision_no,id,persistence_days,changed_by,reason) VALUES(1,$1,$2,$3,'initial configuration') ON CONFLICT(singleton) DO NOTHING`, uuid.New(), int(s.refreshTTL/(24*time.Hour)), uuid.Nil)
 	return err
 }
 
@@ -77,6 +77,25 @@ func loadAccount(ctx context.Context, q accountQuery, id uuid.UUID, lock bool) (
 			return nil, err
 		}
 		x.revisions = append(x.revisions, revision)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows, err = q.QueryContext(ctx, `SELECT data FROM auth.preference_revisions WHERE user_id=$1 ORDER BY revision_no`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		var revision PreferencesRevision
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &revision); err != nil {
+			return nil, err
+		}
+		x.preferenceRevisions = append(x.preferenceRevisions, revision)
 	}
 	return x, rows.Err()
 }
@@ -227,11 +246,6 @@ func (s *Service) sqlRotateWithStatus(ctx context.Context, token string, request
 			return User{}, "", "", 0, err
 		}
 		ttl := time.Duration(days) * 24 * time.Hour
-		if request != nil {
-			if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, "refresh", "grace_replay"); err != nil {
-				return User{}, "", "", 0, err
-			}
-		}
 		if err := tx.Commit(); err != nil {
 			return User{}, "", "", 0, err
 		}
@@ -247,11 +261,6 @@ func (s *Service) sqlRotateWithStatus(ctx context.Context, token string, request
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE auth.sessions SET revoked_at=now(),successor_hash=$2,successor_token=$3,grace_until=$4 WHERE token_hash=$1`, tokenHash(token), tokenHash(next), s.sealSession(next), time.Now().Add(rotateGrace)); err != nil {
 		return User{}, "", "", 0, err
-	}
-	if request != nil {
-		if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, "refresh", "rotated"); err != nil {
-			return User{}, "", "", 0, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return User{}, "", "", 0, err
@@ -310,8 +319,8 @@ func (s *Service) sqlMutateAccountWithSession(ctx context.Context, id uuid.UUID,
 	if request != nil && !x.user.IsActive {
 		return nil, IssuedSession{}, ErrUnauthorized
 	}
-	before := x.user
 	oldRevisions := len(x.revisions)
+	oldPreferenceRevisions := len(x.preferenceRevisions)
 	if err := run(x, tx); err != nil {
 		return nil, IssuedSession{}, err
 	}
@@ -336,29 +345,14 @@ func (s *Service) sqlMutateAccountWithSession(ctx context.Context, id uuid.UUID,
 			return nil, IssuedSession{}, err
 		}
 	}
-	change := accountChange{id, "account_update", "account change"}
-	source := "user"
-	if request != nil {
-		switch flow {
-		case "email_change", "password_change":
-			change.Action = flow
-			change.Reason = ""
+	for _, revision := range x.preferenceRevisions[oldPreferenceRevisions:] {
+		raw, err := json.Marshal(revision)
+		if err != nil {
+			return nil, IssuedSession{}, err
 		}
-	}
-	if len(changes) > 0 {
-		change = changes[0]
-		source = "admin"
-	}
-	detail, _ := json.Marshal(map[string]any{"before": before, "after": x.user})
-	summary := change.Action
-	if request != nil && flow == "email_change" {
-		summary = "修改了账号邮箱"
-	}
-	if request != nil && flow == "password_change" {
-		summary = "修改了账号密码"
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8)`, uuid.New(), source, change.Action, change.Actor, id.String(), summary, change.Reason, detail); err != nil {
-		return nil, IssuedSession{}, err
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth.preference_revisions(id,user_id,revision_no,data) VALUES($1,$2,$3,$4)`, revision.ID, id, revision.RevisionNo, raw); err != nil {
+			return nil, IssuedSession{}, err
+		}
 	}
 	issued := IssuedSession{User: x.user}
 	if request != nil {
@@ -370,9 +364,6 @@ func (s *Service) sqlMutateAccountWithSession(ctx context.Context, id uuid.UUID,
 		issued.AccessToken = s.Refresh(x.user)
 		issued.RefreshToken, err = s.insertSessionTx(ctx, tx, x.user, issued.RefreshTTL)
 		if err != nil {
-			return nil, IssuedSession{}, err
-		}
-		if err := insertAuthEvent(ctx, tx, "access_token_issued", x.user.ID, *request, flow, ""); err != nil {
 			return nil, IssuedSession{}, err
 		}
 	}
@@ -389,30 +380,10 @@ func revokeUserSessions(tx *sql.Tx, id uuid.UUID) error {
 
 func (s *Service) sqlCurrentSettings() LoginSettingsRevision {
 	var current LoginSettingsRevision
-	if err := s.db.QueryRow(`SELECT id,revision_no,persistence_days,registration_enabled,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&current.ID, &current.RevisionNo, &current.PersistenceDays, &current.RegistrationEnabled, &current.ChangedBy, &current.Reason, &current.CreatedAt); err != nil {
+	if err := s.db.QueryRow(`SELECT id,revision_no,persistence_days,registration_enabled,changed_by,reason,created_at FROM auth.login_settings LIMIT 1`).Scan(&current.ID, &current.RevisionNo, &current.PersistenceDays, &current.RegistrationEnabled, &current.ChangedBy, &current.Reason, &current.CreatedAt); err != nil {
 		panic(err)
 	}
 	return current
-}
-
-func (s *Service) sqlSettingsHistory() []LoginSettingsRevision {
-	rows, err := s.db.Query(`SELECT id,revision_no,persistence_days,registration_enabled,changed_by,reason,created_at FROM auth.login_settings ORDER BY revision_no DESC`)
-	if err != nil {
-		panic(err)
-	}
-	defer rows.Close()
-	out := []LoginSettingsRevision{}
-	for rows.Next() {
-		var revision LoginSettingsRevision
-		if err := rows.Scan(&revision.ID, &revision.RevisionNo, &revision.PersistenceDays, &revision.RegistrationEnabled, &revision.ChangedBy, &revision.Reason, &revision.CreatedAt); err != nil {
-			panic(err)
-		}
-		out = append(out, revision)
-	}
-	if err := rows.Err(); err != nil {
-		panic(err)
-	}
-	return out
 }
 
 func (s *Service) sqlUpdateSettings(actor uuid.UUID, input LoginSettingsInput) (LoginSettingsRevision, error) {
@@ -433,19 +404,16 @@ func (s *Service) sqlUpdateSettings(actor uuid.UUID, input LoginSettingsInput) (
 		return LoginSettingsRevision{}, err
 	}
 	var current int
-	if err := tx.QueryRowContext(ctx, `SELECT revision_no FROM auth.login_settings ORDER BY revision_no DESC LIMIT 1`).Scan(&current); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT revision_no FROM auth.login_settings LIMIT 1 FOR UPDATE`).Scan(&current); err != nil {
 		return LoginSettingsRevision{}, err
 	}
 	if current != input.ExpectedRevision {
 		return LoginSettingsRevision{}, ErrSettingsConflict
 	}
 	r := LoginSettingsRevision{ID: uuid.New(), PersistenceDays: input.PersistenceDays, RegistrationEnabled: input.RegistrationEnabled, ChangedBy: actor, Reason: strings.TrimSpace(input.Reason), CreatedAt: time.Now().UTC()}
-	err = tx.QueryRowContext(ctx, `INSERT INTO auth.login_settings(revision_no,id,persistence_days,registration_enabled,changed_by,reason,created_at) SELECT COALESCE(max(revision_no),0)+1,$1,$2,$3,$4,$5,$6 FROM auth.login_settings RETURNING revision_no`, r.ID, input.PersistenceDays, input.RegistrationEnabled, actor, r.Reason, r.CreatedAt).Scan(&r.RevisionNo)
+	r.RevisionNo = current + 1
+	_, err = tx.ExecContext(ctx, `UPDATE auth.login_settings SET id=$1,revision_no=$2,persistence_days=$3,registration_enabled=$4,changed_by=$5,reason=$6,created_at=$7`, r.ID, r.RevisionNo, input.PersistenceDays, input.RegistrationEnabled, actor, r.Reason, r.CreatedAt)
 	if err != nil {
-		return r, err
-	}
-	detail, _ := json.Marshal(r)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'admin','login_settings_update',$2,'login_settings',$3,'authentication settings updated',$4,$5)`, uuid.New(), actor, r.ID.String(), r.Reason, detail); err != nil {
 		return r, err
 	}
 	return r, tx.Commit()

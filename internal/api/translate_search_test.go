@@ -22,7 +22,7 @@ func TestProblemAdvancedSearch(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "search-owner@hsoj.local")
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "search-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Dynamic Waterfall"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 		Tags: []string{"Dynamic Programming", "Math"}, Difficulty: problem.Difficulty(2).Ptr(),
 	})
 	if err != nil {
@@ -77,7 +77,7 @@ func TestMetaActorRecorded(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "meta-actor@hsoj.local")
 	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "meta-actor", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Meta"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	// A standard statement must retain every field, including empty samples.
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: "tr-task", Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: "翻译测试"}}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	// Wait for the worker to finish (bounded).
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		status := doJSON(t, s, http.MethodGet, "/problems/translation-tasks/"+task.Data.ID, userToken, "")
 		if strings.Contains(status.Body.String(), `"status":"done"`) {
 			break
 		}
@@ -275,7 +275,7 @@ func TestTranslationReverseDirection(t *testing.T) {
 	created, err := s.problemService.CreateProblem(userID, problem.ProblemInput{
 		Slug: "rev-task", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "English Only"}}, TypeCode: "traditional",
 		StatementMode: "standard", Statement: "English statement body.",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestTranslationReverseDirection(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		status := doJSON(t, s, http.MethodGet, "/problems/translation-tasks/"+task.Data.ID, userToken, "")
 		if strings.Contains(status.Body.String(), `"status":"done"`) {
 			break
 		}
@@ -394,7 +394,7 @@ func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
 			{Branch: "zh-CN", Language: "zh-CN", Title: "双语题", StatementMode: "standard", Statement: "中文题面。"},
 			{Branch: "en-US", Language: "en-US", Title: "Bilingual", StatementMode: "standard", Statement: "English body."},
 		}, TypeCode: "traditional",
-		Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -426,7 +426,7 @@ func TestTranslationSourceBranchRateLimitAndQueue(t *testing.T) {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		status := doJSON(t, s, http.MethodGet, "/translate/tasks/"+task.Data.ID, userToken, "")
+		status := doJSON(t, s, http.MethodGet, "/problems/translation-tasks/"+task.Data.ID, userToken, "")
 		if strings.Contains(status.Body.String(), `"status":"done"`) {
 			break
 		}

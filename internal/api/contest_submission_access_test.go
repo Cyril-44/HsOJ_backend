@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 func TestCSPSubmissionHistoryAccess(t *testing.T) { contestSubmissionHistoryAccess(t, fixServer(t)) }
@@ -42,11 +42,11 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	slug := "history-" + uuid.NewString()[:8]
 	tests := contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "CSP history", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "user", SubjectID: reader, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: otherUser, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: editor, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	c, err := s.teamService.CreateContest(owner, teamModel.ContestInput{Name: "CSP history", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Grants: []teamModel.ContestGrant{{SubjectKind: "user", SubjectID: reader, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: otherUser, Permission: "view", Effect: "allow"}, {SubjectKind: "user", SubjectID: editor, Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: 1, Subjects: []domain.ContestGrantSubject{{Kind: "user", ID: editor}}, Permissions: []string{"edit"}, Effect: "allow", Reason: "collaborating editor"}); err != nil {
+	if _, err = s.teamService.BatchContestGrants(owner, c.ID, teamModel.ContestACLChange{ExpectedRevision: 1, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: editor}}, Permissions: []string{"edit"}, Effect: "allow", Reason: "collaborating editor"}); err != nil {
 		t.Fatal(err)
 	}
 	base := "/contests/" + c.ID.String()
@@ -161,7 +161,7 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 		t.Fatalf("another entrant's private source visible: %d", r.Code)
 	}
 	// A former contestant cannot retain owner access through the submission UUID.
-	acl, err := s.domainService.ContestACL(owner, c.ID)
+	acl, err := s.teamService.ContestACL(owner, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,21 +174,21 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if readerGrant == uuid.Nil {
 		t.Fatal("contestant view grant missing")
 	}
-	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{readerGrant}, Reason: "revoke contestant"}); err != nil {
+	if _, err = s.teamService.BatchContestGrants(owner, c.ID, teamModel.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{readerGrant}, Reason: "revoke contestant"}); err != nil {
 		t.Fatal(err)
 	}
 	if r := doJSON(t, s, "GET", "/submissions/"+first.ID.String(), readerToken, ""); r.Code != http.StatusForbidden {
 		t.Fatalf("revoked author retained own submission access: %d", r.Code)
 	}
-	acl, err = s.domainService.ContestACL(owner, c.ID)
+	acl, err = s.teamService.ContestACL(owner, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, Subjects: []domain.ContestGrantSubject{{Kind: "user", ID: reader}}, Permissions: []string{"view"}, Effect: "allow", Reason: "restore contestant"}); err != nil {
+	if _, err = s.teamService.BatchContestGrants(owner, c.ID, teamModel.ContestACLChange{ExpectedRevision: acl.Revision, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: reader}}, Permissions: []string{"view"}, Effect: "allow", Reason: "restore contestant"}); err != nil {
 		t.Fatal(err)
 	}
 	ended := time.Now().UTC().Add(-time.Second)
-	if _, err := s.domainService.UpdateContest(owner, c.ID, domain.ContestUpdate{EndsAt: &ended, Reason: "fixture end"}); err != nil {
+	if _, err := s.teamService.UpdateContest(owner, c.ID, teamModel.ContestUpdate{EndsAt: &ended, Reason: "fixture end"}); err != nil {
 		t.Fatal("end contest fixture", err)
 	}
 	postEnd := doJSON(t, s, "GET", "/submissions/"+other.ID.String(), readerToken, "")
@@ -209,7 +209,7 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 		t.Fatalf("post-contest testcase preview allowed: %d", r.Code)
 	}
 	// Revoking edit permission immediately removes access to others' records.
-	acl, err = s.domainService.ContestACL(owner, c.ID)
+	acl, err = s.teamService.ContestACL(owner, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 			grant = g.ID
 		}
 	}
-	if _, err = s.domainService.BatchContestGrants(owner, c.ID, domain.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{grant}, Reason: "end collaboration"}); err != nil {
+	if _, err = s.teamService.BatchContestGrants(owner, c.ID, teamModel.ContestACLChange{ExpectedRevision: acl.Revision, RevokeIDs: []uuid.UUID{grant}, Reason: "end collaboration"}); err != nil {
 		t.Fatal(err)
 	}
 	list(editorToken, 2)

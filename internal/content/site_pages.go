@@ -29,7 +29,7 @@ func (s *Service) PublicSitePage(slug string) (SitePage, error) {
 			FROM content.posts AS p
 			JOIN auth.users AS u ON u.id::text = p.data->>'authorId'
 			WHERE p.data->>'slug' = $1
-			  AND p.data->>'domainId' = '00000000-0000-0000-0000-000000000000'
+			  AND p.data->>'teamId' = '00000000-0000-0000-0000-000000000000'
 			  AND p.data->>'visibility' = 'public'
 			  AND p.data->>'moderationState' = 'published'
 			  AND p.deleted_at IS NULL
@@ -52,7 +52,7 @@ func (s *Service) PublicSitePage(slug string) (SitePage, error) {
 		return SitePage{}, ErrNotFound
 	}
 	post := s.posts[id]
-	if post == nil || post.DeletedAt != nil || post.DomainID != uuid.Nil || post.Visibility != VisibilityPublic || post.ModerationState != ModerationPublished || s.permissions == nil || !s.permissions.IsPlatformAdmin(post.AuthorID) {
+	if post == nil || post.DeletedAt != nil || post.TeamID != uuid.Nil || post.Visibility != VisibilityPublic || post.ModerationState != ModerationPublished || s.permissions == nil || !s.permissions.IsPlatformAdmin(post.AuthorID) {
 		return SitePage{}, ErrNotFound
 	}
 	return SitePage{Title: post.Title, Body: post.Body}, nil

@@ -189,10 +189,10 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		defer tx.Rollback()
 		if s.problemRevisionHook != nil {
 			var version int
-			var head uuid.UUID
-			err = tx.QueryRowContext(ctx, `SELECT current_revision_id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&head)
+			var problemID uuid.UUID
+			err = tx.QueryRowContext(ctx, `SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&problemID)
 			if err == nil {
-				err = tx.QueryRowContext(ctx, `SELECT revision_no FROM problem.revisions WHERE id=$1`, head).Scan(&version)
+				err = tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM problem.section_revisions WHERE problem_id=$1 AND section='testdata'`, problemID).Scan(&version)
 			}
 			if err != nil {
 				return err
@@ -378,11 +378,6 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		paths[i] = f.Path
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO storage.problem_file_entries(revision_id,file_id,path) SELECT $1,id::uuid,path FROM unnest($2::text[],$3::text[]) AS input(id,path)`, revisionID, fileIDs, paths)
-	if err != nil {
-		return err
-	}
-	detail, _ := json.Marshal(map[string]any{"operationId": operation, "revision": entry.Revision, "fileCount": len(files), "changeCount": len(changes)})
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'problem',$2,$3,'problem',$4,'version problem file space',$5,$6)`, uuid.New(), "file_"+action, actor, slug, reason, detail)
 	if err != nil {
 		return err
 	}

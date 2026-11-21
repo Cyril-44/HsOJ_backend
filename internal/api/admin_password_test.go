@@ -68,13 +68,6 @@ func checkAdminPasswordReset(t *testing.T, s *Server) {
 	if _, _, err = s.auth.RotateRefreshToken(refresh); err == nil {
 		t.Fatal("old refresh session survived password change")
 	}
-	response := doJSON(t, s, "GET", "/admin/logs?sources=admin", credential, "")
-	if response.Code != 200 || !strings.Contains(response.Body.String(), "password_reset") {
-		t.Fatal("password reset missing from audit", response.Body.String())
-	}
-	if strings.Contains(response.Body.String(), password) || strings.Contains(response.Body.String(), "password_hash") || strings.Contains(response.Body.String(), "$2a$") {
-		t.Fatal("audit response contains password material")
-	}
 	if s.stateStore != nil {
 		other := New(config.Config{DatabaseURL: os.Getenv("LIVE_DATABASE_URL"), JWTAccessSecret: "password-fixture-a", JWTRefreshSecret: "password-fixture-r"})
 		closeFixture(t, other)

@@ -32,7 +32,7 @@ func TestProblemForkCopiesFilesOnceAndRetainsSource(t *testing.T) {
 	}
 	editor, _ := s.problemService.Editor(owner, created.Slug)
 	tests := &problem.EditorTestdata{Groups: []problem.DraftGroup{{Name: "data", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(file.ID)}}}}}}
-	saved, err := s.problemService.PatchEditor(owner, created.Slug, problem.EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: problem.ProblemUpdate{Reason: "attach data"}, Testdata: tests})
+	saved, err := s.problemService.PatchEditor(owner, created.Slug, problem.EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: problem.ProblemUpdate{Reason: "attach data"}, Testdata: tests})
 	if err != nil {
 		t.Fatal(err)
 	}

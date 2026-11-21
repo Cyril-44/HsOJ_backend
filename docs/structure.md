@@ -39,7 +39,7 @@ Editors can fork a selected whole revision into a private actor-owned draft with
 
 ## Contests
 
-Contests use immutable individual authors and independently versioned user/domain/role ACLs with deny precedence. Creation-domain context and attendance never grant implicit access. Root view grants implement sitewide access and can be withdrawn while retaining team collaboration. Password invitations permit logged-in users to participate without team membership; disabling/expiry immediately removes their derived access. Rules, ACLs and invitation settings preserve separate immutable histories. List authorization, filters, counts and paging run in SQL. See [domain authorization](domain-authorization.md) and [conversion/deployment](contest-access-deployment.md).
+Contests use immutable individual authors and independently versioned user/team/role ACLs with deny precedence. Creation-team context and attendance never grant implicit access. Sitewide view grants implement sitewide access and can be withdrawn while retaining team collaboration. Password invitations permit logged-in users to participate without team membership; disabling/expiry immediately removes their derived access. Rules, ACLs and invitation settings preserve separate immutable histories. List authorization, filters, counts and paging run in SQL. See [domain authorization](domain-authorization.md) and [the organization migration](migrate-api-organization.md).
 
 ## Identity and settings
 
@@ -61,6 +61,6 @@ Contest temporary access is isolated to contest endpoints; CSP seals results exc
 
 ## Contracts and operations
 
-[OpenAPI](../api/openapi.yaml) describes implemented HTTP routes, schemas and security. [Domain authorization](domain-authorization.md) documents the remaining domain capabilities. [Development constraints](development-constraints.md) are mandatory for contributors. [Offline model rebuild](rebuild-problem-model.md) documents the one-time source conversion, private backup, coordinated Web/API switch and rollback; old-format parsing lives only in that maintenance command.
+[OpenAPI](../api/openapi.yaml) describes implemented HTTP routes, schemas and security. [Domain authorization](domain-authorization.md) documents the remaining domain capabilities. [Development constraints](development-constraints.md) are mandatory for contributors. [Organization migration](migrate-api-organization.md) documents the one-time source conversion, private backup, coordinated Web/API switch and rollback.
 
 `DATABASE_URL` supplies credentials to `go run ./cmd/rename-problem --from old_slug --to new_slug` (preflight only). Stop API writes before repeating with `--apply`. The command appends a rename revision and audit event, preserving the stable problem UUID, recorded submissions and historical manifests. Current contest links change in the same transaction with immutable before/after history. Reversing the two arguments appends a rollback revision. Pending translations must finish before renaming.

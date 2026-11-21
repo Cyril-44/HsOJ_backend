@@ -10,14 +10,14 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
 	"hsoj/internal/content"
-	"hsoj/internal/domain"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type sqlProblemIdentities struct {
 	accounts *auth.Service
-	domains  *domain.Service
+	domains  *teamModel.Service
 }
 
 func (i sqlProblemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
@@ -50,15 +50,15 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openDomain := func() *domain.Service {
-		s := domain.NewService(accounts)
+	openDomain := func() *teamModel.Service {
+		s := teamModel.NewService(accounts)
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 	first, second := openDomain(), openDomain()
-	team, err := first.CreateTeam(owner.ID, domain.TeamInput{Name: "SQL team", Slug: "sql-" + uuid.NewString(), JoinType: domain.JoinOpen, IsPublic: true})
+	team, err := first.CreateTeam(owner.ID, teamModel.TeamInput{Name: "SQL team", Slug: "sql-" + uuid.NewString(), JoinType: teamModel.JoinOpen, IsPublic: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,18 +74,15 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if second.IsMember(team.ID, member.ID) {
 		t.Fatal("removed membership remains cached")
 	}
-	var changeID uuid.UUID
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='domain.members' AND parent_id=$1 AND entity_id=$2 AND action='RemoveMember' ORDER BY id DESC LIMIT 1`, team.ID.String(), member.ID.String()).Scan(&changeID); err != nil {
-		t.Fatal(err)
+	var membershipHistory int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='team.members' AND parent_id=$1 AND entity_id=$2`, team.ID.String(), member.ID.String()).Scan(&membershipHistory); err != nil || membershipHistory != 0 {
+		t.Fatalf("membership changes must not create restorable history rows: count=%d err=%v", membershipHistory, err)
 	}
-	if err := db.RollbackChange(context.Background(), changeID, owner.ID, "restore membership"); err != nil {
-		t.Fatal(err)
+	if second.IsMember(team.ID, member.ID) {
+		t.Fatal("read-only membership check changed membership")
 	}
-	if !second.IsMember(team.ID, member.ID) {
-		t.Fatal("rollback did not restore membership")
-	}
-	if err := db.RollbackChange(context.Background(), changeID, owner.ID, "repeat rollback"); !errors.Is(err, store.ErrHistoryConflict) {
-		t.Fatal("rollback overwrote a later operation")
+	if _, err := second.JoinByUUID(member.ID, team.ID, "", ""); err != nil || !first.IsMember(team.ID, member.ID) {
+		t.Fatalf("member could not rejoin after removal: %v", err)
 	}
 
 	openProblem := func() *problem.Service {
@@ -94,7 +91,6 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
-		db.RestoreProblem = s.RestoreAudit
 		return s
 	}
 	p1, p2 := openProblem(), openProblem()
@@ -185,10 +181,24 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil || detail.DeletedAt != nil || detail.CurrentRevision.RevisionNo < 3 {
 		t.Fatalf("problem history lost: %+v %v", detail, err)
 	}
+	// Seed a separate ACL snapshot so restoring the following mixed
+	// assignment proves that the member/team grants are removed.
+	baselineViewer, _, err := accounts.Register(uuid.NewString()+"@example.com", "password1234", "baseline viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineGrants, err := p1.BatchGrants(owner.ID, slug, problem.BatchGrantInput{Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: baselineViewer.ID}}, Permissions: []problem.Permission{problem.PermissionView}, Effect: "allow", Reason: "baseline ACL snapshot"})
+	if err != nil || len(baselineGrants) != 1 {
+		t.Fatalf("SQL baseline grant: %+v %v", baselineGrants, err)
+	}
+	baselineACL, err := p1.ACL(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// A mixed personal/team assignment is one transaction with restorable history.
-	batch := problem.BatchGrantInput{Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: member.ID}, {Kind: problem.SubjectDomain, ID: team.ID}}, Permissions: []problem.Permission{problem.PermissionView, problem.PermissionEdit}, Effect: "allow", Reason: "SQL batch grant"}
+	batch := problem.BatchGrantInput{ExpectedRevision: baselineACL.RevisionNo, Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: member.ID}, {Kind: problem.SubjectTeam, ID: team.ID}}, Permissions: []problem.Permission{problem.PermissionView, problem.PermissionEdit}, Effect: "allow", Reason: "SQL batch grant"}
 	grants, err := p1.BatchGrants(owner.ID, slug, batch)
-	if err != nil || len(grants) != 4 {
+	if err != nil || len(grants) != 5 {
 		t.Fatalf("SQL batch grants: %+v %v", grants, err)
 	}
 	reader, err := p2.ReaderProblem(member.ID, slug)
@@ -198,6 +208,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := p2.BatchGrants(member.ID, slug, batch); err == nil {
 		t.Fatal("SQL editor assigned grants")
 	}
+	var changeID uuid.UUID
 	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='BatchGrants' ORDER BY id DESC LIMIT 1`, created.ID.String()).Scan(&changeID); err != nil {
 		t.Fatal(err)
 	}
@@ -210,17 +221,25 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := p2.BatchGrants(owner.ID, slug, invalid); err == nil {
 		t.Fatal("invalid SQL batch accepted")
 	}
-	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 4 || current[0].ID != grants[0].ID && current[0].ID != grants[1].ID && current[0].ID != grants[2].ID && current[0].ID != grants[3].ID {
+	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 5 {
 		t.Fatal("invalid SQL batch changed grants")
 	}
-	if err := db.RollbackChange(context.Background(), changeID, owner.ID, "restore batch assignment"); err != nil {
+	aclHistory, _, err := p2.ACLHistory(owner.ID, slug, 1, 100)
+	if err != nil || len(aclHistory) < 2 {
+		t.Fatalf("ACL history unavailable: %d %v", len(aclHistory), err)
+	}
+	currentACL, err := p2.ACL(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2.RestoreACL(owner.ID, slug, aclHistory[len(aclHistory)-1].ID, currentACL.RevisionNo, "restore batch assignment"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p2.ReaderProblem(member.ID, slug); err == nil {
 		t.Fatal("batch rollback left delegated access")
 	}
-	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 0 {
-		t.Fatalf("batch rollback left grants: %+v %v", current, err)
+	if current, err := p2.Grants(owner.ID, slug); err != nil || len(current) != 1 || current[0].SubjectID != baselineViewer.ID {
+		t.Fatalf("ACL restore did not return to baseline snapshot: %+v %v", current, err)
 	}
 
 	openContent := func() *content.Service {
@@ -232,7 +251,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	}
 	c1, c2 := openContent(), openContent()
 	blogSlug := "sql-" + uuid.NewString()
-	_, _, err = c1.CreatePost(owner.ID, content.PostInput{DomainID: team.ID, Slug: blogSlug, Title: "SQL blog", Body: "original", Visibility: content.VisibilityDomain})
+	_, _, err = c1.CreatePost(owner.ID, content.PostInput{TeamID: team.ID, Slug: blogSlug, Title: "SQL blog", Body: "original", Visibility: content.VisibilityTeam})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +291,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil || len(operations) < 4 {
 		t.Fatalf("reply history lost: %d %v", len(operations), err)
 	}
-	discussion, _, err := c1.CreateDiscussion(owner.ID, content.DiscussionInput{DomainID: team.ID, Title: "SQL discussion", Body: "body"})
+	discussion, _, err := c1.CreateDiscussion(owner.ID, content.DiscussionInput{TeamID: team.ID, Title: "SQL discussion", Body: "body"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +306,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatalf("discussion changes lost: %+v %v", current, err)
 	}
 	now := time.Now().UTC()
-	contest, err := first.CreateContest(owner.ID, domain.ContestInput{DomainID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
+	contest, err := first.CreateContest(owner.ID, teamModel.ContestInput{TeamID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +318,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	}
 	name, description, mode := "Edited SQL contest", "Updated introduction", "submission_lock"
 	penalty := 7
-	if _, err := second.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{Name: &name, Description: &description, PenaltyMode: &mode, PenaltyMinutes: &penalty, Reason: "edit SQL contest"}); err != nil {
+	if _, err := second.UpdateContest(owner.ID, contest.ID, teamModel.ContestUpdate{Name: &name, Description: &description, PenaltyMode: &mode, PenaltyMinutes: &penalty, Reason: "edit SQL contest"}); err != nil {
 		t.Fatal(err)
 	}
 	third := openDomain()
@@ -311,18 +330,22 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if err != nil || !access.Manage || !access.Scoreboard {
 		t.Fatalf("persisted manager scoreboard: %+v %v", access, err)
 	}
-	if _, err := third.Scoreboard(owner.ID, contest.DomainID, contest.ID, time.Now().UTC()); err != nil {
+	if _, err := third.Scoreboard(owner.ID, contest.ID, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	invalidPenalty := -1
-	if _, err := first.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{PenaltyMinutes: &invalidPenalty, Reason: "invalid SQL contest edit"}); err != domain.ErrInvalidInput {
+	if _, err := first.UpdateContest(owner.ID, contest.ID, teamModel.ContestUpdate{PenaltyMinutes: &invalidPenalty, Reason: "invalid SQL contest edit"}); err != teamModel.ErrInvalidInput {
 		t.Fatalf("invalid contest edit accepted: %v", err)
 	}
-	var contestChange uuid.UUID
-	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE entity_id=$1 AND action='UpdateContest' ORDER BY id DESC LIMIT 1`, contest.ID.String()).Scan(&contestChange); err != nil {
+	var originalConfigID uuid.UUID
+	if err := db.DB.QueryRow(`SELECT id FROM contest.config_revisions WHERE contest_id=$1 AND revision_no=1`, contest.ID.String()).Scan(&originalConfigID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RollbackChange(context.Background(), contestChange, owner.ID, "restore SQL contest rules"); err != nil {
+	currentContest, ok := second.Contest(contest.ID)
+	if !ok {
+		t.Fatal("updated contest missing")
+	}
+	if _, err := second.RestoreContestConfig(context.Background(), owner.ID, contest.ID, originalConfigID, currentContest.ConfigRevision, "restore SQL contest rules"); err != nil {
 		t.Fatal(err)
 	}
 	restored, _ := second.Contest(contest.ID)
@@ -330,15 +353,15 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatalf("contest rule restore failed: %+v", restored)
 	}
 	var contestHistory int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE entity_id=$1 AND action='UpdateContest'`, contest.ID.String()).Scan(&contestHistory); err != nil || contestHistory != 1 {
-		t.Fatalf("original contest edit history changed: %d %v", contestHistory, err)
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='contest.contests' AND entity_id=$1 AND action='UpdateContest'`, contest.ID.String()).Scan(&contestHistory); err != nil || contestHistory != 0 {
+		t.Fatalf("contest edits must use immutable config history: generic update rows=%d err=%v", contestHistory, err)
 	}
-	var history int
-	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.row_history WHERE entity_id=$1`, member.ID.String()).Scan(&history); err != nil || history < 3 {
-		t.Fatalf("relation history=%d err=%v", history, err)
+	var contestConfigHistory int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM contest.config_revisions WHERE contest_id=$1`, contest.ID.String()).Scan(&contestConfigHistory); err != nil || contestConfigHistory != 3 {
+		t.Fatalf("contest config revisions=%d err=%v", contestConfigHistory, err)
 	}
-	var sources int
-	if err := db.DB.QueryRow(`SELECT count(DISTINCT source) FROM audit.events WHERE actor_id IN ($1,$2)`, owner.ID, member.ID).Scan(&sources); err != nil || sources < 5 {
-		t.Fatalf("audit categories=%d err=%v", sources, err)
+	var requestEvents int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM audit.request_events WHERE actor_id IN ($1,$2)`, owner.ID, member.ID).Scan(&requestEvents); err != nil || requestEvents != 0 {
+		t.Fatalf("direct service calls should not create HTTP request events: %d %v", requestEvents, err)
 	}
 }

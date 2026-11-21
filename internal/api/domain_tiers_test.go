@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSubmissionDomainGateHTTP(t *testing.T) {
@@ -66,8 +66,8 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 
 	// A site-wide deny override (submission.create) blocks the personal
 	// tier — the exact bitmask the batch-permission API writes.
-	request := httptest.NewRequest(http.MethodPost, "/domains/0/admin/users/batch-permissions",
-		strings.NewReader(`{"scope":"global","reason":"cheating wave","updates":[{"userId":"`+
+	request := httptest.NewRequest(http.MethodPost, "/admin/users/permissions",
+		strings.NewReader(`{"reason":"cheating wave","updates":[{"userId":"`+
 			userID.String()+`","deny":["submission.create"]}]}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
@@ -83,7 +83,7 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 
 	// Domain-denied members cannot submit into team problems either.
 	teamOwner, _ := registerContentUser(t, s, "gate-team-owner@example.com")
-	team, err := s.domainService.CreateTeam(teamOwner, domain.TeamInput{Name: "GateTeam", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(teamOwner, teamModel.TeamInput{Name: "GateTeam", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,11 +101,11 @@ func TestSubmissionDomainGateHTTP(t *testing.T) {
 
 // teamProblemFixture creates a published team-domain problem (no testdata;
 // used for read/permission checks only).
-func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string, visibility bool, domainID uuid.UUID) {
+func teamProblemFixture(t *testing.T, s *Server, ownerID uuid.UUID, slug string, visibility bool, teamID uuid.UUID) {
 	t.Helper()
 	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 		Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Team task"}},
-		TypeCode: "traditional", Grants: testProblemGrants(visibility, domainID), TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TypeCode: "traditional", Grants: testProblemGrants(visibility, teamID), TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -246,10 +246,10 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	}
 	// Problem managers download testdata by default; strangers stay gated
 	// by the per-file download policy.
-	if managed := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", ownerToken, ""); managed.Code != http.StatusOK {
+	if managed := doJSON(t, s, http.MethodGet, "/personal/files/"+input.FileID+"/raw", ownerToken, ""); managed.Code != http.StatusOK {
 		t.Fatalf("owner must download test input by default: %d", managed.Code)
 	}
-	denied := doJSON(t, s, http.MethodGet, "/files/"+input.FileID+"/raw", strangerToken, "")
+	denied := doJSON(t, s, http.MethodGet, "/personal/files/"+input.FileID+"/raw", strangerToken, "")
 	if denied.Code != http.StatusForbidden {
 		t.Fatalf("stranger input download must stay policy-gated: %d", denied.Code)
 	}
@@ -262,20 +262,20 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 	}
 
 	// download-url hands out a retrievable URL for the submitter only.
-	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/download-url", ownerToken, "")
-	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/files/"+output.FileID+"/raw") {
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+output.FileID+"/download-url", ownerToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "/personal/files/"+output.FileID+"/raw") {
 		t.Fatalf("download-url: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/raw", ownerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+output.FileID+"/raw", ownerToken, "")
 	if record.Code != http.StatusOK || record.Body.String() != "3" {
 		t.Fatalf("raw content: %d %q", record.Code, record.Body.String())
 	}
 	// Closed-source submission: strangers get 403 on both endpoints.
-	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/download-url", strangerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+output.FileID+"/download-url", strangerToken, "")
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("stranger download-url: %d", record.Code)
 	}
-	record = doJSON(t, s, http.MethodGet, "/files/"+output.FileID+"/raw", strangerToken, "")
+	record = doJSON(t, s, http.MethodGet, "/personal/files/"+output.FileID+"/raw", strangerToken, "")
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("stranger raw: %d", record.Code)
 	}

@@ -27,9 +27,9 @@ func (s *Server) batchProblemGrants(w http.ResponseWriter, r *http.Request) {
 func (s *Server) updateProblemACLSettings(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		ExpectedRevision int `json:"expectedRevision"`
-		TestdataDownloadsEnabled *bool `json:"testdataDownloadsEnabled"`
-		Reason string `json:"reason"`
+		ExpectedRevision         int    `json:"expectedRevision"`
+		TestdataDownloadsEnabled *bool  `json:"testdataDownloadsEnabled"`
+		Reason                   string `json:"reason"`
 	}
 	if decode(r, &input) != nil || input.TestdataDownloadsEnabled == nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem ACL settings", nil)

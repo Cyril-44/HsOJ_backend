@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/storage"
+	teamModel "hsoj/internal/team"
 )
 
 func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
@@ -24,10 +24,10 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 	slug := "artifact-" + uuid.NewString()[:8]
 	testdata := contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(owner, domain.ContestInput{
-		Name: "Artifact access", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatFullyOpen,
-		Grants:   []domain.ContestGrant{{SubjectKind: "user", SubjectID: entrant, Permission: "view", Effect: "allow"}},
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}},
+	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
+		Name: "Artifact access", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatFullyOpen,
+		Grants:   []teamModel.ContestGrant{{SubjectKind: "user", SubjectID: entrant, Permission: "view", Effect: "allow"}},
+		Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -56,23 +56,23 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 		t.Helper()
 		return doJSON(t, s, http.MethodGet, path, token, "")
 	}
-	if response := get(ownerToken, "/files/"+outputID+"/raw"); response.Code != http.StatusOK || response.Body.String() != "private output" {
+	if response := get(ownerToken, "/personal/files/"+outputID+"/raw"); response.Code != http.StatusOK || response.Body.String() != "private output" {
 		t.Fatalf("manager raw artifact download: %d %s", response.Code, response.Body.String())
 	}
-	if response := get(ownerToken, "/files/"+outputID+"/download-url"); response.Code != http.StatusOK {
+	if response := get(ownerToken, "/personal/files/"+outputID+"/download-url"); response.Code != http.StatusOK {
 		t.Fatalf("manager signed/raw metadata: %d %s", response.Code, response.Body.String())
 	}
-	if response := get(entrantToken, "/files/"+outputID+"/raw"); response.Code != http.StatusForbidden {
+	if response := get(entrantToken, "/personal/files/"+outputID+"/raw"); response.Code != http.StatusForbidden {
 		t.Fatalf("entrant raw artifact download: %d %s", response.Code, response.Body.String())
 	}
-	if response := get(entrantToken, "/files/"+testID+"/raw"); response.Code != http.StatusForbidden {
+	if response := get(entrantToken, "/personal/files/"+testID+"/raw"); response.Code != http.StatusForbidden {
 		t.Fatalf("entrant downloaded generic testdata: %d %s", response.Code, response.Body.String())
 	}
 
 	batch := func(token string) *httptest.ResponseRecorder {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{"entries": []map[string]string{{"name": "output.txt", "fileId": outputID}}})
-		req := httptest.NewRequest(http.MethodPost, "/files/download-batch", strings.NewReader(string(body)))
+		req := httptest.NewRequest(http.MethodPost, "/personal/files/download-batch", strings.NewReader(string(body)))
 		req.Header.Set("Authorization", "Bearer "+token)
 		recorder := httptest.NewRecorder()
 		s.Router().ServeHTTP(recorder, req)
@@ -86,7 +86,7 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 	}
 	if response := func() *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{"entries": []map[string]string{{"name": "input.txt", "fileId": testID}}})
-		req := httptest.NewRequest(http.MethodPost, "/files/download-batch", strings.NewReader(string(body)))
+		req := httptest.NewRequest(http.MethodPost, "/personal/files/download-batch", strings.NewReader(string(body)))
 		req.Header.Set("Authorization", "Bearer "+entrantToken)
 		recorder := httptest.NewRecorder()
 		s.Router().ServeHTTP(recorder, req)

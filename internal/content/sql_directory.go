@@ -30,8 +30,8 @@ func (s *Service) listPostsSQL(actor uuid.UUID, query PostQuery) (Page, error) {
 	if query.CreatedBefore != nil {
 		where = append(where, "(data->>'createdAt')::timestamptz < "+add(query.CreatedBefore.UTC()))
 	}
-	if query.DomainID != nil {
-		where = append(where, "data->>'domainId'="+add(query.DomainID.String()))
+	if query.TeamID != nil {
+		where = append(where, "data->>'teamId'="+add(query.TeamID.String()))
 	}
 	if query.AuthorID != uuid.Nil {
 		where = append(where, "data->>'authorId'="+add(query.AuthorID.String()))
@@ -129,8 +129,8 @@ func (s *Service) listDiscussionsSQL(actor uuid.UUID, query DiscussionQuery) (Pa
 	if query.CreatedBefore != nil {
 		where = append(where, "(data->>'createdAt')::timestamptz < "+add(query.CreatedBefore.UTC()))
 	}
-	if query.DomainID != nil {
-		where = append(where, "data->>'domainId'="+add(query.DomainID.String()))
+	if query.TeamID != nil {
+		where = append(where, "data->>'teamId'="+add(query.TeamID.String()))
 	}
 	if query.AuthorID != uuid.Nil {
 		where = append(where, "data->>'authorId'="+add(query.AuthorID.String()))

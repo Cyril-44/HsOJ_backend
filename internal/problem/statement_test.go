@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/google/uuid"
@@ -58,6 +59,54 @@ func TestBranchTitlesAreRequired(t *testing.T) {
 	empty := []LocalizedContent{}
 	if _, err = s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &empty}); err != ErrInvalidInput {
 		t.Fatalf("all-empty patch: %v", err)
+	}
+}
+
+func TestStatementAssetsRequireExactProblemBinding(t *testing.T) {
+	s := NewService()
+	owner := uuid.New()
+	owned := uuid.New()
+	bindings := map[string]map[uuid.UUID]bool{}
+	s.SetStatementAttachmentValidator(func(actor uuid.UUID, slug string, id uuid.UUID, allowOwned bool) error {
+		if allowOwned && actor == owner && id == owned {
+			return nil
+		}
+		if bindings[slug][id] {
+			return nil
+		}
+		return ErrInvalidInput
+	})
+	s.SetStatementAttachmentBinder(func(_ *sql.Tx, actor, _ uuid.UUID, slug string, ids []uuid.UUID) error {
+		if actor != owner {
+			return ErrInvalidInput
+		}
+		if bindings[slug] == nil {
+			bindings[slug] = map[uuid.UUID]bool{}
+		}
+		for _, id := range ids {
+			if id != owned {
+				return ErrInvalidInput
+			}
+			bindings[slug][id] = true
+		}
+		return nil
+	})
+	branches := []LocalizedContent{{Branch: "en-US", Title: "Asset", StatementMode: "markdown", Statement: "![asset](/assets/" + owned.String() + ")"}}
+	created, err := s.CreateProblem(owner, statementProblem(branches))
+	if err != nil {
+		t.Fatalf("create with an owned staged asset: %v", err)
+	}
+	if !bindings[created.Slug][owned] {
+		t.Fatal("create did not bind staged asset to its problem")
+	}
+	foreign := uuid.New()
+	bad := cloneBranches(created.CurrentRevision.Branches)
+	bad[0].Statement = "[asset](/assets/" + foreign.String() + ")"
+	if _, err := s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &bad, Reason: "bad reference"}); err != ErrInvalidInput {
+		t.Fatalf("unbound asset reference accepted: %v", err)
+	}
+	if _, err := statementAttachmentIDs([]LocalizedContent{{Statement: "https://example.test/assets/" + owned.String()}}); err == nil {
+		t.Fatal("absolute URL passed the relative reference parser")
 	}
 }
 

@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 // Acceptance suite for the list domain/owner/participant filters.
@@ -39,15 +39,15 @@ func TestContestListOwnerAndParticipantFilters(t *testing.T) {
 
 	mustCreateProblem(t, s, ownerID, "cf-task", uuid.Nil, true, false)
 	now := time.Now().UTC()
-	newContest := func(name string, creator uuid.UUID) domain.Contest {
-		input := domain.ContestInput{
-			DomainID: domain.GlobalDomainID, Name: name, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-			Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
+	newContest := func(name string, creator uuid.UUID) teamModel.Contest {
+		input := teamModel.ContestInput{
+			Name: name, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+			Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "cf-task", Points: 100}},
 		}
 		if name == "CF Mine" {
-			input.Grants = []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}
+			input.Grants = []teamModel.ContestGrant{{SubjectKind: "sitewide", Permission: "view", Effect: "allow"}}
 		}
-		contest, err := s.domainService.CreateContest(creator, input)
+		contest, err := s.teamService.CreateContest(creator, input)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,7 +55,7 @@ func TestContestListOwnerAndParticipantFilters(t *testing.T) {
 	}
 	mine := newContest("CF Mine", ownerID)
 	theirs := newContest("CF Theirs", peerID)
-	if err := s.domainService.Register(peerID, mine.ID); err != nil {
+	if err := s.teamService.Register(peerID, mine.ID); err != nil {
 		t.Fatal(err)
 	}
 

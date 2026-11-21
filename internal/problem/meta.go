@@ -3,6 +3,7 @@ package problem
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -138,6 +139,12 @@ func (s *Service) ProblemMetaUpdateRequest(actor uuid.UUID, slug string, update 
 	}
 	if _, ok := p.currentRevision(); !ok {
 		return ProblemDetail{}, ErrInvalidCurrentRevision
+	}
+	changed := update.Tags != nil && !slices.Equal(names, p.meta.TagNames) ||
+		update.Difficulty != nil && *update.Difficulty != p.meta.Difficulty ||
+		update.Languages != nil && !slices.Equal(*update.Languages, p.Languages)
+	if !changed {
+		return s.actorDetailLocked(actor, p), nil
 	}
 	if update.Tags != nil {
 		for i, name := range names {

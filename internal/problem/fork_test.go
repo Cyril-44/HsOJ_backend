@@ -15,7 +15,7 @@ func TestProblemForkHasOnePrivateIndependentSnapshot(t *testing.T) {
 	}
 	view, _ := s.Editor(owner, slug)
 	tests := EditorTestdata{Groups: []DraftGroup{{Name: "all", Ordinal: 1, Score: 17, ScoringType: "sum", Cases: []DraftCase{{Type: "traditional", Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}}}}}}
-	saved, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevision: view.Version, ProblemUpdate: ProblemUpdate{Reason: "data"}, Testdata: &tests})
+	saved, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevisions: view.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "data"}, Testdata: &tests})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,8 @@ func TestProblemForkHasOnePrivateIndependentSnapshot(t *testing.T) {
 	}
 	changed := cloneDraftGroups(data.Groups)
 	changed[0].Score = 99
-	if _, err = s.PatchEditor(editor, copied.Slug, EditorPatch{ExpectedRevision: 1, ProblemUpdate: ProblemUpdate{Reason: "independent"}, Testdata: &EditorTestdata{Groups: changed}}); err != nil {
+	copyEditor, _ := s.Editor(editor, copied.Slug)
+	if _, err = s.PatchEditor(editor, copied.Slug, EditorPatch{ExpectedRevisions: copyEditor.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "independent"}, Testdata: &EditorTestdata{Groups: changed}}); err != nil {
 		t.Fatal(err)
 	}
 	original, _ := s.EditorTestdata(owner, slug)

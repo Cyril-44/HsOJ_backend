@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 // Acceptance suite for the domain-API fixes (P0-1 .. P2).
@@ -47,14 +47,8 @@ func fixUser(t *testing.T, s *Server, email string) (uuid.UUID, string) {
 	return user.ID, token
 }
 
-// Acceptance 1 + P0-1: after creating a team over HTTP, the team owner (and
-// ordinary members per the default bitmap) can create content in the team
-// domain.  The legacy bug: POST /teams created a workspace team that was not
-// a domain, so every domain-scoped call 403/404'd.
-
-// Acceptance 2 + P0-2: personal domain addressing — personalDomainId from
-// /auth/me (== user UUID); problem/blog/contest creations allowed, discussion
-// creation rejected; other users get consumer-tier access only.
+// Team owners and members use team-scoped permissions; personal content has
+// no synthetic team identity.
 
 // Acceptance 3 + P1-1: sparse batch payload, override precedence and rank
 // details.
@@ -63,20 +57,20 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "fix-batch-owner@hsoj.local")
 	memberID, _ := fixUser(t, s, "fix-batch-member@hsoj.local")
 	adminID, _ := fixUser(t, s, "fix-batch-admin@hsoj.local")
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Batch", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "Batch", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, memberID, domain.RoleMember); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, memberID, teamModel.RoleMember); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, adminID, domain.RoleSuperAdmin); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, adminID, teamModel.RoleSuperAdmin); err != nil {
 		t.Fatal(err)
 	}
 
 	// Sparse payload: only userId + allow, no scope/deny/clear.
 	body := `{"updates":[{"userId":"` + memberID.String() + `","allow":["problem.create"]}],"reason":"grant"}`
-	request := httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request := httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record := httptest.NewRecorder()
 
@@ -87,8 +81,8 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 
 	// Override outranks the role bitmap: a deny override on the member
 	// blocks creation even though the member baseline holds the bit.
-	body = `{"scope":"domain","updates":[{"userId":"` + memberID.String() + `","deny":["problem.create"]}],"reason":"revoke"}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	body = `{"updates":[{"userId":"` + memberID.String() + `","deny":["problem.create"]}],"reason":"revoke"}`
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
 
@@ -97,7 +91,7 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 		t.Fatalf("deny batch: %d %s", record.Code, record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodPost, "/problems",
-		strings.NewReader(`{"domainId":"`+team.ID.String()+`","slug":"blocked-fix","branches":[{"branches":[{"branch":"en-US","title":"X"}]}],`+
+		strings.NewReader(`{"teamId":"`+team.ID.String()+`","slug":"blocked-fix","branches":[{"branches":[{"branch":"en-US","title":"X"}]}],`+
 			`"typeCode":"traditional","timeLimitMs":1000,"memoryLimitKb":262144}`))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
@@ -108,11 +102,11 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 	// Rank violation lists the offending userId in error.details: a plain
 	// admin cannot touch a super admin.
 	plainAdminID, plainAdminToken := fixUser(t, s, "fix-batch-plain-admin@hsoj.local")
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, plainAdminID, domain.RoleAdmin); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, plainAdminID, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
-	body = `{"scope":"domain","updates":[{"userId":"` + adminID.String() + `","deny":["blog.create"]}],"reason":"overreach"}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	body = `{"updates":[{"userId":"` + adminID.String() + `","deny":["blog.create"]}],"reason":"overreach"}`
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+ownerToken)
 	record = httptest.NewRecorder()
 
@@ -120,8 +114,8 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 	if record.Code != http.StatusOK {
 		t.Fatalf("owner may override super admin: %d %s", record.Code, record.Body.String())
 	}
-	body = `{"scope":"domain","updates":[{"userId":"` + adminID.String() + `","deny":["blog.create"]}],"reason":"overreach"}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	body = `{"updates":[{"userId":"` + adminID.String() + `","deny":["blog.create"]}],"reason":"overreach"}`
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+plainAdminToken)
 	record = httptest.NewRecorder()
 
@@ -131,31 +125,24 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 	}
 }
 
-// Acceptance 4 + P1-2: body domainId accepts omitted / "0" / zero UUID and
-// normalizes to the zero UUID in responses.
-func TestFixBodyDomainIdSpellings(t *testing.T) {
+// Omitted teamId creates personal content and obsolete domainId is rejected.
+func TestFixOptionalTeamIdAndRejectLegacyDomainId(t *testing.T) {
 	s := fixServer(t)
 	_, token := fixUser(t, s, "fix-spelling@hsoj.local")
-	zero := "00000000-0000-0000-0000-000000000000"
-	cases := []string{"", `"0"`, `"` + zero + `"`}
-	for index, domainValue := range cases {
-		body := `{"slug":"spelling-fix-` + string(rune('a'+index)) + `","title":"S","body":"m"` + prefixComma(domainValue) + `}`
-		request := httptest.NewRequest(http.MethodPost, "/posts", strings.NewReader(body))
-		request.Header.Set("Authorization", "Bearer "+token)
-		record := httptest.NewRecorder()
-
-		s.Router().ServeHTTP(record, request)
-		if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"domainId":"`+zero+`"`) {
-			t.Fatalf("domainId %q: %d %s", domainValue, record.Code, record.Body.String())
-		}
+	request := httptest.NewRequest(http.MethodPost, "/blogs", strings.NewReader(`{"slug":"personal-team-optional","title":"S","body":"m"}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	record := httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"teamId":"00000000-0000-0000-0000-000000000000"`) {
+		t.Fatalf("omitted teamId should mean personal content: %d %s", record.Code, record.Body.String())
 	}
-}
-
-func prefixComma(domainValue string) string {
-	if domainValue == "" {
-		return ""
+	request = httptest.NewRequest(http.MethodPost, "/blogs", strings.NewReader(`{"teamId":"00000000-0000-0000-0000-000000000000","domainId":"00000000-0000-0000-0000-000000000000","slug":"legacy-domain-field","title":"S","body":"m"}`))
+	request.Header.Set("Authorization", "Bearer "+token)
+	record = httptest.NewRecorder()
+	s.Router().ServeHTTP(record, request)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("obsolete domainId accepted: %d %s", record.Code, record.Body.String())
 	}
-	return `,"domainId":` + domainValue
 }
 
 // Acceptance 5 + P1-3: posts expose and contest CRUD/expose.
@@ -168,13 +155,13 @@ func TestFixPostAndContestExpose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A root-domain blog can be featured by a platform administrator.
+	// A personal blog can be featured by a platform administrator.
 
-	if record := doJSON(t, s, http.MethodPost, "/posts", authorToken,
-		`{"domainId":"0","slug":"expose-fix","title":"E","body":"markdown","visibility":"domain"}`); record.Code != http.StatusCreated {
+	if record := doJSON(t, s, http.MethodPost, "/blogs", authorToken,
+		`{"slug":"expose-fix","title":"E","body":"markdown","visibility":"public"}`); record.Code != http.StatusCreated {
 		t.Fatalf("create personal blog: %d %s", record.Code, record.Body.String())
 	}
-	request := httptest.NewRequest(http.MethodPost, "/posts/expose-fix/expose",
+	request := httptest.NewRequest(http.MethodPost, "/blogs/expose-fix/expose",
 		strings.NewReader(`{"exposed":true,"reason":"feature"}`))
 	request.Header.Set("Authorization", "Bearer "+authorToken)
 	record := httptest.NewRecorder()
@@ -183,7 +170,7 @@ func TestFixPostAndContestExpose(t *testing.T) {
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("non-admin expose: %d", record.Code)
 	}
-	request = httptest.NewRequest(http.MethodPost, "/posts/expose-fix/expose",
+	request = httptest.NewRequest(http.MethodPost, "/blogs/expose-fix/expose",
 		strings.NewReader(`{"exposed":true,"reason":"feature"}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
@@ -192,8 +179,8 @@ func TestFixPostAndContestExpose(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"isGloballyExposed":true`) {
 		t.Fatalf("admin expose blog: %d %s", record.Code, record.Body.String())
 	}
-	// The all-site list (no domainId filter) now includes the exposed blog.
-	request = httptest.NewRequest(http.MethodGet, "/posts", nil)
+	// The all-site list (no teamId filter) now includes the exposed blog.
+	request = httptest.NewRequest(http.MethodGet, "/blogs", nil)
 	request.Header.Set("Authorization", "Bearer "+readerToken)
 	record = httptest.NewRecorder()
 
@@ -204,10 +191,10 @@ func TestFixPostAndContestExpose(t *testing.T) {
 
 	// Contest CRUD over HTTP: create in a team domain, list, patch, expose.
 	contestProblemFixture(t, s, adminID.String(), "whatever", false)
-	owner, _ := s.domainService.CreateTeam(adminID, domain.TeamInput{Name: "ExposeTeam", JoinType: domain.JoinOpen})
+	owner, _ := s.teamService.CreateTeam(adminID, teamModel.TeamInput{Name: "ExposeTeam", JoinType: teamModel.JoinOpen})
 	now := time.Now().UTC()
 	request = httptest.NewRequest(http.MethodPost, "/contests", strings.NewReader(
-		`{"domainId":"`+owner.ID.String()+`","name":"Fix Cup","slug":"fix-cup","startsAt":"`+now.Add(time.Hour).Format(time.RFC3339)+
+		`{"teamId":"`+owner.ID.String()+`","name":"Fix Cup","slug":"fix-cup","startsAt":"`+now.Add(time.Hour).Format(time.RFC3339)+
 			`","endsAt":"`+now.Add(3*time.Hour).Format(time.RFC3339)+
 			`","format":"acm","problems":[{"label":"A","problemSlug":"whatever","points":100}]}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
@@ -236,7 +223,7 @@ func TestFixPostAndContestExpose(t *testing.T) {
 		t.Fatalf("domain contest must stay hidden pre-expose: %s", record.Body.String())
 	}
 	request = httptest.NewRequest(http.MethodPost, "/contests/"+createdContest.Data.ID+"/acl",
-		strings.NewReader(`{"expectedRevision":1,"subjects":[{"kind":"domain","id":"00000000-0000-0000-0000-000000000000"}],"permissions":["view"],"effect":"allow","reason":"公开"}`))
+		strings.NewReader(`{"expectedRevision":1,"subjects":[{"kind":"sitewide"}],"permissions":["view"],"effect":"allow","reason":"公开"}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
@@ -255,7 +242,7 @@ func TestFixPostAndContestExpose(t *testing.T) {
 
 	// PATCH updates rules; DELETE retracts.
 	request = httptest.NewRequest(http.MethodPatch, "/contests/"+createdContest.Data.ID,
-		strings.NewReader(`{"freezeMinutes":30,"reason":"shorten freeze"}`))
+		strings.NewReader(`{"expectedRevision":1,"freezeMinutes":30,"reason":"shorten freeze"}`))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
@@ -314,7 +301,7 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 	for _, endpoint := range []struct{ method, path, body string }{
 		{http.MethodPost, "/teams", `{"name":"T"}`},
 		{http.MethodPost, "/contests", `{"name":"C"}`},
-		{http.MethodPost, "/posts/x/expose", `{"exposed":true,"reason":"r"}`},
+		{http.MethodPost, "/blogs/x/expose", `{"exposed":true,"reason":"r"}`},
 		{http.MethodPost, "/contests/" + zero + "/acl", `{"expectedRevision":1,"reason":"r"}`},
 	} {
 		request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
@@ -326,7 +313,7 @@ func TestFixNewRoutesIdempotencyAndCaptcha(t *testing.T) {
 			t.Fatalf("%s %s captcha fail-closed: %d %s", endpoint.method, endpoint.path, record.Code, record.Body.String())
 		}
 	}
-	request := httptest.NewRequest(http.MethodGet, "/domains", nil)
+	request := httptest.NewRequest(http.MethodGet, "/teams", nil)
 	request.Header.Set("Authorization", "Bearer "+closedToken)
 	record = httptest.NewRecorder()
 

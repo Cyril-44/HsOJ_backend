@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 // 域用户目录：团队成员 + q 搜索 + offset 分页；非成员拒绝。
@@ -16,20 +16,24 @@ func TestDomainUsersSearchPagination(t *testing.T) {
 	ownerID, ownerToken := fixUser(t, s, "du-owner@hsoj.local")
 	_, outsiderToken := fixUser(t, s, "du-outsider@hsoj.local")
 
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "du-team", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "du-team", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
-		memberID, _ := fixUser(t, s, fmt.Sprintf("du-member-%d@hsoj.local", i))
-		outcome, err := s.domainService.JoinByUUID(memberID, team.ID, "", "")
+		member, _, registerErr := s.auth.Register(fmt.Sprintf("du-member-%d@hsoj.local", i), "password1234", fmt.Sprintf("Member %d", i))
+		if registerErr != nil {
+			t.Fatal(registerErr)
+		}
+		memberID := member.ID
+		outcome, err := s.teamService.JoinByUUID(memberID, team.ID, "", "")
 		if err != nil || outcome.Status != "joined" {
 			t.Fatalf("member %d join: %v %+v", i, err, outcome)
 		}
 	}
 
 	get := func(token, query string) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String()+"/users"+query, nil)
+		request := httptest.NewRequest(http.MethodGet, "/teams/"+team.ID.String()+"/users"+query, nil)
 		if token != "" {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -57,7 +61,7 @@ func TestDomainUsersSearchPagination(t *testing.T) {
 	}
 
 	// q 搜索：显示名/邮箱子串。
-	record = get(ownerToken, "?q=du-member-4")
+	record = get(ownerToken, "?q=Member%204")
 	if !strings.Contains(record.Body.String(), `"total":1`) {
 		t.Fatalf("search hit: %s", record.Body.String())
 	}

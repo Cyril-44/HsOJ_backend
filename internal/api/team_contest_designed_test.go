@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamdomain "hsoj/internal/team"
 )
 
 // Acceptance suite for the team/contest designed API batch.
@@ -21,15 +21,15 @@ func TestTeamListScopeAndViewerFields(t *testing.T) {
 	memberID, memberToken := fixUser(t, s, "scope-member@hsoj.local")
 	_, outsiderToken := fixUser(t, s, "scope-outsider@hsoj.local")
 
-	owned, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Alpha Owned", JoinType: domain.JoinOpen, IsPublic: true})
+	owned, err := s.teamService.CreateTeam(ownerID, teamdomain.TeamInput{Name: "Alpha Owned", JoinType: teamdomain.JoinOpen, IsPublic: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := s.domainService.CreateTeam(memberID, domain.TeamInput{Name: "Beta Other", JoinType: domain.JoinOpen, IsPublic: true})
+	other, err := s.teamService.CreateTeam(memberID, teamdomain.TeamInput{Name: "Beta Other", JoinType: teamdomain.JoinOpen, IsPublic: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	private, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Gamma Private", JoinType: domain.JoinClosed, IsPublic: false})
+	private, err := s.teamService.CreateTeam(ownerID, teamdomain.TeamInput{Name: "Gamma Private", JoinType: teamdomain.JoinClosed, IsPublic: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,35 +118,35 @@ func TestTeamProfilePatchAndMemberBlacklistLifecycle(t *testing.T) {
 	memberID, memberToken := fixUser(t, s, "profile-member@hsoj.local")
 	adminID, adminToken := fixUser(t, s, "profile-admin@hsoj.local")
 
-	team, err := s.domainService.CreateTeam(ownerID, domain.TeamInput{Name: "Patchable", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(ownerID, teamdomain.TeamInput{Name: "Patchable", JoinType: teamdomain.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for pair, role := range map[uuid.UUID]domain.Role{
-		memberID: domain.RoleMember, adminID: domain.RoleAdmin,
+	for pair, role := range map[uuid.UUID]teamdomain.Role{
+		memberID: teamdomain.RoleMember, adminID: teamdomain.RoleAdmin,
 	} {
-		if err := s.domainService.ChangeMemberRole(ownerID, team.ID, pair, role); err != nil {
+		if err := s.teamService.ChangeMemberRole(ownerID, team.ID, pair, role); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// The member joins the open team as a plain member.
-	if _, err := s.domainService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
 	// Owner patches signature + icon.
-	record := doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String(), ownerToken,
+	record := doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String()+"/profile", ownerToken,
 		`{"description":"ICPC 集训队","iconUrl":"https://cdn.example.org/icon.png","reason":"refresh"}`)
 	if record.Code != http.StatusOK {
 		t.Fatalf("owner patch: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodGet, "/domains/"+team.ID.String(), memberToken, "")
+	record = doJSON(t, s, http.MethodGet, "/teams/"+team.ID.String(), memberToken, "")
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "ICPC 集训队") ||
 		!strings.Contains(record.Body.String(), "https://cdn.example.org/icon.png") {
 		t.Fatalf("profile not persisted: %s", record.Body.String())
 	}
 	// Plain members cannot patch anything.
-	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String(), memberToken, `{"name":"Hijack"}`)
+	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String()+"/profile", memberToken, `{"name":"Hijack","reason":"unauthorized"}`)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("member patch must 403: %d", record.Code)
 	}
@@ -155,12 +155,12 @@ func TestTeamProfilePatchAndMemberBlacklistLifecycle(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"joinType":"invite"`) {
 		t.Fatalf("admin join policy: %d %s", record.Code, record.Body.String())
 	}
-	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String(), adminToken, `{"name":"Nope"}`)
+	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String()+"/profile", adminToken, `{"name":"Nope","reason":"unauthorized"}`)
 	if record.Code != http.StatusForbidden {
 		t.Fatalf("admin profile patch must 403: %d", record.Code)
 	}
 	// Invalid icon URLs are rejected.
-	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String(), ownerToken, `{"iconUrl":"ftp://bad"}`)
+	record = doJSON(t, s, http.MethodPatch, "/teams/"+team.ID.String()+"/profile", ownerToken, `{"iconUrl":"ftp://bad","reason":"invalid icon"}`)
 	if record.Code != http.StatusBadRequest {
 		t.Fatalf("invalid icon must 400: %d", record.Code)
 	}
@@ -171,12 +171,12 @@ func TestTeamProfilePatchAndMemberBlacklistLifecycle(t *testing.T) {
 	if record.Code != http.StatusOK {
 		t.Fatalf("remove member: %d %s", record.Code, record.Body.String())
 	}
-	if s.domainService.IsMember(team.ID, memberID) {
+	if s.teamService.IsMember(team.ID, memberID) {
 		t.Fatal("member must be removed")
 	}
 	// Blacklisted → join-by-uuid permanently 403.
 	record = doJSON(t, s, http.MethodPost, "/teams/join-by-uuid", memberToken, `{"uuid":"`+team.ID.String()+`"}`)
-	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "domain_blacklisted") {
+	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "team_blacklisted") {
 		t.Fatalf("blacklisted join: %d %s", record.Code, record.Body.String())
 	}
 	// Blacklist listing: admins only.
@@ -197,7 +197,7 @@ func TestTeamProfilePatchAndMemberBlacklistLifecycle(t *testing.T) {
 	}
 	// Admin cannot remove another admin (same rank).
 	peerAdminID, _ := fixUser(t, s, "profile-admin2@hsoj.local")
-	if err := s.domainService.ChangeMemberRole(ownerID, team.ID, peerAdminID, domain.RoleAdmin); err != nil {
+	if err := s.teamService.ChangeMemberRole(ownerID, team.ID, peerAdminID, teamdomain.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	record = doJSON(t, s, http.MethodDelete, "/teams/"+team.ID.String()+"/members/"+peerAdminID.String(), adminToken,
@@ -226,19 +226,26 @@ func TestContestRegisterFlow(t *testing.T) {
 	member, memberToken := fixUser(t, s, "reg-member@hsoj.local")
 	outsider, outsiderToken := fixUser(t, s, "reg-outsider@hsoj.local")
 	contestProblemFixture(t, s, owner.String(), "register-task", true)
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Registration", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(owner, teamdomain.TeamInput{Name: "Registration", JoinType: teamdomain.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.domainService.JoinByUUID(member, team.ID, "", ""); err != nil {
+	if _, err = s.teamService.JoinByUUID(member, team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	c, err := s.domainService.CreateContest(owner, domain.ContestInput{DomainID: team.ID, Name: "ACL Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatFullyOpen, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}}})
+	c, err := s.teamService.CreateContest(owner, teamdomain.ContestInput{TeamID: team.ID, Name: "ACL Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamdomain.FormatCSP, Problems: []teamdomain.ContestProblem{{Label: "A", ProblemSlug: "register-task", Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := "/contests/" + c.ID.String()
+	participantDetail := doJSON(t, s, http.MethodGet, path, memberToken, "")
+	if participantDetail.Code != http.StatusOK || !strings.Contains(participantDetail.Body.String(), `"scoreboard":false`) {
+		t.Fatalf("CSP participant received manager scoreboard access: %d %s", participantDetail.Code, participantDetail.Body.String())
+	}
+	if board := doJSON(t, s, http.MethodGet, path+"/scoreboard", memberToken, ""); board.Code != http.StatusForbidden {
+		t.Fatalf("CSP participant opened the hidden live board: %d %s", board.Code, board.Body.String())
+	}
 	request := func(method, suffix, bearer, body string, want int) {
 		t.Helper()
 		r := doJSON(t, s, method, path+suffix, bearer, body)
@@ -248,7 +255,7 @@ func TestContestRegisterFlow(t *testing.T) {
 	}
 	request(http.MethodPost, "/submit", outsiderToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`, http.StatusNotFound)
 	request(http.MethodPost, "/submit", memberToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`, http.StatusAccepted)
-	if !s.domainService.ContestRegistered(c.ID, member) {
+	if !s.teamService.ContestRegistered(c.ID, member) {
 		t.Fatal("first submission must register attendance")
 	}
 	request(http.MethodPost, "/register", memberToken, `{"reason":"again"}`, http.StatusConflict)
@@ -265,6 +272,14 @@ func TestContestRegisterFlow(t *testing.T) {
 	// Individual edit grants include view, but never permission administration.
 	grant = `{"expectedRevision":2,"subjects":[{"kind":"user","id":"` + outsider.String() + `"}],"permissions":["edit"],"effect":"allow","reason":"collaborate"}`
 	request(http.MethodPost, "/acl", token, grant, http.StatusOK)
-	request(http.MethodPatch, "", outsiderToken, `{"description":"collaboration","reason":"edit"}`, http.StatusOK)
+	request(http.MethodPatch, "", outsiderToken, `{"expectedRevision":1,"description":"collaboration","reason":"edit"}`, http.StatusOK)
+	request(http.MethodPatch, "", outsiderToken, `{"expectedRevision":1,"description":"stale","reason":"stale edit"}`, http.StatusConflict)
+	detail := doJSON(t, s, http.MethodGet, path, outsiderToken, "")
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"configVersion":2`) || !strings.Contains(detail.Body.String(), `"scoreboard":true`) {
+		t.Fatalf("contest editor lost current config or scoreboard access: %d %s", detail.Code, detail.Body.String())
+	}
+	if board := doJSON(t, s, http.MethodGet, path+"/scoreboard", outsiderToken, ""); board.Code != http.StatusOK {
+		t.Fatalf("contest editor could not open the live board: %d %s", board.Code, board.Body.String())
+	}
 	request(http.MethodGet, "/acl", outsiderToken, "", http.StatusForbidden)
 }

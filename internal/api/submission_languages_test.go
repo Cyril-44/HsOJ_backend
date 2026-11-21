@@ -46,7 +46,7 @@ func TestSubmissionRequiresEnabledLanguagesAndPublishedTestdata(t *testing.T) {
 	s := fixServer(t)
 	owner, token := fixUser(t, s, "language-gate@hsoj.local")
 	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
-		Slug: "language-gate", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
+		Slug: "language-gate", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
 		Branches:    []problem.LocalizedContent{{Branch: "Default", Title: "Submission gates"}},
 		TimeLimitMS: 1000, MemoryLimitKB: 262144,
 	})

@@ -52,14 +52,14 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	}
 	for _, id := range []string{testID, asset.ID, node.FileID} {
 		for _, suffix := range []string{"raw", "download-url"} {
-			w := request("GET", "/files/"+id+"/"+suffix, "", "file_download", "")
+			w := request("GET", "/personal/files/"+id+"/"+suffix, "", "file_download", "")
 			if w.Code != 401 {
 				t.Fatalf("anonymous %s/%s: %d", id, suffix, w.Code)
 			}
 		}
 	}
 	for _, suffix := range []string{"raw", "download-url"} {
-		path := "/files/" + node.FileID + "/" + suffix
+		path := "/personal/files/" + node.FileID + "/" + suffix
 		for _, token := range []string{otherToken, adminToken} {
 			if w := request("GET", path, token, "file_download", ""); w.Code != 403 {
 				t.Fatalf("non-owner %s: %d", suffix, w.Code)
@@ -74,26 +74,26 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 		if w := request("GET", path, ownerToken, "file_download", ""); w.Code != 200 {
 			t.Fatalf("owner download: %d %s", w.Code, w.Body.String())
 		}
-		if w := request("GET", "/files/"+asset.ID+"/"+suffix, otherToken, "", ""); w.Code != 200 {
+		if w := request("GET", "/personal/files/"+asset.ID+"/"+suffix, otherToken, "", ""); w.Code != 200 {
 			t.Fatalf("asset must not require captcha: %d", w.Code)
 		}
 	}
 	// Upload exemptions and action selection must match the category, too.
-	if w := request("POST", "/files", ownerToken, "", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 201 {
+	if w := request("POST", "/personal/files", ownerToken, "", `{"category":"assets","contentBase64":"AAECA/8=","contentType":"image/png"}`); w.Code != 201 {
 		t.Fatalf("asset upload captcha exemption: %d %s", w.Code, w.Body.String())
 	}
 	uploadBody := `{"expectedRevision":1,"files":[{"name":"binary.bin","contentBase64":"AAECA/8="}]}`
-	if w := request("POST", "/drives/me/entries", ownerToken, "", uploadBody); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
+	if w := request("POST", "/personal/drive/entries", ownerToken, "", uploadBody); w.Code != 403 || !strings.Contains(w.Body.String(), "recaptcha_required") {
 		t.Fatalf("upload captcha required: %d %s", w.Code, w.Body.String())
 	}
-	if w := request("POST", "/drives/me/entries", ownerToken, "file_write", uploadBody); w.Code != 201 {
+	if w := request("POST", "/personal/drive/entries", ownerToken, "file_write", uploadBody); w.Code != 201 {
 		t.Fatalf("upload captcha action: %d %s", w.Code, w.Body.String())
 	}
 
 	// Testdata downloads default-allow problem managers (owner, grants,
 	// platform admins); ordinary readers are denied outright — the per-file
 	// download-policy API is gone and readers use problem-scoped previews.
-	path := "/files/" + testID
+	path := "/personal/files/" + testID
 	if w := request("GET", path+"/raw", ownerToken, "file_download", ""); w.Code != 200 {
 		t.Fatalf("manager default download: %d", w.Code)
 	}
@@ -105,14 +105,34 @@ func TestFileDownloadAuthorizationAndCaptcha(t *testing.T) {
 	}
 	// The old drive-specific download alias was removed; generic downloads
 	// continue to derive authorization from the file registry category.
-	if w := request("GET", "/drives/me/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != http.StatusNotFound {
+	if w := request("GET", "/personal/drive/files/"+asset.ID+"/download-url", otherToken, "file_download", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("legacy drive download alias should be gone: %d", w.Code)
 	}
 	// Testdata of a private problem stays closed to non-managers.
 	private := contestProblemFixture(t, s, owner.String(), "private-file-task", false)
 	privateID := private.Groups[0].Cases[0].Input.FileID.String()
-	if w := request("GET", "/files/"+privateID+"/raw", otherToken, "file_download", ""); w.Code != 403 {
+	if w := request("GET", "/personal/files/"+privateID+"/raw", otherToken, "file_download", ""); w.Code != 403 {
 		t.Fatalf("private problem testdata: %d", w.Code)
+	}
+}
+
+func TestProblemBoundStatementAssetIsNotGenericDownloadable(t *testing.T) {
+	s := New(config.Config{JWTAccessSecret: "a", JWTRefreshSecret: "r", AccessTokenTTL: time.Hour, RefreshTokenTTL: time.Hour})
+	owner, _ := fixUser(t, s, "statement-attachment-owner@example.com")
+	contestProblemFixture(t, s, owner.String(), "bound-attachment", true)
+	bound, err := s.storageService.PutStatementAttachment(context.Background(), owner, "bound-attachment", "x.png", "image", "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.downloadableFile(owner, bound.ID); err != storage.ErrForbidden {
+		t.Fatalf("generic download accepted problem-bound attachment: %v", err)
+	}
+	standalone, err := s.storageService.Put(context.Background(), storage.Assets, owner, "", "image", "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.downloadableFile(owner, standalone.ID); err != nil {
+		t.Fatalf("standalone asset download rejected: %v", err)
 	}
 }
 
@@ -131,7 +151,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	if stored.ObjectKey != stored.ID {
 		t.Fatalf("unexpected testdata key: %s", stored.ObjectKey)
 	}
-	w := doJSON(t, s, "POST", "/files", token, `{"category":"assets","contentType":"image/png","contentBase64":"AAECA/8="}`)
+	w := doJSON(t, s, "POST", "/personal/files", token, `{"category":"assets","contentType":"image/png","contentBase64":"AAECA/8="}`)
 	if w.Code != 201 {
 		t.Fatalf("asset upload: %d %s", w.Code, w.Body.String())
 	}
@@ -144,7 +164,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 	if response.Data.ObjectKey != response.Data.ID {
 		t.Fatal("incorrect asset key")
 	}
-	raw := doJSON(t, s, "GET", "/files/"+response.Data.ID+"/raw", token, "")
+	raw := doJSON(t, s, "GET", "/personal/files/"+response.Data.ID+"/raw", token, "")
 	if raw.Code != 200 || raw.Body.String() != string([]byte{0, 1, 2, 3, 255}) {
 		t.Fatalf("binary roundtrip: %d %q", raw.Code, raw.Body.String())
 	}
@@ -160,7 +180,7 @@ func TestFileUploadCategoriesAndReferences(t *testing.T) {
 		t.Fatal("asset accepted as testdata")
 	}
 	for _, body := range []string{`{"category":"userdata","content":"x"}`, `{"category":"../assets","content":"x"}`, `{"category":"assets","contentBase64":"bad"}`, `{"category":"assets","content":"x","contentBase64":"eA=="}`} {
-		if w := doJSON(t, s, "POST", "/files", token, body); w.Code != 400 {
+		if w := doJSON(t, s, "POST", "/personal/files", token, body); w.Code != 400 {
 			t.Fatalf("bad upload accepted: %s (%d)", body, w.Code)
 		}
 	}

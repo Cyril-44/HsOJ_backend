@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 func mustUUID(raw string) uuid.UUID {
@@ -50,8 +50,8 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 
 	// Create an open public team through the service (the owner is the only
 	// HTTP-independent seam for team creation in this slice).
-	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{
-		Name: "Open Team", IsPublic: true, JoinType: domain.JoinOpen,
+	team, err := s.teamService.CreateTeam(mustUUID(ownerID), teamModel.TeamInput{
+		Name: "Open Team", IsPublic: true, JoinType: teamModel.JoinOpen,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -65,13 +65,13 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"status":"joined"`) {
 		t.Fatalf("join open team: %d %s", record.Code, record.Body.String())
 	}
-	if !s.domainService.IsMember(team.ID, mustUUID(userID)) {
+	if !s.teamService.IsMember(team.ID, mustUUID(userID)) {
 		t.Fatal("joiner must be a member after joining")
 	}
 
 	// Closed teams reject joins with a stable error code.
-	closed, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{
-		Name: "Closed Team", IsPublic: true, JoinType: domain.JoinClosed,
+	closed, err := s.teamService.CreateTeam(mustUUID(ownerID), teamModel.TeamInput{
+		Name: "Closed Team", IsPublic: true, JoinType: teamModel.JoinClosed,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -87,10 +87,10 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 	}
 
 	// Blacklist is permanent even after the team switches to open joins.
-	if err := s.domainService.Blacklist(team.ID, mustUUID(ownerID), mustUUID(userID), "abuse"); err != nil {
+	if err := s.teamService.Blacklist(team.ID, mustUUID(ownerID), mustUUID(userID), "abuse"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.SetJoinType(team.ID, domain.JoinOpen); err != nil {
+	if err := s.teamService.SetJoinType(team.ID, teamModel.JoinOpen); err != nil {
 		t.Fatal(err)
 	}
 	request = httptest.NewRequest(http.MethodPost, "/teams/join-by-uuid",
@@ -99,7 +99,7 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 	record = httptest.NewRecorder()
 
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "domain_blacklisted") {
+	if record.Code != http.StatusForbidden || !strings.Contains(record.Body.String(), "team_blacklisted") {
 		t.Fatalf("blacklisted join must fail permanently: %d %s", record.Code, record.Body.String())
 	}
 
@@ -125,8 +125,8 @@ func TestJoinTeamByUUIDRoute(t *testing.T) {
 
 func TestBatchPermissionsRoute(t *testing.T) {
 	s, ownerID := domainTestServer(t)
-	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{
-		Name: "Administered", IsPublic: true, JoinType: domain.JoinInvite,
+	team, err := s.teamService.CreateTeam(mustUUID(ownerID), teamModel.TeamInput{
+		Name: "Administered", IsPublic: true, JoinType: teamModel.JoinInvite,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,18 +134,18 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	adminID, adminToken := registerDomainUser(t, s, "team-admin@example.com")
 	superID, _ := registerDomainUser(t, s, "team-super@example.com")
 	memberID, _ := registerDomainUser(t, s, "team-member@example.com")
-	for id, role := range map[string]domain.Role{
-		adminID: domain.RoleAdmin, superID: domain.RoleSuperAdmin, memberID: domain.RoleMember,
+	for id, role := range map[string]teamModel.Role{
+		adminID: teamModel.RoleAdmin, superID: teamModel.RoleSuperAdmin, memberID: teamModel.RoleMember,
 	} {
-		if err := s.domainService.ChangeMemberRole(mustUUID(ownerID), team.ID, mustUUID(id), role); err != nil {
+		if err := s.teamService.ChangeMemberRole(mustUUID(ownerID), team.ID, mustUUID(id), role); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// The domain admin denies one member permission via the batch endpoint.
-	body := `{"scope":"domain","reason":"mute spam","updates":[` +
+	body := `{"reason":"mute spam","updates":[` +
 		`{"userId":"` + memberID + `","deny":["blog.create","discussion.reply"]}]}`
-	request := httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request := httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record := httptest.NewRecorder()
 
@@ -154,15 +154,15 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"denyPermissions":["discussion.reply","blog.create"]`) {
 		t.Fatalf("batch deny: %d %s", record.Code, record.Body.String())
 	}
-	if s.domainService.Authorized(mustUUID(memberID), team.ID, domain.PermBlogCreate) {
+	if s.teamService.Authorized(mustUUID(memberID), team.ID, teamModel.PermBlogCreate) {
 		t.Fatal("denied permission must evaluate to denied")
 	}
 
 	// Hierarchy violations list the offending users and change nothing.
-	body = `{"scope":"domain","reason":"overreach","updates":[` +
+	body = `{"reason":"overreach","updates":[` +
 		`{"userId":"` + memberID + `","clear":["blog.create"]},` +
 		`{"userId":"` + superID + `","deny":["blog.create"]}]}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
@@ -171,14 +171,14 @@ func TestBatchPermissionsRoute(t *testing.T) {
 		!strings.Contains(record.Body.String(), superID) {
 		t.Fatalf("hierarchy violation: %d %s", record.Code, record.Body.String())
 	}
-	if s.domainService.Authorized(mustUUID(memberID), team.ID, domain.PermBlogCreate) {
+	if s.teamService.Authorized(mustUUID(memberID), team.ID, teamModel.PermBlogCreate) {
 		t.Fatal("rejected batch must not apply its valid entry")
 	}
 
 	// Conflicting masks mirror the database CHECK constraint.
-	body = `{"scope":"domain","reason":"conflict","updates":[` +
+	body = `{"reason":"conflict","updates":[` +
 		`{"userId":"` + memberID + `","allow":["blog.create"],"deny":["blog.create"]}]}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
@@ -188,22 +188,22 @@ func TestBatchPermissionsRoute(t *testing.T) {
 	}
 
 	// Site-wide scope stays reserved for platform/root admins.
-	body = `{"scope":"global","reason":"site ban","updates":[` +
+	body = `{"reason":"site ban","updates":[` +
 		`{"userId":"` + memberID + `","deny":["submission.create"]}]}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request = httptest.NewRequest(http.MethodPost, "/admin/users/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+adminToken)
 	record = httptest.NewRecorder()
 
 	s.Router().ServeHTTP(record, request)
 	if record.Code != http.StatusForbidden {
-		t.Fatalf("domain admin global scope: %d %s", record.Code, record.Body.String())
+		t.Fatalf("team admin site scope: %d %s", record.Code, record.Body.String())
 	}
 
 	// Ordinary members cannot administrate at all.
 	_, memberToken := registerDomainUser(t, s, "team-outsider@example.com")
-	body = `{"scope":"domain","reason":"self service","updates":[` +
+	body = `{"reason":"self service","updates":[` +
 		`{"userId":"` + memberID + `","allow":["problem.manage"]}]}`
-	request = httptest.NewRequest(http.MethodPost, "/domains/"+team.ID.String()+"/admin/users/batch-permissions", strings.NewReader(body))
+	request = httptest.NewRequest(http.MethodPost, "/teams/"+team.ID.String()+"/members/permissions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+memberToken)
 	record = httptest.NewRecorder()
 
@@ -241,17 +241,17 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	testdata := contestProblemFixture(t, s, ownerID, "contest-task", true)
 	contestProblemFixture(t, s, ownerID, "contest-secret", false)
 
-	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{
-		Name: "Contest Team", IsPublic: true, JoinType: domain.JoinOpen,
+	team, err := s.teamService.CreateTeam(mustUUID(ownerID), teamModel.TeamInput{
+		Name: "Contest Team", IsPublic: true, JoinType: teamModel.JoinOpen,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(mustUUID(ownerID), domain.ContestInput{
-		DomainID: team.ID, Name: "Open Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatFullyOpen,
-		Problems: []domain.ContestProblem{
+	contest, err := s.teamService.CreateContest(mustUUID(ownerID), teamModel.ContestInput{
+		TeamID: team.ID, Name: "Open Cup", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+		Format: teamModel.FormatFullyOpen,
+		Problems: []teamModel.ContestProblem{
 			{Label: "A", ProblemSlug: "contest-task", Points: 100},
 			{Label: "B", ProblemSlug: "contest-secret", Points: 100},
 		},
@@ -262,11 +262,11 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	contenderID, contenderToken := registerDomainUser(t, s, "contender@example.com")
 	peerID, peerToken := registerDomainUser(t, s, "peer@example.com")
 	for id := range map[string]struct{}{contenderID: {}, peerID: {}} {
-		if _, err := s.domainService.JoinByUUID(mustUUID(id), team.ID, "", ""); err != nil {
+		if _, err := s.teamService.JoinByUUID(mustUUID(id), team.ID, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.domainService.Register(mustUUID(contenderID), contest.ID); err != nil {
+	if err := s.teamService.Register(mustUUID(contenderID), contest.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -328,7 +328,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	request = httptest.NewRequest(http.MethodGet, "/domains/"+team.ID.String()+"/contests/"+contest.ID.String()+"/scoreboard", nil)
+	request = httptest.NewRequest(http.MethodGet, "/contests/"+contest.ID.String()+"/scoreboard", nil)
 	request.Header.Set("Authorization", "Bearer "+contenderToken)
 	record = httptest.NewRecorder()
 
@@ -366,7 +366,7 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 
 	// After the contest ends the temporary privilege evaporates: the private
 	// problem is no longer readable or submittable outside the contest.
-	if s.domainService.HasActiveContestProblem(mustUUID(contenderID), "contest-secret", now.Add(2*time.Hour)) {
+	if s.teamService.HasActiveContestProblem(mustUUID(contenderID), "contest-secret", now.Add(2*time.Hour)) {
 		t.Fatal("temporary privilege must expire after the contest ends")
 	}
 	if _, err := s.problemService.Problem(mustUUID(contenderID), "contest-secret"); err == nil {
@@ -377,24 +377,24 @@ func TestContestSubmitAndScoreboardRoutes(t *testing.T) {
 func TestContestSubmissionCapRoute(t *testing.T) {
 	s, ownerID := domainTestServer(t)
 	contestProblemFixture(t, s, ownerID, "capped-task", true)
-	team, err := s.domainService.CreateTeam(mustUUID(ownerID), domain.TeamInput{Name: "Cap Team", JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(mustUUID(ownerID), teamModel.TeamInput{Name: "Cap Team", JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(mustUUID(ownerID), domain.ContestInput{
-		DomainID: team.ID, Name: "NOI Style", StartsAt: now.Add(-time.Minute), EndsAt: now.Add(time.Hour),
-		Format: domain.FormatNOI, MaxSubmissionsPerProblem: 1,
-		Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "capped-task", Points: 100}},
+	contest, err := s.teamService.CreateContest(mustUUID(ownerID), teamModel.ContestInput{
+		TeamID: team.ID, Name: "NOI Style", StartsAt: now.Add(-time.Minute), EndsAt: now.Add(time.Hour),
+		Format: teamModel.FormatNOI, MaxSubmissionsPerProblem: 1,
+		Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "capped-task", Points: 100}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	userID, token := registerDomainUser(t, s, "capped@example.com")
-	if _, err := s.domainService.JoinByUUID(mustUUID(userID), team.ID, "", ""); err != nil {
+	if _, err := s.teamService.JoinByUUID(mustUUID(userID), team.ID, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.domainService.Register(mustUUID(userID), contest.ID); err != nil {
+	if err := s.teamService.Register(mustUUID(userID), contest.ID); err != nil {
 		t.Fatal(err)
 	}
 	submit := func() *httptest.ResponseRecorder {
@@ -432,7 +432,7 @@ func TestContestRoutesFailClosedOnCaptcha(t *testing.T) {
 	}{
 		{http.MethodPost, "/contests/00000000-0000-0000-0000-000000000000/submit", `{}`, "recaptcha_required"},
 		{http.MethodPost, "/teams/join-by-uuid", `{"uuid":"00000000-0000-0000-0000-000000000000"}`, "recaptcha_required"},
-		{http.MethodPost, "/domains/0/admin/users/batch-permissions", `{"scope":"domain","reason":"x","updates":[{"userId":"00000000-0000-0000-0000-000000000000","deny":["blog.create"]}]}`, "recaptcha_required"},
+		{http.MethodPost, "/admin/users/permissions", `{"reason":"x","updates":[{"userId":"00000000-0000-0000-0000-000000000000","deny":["blog.create"]}]}`, "recaptcha_required"},
 	}
 	for _, endpoint := range endpoints {
 		request := httptest.NewRequest(endpoint.method, endpoint.path, strings.NewReader(endpoint.body))
@@ -445,7 +445,7 @@ func TestContestRoutesFailClosedOnCaptcha(t *testing.T) {
 		}
 	}
 	// Read-only scoreboard calls stay captcha-free.
-	request := httptest.NewRequest(http.MethodGet, "/domains/0/contests/00000000-0000-0000-0000-000000000000/scoreboard", nil)
+	request := httptest.NewRequest(http.MethodGet, "/contests/00000000-0000-0000-0000-000000000000/scoreboard", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
 

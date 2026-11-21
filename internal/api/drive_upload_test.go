@@ -28,7 +28,7 @@ func driveMultipartRequest(t *testing.T, token string, expectedRevision string, 
 	if err := form.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("POST", "/drives/me/entries", bytes.NewReader(body.Bytes()))
+	r := httptest.NewRequest("POST", "/personal/drive/entries", bytes.NewReader(body.Bytes()))
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Token", "file_write")
@@ -66,7 +66,7 @@ func TestDriveMultipartBinaryBatchAndSingleHistoryOperation(t *testing.T) {
 	if data["revision"] != float64(1) {
 		t.Fatalf("one batch must create one revision: %+v", data)
 	}
-	page := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries?path=folder/nested", token, "")
+	page := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries?path=folder/nested", token, "")
 	if page.Code != http.StatusOK {
 		t.Fatalf("nested page: %d %s", page.Code, page.Body.String())
 	}
@@ -83,7 +83,7 @@ func TestDriveMultipartBinaryBatchAndSingleHistoryOperation(t *testing.T) {
 	if err != nil || got != content {
 		t.Fatalf("binary bytes changed: %v", err)
 	}
-	history := requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "")
+	history := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/history", token, "")
 	if history.Code != http.StatusOK || !strings.Contains(history.Body.String(), `"total":1`) {
 		t.Fatalf("batch upload should have one immutable operation: %d %s", history.Code, history.Body.String())
 	}
@@ -101,7 +101,7 @@ func TestDriveMultipartAuthCaptchaAndSizeChecksBeforeReadingBody(t *testing.T) {
 	for _, mode := range []string{"anonymous", "missing-captcha", "too-large"} {
 		t.Run(mode, func(t *testing.T) {
 			body := &driveReadCounter{}
-			r := httptest.NewRequest("POST", "/drives/me/entries", body)
+			r := httptest.NewRequest("POST", "/personal/drive/entries", body)
 			r.Header.Set("Content-Type", "multipart/form-data; boundary=fixture")
 			want := http.StatusUnauthorized
 			if mode != "anonymous" {
@@ -133,8 +133,8 @@ func TestDriveMultipartInvalidBatchDoesNotCommitPrefix(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid path: %d %s", w.Code, w.Body.String())
 	}
-	page := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
-	history := requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "")
+	page := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
+	history := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/history", token, "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `"total":0`) || history.Code != http.StatusOK || !strings.Contains(history.Body.String(), `"total":0`) {
 		t.Fatalf("invalid batch committed a prefix: entries=%s history=%s", page.Body.String(), history.Body.String())
 	}
@@ -146,7 +146,7 @@ func TestDriveJSONIdempotencyReplaysWholeBatch(t *testing.T) {
 	key := uuid.NewString()
 	var first string
 	for attempt := 0; attempt < 2; attempt++ {
-		r := httptest.NewRequest(http.MethodPost, "/drives/me/entries", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/personal/drive/entries", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Recaptcha-Token", "file_write")
@@ -167,7 +167,7 @@ func TestDriveJSONIdempotencyReplaysWholeBatch(t *testing.T) {
 			Total int `json:"total"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal([]byte(requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "").Body.String()), &history); err != nil || history.Data.Total != 1 {
+	if err := json.Unmarshal([]byte(requestDriveAPI(t, s, http.MethodGet, "/personal/drive/history", token, "").Body.String()), &history); err != nil || history.Data.Total != 1 {
 		t.Fatalf("idempotent request appended multiple operations: total=%d err=%v", history.Data.Total, err)
 	}
 }
@@ -175,7 +175,7 @@ func TestDriveJSONIdempotencyReplaysWholeBatch(t *testing.T) {
 func TestDriveJSONUploadBodyLimitWithoutIdempotencyKey(t *testing.T) {
 	s, token, _ := captchaBatchServer(t)
 	body := strings.Repeat(" ", maxIdempotentRequestBody+1)
-	r := httptest.NewRequest(http.MethodPost, "/drives/me/entries", strings.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, "/personal/drive/entries", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Recaptcha-Token", "file_write")
@@ -202,7 +202,7 @@ func TestDriveMultipartDuplicatePathsReturnResolvableConflict(t *testing.T) {
 func TestDriveExpectedRevisionIsRequired(t *testing.T) {
 	s := fixServer(t)
 	_, token := fixUser(t, s, "missing-revision@hsoj.local")
-	w := requestDriveAPI(t, s, http.MethodPost, "/drives/me/entries", token,
+	w := requestDriveAPI(t, s, http.MethodPost, "/personal/drive/entries", token,
 		fmt.Sprintf(`{"files":[{"name":"%s","content":"x"}]}`, "no-revision.txt"))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("upload without expectedRevision: %d %s", w.Code, w.Body.String())

@@ -36,7 +36,7 @@ func driveBatchZIP(t *testing.T, body []byte) *zip.Reader {
 
 func findDriveEntryID(t *testing.T, s *Server, token, name string) string {
 	t.Helper()
-	page := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
+	page := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
 	if page.Code != http.StatusOK {
 		t.Fatalf("list drive root: %d %s", page.Code, page.Body.String())
 	}
@@ -52,7 +52,7 @@ func findDriveEntryID(t *testing.T, s *Server, token, name string) string {
 
 func TestBatchDownloadPreservesEmptyDriveAndManualDirectories(t *testing.T) {
 	s, token, calls := captchaBatchServer(t)
-	create := driveBatchRequest(t, s, token, http.MethodPost, "/drives/me/operations",
+	create := driveBatchRequest(t, s, token, http.MethodPost, "/personal/drive/operations",
 		`{"expectedRevision":0,"action":"mkdir","name":"empty"}`, "file_write")
 	if create.Code != http.StatusOK {
 		t.Fatalf("create empty folder: %d %s", create.Code, create.Body.String())
@@ -60,7 +60,7 @@ func TestBatchDownloadPreservesEmptyDriveAndManualDirectories(t *testing.T) {
 	emptyID := findDriveEntryID(t, s, token, "empty")
 	selection, _ := json.Marshal(map[string]any{"driveEntryIds": []string{emptyID}})
 	before := calls.Load()
-	w := driveBatchRequest(t, s, token, http.MethodPost, "/files/download-batch", string(selection), "file_download")
+	w := driveBatchRequest(t, s, token, http.MethodPost, "/personal/files/download-batch", string(selection), "file_download")
 	if w.Code != http.StatusOK || calls.Load()-before != 1 {
 		t.Fatalf("download empty drive folder: %d checks=%d %s", w.Code, calls.Load()-before, w.Body.String())
 	}
@@ -69,7 +69,7 @@ func TestBatchDownloadPreservesEmptyDriveAndManualDirectories(t *testing.T) {
 		t.Fatalf("empty drive folder missing from ZIP: %+v", archive.File)
 	}
 
-	w = driveBatchRequest(t, s, token, http.MethodPost, "/files/download-batch",
+	w = driveBatchRequest(t, s, token, http.MethodPost, "/personal/files/download-batch",
 		`{"entries":[{"name":"manual-empty","directory":true}]}`, "file_download")
 	if w.Code != http.StatusOK {
 		t.Fatalf("manual empty folder download: %d %s", w.Code, w.Body.String())
@@ -82,24 +82,24 @@ func TestBatchDownloadPreservesEmptyDriveAndManualDirectories(t *testing.T) {
 
 func TestBatchDownloadFolderKeepsNestedEmptyDirectory(t *testing.T) {
 	s, token, _ := captchaBatchServer(t)
-	create := driveBatchRequest(t, s, token, http.MethodPost, "/drives/me/operations",
+	create := driveBatchRequest(t, s, token, http.MethodPost, "/personal/drive/operations",
 		`{"expectedRevision":0,"action":"mkdir","name":"folder"}`, "file_write")
 	if create.Code != http.StatusOK {
 		t.Fatalf("create root folder: %d %s", create.Code, create.Body.String())
 	}
-	upload := driveBatchRequest(t, s, token, http.MethodPost, "/drives/me/entries",
+	upload := driveBatchRequest(t, s, token, http.MethodPost, "/personal/drive/entries",
 		`{"expectedRevision":1,"files":[{"name":"folder/subdir/present.txt","content":"file bytes"}]}`, "file_write")
 	if upload.Code != http.StatusCreated {
 		t.Fatalf("upload nested file: %d %s", upload.Code, upload.Body.String())
 	}
-	create = driveBatchRequest(t, s, token, http.MethodPost, "/drives/me/operations",
+	create = driveBatchRequest(t, s, token, http.MethodPost, "/personal/drive/operations",
 		`{"expectedRevision":2,"action":"mkdir","destinationPath":"folder","name":"nested-empty"}`, "file_write")
 	if create.Code != http.StatusOK {
 		t.Fatalf("create nested empty folder: %d %s", create.Code, create.Body.String())
 	}
 	folderID := findDriveEntryID(t, s, token, "folder")
 	selection, _ := json.Marshal(map[string]any{"driveEntryIds": []string{folderID}})
-	w := driveBatchRequest(t, s, token, http.MethodPost, "/files/download-batch", string(selection), "file_download")
+	w := driveBatchRequest(t, s, token, http.MethodPost, "/personal/files/download-batch", string(selection), "file_download")
 	if w.Code != http.StatusOK {
 		t.Fatalf("download folder tree: %d %s", w.Code, w.Body.String())
 	}
@@ -137,7 +137,7 @@ func TestBatchDownloadFolderKeepsNestedEmptyDirectory(t *testing.T) {
 
 func TestBatchDownloadRejectsUnsafeManualDirectory(t *testing.T) {
 	s, token, _ := captchaBatchServer(t)
-	w := driveBatchRequest(t, s, token, http.MethodPost, "/files/download-batch",
+	w := driveBatchRequest(t, s, token, http.MethodPost, "/personal/files/download-batch",
 		fmt.Sprintf(`{"entries":[{"name":%q,"directory":true}]}`, "../escape"), "file_download")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("unsafe directory path: %d %s", w.Code, w.Body.String())
@@ -162,13 +162,13 @@ func TestDriveExtractFileAncestorConflictDoesNotPublishPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	pack := createDriveFileForTest(t, s, owner, "collision.zip", source.String())
-	w := requestDriveAPI(t, s, http.MethodPost, "/drives/me/operations", token,
+	w := requestDriveAPI(t, s, http.MethodPost, "/personal/drive/operations", token,
 		fmt.Sprintf(`{"expectedRevision":1,"action":"extract","entryIds":[%q],"replace":true}`, pack.ID))
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"path_exists"`) {
 		t.Fatalf("extract with same-batch file ancestor must reject atomically: %d %s", w.Code, w.Body.String())
 	}
-	page := requestDriveAPI(t, s, http.MethodGet, "/drives/me/entries", token, "")
-	history := requestDriveAPI(t, s, http.MethodGet, "/drives/me/history", token, "")
+	page := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/entries", token, "")
+	history := requestDriveAPI(t, s, http.MethodGet, "/personal/drive/history", token, "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `"total":1`) ||
 		history.Code != http.StatusOK || !strings.Contains(history.Body.String(), `"total":1`) {
 		t.Fatalf("failed extraction published a prefix: entries=%s history=%s", page.Body.String(), history.Body.String())

@@ -4,17 +4,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-
-	"github.com/google/uuid"
-	"hsoj/internal/audit"
-)
-
-const (
-	authFlowRegister       = "register"
-	authFlowLogin          = "login"
-	authFlowRefresh        = "refresh"
-	authFlowEmailChange    = "email_change"
-	authFlowPasswordChange = "password_change"
 )
 
 // auditClientIP trusts forwarded addresses only when the socket peer is a
@@ -71,27 +60,4 @@ func (s *Server) isTrustedProxy(peer netip.Addr) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) recordMemoryAuthEvent(action string, actor uuid.UUID, ip, flow, rotation string) {
-	if s.stateStore != nil {
-		return
-	}
-	detail := map[string]any{"ip": ip, "flow": flow}
-	if rotation != "" {
-		detail["rotation"] = rotation
-	}
-	summary := "已签发访问令牌"
-	if action == "register_success" {
-		summary = "用户注册成功"
-	} else if action == "login_success" {
-		summary = "用户登录成功"
-	} else if action == "login_failure" {
-		summary = "用户登录失败"
-	}
-	targetType, targetID := "", ""
-	if actor != uuid.Nil {
-		targetType, targetID = "user", actor.String()
-	}
-	s.auditLog.Record(audit.SourceAuth, action, actor, targetType, targetID, summary, "", detail)
 }

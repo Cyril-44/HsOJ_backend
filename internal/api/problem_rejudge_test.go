@@ -17,7 +17,7 @@ func TestProblemRejudgeRouteAndScoringHistory(t *testing.T) {
 	if err := s.auth.SetRole(admin, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	detail, err := s.problemService.CreateProblem(owner, problem.ProblemInput{Slug: "rejudge-task", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Scores"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	detail, err := s.problemService.CreateProblem(owner, problem.ProblemInput{Slug: "rejudge-task", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Scores"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestProblemRejudgeRouteAndScoringHistory(t *testing.T) {
 	if _, err := publishDataset(s.problemService, owner, detail.Slug, datasetInput{ExpectedVersion: 1, TypeCode: "traditional", Groups: groups, Reason: "correct Sub3"}); err != nil {
 		t.Fatal(err)
 	}
-	path := "/problems/" + detail.Slug + "/rejudge"
+	path := "/admin/problems/" + detail.Slug + "/rejudge"
 	for _, token := range []string{ownerToken, ""} {
 		response := doJSON(t, s, http.MethodPost, path, token, `{"reason":"rejudge all"}`)
 		if response.Code != http.StatusForbidden && response.Code != http.StatusUnauthorized {

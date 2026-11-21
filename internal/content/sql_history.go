@@ -20,7 +20,6 @@ type RevisionMeta struct {
 	Reason     string        `json:"reason,omitempty"`
 	CreatedAt  time.Time     `json:"createdAt"`
 	Title      string        `json:"title,omitempty"`
-	Visibility Visibility    `json:"visibility,omitempty"`
 }
 
 func historyBounds(page, size int) (int, int, int, error) {
@@ -49,12 +48,8 @@ func pageRevisionRows(tx *sql.Tx, table, parent string, page, size int, post boo
 	if err := tx.QueryRow(`SELECT count(*) FROM `+table+` WHERE parent_id=$1 AND deleted_at IS NULL`, parent).Scan(&out.Total); err != nil {
 		return Page{}, err
 	}
-	cols := `data->>'id',data->>'revisionNo',data->>'state',data->>'changedBy',coalesce(data->>'reason',''),data->>'createdAt'`
-	if post {
-		cols += `,coalesce(data->>'title',''),coalesce(data->>'visibility','')`
-	} else {
-		cols += `,coalesce(data->>'title',''),''`
-	}
+	cols := `data->>'id',data->>'revisionNo',data->>'state',data->>'changedBy',coalesce(data->>'reason',''),data->>'createdAt',coalesce(data->>'title','')`
+	_ = post
 	rows, err := tx.Query(`SELECT `+cols+` FROM `+table+` WHERE parent_id=$1 AND deleted_at IS NULL ORDER BY (data->>'revisionNo')::integer DESC LIMIT $2 OFFSET $3`, parent, size, offset)
 	if err != nil {
 		return Page{}, err
@@ -64,7 +59,7 @@ func pageRevisionRows(tx *sql.Tx, table, parent string, page, size int, post boo
 	for rows.Next() {
 		var m RevisionMeta
 		var id, actor, created string
-		if err = rows.Scan(&id, &m.RevisionNo, &m.State, &actor, &m.Reason, &created, &m.Title, &m.Visibility); err != nil {
+		if err = rows.Scan(&id, &m.RevisionNo, &m.State, &actor, &m.Reason, &created, &m.Title); err != nil {
 			return Page{}, err
 		}
 		if m.ID, err = uuid.Parse(id); err != nil {
@@ -415,7 +410,7 @@ func memoryPostRevisionPage(revs []PostRevision, page, size int) (Page, error) {
 	}
 	m := make([]RevisionMeta, 0, len(revs))
 	for _, r := range revs {
-		m = append(m, RevisionMeta{ID: r.ID, RevisionNo: r.RevisionNo, State: r.State, ChangedBy: r.ChangedBy, Reason: r.Reason, CreatedAt: r.CreatedAt, Title: r.Title, Visibility: r.Visibility})
+		m = append(m, RevisionMeta{ID: r.ID, RevisionNo: r.RevisionNo, State: r.State, ChangedBy: r.ChangedBy, Reason: r.Reason, CreatedAt: r.CreatedAt, Title: r.Title})
 	}
 	return pageMetaMemory(m, page, size, offset), nil
 }
@@ -459,4 +454,43 @@ func pageMetaMemory(items []RevisionMeta, page, size, offset int) Page {
 		end = total
 	}
 	return Page{Items: items[start:end], Total: total, Page: page, PageSize: size}
+}
+
+// ReplyBelongsTo verifies the resource path's parent against the immutable
+// reply target. Call it before serving an ID-addressed reply beneath a parent
+// route so the URL cannot be used to cross resource boundaries.
+func (s *Service) ReplyBelongsTo(id, target uuid.UUID, floor bool) error {
+	if s.db == nil {
+		store := &s.commentStore
+		if floor {
+			store = &s.floorStore
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		row := store.items[id]
+		if row == nil || row.targetID != target {
+			return ErrNotFound
+		}
+		return nil
+	}
+	table := "content.comments"
+	if floor {
+		table = "content.floors"
+	}
+	var raw []byte
+	err := s.db.QueryRow(`SELECT data FROM `+table+` WHERE id=$1 AND deleted_at IS NULL`, id.String()).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var row replyRow
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return err
+	}
+	if row.TargetID != target {
+		return ErrNotFound
+	}
+	return nil
 }

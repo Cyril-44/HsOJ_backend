@@ -13,16 +13,16 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type sqlJudgeIdentities struct {
 	accounts *auth.Service
-	domains  *domain.Service
+	domains  *teamModel.Service
 }
 
 func (i sqlJudgeIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
@@ -42,7 +42,7 @@ func (testObjects) Get(context.Context, string) (string, error) { return "", sto
 
 type sqlContestProblemStore struct {
 	*problem.Service
-	domains *domain.Service
+	domains *teamModel.Service
 }
 
 func (s sqlContestProblemStore) ContestInputs(actor, id uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
@@ -69,7 +69,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "judge-" + uuid.NewString()
-	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
+	detail, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL scoring"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 120_000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,8 +321,9 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err := db.DB.QueryRow(`SELECT change_id FROM audit.row_history WHERE table_name='problem.problems' AND entity_id=$1 AND action='ProblemMetaUpdateRequest' ORDER BY id DESC LIMIT 1`, detail.ID.String()).Scan(&change); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RollbackChange(ctx, change, owner.ID, "outdated language draft"); !errors.Is(err, store.ErrHistoryConflict) {
-		t.Fatalf("rollback must not overwrite the later publication: %v", err)
+	var historyAction string
+	if err := db.DB.QueryRow(`SELECT action FROM audit.row_history WHERE change_id=$1 AND table_name='problem.problems'`, change).Scan(&historyAction); err != nil || historyAction != "ProblemMetaUpdateRequest" {
+		t.Fatalf("read-only operation history missing: action=%q err=%v", historyAction, err)
 	}
 	editorBeforeRestore, err := reloaded.Editor(owner.ID, slug)
 	if err != nil {
@@ -386,7 +387,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	}
 	// Exercise the real filtered SQL feed and stable CSP projection across instances.
 	now := time.Now().UTC()
-	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{Name: "SQL CSP", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 200}}})
+	contest, err := domains.CreateContest(owner.ID, teamModel.ContestInput{Name: "SQL CSP", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Grants: []teamModel.ContestGrant{{SubjectKind: "sitewide", Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 200}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +463,7 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatal("contest editor could not read full results", err)
 	}
 	end := time.Now().UTC().Add(-time.Second)
-	if _, err := domains.UpdateContest(owner.ID, contest.ID, domain.ContestUpdate{EndsAt: &end, Reason: "complete SQL fixture"}); err != nil {
+	if _, err := domains.UpdateContest(owner.ID, contest.ID, teamModel.ContestUpdate{EndsAt: &end, Reason: "complete SQL fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	revealed, err := open().View(entrant.ID, sealed.ID)

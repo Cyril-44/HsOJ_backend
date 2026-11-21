@@ -10,16 +10,17 @@ import (
 )
 
 type Paste struct {
-	ID        uuid.UUID  `json:"id"`
-	OwnerID   uuid.UUID  `json:"ownerId"`
-	Version   int        `json:"version"`
-	Body      string     `json:"body"`
-	IsPublic  bool       `json:"isPublic"`
-	Reason    string     `json:"reason,omitempty"`
-	CreatedAt time.Time  `json:"createdAt"`
-	UpdatedAt time.Time  `json:"updatedAt"`
-	DeletedAt *time.Time `json:"deletedAt,omitempty"`
-	DeletedBy *uuid.UUID `json:"deletedBy,omitempty"`
+	ID            uuid.UUID  `json:"id"`
+	OwnerID       uuid.UUID  `json:"ownerId"`
+	Version       int        `json:"version"`
+	Body          string     `json:"body"`
+	IsPublic      bool       `json:"isPublic"`
+	Reason        string     `json:"reason,omitempty"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	UpdatedAt     time.Time  `json:"updatedAt"`
+	DeletedAt     *time.Time `json:"deletedAt,omitempty"`
+	DeletedBy     *uuid.UUID `json:"deletedBy,omitempty"`
+	DeletedReason string     `json:"deletedReason,omitempty"`
 }
 type PasteInput struct {
 	ExpectedVersion int    `json:"expectedVersion"`
@@ -32,16 +33,16 @@ type scanner interface{ Scan(...any) error }
 
 func scanPaste(row scanner) (Paste, error) {
 	var p Paste
-	err := row.Scan(&p.ID, &p.OwnerID, &p.Version, &p.Body, &p.IsPublic, &p.Reason, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt, &p.DeletedBy)
+	err := row.Scan(&p.ID, &p.OwnerID, &p.Version, &p.Body, &p.IsPublic, &p.Reason, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt, &p.DeletedBy, &p.DeletedReason)
 	return p, missing(err)
 }
 
-const pasteColumns = `p.id,p.owner_id,r.revision_no,r.body,r.is_public,r.reason,p.created_at,r.created_at,p.deleted_at,p.deleted_by`
+const pasteColumns = `p.id,p.owner_id,r.revision_no,r.body,p.is_public,r.reason,p.created_at,r.created_at,p.deleted_at,p.deleted_by,p.deleted_reason`
 const pasteJoin = ` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no `
 
 func (s *Service) Paste(ctx context.Context, actor, id uuid.UUID, version int) (Paste, error) {
 	if version == 0 {
-		return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+pasteJoin+`WHERE p.id=$1 AND p.deleted_at IS NULL AND (p.owner_id=$2 OR r.is_public)`, id, actor))
+		return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+pasteJoin+`WHERE p.id=$1 AND p.deleted_at IS NULL AND (p.owner_id=$2 OR p.is_public)`, id, actor))
 	}
 	return scanPaste(s.DB.QueryRowContext(ctx, `SELECT `+pasteColumns+` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id WHERE p.id=$1 AND p.owner_id=$2 AND p.deleted_at IS NULL AND r.revision_no=$3`, id, actor, version))
 }
@@ -56,11 +57,11 @@ func (s *Service) Pastes(ctx context.Context, actor uuid.UUID, scope, q string, 
 		return out, err
 	}
 	defer tx.Rollback()
-	where := ` WHERE p.deleted_at IS NULL AND (($2='mine' AND p.owner_id=$1) OR ($2='public' AND r.is_public)) AND ($3='' OR strpos(lower(r.body),lower($3))>0)`
+	where := ` WHERE p.deleted_at IS NULL AND (($2='mine' AND p.owner_id=$1) OR ($2='public' AND p.is_public)) AND ($3='' OR strpos(lower(r.body),lower($3))>0)`
 	if err = tx.QueryRowContext(ctx, `SELECT count(*)`+pasteJoin+where, actor, scope, q).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT p.id,p.owner_id,r.revision_no,left(r.body,120),r.is_public,r.reason,p.created_at,r.created_at,p.deleted_at,p.deleted_by`+pasteJoin+where+` ORDER BY p.updated_at DESC,p.id DESC LIMIT $4 OFFSET $5`, actor, scope, q, size, (page-1)*size)
+	rows, err := tx.QueryContext(ctx, `SELECT p.id,p.owner_id,r.revision_no,left(r.body,120),p.is_public,r.reason,p.created_at,r.created_at,p.deleted_at,p.deleted_by,p.deleted_reason`+pasteJoin+where+` ORDER BY p.updated_at DESC,p.id DESC LIMIT $4 OFFSET $5`, actor, scope, q, size, (page-1)*size)
 	if err != nil {
 		return out, err
 	}
@@ -84,17 +85,17 @@ func (s *Service) SavePaste(ctx context.Context, actor, id uuid.UUID, in PasteIn
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC()
-	p := Paste{ID: id, OwnerID: actor, CreatedAt: now}
+	p := Paste{ID: id, OwnerID: actor, IsPublic: in.IsPublic, CreatedAt: now}
 	if id == uuid.Nil {
 		if in.ExpectedVersion != 0 || in.RestoreVersion != 0 {
 			return p, ErrInvalid
 		}
 		p.ID = uuid.New()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO content.pastes(id,owner_id,revision_no,created_at,updated_at)VALUES($1,$2,1,$3,$3)`, p.ID, actor, now); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO content.pastes(id,owner_id,revision_no,is_public,created_at,updated_at)VALUES($1,$2,1,$3,$4,$4)`, p.ID, actor, in.IsPublic, now); err != nil {
 			return p, err
 		}
 	} else {
-		if err = tx.QueryRowContext(ctx, `SELECT owner_id,revision_no,created_at,deleted_at,deleted_by FROM content.pastes WHERE id=$1 FOR UPDATE`, id).Scan(&p.OwnerID, &p.Version, &p.CreatedAt, &p.DeletedAt, &p.DeletedBy); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT owner_id,revision_no,is_public,created_at,deleted_at,deleted_by,deleted_reason FROM content.pastes WHERE id=$1 FOR UPDATE`, id).Scan(&p.OwnerID, &p.Version, &p.IsPublic, &p.CreatedAt, &p.DeletedAt, &p.DeletedBy, &p.DeletedReason); err != nil {
 			return p, missing(err)
 		}
 		if p.DeletedAt != nil {
@@ -107,22 +108,32 @@ func (s *Service) SavePaste(ctx context.Context, actor, id uuid.UUID, in PasteIn
 			return p, ErrConflict
 		}
 		if in.RestoreVersion > 0 {
+			// Restoring a body revision never rolls back the current ACL.
+			in.IsPublic = p.IsPublic
 			if err = tx.QueryRowContext(ctx, `SELECT body FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, in.RestoreVersion).Scan(&in.Body); err != nil {
 				return p, missing(err)
 			}
-			if err = tx.QueryRowContext(ctx, `SELECT is_public FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, p.Version).Scan(&in.IsPublic); err != nil {
-				return p, err
-			}
 		}
 		var body string
-		var public bool
-		if err = tx.QueryRowContext(ctx, `SELECT body,is_public,reason,created_at FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, p.Version).Scan(&body, &public, &p.Reason, &p.UpdatedAt); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT body,reason,created_at FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, p.Version).Scan(&body, &p.Reason, &p.UpdatedAt); err != nil {
 			return p, err
 		}
-		if body == in.Body && public == in.IsPublic && in.RestoreVersion == 0 {
-			p.Body, p.IsPublic = body, public
+		p.Body = body
+		if in.Body == "" && in.RestoreVersion == 0 {
+			in.Body = body
+		}
+		if body == in.Body && p.IsPublic == in.IsPublic {
 			return p, nil
 		}
+		contentChanged := body != in.Body
+		if !contentChanged {
+			if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET is_public=$2,updated_at=$3 WHERE id=$1`, p.ID, in.IsPublic, now); err != nil {
+				return p, err
+			}
+			p.IsPublic, p.UpdatedAt = in.IsPublic, now
+			return p, tx.Commit()
+		}
+		p.IsPublic = in.IsPublic
 	}
 	if !validBody(in.Body, 1<<20) {
 		return p, ErrInvalid
@@ -132,13 +143,10 @@ func (s *Service) SavePaste(ctx context.Context, actor, id uuid.UUID, in PasteIn
 	p.IsPublic = in.IsPublic
 	p.Reason = strings.TrimSpace(in.Reason)
 	p.UpdatedAt = now
-	if _, err = tx.ExecContext(ctx, `INSERT INTO content.paste_revisions(paste_id,revision_no,body,is_public,reason,created_at)VALUES($1,$2,$3,$4,$5,$6)`, p.ID, p.Version, p.Body, p.IsPublic, p.Reason, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO content.paste_revisions(paste_id,revision_no,body,reason,created_at)VALUES($1,$2,$3,$4,$5)`, p.ID, p.Version, p.Body, p.Reason, now); err != nil {
 		return p, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET revision_no=$2,updated_at=$3 WHERE id=$1`, p.ID, p.Version, now); err != nil {
-		return p, err
-	}
-	if err = event(ctx, tx, actor, "pastebin", "paste_save", p.ID.String(), map[string]any{"version": p.Version, "isPublic": p.IsPublic, "restoreVersion": in.RestoreVersion}); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET revision_no=$2,is_public=$3,updated_at=$4 WHERE id=$1`, p.ID, p.Version, p.IsPublic, now); err != nil {
 		return p, err
 	}
 	return p, tx.Commit()
@@ -173,10 +181,7 @@ func (s *Service) DeletePaste(ctx context.Context, actor, id uuid.UUID, expected
 		return Paste{}, ErrConflict
 	}
 	now := time.Now().UTC()
-	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET deleted_at=$2,deleted_by=$3,updated_at=$2 WHERE id=$1`, id, now, actor); err != nil {
-		return Paste{}, err
-	}
-	if err = event(ctx, tx, actor, "pastebin", "paste_delete", id.String(), map[string]any{"version": version, "reason": reason}); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET deleted_at=$2,deleted_by=$3,deleted_reason=$4,updated_at=$2 WHERE id=$1`, id, now, actor, reason); err != nil {
 		return Paste{}, err
 	}
 	p, err := scanPaste(tx.QueryRowContext(ctx, `SELECT `+pasteColumns+` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.id=$1`, id))
@@ -211,19 +216,15 @@ func (s *Service) RestorePaste(ctx context.Context, actor, id uuid.UUID, expecte
 		return Paste{}, ErrConflict
 	}
 	var body string
-	var public bool
-	if err = tx.QueryRowContext(ctx, `SELECT body,is_public FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, version).Scan(&body, &public); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT body FROM content.paste_revisions WHERE paste_id=$1 AND revision_no=$2`, id, version).Scan(&body); err != nil {
 		return Paste{}, err
 	}
 	now := time.Now().UTC()
 	version++
-	if _, err = tx.ExecContext(ctx, `INSERT INTO content.paste_revisions(paste_id,revision_no,body,is_public,reason,created_at)VALUES($1,$2,$3,$4,$5,$6)`, id, version, body, public, reason, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO content.paste_revisions(paste_id,revision_no,body,reason,created_at)VALUES($1,$2,$3,$4,$5)`, id, version, body, reason, now); err != nil {
 		return Paste{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET revision_no=$2,updated_at=$3,deleted_at=NULL,deleted_by=NULL WHERE id=$1`, id, version, now); err != nil {
-		return Paste{}, err
-	}
-	if err = event(ctx, tx, actor, "pastebin", "paste_restore", id.String(), map[string]any{"version": version, "reason": reason}); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE content.pastes SET revision_no=$2,updated_at=$3,deleted_at=NULL,deleted_by=NULL,deleted_reason='' WHERE id=$1`, id, version, now); err != nil {
 		return Paste{}, err
 	}
 	p, err := scanPaste(tx.QueryRowContext(ctx, `SELECT `+pasteColumns+` FROM content.pastes p JOIN content.paste_revisions r ON r.paste_id=p.id AND r.revision_no=p.revision_no WHERE p.id=$1`, id))
@@ -258,7 +259,7 @@ func (s *Service) PasteHistory(ctx context.Context, actor, id uuid.UUID, page, s
 	defer rows.Close()
 	for rows.Next() {
 		var p Paste
-		if err = rows.Scan(&p.ID, &p.OwnerID, &p.Version, &p.Body, &p.IsPublic, &p.Reason, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt, &p.DeletedBy); err != nil {
+		if err = rows.Scan(&p.ID, &p.OwnerID, &p.Version, &p.Body, &p.IsPublic, &p.Reason, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt, &p.DeletedBy, &p.DeletedReason); err != nil {
 			return out, err
 		}
 		out.Items = append(out.Items, p)

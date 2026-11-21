@@ -1,9 +1,7 @@
 package api
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	contract "hsoj/api"
 	"hsoj/internal/audit"
 	"hsoj/internal/platform/config"
 )
@@ -54,355 +53,178 @@ func authHTTP(t *testing.T, s *Server, method, path, body, bearer string, cookie
 	return w
 }
 
-func authResponseData(t *testing.T, response *httptest.ResponseRecorder) map[string]any {
-	t.Helper()
-	var envelope struct {
-		Data map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
-		t.Fatalf("decode response: %v: %s", err, response.Body.String())
-	}
-	return envelope.Data
-}
-
-func issuedRefreshCookie(t *testing.T, response *httptest.ResponseRecorder) *http.Cookie {
-	t.Helper()
-	for _, cookie := range response.Result().Cookies() {
-		if cookie.Name == "refresh_token" && cookie.MaxAge > 0 {
-			return cookie
-		}
-	}
-	t.Fatalf("refresh cookie missing: %#v", response.Result().Cookies())
-	return nil
-}
-
-func authEventsSince(t *testing.T, s *Server, since time.Time) []audit.Event {
-	t.Helper()
-	events, _ := s.auditLog.QueryFiltered(audit.Filter{Sources: []string{audit.SourceAuth}, From: &since}, 1, 200)
-	return events
-}
-
-func requireAuthEvent(t *testing.T, events []audit.Event, action, flow, rotation string, actor uuid.UUID) {
-	t.Helper()
-	for _, event := range events {
-		if event.Action != action || event.ActorID != actor {
-			continue
-		}
-		if event.Detail["flow"] != flow {
-			continue
-		}
-		if rotation != "" && event.Detail["rotation"] != rotation {
-			continue
-		}
-		return
-	}
-	t.Fatalf("auth event %s flow=%s rotation=%s actor=%s missing from %#v", action, flow, rotation, actor, events)
-}
-
-func requireAuthEventIP(t *testing.T, events []audit.Event, action, flow, rotation string, actor uuid.UUID, ip string) {
-	t.Helper()
-	for _, event := range events {
-		if event.Action != action || event.ActorID != actor || event.Detail["flow"] != flow || event.Detail["ip"] != ip {
-			continue
-		}
-		if rotation != "" && event.Detail["rotation"] != rotation {
-			continue
-		}
-		return
-	}
-	t.Fatalf("auth event %s flow=%s rotation=%s actor=%s ip=%s missing", action, flow, rotation, actor, ip)
-}
-
-func TestSQLAuthAuditLogs(t *testing.T) {
+func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	s := sqlAuthAuditServer(t)
-	adminID, adminToken := fixUser(t, s, uuid.NewString()+"@auth-audit.test")
+	adminID, adminToken := fixUser(t, s, uuid.NewString()+"@request-audit.test")
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	userEmail := uuid.NewString() + "@auth-audit.test"
-	userPassword := "private-password-1234"
-	started := time.Now().UTC().Add(-time.Second)
-	register := authHTTP(t, s, http.MethodPost, "/auth/register", fmt.Sprintf(`{"email":%q,"password":%q,"displayName":"Audit user"}`, userEmail, userPassword), "", nil, "127.0.0.1:1000", "192.0.2.77, 203.0.113.9")
-	if register.Code != http.StatusCreated {
-		t.Fatalf("register: %d %s", register.Code, register.Body.String())
+
+	email, password := uuid.NewString()+"@request-audit.test", "private-password-1234"
+	response := authHTTP(t, s, http.MethodPost, "/auth/register", fmt.Sprintf(`{"email":%q,"password":%q,"displayName":"Audit user"}`, email, password), "", nil, "127.0.0.1:1000", "192.0.2.77, 203.0.113.9")
+	if response.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", response.Code, response.Body.String())
 	}
-	registered := authResponseData(t, register)
-	userValue, ok := registered["user"].(map[string]any)
+	var envelope struct {
+		Data struct {
+			User struct {
+				ID string `json:"id"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	userID, err := uuid.Parse(envelope.Data.User.ID)
+	if err != nil {
+		t.Fatalf("registered user id: %v", err)
+	}
+	operation, ok := contract.Match(http.MethodPost, "/auth/register")
 	if !ok {
-		t.Fatalf("registered user missing: %#v", registered)
+		t.Fatal("register missing from operation catalog")
 	}
-	userID, err := uuid.Parse(userValue["id"].(string))
+
+	var events []audit.RequestEvent
+	var total int
+	events, total, err = audit.QueryRequestEvents(t.Context(), s.stateStore.DB, audit.RequestFilter{OperationIDs: []string{operation.OperationID}}, 1, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	registeredAccess := registered["accessToken"].(string)
-	if issuedRefreshCookie(t, register).Value == "" {
-		t.Fatal("register did not issue a refresh session")
+	if total < 1 {
+		t.Fatal("register request was not logged")
 	}
-
-	login := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":%q}`, userEmail, userPassword), "", nil, "127.0.0.1:1001", "198.51.100.50, 203.0.113.10")
-	if login.Code != http.StatusOK {
-		t.Fatalf("login: %d %s", login.Code, login.Body.String())
-	}
-	loginData := authResponseData(t, login)
-	loginAccess := loginData["accessToken"].(string)
-	oldCookie := issuedRefreshCookie(t, login)
-	sessionsBeforeRefresh := authSessionCount(t, s, userID)
-	refreshOne := authHTTP(t, s, http.MethodPost, "/auth/refresh", "", "", oldCookie, "127.0.0.1:1002", "203.0.113.11")
-	if refreshOne.Code != http.StatusOK {
-		t.Fatalf("refresh: %d %s", refreshOne.Code, refreshOne.Body.String())
-	}
-	rotatedCookie := issuedRefreshCookie(t, refreshOne)
-	sessionsAfterRefresh := authSessionCount(t, s, userID)
-	if sessionsAfterRefresh != sessionsBeforeRefresh+1 {
-		t.Fatalf("refresh rotation session count = %d, want %d", sessionsAfterRefresh, sessionsBeforeRefresh+1)
-	}
-	refreshReplay := authHTTP(t, s, http.MethodPost, "/auth/refresh", "", "", oldCookie, "127.0.0.1:1002", "203.0.113.11")
-	if refreshReplay.Code != http.StatusOK || issuedRefreshCookie(t, refreshReplay).Value != rotatedCookie.Value {
-		t.Fatalf("grace replay changed replacement: %d %s", refreshReplay.Code, refreshReplay.Body.String())
-	}
-	if count := authSessionCount(t, s, userID); count != sessionsAfterRefresh {
-		t.Fatalf("grace replay created a second replacement session: count=%d want=%d", count, sessionsAfterRefresh)
-	}
-
-	wrongPassword := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"wrong-password"}`, userEmail), "", nil, "192.0.2.20:1003", "198.51.100.200")
-	unknownUser := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"wrong-password"}`, uuid.NewString()+"@auth-audit.test"), "", nil, "192.0.2.21:1003", "198.51.100.201")
-	if wrongPassword.Code != http.StatusUnauthorized || unknownUser.Code != http.StatusUnauthorized {
-		t.Fatalf("invalid credentials statuses: known=%d unknown=%d", wrongPassword.Code, unknownUser.Code)
-	}
-
-	changeEmail := uuid.NewString() + "@auth-audit.test"
-	emailChange := authHTTP(t, s, http.MethodPatch, "/auth/email", fmt.Sprintf(`{"currentPassword":%q,"newEmail":%q}`, userPassword, changeEmail), loginAccess, nil, "192.0.2.22:1004", "198.51.100.202")
-	if emailChange.Code != http.StatusOK {
-		t.Fatalf("email change: %d %s", emailChange.Code, emailChange.Body.String())
-	}
-	emailData := authResponseData(t, emailChange)
-	emailAccess := emailData["accessToken"].(string)
-	newPassword := "private-password-5678"
-	passwordChange := authHTTP(t, s, http.MethodPatch, "/auth/password", fmt.Sprintf(`{"currentPassword":%q,"newPassword":%q}`, userPassword, newPassword), emailAccess, nil, "192.0.2.23:1005", "198.51.100.203")
-	if passwordChange.Code != http.StatusOK {
-		t.Fatalf("password change: %d %s", passwordChange.Code, passwordChange.Body.String())
-	}
-
-	events := authEventsSince(t, s, started)
-	requireAuthEvent(t, events, "register_success", "register", "", userID)
-	requireAuthEvent(t, events, "access_token_issued", "register", "", userID)
-	requireAuthEvent(t, events, "login_success", "login", "", userID)
-	requireAuthEvent(t, events, "access_token_issued", "login", "", userID)
-	requireAuthEvent(t, events, "access_token_issued", "refresh", "rotated", userID)
-	requireAuthEvent(t, events, "access_token_issued", "refresh", "grace_replay", userID)
-	requireAuthEvent(t, events, "login_failure", "login", "", uuid.Nil)
-	requireAuthEvent(t, events, "access_token_issued", "email_change", "", userID)
-	requireAuthEvent(t, events, "access_token_issued", "password_change", "", userID)
-	requireAuthEventIP(t, events, "register_success", "register", "", userID, "203.0.113.9")
-	requireAuthEventIP(t, events, "access_token_issued", "register", "", userID, "203.0.113.9")
-	requireAuthEventIP(t, events, "login_success", "login", "", userID, "203.0.113.10")
-	requireAuthEventIP(t, events, "access_token_issued", "login", "", userID, "203.0.113.10")
-	requireAuthEventIP(t, events, "access_token_issued", "refresh", "rotated", userID, "203.0.113.11")
-	requireAuthEventIP(t, events, "access_token_issued", "refresh", "grace_replay", userID, "203.0.113.11")
-	requireAuthEventIP(t, events, "login_failure", "login", "", uuid.Nil, "192.0.2.20")
-	requireAuthEventIP(t, events, "login_failure", "login", "", uuid.Nil, "192.0.2.21")
-	requireAuthEventIP(t, events, "access_token_issued", "email_change", "", userID, "192.0.2.22")
-	requireAuthEventIP(t, events, "access_token_issued", "password_change", "", userID, "192.0.2.23")
-	for _, event := range events {
-		if event.Action == "register_success" && (event.TargetType != "user" || event.TargetID != userID.String() || event.Summary != "用户注册成功") {
-			t.Fatalf("registration event row fields mismatch: %#v", event)
+	var registered *audit.RequestEvent
+	for i := range events {
+		if events[i].RequestID != nil && *events[i].RequestID == response.Header().Get("X-Request-ID") {
+			registered = &events[i]
+			break
 		}
-		if event.Action == "login_failure" && event.ActorID != uuid.Nil {
-			t.Fatalf("failed login identified an actor: %#v", event)
-		}
-		for key := range event.Detail {
-			if key != "ip" && key != "flow" && key != "rotation" {
-				t.Fatalf("unexpected auth detail key %q in %#v", key, event.Detail)
+	}
+	if registered == nil {
+		t.Fatalf("register request ID missing from logs: %#v", events)
+	}
+	if registered.ActorID == nil || *registered.ActorID != userID {
+		t.Fatalf("register actor = %v, want %s", registered.ActorID, userID)
+	}
+	if registered.StatusCode == nil || *registered.StatusCode != http.StatusCreated {
+		t.Fatalf("statusCode = %v", registered.StatusCode)
+	}
+	if registered.Detail["ip"] != "203.0.113.9" || registered.Detail["method"] != "POST" || registered.Detail["path"] != "/auth/register" {
+		t.Fatalf("request detail = %#v", registered.Detail)
+	}
+	encoded, _ := json.Marshal(registered)
+	if strings.Contains(string(encoded), email) || strings.Contains(string(encoded), password) {
+		t.Fatalf("request log leaked credentials: %s", encoded)
+	}
+
+	failed := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"wrong-password"}`, email), "", nil, "127.0.0.1:1001", "")
+	if failed.Code != http.StatusUnauthorized {
+		t.Fatalf("login failure: %d", failed.Code)
+	}
+	failureEvents, _, err := audit.QueryRequestEvents(t.Context(), s.stateStore.DB, audit.RequestFilter{OperationIDs: []string{func() string { op, _ := contract.Match(http.MethodPost, "/auth/login"); return op.OperationID }()}, From: &registered.OccurredAt}, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFailure := false
+	for _, event := range failureEvents {
+		if event.RequestID != nil && *event.RequestID == failed.Header().Get("X-Request-ID") {
+			foundFailure = true
+			if event.ActorID != nil || event.StatusCode == nil || *event.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("failed login actor/status = %v/%v", event.ActorID, event.StatusCode)
 			}
 		}
 	}
-	var authJSON strings.Builder
-	encodedEvents, err := json.Marshal(events)
-	if err != nil {
-		t.Fatal(err)
-	}
-	authJSON.Write(encodedEvents)
-	for _, secret := range []string{userEmail, changeEmail, userPassword, newPassword, registeredAccess, loginAccess, oldCookie.Value, rotatedCookie.Value} {
-		if strings.Contains(authJSON.String(), secret) {
-			t.Fatalf("auth audit detail leaked request secret %q", secret)
-		}
-	}
-	if eventsForUser := events; len(eventsForUser) == 0 {
-		t.Fatal("auth events missing")
+	if !foundFailure {
+		t.Fatal("failed login request was not logged")
 	}
 
-	var authLog struct {
+	logs := authHTTP(t, s, http.MethodGet, "/admin/logs?operationIds="+operation.OperationID, "", adminToken, nil, "127.0.0.1:1002", "")
+	if logs.Code != http.StatusOK {
+		t.Fatalf("admin logs: %d %s", logs.Code, logs.Body.String())
+	}
+	plainID, plainToken := fixUser(t, s, uuid.NewString()+"@request-audit.test")
+	if plainID == adminID {
+		t.Fatal("fixture users must differ")
+	}
+	if denied := authHTTP(t, s, http.MethodGet, "/admin/logs", "", plainToken, nil, "127.0.0.1:1003", ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("non-admin log access: %d", denied.Code)
+	}
+}
+
+func TestSQLAuditSettingsUseOptimisticRevisionAndCatalogValidation(t *testing.T) {
+	s := sqlAuthAuditServer(t)
+	adminID, token := fixUser(t, s, uuid.NewString()+"@audit-settings.test")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	get := authHTTP(t, s, http.MethodGet, "/admin/logs/settings", "", token, nil, "127.0.0.1:1100", "")
+	if get.Code != http.StatusOK {
+		t.Fatalf("settings GET: %d %s", get.Code, get.Body.String())
+	}
+	var settings struct {
 		Data struct {
-			Items            []audit.Event        `json:"items"`
-			AvailableSources []string             `json:"availableSources"`
-			AvailableActions []audit.ActionOption `json:"availableActions"`
+			Catalog    []contract.Operation `json:"catalog"`
+			Enabled    map[string]bool      `json:"enabled"`
+			RevisionNo int64                `json:"revisionNo"`
 		} `json:"data"`
 	}
-	logResponse := doJSON(t, s, http.MethodGet, "/admin/logs?sources=auth", adminToken, "")
-	if logResponse.Code != http.StatusOK {
-		t.Fatalf("admin logs: %d %s", logResponse.Code, logResponse.Body.String())
-	}
-	if err := json.Unmarshal(logResponse.Body.Bytes(), &authLog); err != nil {
+	if err := json.Unmarshal(get.Body.Bytes(), &settings); err != nil {
 		t.Fatal(err)
 	}
-	if !containsString(authLog.Data.AvailableSources, "auth") || !containsAction(authLog.Data.AvailableActions, "auth", "register_success") || !containsAction(authLog.Data.AvailableActions, "auth", "login_success") || !containsAction(authLog.Data.AvailableActions, "user", "email_change") || !containsAction(authLog.Data.AvailableActions, "user", "password_change") || len(authLog.Data.Items) == 0 {
-		t.Fatalf("auth log catalog/filter missing: %#v", authLog.Data)
+	if settings.Data.RevisionNo < 1 || len(settings.Data.Catalog) == 0 || len(settings.Data.Enabled) == 0 {
+		t.Fatalf("settings response: %#v", settings.Data)
 	}
-	plainID, plainToken := fixUser(t, s, uuid.NewString()+"@auth-audit.test")
-	if plainID == adminID {
-		t.Fatal("fixture users should be distinct")
+	settings.Data.Enabled[settings.Data.Catalog[0].OperationID] = !settings.Data.Enabled[settings.Data.Catalog[0].OperationID]
+	body, _ := json.Marshal(map[string]any{"catalog": settings.Data.Catalog, "enabled": settings.Data.Enabled, "revisionNo": settings.Data.RevisionNo})
+	updated := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1101", "")
+	if updated.Code != http.StatusOK {
+		t.Fatalf("settings PUT: %d %s", updated.Code, updated.Body.String())
 	}
-	denied := doJSON(t, s, http.MethodGet, "/admin/logs", plainToken, "")
-	if denied.Code != http.StatusForbidden {
-		t.Fatalf("non-admin read logs: %d %s", denied.Code, denied.Body.String())
+	var after struct {
+		Data struct {
+			RevisionNo int64 `json:"revisionNo"`
+		} `json:"data"`
 	}
-}
-
-func TestSQLAuthAuditFailuresRollbackIssuance(t *testing.T) {
-	s := sqlAuthAuditServer(t)
-	ownerID, ownerAccess := fixUser(t, s, uuid.NewString()+"@auth-audit-failure.test")
-	owner, ok := s.auth.UserByID(ownerID)
-	if !ok {
-		t.Fatal("fixture user missing")
-	}
-	dropFailure := installAuthAuditFailure(t, s.stateStore.DB)
-	t.Cleanup(dropFailure)
-
-	newEmail := uuid.NewString() + "@auth-audit-failure.test"
-	register := authHTTP(t, s, http.MethodPost, "/auth/register", fmt.Sprintf(`{"email":%q,"password":"password1234","displayName":"Rollback"}`, newEmail), "", nil, "127.0.0.1:2001", "203.0.113.20")
-	if register.Code != http.StatusServiceUnavailable || hasRefreshCookie(register) || authUserExists(t, s, newEmail) {
-		t.Fatalf("registration audit failure did not roll back account/session: %d %s cookies=%#v exists=%v", register.Code, register.Body.String(), register.Result().Cookies(), authUserExists(t, s, newEmail))
-	}
-
-	loginFailure := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"bad-password"}`, owner.Email), "", nil, "127.0.0.1:2002", "203.0.113.21")
-	if loginFailure.Code != http.StatusServiceUnavailable || hasRefreshCookie(loginFailure) {
-		t.Fatalf("login audit failure status/cookie: %d %s", loginFailure.Code, loginFailure.Body.String())
-	}
-	sessionsBeforeLogin := authSessionCount(t, s, ownerID)
-	loginSuccessFailure := authHTTP(t, s, http.MethodPost, "/auth/login", fmt.Sprintf(`{"email":%q,"password":"password1234"}`, owner.Email), "", nil, "127.0.0.1:2002", "203.0.113.21")
-	if loginSuccessFailure.Code != http.StatusServiceUnavailable || hasRefreshCookie(loginSuccessFailure) || authSessionCount(t, s, ownerID) != sessionsBeforeLogin || authEventCount(t, s, ownerID) != 0 {
-		t.Fatalf("successful login audit failure returned a token or committed a partial login: %d %s", loginSuccessFailure.Code, loginSuccessFailure.Body.String())
-	}
-
-	beforeEmail := owner.Email
-	beforeEmailSessions := authSessionCount(t, s, ownerID)
-	failedEmail := uuid.NewString() + "@auth-audit-failure.test"
-	emailChangeFailure := authHTTP(t, s, http.MethodPatch, "/auth/email", fmt.Sprintf(`{"currentPassword":"password1234","newEmail":%q}`, failedEmail), ownerAccess, nil, "127.0.0.1:2003", "203.0.113.22")
-	var afterEmail string
-	if err := s.stateStore.DB.QueryRow(`SELECT email FROM auth.users WHERE id=$1`, ownerID).Scan(&afterEmail); err != nil {
+	if err := json.Unmarshal(updated.Body.Bytes(), &after); err != nil {
 		t.Fatal(err)
 	}
-	if emailChangeFailure.Code != http.StatusServiceUnavailable || hasRefreshCookie(emailChangeFailure) || beforeEmail != afterEmail || beforeEmailSessions != authSessionCount(t, s, ownerID) {
-		t.Fatalf("email audit failure did not roll back account/session: %d %s", emailChangeFailure.Code, emailChangeFailure.Body.String())
+	if after.Data.RevisionNo != settings.Data.RevisionNo+1 {
+		t.Fatalf("revisionNo = %d, want %d", after.Data.RevisionNo, settings.Data.RevisionNo+1)
 	}
-
-	var beforeHash string
-	if err := s.stateStore.DB.QueryRow(`SELECT password_hash FROM auth.users WHERE id=$1`, ownerID).Scan(&beforeHash); err != nil {
-		t.Fatal(err)
-	}
-	beforeSessions := authSessionCount(t, s, ownerID)
-	passwordChange := authHTTP(t, s, http.MethodPatch, "/auth/password", `{"currentPassword":"password1234","newPassword":"replacement-password-1234"}`, ownerAccess, nil, "127.0.0.1:2003", "203.0.113.22")
-	var afterHash string
-	if err := s.stateStore.DB.QueryRow(`SELECT password_hash FROM auth.users WHERE id=$1`, ownerID).Scan(&afterHash); err != nil {
-		t.Fatal(err)
-	}
-	if passwordChange.Code != http.StatusServiceUnavailable || hasRefreshCookie(passwordChange) || beforeHash != afterHash || beforeSessions != authSessionCount(t, s, ownerID) {
-		t.Fatalf("password audit failure did not roll back mutation/session: %d %s", passwordChange.Code, passwordChange.Body.String())
-	}
-
-	oldRefresh := s.auth.NewRefreshToken(owner)
-	oldCookie := &http.Cookie{Name: "refresh_token", Value: oldRefresh}
-	sessionsBeforeRotation := authSessionCount(t, s, ownerID)
-	refreshFailure := authHTTP(t, s, http.MethodPost, "/auth/refresh", "", "", oldCookie, "127.0.0.1:2004", "203.0.113.23")
-	var revoked sql.NullTime
-	if err := s.stateStore.DB.QueryRow(`SELECT revoked_at FROM auth.sessions WHERE token_hash=$1`, authTokenHash(oldRefresh)).Scan(&revoked); err != nil {
-		t.Fatal(err)
-	}
-	if refreshFailure.Code != http.StatusServiceUnavailable || hasRefreshCookie(refreshFailure) || revoked.Valid || sessionsBeforeRotation != authSessionCount(t, s, ownerID) {
-		t.Fatalf("rotation audit failure did not roll back session chain: %d %s revoked=%v", refreshFailure.Code, refreshFailure.Body.String(), revoked.Valid)
-	}
-
-	dropFailure()
-	retry := authHTTP(t, s, http.MethodPost, "/auth/refresh", "", "", oldCookie, "127.0.0.1:2005", "203.0.113.24")
-	if retry.Code != http.StatusOK || authSessionCount(t, s, ownerID) != sessionsBeforeRotation+1 {
-		t.Fatalf("old refresh token was not usable after rollback: %d %s", retry.Code, retry.Body.String())
+	stale := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1102", "")
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale revision status = %d", stale.Code)
 	}
 }
 
-func hasRefreshCookie(response *httptest.ResponseRecorder) bool {
-	for _, cookie := range response.Result().Cookies() {
-		if cookie.Name == "refresh_token" && cookie.MaxAge > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func authTokenHash(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
-}
-
-func containsString(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
-}
-
-func containsAction(items []audit.ActionOption, source, action string) bool {
-	for _, item := range items {
-		if item.Source == source && item.Action == action {
-			return true
-		}
-	}
-	return false
-}
-
-func authSessionCount(t *testing.T, s *Server, id uuid.UUID) int {
-	t.Helper()
-	var count int
-	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM auth.sessions WHERE user_id=$1`, id).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	return count
-}
-
-func authEventCount(t *testing.T, s *Server, id uuid.UUID) int {
-	t.Helper()
-	var count int
-	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM audit.events WHERE source='auth' AND actor_id=$1`, id).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	return count
-}
-
-func authUserExists(t *testing.T, s *Server, email string) bool {
-	t.Helper()
-	var exists bool
-	if err := s.stateStore.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth.users WHERE email=$1)`, email).Scan(&exists); err != nil {
-		t.Fatal(err)
-	}
-	return exists
-}
-
-func installAuthAuditFailure(t *testing.T, db *sql.DB) func() {
+func installRequestAuditFailure(t *testing.T, db *sql.DB) func() {
 	t.Helper()
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
-	function := "public.fail_auth_audit_" + suffix
-	trigger := "fail_auth_audit_" + suffix
-	if _, err := db.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.source='auth' THEN RAISE EXCEPTION 'test auth audit failure'; END IF; RETURN NEW; END $$`, function)); err != nil {
+	fn := "public.fail_request_audit_" + suffix
+	trigger := "fail_request_audit_" + suffix
+	if _, err := db.Exec(fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test request audit failure'; END $$`, fn)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT ON audit.events FOR EACH ROW EXECUTE FUNCTION %s()`, trigger, function)); err != nil {
-		_, _ = db.Exec(fmt.Sprintf(`DROP FUNCTION %s()`, function))
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT ON audit.request_events FOR EACH ROW EXECUTE FUNCTION %s()`, trigger, fn)); err != nil {
+		_, _ = db.Exec(fmt.Sprintf(`DROP FUNCTION %s()`, fn))
 		t.Fatal(err)
 	}
 	return func() {
-		_, _ = db.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON audit.events`, trigger))
-		_, _ = db.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, function))
+		_, _ = db.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON audit.request_events`, trigger))
+		_, _ = db.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fn))
+	}
+}
+
+func TestSQLRequestAuditFailureDoesNotChangeResponse(t *testing.T) {
+	s := sqlAuthAuditServer(t)
+	adminID, token := fixUser(t, s, uuid.NewString()+"@request-audit-failure.test")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	drop := installRequestAuditFailure(t, s.stateStore.DB)
+	defer drop()
+	response := authHTTP(t, s, http.MethodGet, "/admin/logs/settings", "", token, nil, "127.0.0.1:1200", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("audit failure changed response: %d %s", response.Code, response.Body.String())
 	}
 }

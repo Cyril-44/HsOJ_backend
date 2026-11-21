@@ -8,8 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLProblemTestdataDownloadPolicyPersistenceAndACLHistory(t *testing.T) {
@@ -35,7 +35,7 @@ func TestSQLProblemTestdataDownloadPolicyPersistenceAndACLHistory(t *testing.T) 
 		return user
 	}
 	owner, reader, stranger := register("Policy Owner"), register("Policy Reader"), register("Policy Stranger")
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(database.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestSQLProblemTestdataDownloadPolicyPersistenceAndACLHistory(t *testing.T) 
 	}
 	first, second := open(), open()
 	slug := "testdata-policy-" + uuid.NewString()
-	created, err := first.CreateProblem(owner.ID, ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Policy"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144, Grants: []GrantInput{{Subject: SubjectUser, SubjectID: reader.ID, Permission: PermissionView, Effect: EffectAllow}}})
+	_, err = first.CreateProblem(owner.ID, ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Policy"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144, Grants: []GrantInput{{Subject: SubjectUser, SubjectID: reader.ID, Permission: PermissionView, Effect: EffectAllow}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +64,13 @@ func TestSQLProblemTestdataDownloadPolicyPersistenceAndACLHistory(t *testing.T) 
 	if err != nil || !enabled.TestdataDownloadsEnabled {
 		t.Fatalf("enable setting: %+v %v", enabled, err)
 	}
-	var action, auditReason, auditFlag string
-	if err = database.DB.QueryRow(`SELECT action,reason,detail->>'testdataDownloadsEnabled' FROM audit.events WHERE source='problem' AND target_id=$1 AND action='SetTestdataDownloadsEnabled' ORDER BY occurred_at DESC LIMIT 1`, slug).Scan(&action, &auditReason, &auditFlag); err != nil {
+	var persistedReason string
+	var persistedEnabled bool
+	if err = database.DB.QueryRow(`SELECT reason,testdata_downloads_enabled FROM problem.acl_revisions WHERE problem_id=(SELECT id FROM problem.problems WHERE slug=$1) AND id=$2`, slug, enabled.ID).Scan(&persistedReason, &persistedEnabled); err != nil {
 		t.Fatal(err)
 	}
-	if action != "SetTestdataDownloadsEnabled" || auditReason != "allow accessible submission testcase downloads" || auditFlag != "true" {
-		t.Fatalf("policy audit did not capture intent: action=%q reason=%q enabled=%q", action, auditReason, auditFlag)
+	if persistedReason != "allow accessible submission testcase downloads" || !persistedEnabled {
+		t.Fatalf("immutable ACL revision did not persist setting: reason=%q enabled=%v", persistedReason, persistedEnabled)
 	}
 	if _, err = second.SetTestdataDownloadsEnabled(owner.ID, slug, initial.RevisionNo, false, "stale update"); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("stale ACL setting should conflict: %v", err)
@@ -92,7 +93,11 @@ func TestSQLProblemTestdataDownloadPolicyPersistenceAndACLHistory(t *testing.T) 
 		t.Fatalf("grant edit lost setting: %+v %v", current, err)
 	}
 	branches := []LocalizedContent{{Branch: "Default", Title: "Updated"}}
-	if _, err = second.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevision: created.CurrentRevision.RevisionNo, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "edit content"}}); err != nil {
+	editor, err := second.Editor(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = second.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "edit content"}}); err != nil {
 		t.Fatal(err)
 	}
 	current, err = first.ACL(owner.ID, slug)

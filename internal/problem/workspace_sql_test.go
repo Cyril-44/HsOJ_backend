@@ -8,13 +8,13 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type sqlWorkspaceIdentities struct {
 	accounts *auth.Service
-	domains  *domain.Service
+	domains  *teamModel.Service
 }
 
 func (i sqlWorkspaceIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
@@ -29,7 +29,7 @@ func (i sqlWorkspaceIdentities) TeamIDsForUser(id uuid.UUID) []uuid.UUID {
 	}
 	return out
 }
-func (i sqlWorkspaceIdentities) DomainRolesForUser(id uuid.UUID) map[uuid.UUID]domain.Role {
+func (i sqlWorkspaceIdentities) TeamRolesForUser(id uuid.UUID) map[uuid.UUID]teamModel.Role {
 	roles, err := i.domains.MemberRoles(id)
 	if err != nil {
 		panic(err)
@@ -61,7 +61,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	}
 	bootstrap := register("Bootstrap")
 	owner, reader := register("Owner"), register("Reader")
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err := domains.UseDatabase(database.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	}
 	first, second := open(), open()
 	slug := "model-" + uuid.NewString()
-	created, err := first.CreateProblem(owner.ID, ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Original"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144, Grants: []GrantInput{{Subject: SubjectDomain, Permission: PermissionView, Effect: EffectAllow}}})
+	created, err := first.CreateProblem(owner.ID, ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Original"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144, Grants: []GrantInput{{Subject: SubjectSitewide, Permission: PermissionView, Effect: EffectAllow}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,11 +104,27 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err != nil || editor.Version != published.Version {
 		t.Fatalf("editor failed: %v", err)
 	}
+	noOpBranches := cloneBranches(editor.CurrentRevision.Branches)
+	noOp, err := first.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &noOpBranches, Reason: "unchanged statement"}})
+	if err != nil || noOp.Version != editor.Version || noOp.SectionVersions != editor.SectionVersions {
+		t.Fatalf("SQL no-op editor patch wrote history: %+v %v", noOp, err)
+	}
 	branches := []LocalizedContent{{Branch: "Default", Title: "Latest"}}
 	groups := []DraftGroup{{Name: "Sub1", ScoringType: "sum", Score: 10, Cases: []DraftCase{{Type: "traditional", Input: Asset{FileID: uuid.New()}, ExpectedOutput: Asset{FileID: uuid.New()}}}}}
-	saved, err := first.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "save full draft"}, Testdata: &EditorTestdata{Groups: groups}})
+	saved, err := first.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "save full draft"}, Testdata: &EditorTestdata{Groups: groups}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if saved.SectionVersions.Statement != editor.SectionVersions.Statement+1 || saved.SectionVersions.Testdata != editor.SectionVersions.Testdata+1 || saved.SectionVersions.Config != editor.SectionVersions.Config {
+		t.Fatalf("SQL section versions did not advance independently: before=%+v after=%+v", editor.SectionVersions, saved.SectionVersions)
+	}
+	statementHistory, err := second.SectionHistory(owner.ID, slug, "statement", 1, 20)
+	if err != nil || statementHistory.Total != 2 || statementHistory.Items[0].SourceRevisionID != saved.RevisionID {
+		t.Fatalf("SQL statement history missing: %+v %v", statementHistory, err)
+	}
+	testdataHistory, err := second.SectionHistory(owner.ID, slug, "testdata", 1, 20)
+	if err != nil || testdataHistory.Total != 2 || testdataHistory.Items[0].SourceRevisionID != saved.RevisionID {
+		t.Fatalf("SQL testdata history missing: %+v %v", testdataHistory, err)
 	}
 	visible, err := second.ReaderProblem(reader.ID, slug)
 	if err != nil || visible.CurrentRevision.Branches[0].Title != "Original" {
@@ -139,7 +155,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 			}
 			limit := 1000 + (i%2)*1000
 			nextGroups := []DraftGroup{{Name: "Concurrent", ScoringType: "sum", Score: float64(limit / 100), Cases: []DraftCase{{Type: "traditional", Input: Asset{Text: "1"}, ExpectedOutput: Asset{Text: "2"}}}}}
-			saved, err := first.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevision: view.Version, ProblemUpdate: ProblemUpdate{TimeLimitMS: &limit, Reason: "concurrent atomic draft"}, Testdata: &EditorTestdata{Groups: nextGroups}})
+			saved, err := first.PatchEditor(owner.ID, slug, EditorPatch{ExpectedRevisions: view.SectionVersions, ProblemUpdate: ProblemUpdate{TimeLimitMS: &limit, Reason: "concurrent atomic draft"}, Testdata: &EditorTestdata{Groups: nextGroups}})
 			if err != nil {
 				publishedWrites <- err
 				return
@@ -184,7 +200,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err := accounts.SetRole(bootstrap.ID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	team, err := domains.CreateTeam(bootstrap.ID, domain.TeamInput{Name: "ACL SQL team", JoinType: domain.JoinClosed})
+	team, err := domains.CreateTeam(bootstrap.ID, teamModel.TeamInput{Name: "ACL SQL team", JoinType: teamModel.JoinClosed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,24 +212,24 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if _, err := first.PublishEditor(owner.ID, privateSlug, private.CurrentRevision.RevisionNo, "publish private"); err != nil {
 		t.Fatal(err)
 	}
-	change := func(subject GrantSubject, permission Permission, effect string, expiry *time.Time, roles ...domain.Role) {
+	change := func(subject GrantSubject, permission Permission, effect string, expiry *time.Time, roles ...teamModel.Role) {
 		t.Helper()
 		acl, err := first.ACL(owner.ID, privateSlug)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := first.BatchGrants(owner.ID, privateSlug, BatchGrantInput{ExpectedRevision: acl.RevisionNo, Subjects: []GrantSubject{subject}, Permissions: []Permission{permission}, Effect: effect, DomainRoles: roles, ExpiresAt: expiry, Reason: "SQL authorization boundary"}); err != nil {
+		if _, err := first.BatchGrants(owner.ID, privateSlug, BatchGrantInput{ExpectedRevision: acl.RevisionNo, Subjects: []GrantSubject{subject}, Permissions: []Permission{permission}, Effect: effect, TeamRoles: roles, ExpiresAt: expiry, Reason: "SQL authorization boundary"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	change(GrantSubject{SubjectDomain, team.ID}, PermissionEdit, "allow", nil, domain.RoleAdmin)
-	if err := domains.ChangeMemberRole(bootstrap.ID, team.ID, reader.ID, domain.RoleMember); err != nil {
+	change(GrantSubject{SubjectTeam, team.ID}, PermissionEdit, "allow", nil, teamModel.RoleAdmin)
+	if err := domains.ChangeMemberRole(bootstrap.ID, team.ID, reader.ID, teamModel.RoleMember); err != nil {
 		t.Fatal(err)
 	}
 	if second.Can(reader.ID, privateSlug, PermissionView) {
 		t.Fatal("role-restricted grant matched a member")
 	}
-	if err := domains.ChangeMemberRole(bootstrap.ID, team.ID, reader.ID, domain.RoleAdmin); err != nil {
+	if err := domains.ChangeMemberRole(bootstrap.ID, team.ID, reader.ID, teamModel.RoleAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if !second.Can(reader.ID, privateSlug, PermissionEdit) || !second.Can(reader.ID, privateSlug, PermissionView) || second.Can(reader.ID, privateSlug, PermissionManage) {
@@ -262,7 +278,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingTitle := []LocalizedContent{{Branch: "Default", Title: "Unpublished before deletion"}}
-	if _, err := first.PatchEditor(owner.ID, privateSlug, EditorPatch{ExpectedRevision: beforeDeletion.Version, ProblemUpdate: ProblemUpdate{Branches: &pendingTitle, Reason: "pending draft"}}); err != nil {
+	if _, err := first.PatchEditor(owner.ID, privateSlug, EditorPatch{ExpectedRevisions: beforeDeletion.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &pendingTitle, Reason: "pending draft"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.DeleteProblem(owner.ID, privateSlug, "archive draft"); err != nil {
@@ -286,16 +302,16 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err != nil || len(operations.Items) < 2 || operations.Items[0].Action != "restore_problem" || operations.Items[1].Action != "delete" {
 		t.Fatal("resource lifecycle operations were grouped into unrelated edits", err)
 	}
-	change(GrantSubject{SubjectDomain, uuid.Nil}, PermissionView, "deny", nil)
+	change(GrantSubject{SubjectSitewide, uuid.Nil}, PermissionView, "deny", nil)
 	if !second.Can(owner.ID, privateSlug, PermissionManage) || !second.Can(bootstrap.ID, privateSlug, PermissionEdit) {
 		t.Fatal("root denial removed author/admin authority")
 	}
 }
 
 func TestSQLRegistrationClosureOrdersInflightCreation(t *testing.T) {
-	dsn := os.Getenv("UNIFIED_MODEL_TEST_DATABASE_URL")
+	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("requires isolated current-schema database")
+		t.Skip("run with the isolated LIVE_DATABASE_URL fixture")
 	}
 	database, err := store.Open(dsn)
 	if err != nil {
@@ -359,6 +375,10 @@ func TestSQLRegistrationClosureOrdersInflightCreation(t *testing.T) {
 	if second.RegistrationEnabled() {
 		t.Fatal("another instance retained the old switch")
 	}
+	var settingsRows int
+	if err := database.DB.QueryRow(`SELECT count(*) FROM auth.login_settings`).Scan(&settingsRows); err != nil || settingsRows != 1 {
+		t.Fatalf("login settings rows after closure=%d, err=%v", settingsRows, err)
+	}
 	if err := gate.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -369,10 +389,13 @@ func TestSQLRegistrationClosureOrdersInflightCreation(t *testing.T) {
 	if err != nil || user.ID != admin.ID || refresh == "" {
 		t.Fatal("closing registration broke an existing session", err)
 	}
-	if _, err := first.RestoreLoginSettings(admin.ID, before.ID, closed.RevisionNo, "restore registration"); err != nil {
+	if _, err := first.UpdateLoginSettings(admin.ID, auth.LoginSettingsInput{ExpectedRevision: closed.RevisionNo, PersistenceDays: before.PersistenceDays, RegistrationEnabled: before.RegistrationEnabled, Reason: "restore registration"}); err != nil {
 		t.Fatal(err)
 	}
 	if !second.RegistrationEnabled() {
-		t.Fatal("settings restore did not become effective")
+		t.Fatal("settings update did not become effective")
+	}
+	if err := database.DB.QueryRow(`SELECT count(*) FROM auth.login_settings`).Scan(&settingsRows); err != nil || settingsRows != 1 {
+		t.Fatalf("login settings rows after restore=%d, err=%v", settingsRows, err)
 	}
 }

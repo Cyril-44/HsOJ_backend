@@ -39,11 +39,11 @@ const problemSetAuthorizedCTE = `WITH authorized_sets AS (
  FROM problem.sets x
  JOIN problem.set_revisions r ON r.set_id=x.id AND r.version=x.current_version
  JOIN auth.users v ON v.id=$2 AND v.is_active
- LEFT JOIN domain.domains d ON d.parent_id='' AND d.id=x.team_id
-      AND d.deleted_at IS NULL AND d.data->>'kind'='team'
- LEFT JOIN domain.members m ON m.parent_id=x.team_id AND m.id=v.id::text
+ LEFT JOIN team.teams d ON d.parent_id='' AND d.id=x.team_id
+      AND d.deleted_at IS NULL
+ LEFT JOIN team.members m ON m.parent_id=x.team_id AND m.id=v.id::text
       AND m.deleted_at IS NULL
-      AND NOT EXISTS(SELECT 1 FROM domain.blacklists b
+      AND NOT EXISTS(SELECT 1 FROM team.blacklists b
         WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)
  WHERE x.team_id IS NULL OR d.id IS NOT NULL
 ), visible_sets AS (

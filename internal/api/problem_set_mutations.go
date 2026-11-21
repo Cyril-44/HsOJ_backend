@@ -37,11 +37,11 @@ func validateSetText(name, description string) bool {
 func activeSetTeamMember(ctx context.Context, q problemSetQueryer, teamID, actor uuid.UUID) (bool, error) {
 	var active bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM domain.members m
-		JOIN domain.domains d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL AND d.data->>'kind'='team'
+		SELECT 1 FROM team.members m
+		JOIN team.teams d ON d.parent_id='' AND d.id=m.parent_id AND d.deleted_at IS NULL
 		JOIN auth.users u ON u.id=$2 AND u.is_active
 		WHERE m.parent_id=$1 AND m.id=$2::text AND m.deleted_at IS NULL
-		AND NOT EXISTS(SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)
+		AND NOT EXISTS(SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)
 	)`, teamID.String(), actor).Scan(&active)
 	return active, err
 }

@@ -63,7 +63,7 @@ func TestSitePagesAnonymousReadAndValidation(t *testing.T) {
 		}
 	}
 
-	record = doJSON(t, s, http.MethodGet, "/posts/ordinary-blog", "", "")
+	record = doJSON(t, s, http.MethodGet, "/blogs/ordinary-blog", "", "")
 	if record.Code != http.StatusUnauthorized {
 		t.Fatalf("ordinary blog endpoint must still require authentication: %d %s", record.Code, record.Body.String())
 	}
@@ -111,7 +111,7 @@ func TestSitePagesSQLReadRequiresEligibleAdminAuthor(t *testing.T) {
 
 	insertPost := func(id uuid.UUID, author uuid.UUID, slug, visibility, moderation string, logicallyDeleted bool) {
 		t.Helper()
-		post := content.Post{ID: id, DomainID: uuid.Nil, AuthorID: author, Slug: slug, Title: "SQL " + slug, Body: "SQL body", Visibility: content.Visibility(visibility), ModerationState: content.ModerationState(moderation)}
+		post := content.Post{ID: id, TeamID: uuid.Nil, AuthorID: author, Slug: slug, Title: "SQL " + slug, Body: "SQL body", Visibility: content.Visibility(visibility), ModerationState: content.ModerationState(moderation)}
 		if logicallyDeleted {
 			deletedAt := time.Now().UTC()
 			post.DeletedAt = &deletedAt

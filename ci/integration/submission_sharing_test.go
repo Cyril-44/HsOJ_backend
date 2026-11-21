@@ -9,10 +9,10 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLSubmissionSharingCrossInstanceConflictAndRestore(t *testing.T) {
@@ -37,7 +37,7 @@ func TestSQLSubmissionSharingCrossInstanceConflictAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err = domains.UseDatabase(db.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestSQLSubmissionSharingCrossInstanceConflictAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	slug := "sharing-" + uuid.NewString()
-	p, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Sharing fixture"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectDomain, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	p, err := problems.CreateProblem(owner.ID, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Sharing fixture"}}, Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
 		t.Fatal(err)
 	}

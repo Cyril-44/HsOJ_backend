@@ -170,7 +170,7 @@ func TestUploadProgressStreamSubscribesToActorUploadAndCancels(t *testing.T) {
 	server := httptest.NewServer(s.Router())
 	defer server.Close()
 	uploadID, otherUploadID := uuid.New(), uuid.New()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/uploads/"+uploadID.String()+"/events", nil)
 	if err != nil {
@@ -227,7 +227,9 @@ func TestUploadProgressStreamSubscribesToActorUploadAndCancels(t *testing.T) {
 	// Hold a real multipart drive upload midway through its file part and make
 	// sure the actor-scoped SSE stream reports bytes before the request ends.
 	reader, writer := io.Pipe()
-	requestUpload, err := http.NewRequest(http.MethodPost, server.URL+"/drives/me/entries?uploadId="+uploadID.String(), reader)
+	uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer uploadCancel()
+	requestUpload, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, server.URL+"/personal/drive/entries?uploadId="+uploadID.String(), reader)
 	if err != nil {
 		t.Fatal(err)
 	}

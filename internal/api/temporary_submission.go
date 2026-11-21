@@ -12,11 +12,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"hsoj/internal/domain"
+	"github.com/google/uuid"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
+	teamModel "hsoj/internal/team"
 )
 
 type temporaryMetadata struct {
@@ -33,7 +34,7 @@ type temporaryUploadedFile struct {
 
 func (s *Server) temporaryAllowed(w http.ResponseWriter, r *http.Request) bool {
 	actor, _ := s.auth.ContextUser(r.Context())
-	if !s.domainService.AllowedByDefault(actor.ID, domain.GlobalDomainID, domain.PermSubmissionCreate) {
+	if !s.teamService.AllowedByDefault(actor.ID, uuid.Nil, teamModel.PermSubmissionCreate) {
 		httpx.Fail(w, r, 403, "forbidden", "submission permission denied", nil)
 		return false
 	}

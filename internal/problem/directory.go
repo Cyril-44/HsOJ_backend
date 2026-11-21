@@ -115,8 +115,8 @@ func directoryCandidates(f ListFilter, slug string) directoryQuery {
 	if len(banks) > 0 {
 		q.where = append(q.where, "p.bank_id=ANY("+q.param(banks)+"::text[])")
 	}
-	if f.DomainID != nil {
-		q.where = append(q.where, `EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.domain_id=`+q.param(f.DomainID.String())+` AND a.effect='allow' AND (a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))`)
+	if f.TeamID != nil {
+		q.where = append(q.where, `EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.team_id=`+q.param(f.TeamID.String())+` AND a.effect='allow' AND (a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))`)
 	}
 	return q
 }
@@ -126,7 +126,7 @@ func directoryCandidates(f ListFilter, slug string) directoryQuery {
 func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []any) {
 	who := q.param(actor)
 	prefix := `WITH viewer AS (SELECT ` + who + `::uuid id,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active) active,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active AND role='admin') admin),
- viewer_roles AS MATERIALIZED(SELECT m.parent_id domain_id,m.data#>>'{}' role FROM domain.members m JOIN domain.domains d ON d.id=m.parent_id AND d.deleted_at IS NULL CROSS JOIN viewer v WHERE m.id=v.id::text AND m.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM domain.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)),
+	 viewer_roles AS MATERIALIZED(SELECT m.parent_id team_id,m.data#>>'{}' role FROM team.members m JOIN team.teams t ON t.id=m.parent_id AND t.deleted_at IS NULL CROSS JOIN viewer v WHERE m.id=v.id::text AND m.deleted_at IS NULL AND v.active AND NOT EXISTS(SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)),
  candidates AS NOT MATERIALIZED (SELECT p.* FROM problem.problems p WHERE ` + strings.Join(q.where, " AND ") + `),
  rights AS NOT MATERIALIZED (SELECT p.*,v.admin,
  (v.active AND (v.admin OR p.owner_id=v.id)) owner,
@@ -139,12 +139,12 @@ func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []
  LEFT JOIN LATERAL(SELECT
  bool_or(a.effect='allow') view_allow,bool_or(a.effect='allow' AND a.permission='edit') edit_allow,
  bool_or(a.effect='deny' AND a.permission='view') view_deny,bool_or(a.effect='deny' AND a.permission='edit') edit_deny,
- bool_or(a.effect='allow' AND (a.domain_id IS NULL OR a.domain_id<>'` + zeroID + `')) shared,
- bool_or(a.effect='allow' AND a.domain_id='` + zeroID + `') site_allow,
- bool_or(a.effect='deny' AND a.permission='view' AND a.domain_id='` + zeroID + `') site_deny
- FROM problem.acl_entries a LEFT JOIN viewer_roles m ON m.domain_id=a.domain_id
+	 bool_or(a.effect='allow' AND (a.user_id IS NOT NULL OR a.team_id IS NOT NULL)) shared,
+	 bool_or(a.effect='allow' AND a.sitewide) site_allow,
+	 bool_or(a.effect='deny' AND a.permission='view' AND a.sitewide) site_deny
+	 FROM problem.acl_entries a LEFT JOIN viewer_roles m ON m.team_id=a.team_id
  WHERE a.revision_id=p.acl_revision_id AND (a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP) AND
- (a.user_id=v.id OR a.domain_id='` + zeroID + `' OR m.domain_id IS NOT NULL AND(cardinality(a.domain_roles)=0 OR m.role=ANY(a.domain_roles))))g ON true)`
+	 (a.user_id=v.id OR a.sitewide OR m.team_id IS NOT NULL AND(cardinality(a.team_roles)=0 OR m.role=ANY(a.team_roles))))g ON true)`
 	return prefix, q.args
 }
 func (s *Service) directoryVisible(actor uuid.UUID, f ListFilter, slug string) (string, []any, error) {
@@ -198,8 +198,12 @@ func (s *Service) databaseTestdataDownloadPermission(actor uuid.UUID, slug strin
 	prefix, args := s.directoryRights(actor, q)
 	var allowed bool
 	err := s.db.QueryRow(prefix+` SELECT r.can_edit OR (COALESCE(a.testdata_downloads_enabled,false) AND r.can_view) FROM rights r LEFT JOIN problem.acl_revisions a ON a.id=r.acl_revision_id`, args...).Scan(&allowed)
-	if errors.Is(err, sql.ErrNoRows) { return false }
-	if err != nil { panic(err) }
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panic(err)
+	}
 	return allowed
 }
 func (s *Service) ExplicitlyDenied(actor uuid.UUID, slug string) bool {
@@ -280,7 +284,7 @@ func (s *Service) databaseProblemPageTx(ctx context.Context, tx *sql.Tx, actor u
  SELECT total.n,record.problem,record.revision,record.bank,record.access FROM (SELECT count(*) n FROM matches)total LEFT JOIN LATERAL(
 	 SELECT p.slug,p.id problem_id,jsonb_build_object('id',p.id,'slug',p.slug,'ownerId',p.owner_id,'bankId',p.bank_id,'currentRevisionId',r.id,'publishedRevisionId',p.published_revision_id,'createdAt',p.created_at,'updatedAt',p.updated_at) problem,
  c.summary||jsonb_build_object('id',r.id,'problemId',p.id,'revisionNo',r.revision_no,'state',r.state,'createdBy',r.created_by,'createdAt',r.created_at,'publishedAt',r.published_at) revision,b.data bank,
- CASE WHEN p.admin THEN jsonb_build_object('sitewide',p.sitewide,'domains',CASE WHEN p.site_denied THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(DISTINCT domain_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.domain_id<>'` + zeroID + `' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)),'[]') END,
+	 CASE WHEN p.admin THEN jsonb_build_object('sitewide',p.sitewide,'teams',CASE WHEN p.site_denied THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(DISTINCT team_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.team_id IS NOT NULL AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)),'[]') END,
  'userCount',CASE WHEN p.site_denied THEN 0 ELSE (SELECT count(DISTINCT user_id) FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='allow' AND a.user_id<>p.owner_id AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP)) END,
  'hasDenials',EXISTS(SELECT 1 FROM problem.acl_entries a WHERE a.revision_id=p.acl_revision_id AND a.effect='deny' AND(a.expires_at IS NULL OR a.expires_at>CURRENT_TIMESTAMP))) ELSE NULL END access
 	 FROM page p JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id LEFT JOIN problem.banks b ON b.id=p.bank_id)record ON true ORDER BY ` + outerOrder

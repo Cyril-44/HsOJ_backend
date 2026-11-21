@@ -13,7 +13,7 @@ BEGIN
  EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';
  FOR namespace IN
   SELECT nspname FROM pg_namespace WHERE nspname IN
-   ('auth','domain','problem','content','community','judge','translate','storage','audit')
+   ('auth','team','contest','site','problem','content','community','judge','translate','storage','audit')
  LOOP
   EXECUTE format('REVOKE ALL ON SCHEMA %I FROM hsoj_api', namespace);
   EXECUTE format('GRANT USAGE ON SCHEMA %I TO hsoj_api', namespace);
@@ -30,15 +30,15 @@ END $$;
 -- Immutable components are insert-only for the API role. The head pointers
 -- and current account/resource rows remain mutable through audited operations.
 REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
- problem.acl_revisions,problem.acl_entries,audit.events,audit.row_history,
- auth.profile_revisions,auth.login_settings,auth.recaptcha_settings,
+ problem.acl_revisions,problem.acl_entries,audit.events,audit.request_events,audit.row_history,
+ auth.profile_revisions,auth.preference_revisions,
  storage.problem_file_revisions,storage.problem_file_entries,
- storage.file_import_domain_revisions,
+ storage.problem_statement_attachments,
  storage.drive_operations,storage.drive_operation_entries,
- storage.drive_share_revisions,storage.drive_share_revision_entries,storage.drive_share_revision_selections,
- domain.contest_acl_revisions,domain.contest_acl_entries,
- domain.contest_invitation_revisions,domain.contest_invitation_acceptances,
- domain.contest_invitation_attempts,content.paste_revisions,
- domain.team_invitation_revisions,community.chat_messages,community.favorite_revisions FROM hsoj_api;
+ storage.drive_share_files,storage.drive_share_selections,
+ contest.acl_revisions,contest.acl_entries,
+ contest.config_revisions,contest.invitation_revisions,contest.invitation_acceptances,
+ contest.invitation_attempts,content.paste_revisions,
+ team.profile_revisions,community.chat_messages,community.favorite_revisions FROM hsoj_api;
 REVOKE UPDATE ON problem.set_revisions,problem.set_revision_entries FROM hsoj_api;
 GRANT DELETE ON storage.drive_pending_uploads TO hsoj_api;

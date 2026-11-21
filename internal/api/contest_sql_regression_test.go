@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
 	"hsoj/internal/platform/config"
+	teamModel "hsoj/internal/team"
 )
 
 func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
@@ -24,14 +24,14 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 	s := New(config.Config{DatabaseURL: dsn, AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "fixture-a", JWTRefreshSecret: "fixture-r"})
 	closeFixture(t, s)
 	owner, token := fixUser(t, s, uuid.NewString()+"@example.test")
-	team, err := s.domainService.CreateTeam(owner, domain.TeamInput{Name: "Team submit fixture", IsPublic: true, JoinType: domain.JoinOpen})
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{Name: "Team submit fixture", IsPublic: true, JoinType: teamModel.JoinOpen})
 	if err != nil {
 		t.Fatal(err)
 	}
 	slug := "captcha-" + uuid.NewString()[:8]
 	contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	contest, err := s.domainService.CreateContest(owner, domain.ContestInput{DomainID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{TeamID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,10 +98,10 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 		reads.Add(1)
 		go func() {
 			defer reads.Done()
-			if _, err := s.domainService.ContestAccess(owner, contest.ID, time.Now()); err != nil {
+			if _, err := s.teamService.ContestAccess(owner, contest.ID, time.Now()); err != nil {
 				t.Error(err)
 			}
-			if _, err := s.domainService.Scoreboard(owner, team.ID, contest.ID, time.Now()); err != nil {
+			if _, err := s.teamService.Scoreboard(owner, contest.ID, time.Now()); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -114,7 +114,7 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 		t.Fatal("parallel contest reads exhausted the pool")
 	}
 
-	for _, path := range []string{"/healthz", "/security/recaptcha-policy", "/auth/me"} {
+	for _, path := range []string{"/healthz", "/auth/recaptcha-policy", "/auth/me"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()

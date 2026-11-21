@@ -66,7 +66,6 @@ type driveShareState struct {
 	CapabilityID uuid.UUID
 	PasswordHash []byte
 	Files        []DriveShareFile
-	Revision     int
 	Failed       map[string]shareRateWindow
 }
 
@@ -137,21 +136,13 @@ func (s *Service) CreateDriveShare(ctx context.Context, owner uuid.UUID, display
 	if err := validateDriveFileRefs(ctx, tx, owner, state.treeEntries(snapshot)); err != nil {
 		return DriveShare{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_shares(id,capability_id,drive_id,head_revision_no,created_at) VALUES($1,$2,$3,1,$4)`, shareID, capabilityID, drive.ID, state.Share.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_shares(id,capability_id,drive_id,password_hash,expires_at,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$6)`, shareID, capabilityID, drive.ID, string(passwordHash), expiresAt, state.Share.CreatedAt); err != nil {
 		return DriveShare{}, err
 	}
-	revisionID := uuid.New()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revisions(id,share_id,revision_no,actor_id,password_hash,expires_at,created_at) VALUES($1,$2,1,$3,$4,$5,$6)`, revisionID, shareID, owner, string(passwordHash), expiresAt, state.Share.CreatedAt); err != nil {
+	if err := insertShareSelections(ctx, tx, shareID, state.Share.Entries); err != nil {
 		return DriveShare{}, err
 	}
-	if err := insertShareSelections(ctx, tx, revisionID, state.Share.Entries); err != nil {
-		return DriveShare{}, err
-	}
-	if err := insertShareFiles(ctx, tx, revisionID, state.Files); err != nil {
-		return DriveShare{}, err
-	}
-	detail, _ := json.Marshal(map[string]any{"passwordRequired": len(passwordHash) > 0, "entryCount": len(state.Share.Entries), "fileCount": len(state.Files), "expiresAt": expiresAt})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,detail) VALUES($1,'user','drive_share_create',$2,'storage.drive_shares',$3,'create personal file share',$4)`, uuid.New(), owner, drive.ID, detail); err != nil {
+	if err := insertShareFiles(ctx, tx, shareID, state.Files); err != nil {
 		return DriveShare{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -193,7 +184,7 @@ func buildDriveShare(shareID, capabilityID, ownerID, driveID uuid.UUID, roots, s
 	sort.Slice(selection, func(i, j int) bool { return selection[i].Path < selection[j].Path })
 	sort.Slice(files, func(i, j int) bool { return files[i].ArchivePath < files[j].ArchivePath })
 	share := DriveShare{ID: shareID, URL: "/file-shares/" + capabilityID.String(), PasswordRequired: len(passwordHash) != 0, ExpiresAt: expiresAt, CreatedAt: now, Entries: selection}
-	return &driveShareState{Share: share, OwnerID: ownerID, DriveID: driveID, CapabilityID: capabilityID, PasswordHash: append([]byte(nil), passwordHash...), Files: files, Revision: 1, Failed: map[string]shareRateWindow{}}, nil
+	return &driveShareState{Share: share, OwnerID: ownerID, DriveID: driveID, CapabilityID: capabilityID, PasswordHash: append([]byte(nil), passwordHash...), Files: files, Failed: map[string]shareRateWindow{}}, nil
 }
 
 func (state *driveShareState) treeEntries(snapshot []TreeEntry) []TreeEntry {
@@ -220,16 +211,16 @@ func (state *driveShareState) treeEntries(snapshot []TreeEntry) []TreeEntry {
 	return out
 }
 
-func insertShareSelections(ctx context.Context, tx *sql.Tx, revisionID uuid.UUID, entries []DriveShareEntry) error {
+func insertShareSelections(ctx context.Context, tx *sql.Tx, shareID uuid.UUID, entries []DriveShareEntry) error {
 	for i, entry := range entries {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revision_selections(revision_id,ordinal,entry_id,path,name,kind,file_count) VALUES($1,$2,$3,$4,$5,$6,$7)`, revisionID, i+1, entry.EntryID, entry.Path, entry.Name, entry.Kind, entry.FileCount); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_selections(share_id,ordinal,entry_id,path,name,kind,file_count) VALUES($1,$2,$3,$4,$5,$6,$7)`, shareID, i+1, entry.EntryID, entry.Path, entry.Name, entry.Kind, entry.FileCount); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func insertShareFiles(ctx context.Context, tx *sql.Tx, revisionID uuid.UUID, files []DriveShareFile) error {
+func insertShareFiles(ctx context.Context, tx *sql.Tx, shareID uuid.UUID, files []DriveShareFile) error {
 	type fileValue struct {
 		Ordinal     int    `json:"ordinal"`
 		FileID      string `json:"file_id"`
@@ -247,9 +238,9 @@ func insertShareFiles(ctx context.Context, tx *sql.Tx, revisionID uuid.UUID, fil
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revision_entries(revision_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum)
+	_, err = tx.ExecContext(ctx, `INSERT INTO storage.drive_share_files(share_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum)
 	 SELECT $1,x.ordinal,x.file_id,x.archive_path,x.name,x.size_bytes,x.content_type,x.checksum
-	 FROM jsonb_to_recordset($2::jsonb) AS x(ordinal integer,file_id uuid,archive_path text,name text,size_bytes bigint,content_type text,checksum text)`, revisionID, data)
+	 FROM jsonb_to_recordset($2::jsonb) AS x(ordinal integer,file_id uuid,archive_path text,name text,size_bytes bigint,content_type text,checksum text)`, shareID, data)
 	return err
 }
 
@@ -302,15 +293,13 @@ func (s *Service) ListDriveShares(ctx context.Context, owner uuid.UUID, displayN
 		return out, err
 	}
 	defer tx.Rollback()
-	filter := `($2='' OR EXISTS(SELECT 1 FROM storage.drive_share_revision_selections x WHERE x.revision_id=latest.id AND position(lower($2) in lower(x.name||' '||x.path))>0)) AND ($3='' OR EXISTS(SELECT 1 FROM storage.drive_share_revision_selections x WHERE x.revision_id=latest.id AND x.entry_id=$3))`
-	if err := tx.QueryRowContext(ctx, `WITH latest AS (SELECT DISTINCT ON(share_id) id,share_id FROM storage.drive_share_revisions ORDER BY share_id,revision_no DESC)
-	 SELECT count(*) FROM storage.drive_shares s JOIN latest ON latest.share_id=s.id JOIN storage.drives d ON d.id=s.drive_id
+	filter := `($2='' OR EXISTS(SELECT 1 FROM storage.drive_share_selections x WHERE x.share_id=s.id AND position(lower($2) in lower(x.name||' '||x.path))>0)) AND ($3='' OR EXISTS(SELECT 1 FROM storage.drive_share_selections x WHERE x.share_id=s.id AND x.entry_id=$3))`
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM storage.drive_shares s JOIN storage.drives d ON d.id=s.drive_id
 	 WHERE d.owner_id=$1 AND `+filter, owner, query, entryID).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := tx.QueryContext(ctx, `WITH latest AS (SELECT DISTINCT ON(share_id) id,share_id,expires_at,revoked_at,password_hash FROM storage.drive_share_revisions ORDER BY share_id,revision_no DESC)
-	 SELECT s.id,s.capability_id,latest.password_hash<>'',latest.expires_at,latest.revoked_at IS NOT NULL,s.created_at,latest.id
-	 FROM storage.drive_shares s JOIN latest ON latest.share_id=s.id JOIN storage.drives d ON d.id=s.drive_id
+	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.capability_id,s.password_hash<>'',s.expires_at,s.revoked_at IS NOT NULL,s.created_at,s.id
+	 FROM storage.drive_shares s JOIN storage.drives d ON d.id=s.drive_id
 	 WHERE d.owner_id=$1 AND `+filter+` ORDER BY s.created_at DESC,s.id LIMIT $4 OFFSET $5`, owner, query, entryID, pageSize, (page-1)*pageSize)
 	if err != nil {
 		return out, err
@@ -318,15 +307,15 @@ func (s *Service) ListDriveShares(ctx context.Context, owner uuid.UUID, displayN
 	type row struct {
 		share      DriveShare
 		capability uuid.UUID
-		revisionID uuid.UUID
+		shareID    uuid.UUID
 	}
 	selected := make([]row, 0)
-	revisionIDs := make([]uuid.UUID, 0)
+	shareIDs := make([]uuid.UUID, 0)
 	for rows.Next() {
 		var item row
 		var expires sql.NullTime
 		var isRevoked bool
-		if err := rows.Scan(&item.share.ID, &item.capability, &item.share.PasswordRequired, &expires, &isRevoked, &item.share.CreatedAt, &item.revisionID); err != nil {
+		if err := rows.Scan(&item.share.ID, &item.capability, &item.share.PasswordRequired, &expires, &isRevoked, &item.share.CreatedAt, &item.shareID); err != nil {
 			rows.Close()
 			return out, err
 		}
@@ -338,30 +327,30 @@ func (s *Service) ListDriveShares(ctx context.Context, owner uuid.UUID, displayN
 		item.share.URL = "/file-shares/" + item.capability.String()
 		item.share.Entries = []DriveShareEntry{}
 		selected = append(selected, item)
-		revisionIDs = append(revisionIDs, item.revisionID)
+		shareIDs = append(shareIDs, item.shareID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return out, err
 	}
 	rows.Close()
-	if len(revisionIDs) > 0 {
-		selectionRows, err := tx.QueryContext(ctx, `SELECT revision_id,entry_id,path,name,kind,file_count FROM storage.drive_share_revision_selections WHERE revision_id=ANY($1::uuid[]) ORDER BY ordinal`, revisionIDs)
+	if len(shareIDs) > 0 {
+		selectionRows, err := tx.QueryContext(ctx, `SELECT share_id,entry_id,path,name,kind,file_count FROM storage.drive_share_selections WHERE share_id=ANY($1::uuid[]) ORDER BY ordinal`, shareIDs)
 		if err != nil {
 			return out, err
 		}
-		byRevision := make(map[uuid.UUID]int, len(selected))
+		byShare := make(map[uuid.UUID]int, len(selected))
 		for i := range selected {
-			byRevision[selected[i].revisionID] = i
+			byShare[selected[i].shareID] = i
 		}
 		for selectionRows.Next() {
-			var revisionID uuid.UUID
+			var shareID uuid.UUID
 			var entry DriveShareEntry
-			if err := selectionRows.Scan(&revisionID, &entry.EntryID, &entry.Path, &entry.Name, &entry.Kind, &entry.FileCount); err != nil {
+			if err := selectionRows.Scan(&shareID, &entry.EntryID, &entry.Path, &entry.Name, &entry.Kind, &entry.FileCount); err != nil {
 				selectionRows.Close()
 				return out, err
 			}
-			if i, ok := byRevision[revisionID]; ok {
+			if i, ok := byShare[shareID]; ok {
 				selected[i].share.Entries = append(selected[i].share.Entries, entry)
 			}
 		}
@@ -395,7 +384,6 @@ func (s *Service) SetDriveShareRevoked(ctx context.Context, owner, shareID uuid.
 		if state.Share.Revoked == revokedValue {
 			return nil
 		}
-		state.Revision++
 		state.Share.Revoked = revokedValue
 		return nil
 	}
@@ -405,18 +393,11 @@ func (s *Service) SetDriveShareRevoked(ctx context.Context, owner, shareID uuid.
 	}
 	defer tx.Rollback()
 	var driveID uuid.UUID
-	var revision int
-	if err := tx.QueryRowContext(ctx, `SELECT s.drive_id,s.head_revision_no FROM storage.drive_shares s JOIN storage.drives d ON d.id=s.drive_id WHERE s.id=$1 AND d.owner_id=$2 FOR UPDATE OF s`, shareID, owner).Scan(&driveID, &revision); err != nil {
+	var revoked sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT s.drive_id,s.revoked_at FROM storage.drive_shares s JOIN storage.drives d ON d.id=s.drive_id WHERE s.id=$1 AND d.owner_id=$2 FOR UPDATE OF s`, shareID, owner).Scan(&driveID, &revoked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
-		return err
-	}
-	var currentRevisionID uuid.UUID
-	var passwordHash string
-	var expires sql.NullTime
-	var revoked sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT id,password_hash,expires_at,revoked_at FROM storage.drive_share_revisions WHERE share_id=$1 AND revision_no=$2`, shareID, revision).Scan(&currentRevisionID, &passwordHash, &expires, &revoked); err != nil {
 		return err
 	}
 	if revoked.Valid == revokedValue {
@@ -427,36 +408,10 @@ func (s *Service) SetDriveShareRevoked(ctx context.Context, owner, shareID uuid.
 	if revokedValue {
 		revokedAt = now
 	}
-	nextRevision := revision + 1
-	newRevisionID := uuid.New()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revisions(id,share_id,revision_no,actor_id,password_hash,expires_at,revoked_at,reason,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, newRevisionID, shareID, nextRevision, owner, passwordHash, nullableTime(expires), revokedAt, reason, now); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revision_entries(revision_id,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum) SELECT $1,ordinal,file_id,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_revision_entries WHERE revision_id=$2`, newRevisionID, currentRevisionID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage.drive_share_revision_selections(revision_id,ordinal,entry_id,path,name,kind,file_count) SELECT $1,ordinal,entry_id,path,name,kind,file_count FROM storage.drive_share_revision_selections WHERE revision_id=$2`, newRevisionID, currentRevisionID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE storage.drive_shares SET head_revision_no=$2 WHERE id=$1`, shareID, nextRevision); err != nil {
-		return err
-	}
-	detail, _ := json.Marshal(map[string]any{"revoked": revokedValue, "reason": reason})
-	action, summary := "drive_share_revoke", "revoke personal file share"
-	if !revokedValue {
-		action, summary = "drive_share_enable", "enable personal file share"
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'user',$2,$3,'storage.drive_shares',$4,$5,$6,$7)`, uuid.New(), action, owner, driveID, summary, reason, detail); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE storage.drive_shares SET revoked_at=$2,updated_at=$3 WHERE id=$1`, shareID, revokedAt, now); err != nil {
 		return err
 	}
 	return tx.Commit()
-}
-
-func nullableTime(value sql.NullTime) any {
-	if value.Valid {
-		return value.Time
-	}
-	return nil
 }
 
 func (s *Service) DriveSharePublic(ctx context.Context, capabilityID uuid.UUID) (DriveSharePublic, error) {
@@ -477,7 +432,7 @@ func (s *Service) DriveSharePublic(ctx context.Context, capabilityID uuid.UUID) 
 	var expires sql.NullTime
 	var revoked sql.NullTime
 	var passwordRequired bool
-	err := s.db.QueryRowContext(ctx, `SELECT s.id,r.password_hash<>'',r.expires_at,r.revoked_at,count(e.ordinal)::int FROM storage.drive_shares s JOIN storage.drive_share_revisions r ON r.share_id=s.id AND r.revision_no=s.head_revision_no LEFT JOIN storage.drive_share_revision_entries e ON e.revision_id=r.id WHERE s.capability_id=$1 GROUP BY s.id,r.password_hash,r.expires_at,r.revoked_at`, capabilityID).Scan(&out.ID, &passwordRequired, &expires, &revoked, &out.FileCount)
+	err := s.db.QueryRowContext(ctx, `SELECT s.id,s.password_hash<>'',s.expires_at,s.revoked_at,count(e.ordinal)::int FROM storage.drive_shares s LEFT JOIN storage.drive_share_files e ON e.share_id=s.id WHERE s.capability_id=$1 GROUP BY s.id,s.password_hash,s.expires_at,s.revoked_at`, capabilityID).Scan(&out.ID, &passwordRequired, &expires, &revoked, &out.FileCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DriveSharePublic{}, ErrNotFound
 	}
@@ -525,10 +480,10 @@ func (s *Service) DriveShareDownload(ctx context.Context, capabilityID uuid.UUID
 		return nil, err
 	}
 	defer tx.Rollback()
-	var shareID, revisionID uuid.UUID
+	var shareID uuid.UUID
 	var passwordHash string
 	var expires, revoked sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT s.id,r.id,r.password_hash,r.expires_at,r.revoked_at FROM storage.drive_shares s JOIN storage.drive_share_revisions r ON r.share_id=s.id AND r.revision_no=s.head_revision_no WHERE s.capability_id=$1 FOR UPDATE OF s`, capabilityID).Scan(&shareID, &revisionID, &passwordHash, &expires, &revoked)
+	err = tx.QueryRowContext(ctx, `SELECT s.id,s.password_hash,s.expires_at,s.revoked_at FROM storage.drive_shares s WHERE s.capability_id=$1 FOR UPDATE OF s`, capabilityID).Scan(&shareID, &passwordHash, &expires, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -556,7 +511,7 @@ func (s *Service) DriveShareDownload(ctx context.Context, capabilityID uuid.UUID
 			return nil, ErrSharePassword
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT file_id::text,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_revision_entries WHERE revision_id=$1 ORDER BY ordinal`, revisionID)
+	rows, err := tx.QueryContext(ctx, `SELECT file_id::text,archive_path,name,size_bytes,content_type,checksum FROM storage.drive_share_files WHERE share_id=$1 ORDER BY ordinal`, shareID)
 	if err != nil {
 		return nil, err
 	}

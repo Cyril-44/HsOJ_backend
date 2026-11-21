@@ -35,14 +35,14 @@ try:
                              './internal/audit',
                              './internal/storage', './internal/problem',
                              './internal/content',
-                             './cmd/rebuild-problem-model', './cmd/rename-problem',
-                             './cmd/update-read-indexes', './cmd/migrate-contest-access',
+                             './cmd/migrate-api-organization', './cmd/rename-problem',
+                             './cmd/update-read-indexes',
                              './cmd/migrate-drive-tree', '-count=1'],
                             cwd=project, env=env)
     if result.returncode:
         raise SystemExit(result.returncode)
     result = subprocess.run(['go', 'test', '-race', './internal/api', '-run',
-                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI|CSPSubmissionHistoryAccess|ContentHistoryAndReplyReads|SocialModules|FavoritesPersistenceAndPagination|ProblemSetMutations|ProblemSetScores|UnifiedTrashLifecycle|AdminPasswordReset|TeamMemberDirectory|AuthAuditLogs|AuthAuditFailuresRollbackIssuance|TemporarySubmissionRejectsRememberedJudgeArtifacts|AdminSubmissionListFiltersAndPaging|SubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy|FileImportDomains)$', '-count=1'],
+                             '^TestSQL(ContestACLAndInvitations|TeamContestSubmissionDoesNotBlockAPI|CSPSubmissionHistoryAccess|ContentHistoryAndReplyReads|SocialModules|FavoritesPersistenceAndPagination|ProblemSetMutations|ProblemSetScores|UnifiedTrashLifecycle|AdminPasswordReset|TeamMemberDirectory|PerOperationAuditCapturesOutcomeActorAndSafeDetail|AuditSettingsUseOptimisticRevisionAndCatalogValidation|RequestAuditFailureDoesNotChangeResponse|TemporarySubmissionRejectsRememberedJudgeArtifacts|AdminSubmissionListFiltersAndPaging|SubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy|FileImportDomains)$', '-count=1'],
                             cwd=project, env=env)
     raise SystemExit(result.returncode)
 finally:

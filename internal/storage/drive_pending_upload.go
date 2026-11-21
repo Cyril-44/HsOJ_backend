@@ -181,10 +181,6 @@ func (s *Service) ApplyPendingDriveUpload(ctx context.Context, owner uuid.UUID, 
 		if _, err = tx.ExecContext(ctx, `UPDATE storage.drives SET revision_no=$2 WHERE id=$1`, drive.ID, next); err != nil {
 			return DriveMutationResult{}, nil, err
 		}
-		detail, _ := json.Marshal(map[string]any{"operationId": operationID, "revision": next, "changeCount": len(plan.Changes), "fileCount": countTreeFiles(plan.Entries)})
-		if _, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,'user','drive_upload',$2,'storage.drives',$3,'upload personal drive files','',$4)`, uuid.New(), owner, drive.ID, detail); err != nil {
-			return DriveMutationResult{}, nil, err
-		}
 		result = DriveMutationResult{Revision: next, Items: changedAfterEntries(plan.Changes)}
 	}
 	resultJSON, _ := json.Marshal(result)

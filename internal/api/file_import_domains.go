@@ -10,14 +10,11 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"golang.org/x/net/publicsuffix"
-	"hsoj/internal/audit"
 	"hsoj/internal/platform/httpx"
 )
 
@@ -30,6 +27,16 @@ type importDomainRevision struct {
 }
 
 var importDomainLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+
+var defaultImportDomains = []string{"0x0.st", "file.io", "pixeldrain.com", "s.ee", "tempfilestorage.link", "tfdl.net", "tmpfile.link"}
+
+func ensureDefaultImportDomains(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return errors.New("database unavailable")
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO storage.file_import_domain_revisions(revision_no,domains,changed_by,reason) VALUES(1,ARRAY(SELECT jsonb_array_elements_text($1::jsonb)),$2,'initial configuration') ON CONFLICT(singleton) DO NOTHING`, importDomainsJSON(defaultImportDomains), uuid.Nil)
+	return err
+}
 
 func normalizeImportDomain(raw string) (string, error) {
 	domain := strings.TrimSpace(raw)
@@ -110,7 +117,7 @@ func (s *Server) currentImportDomains(ctx context.Context) ([]string, error) {
 		return nil, errors.New("database unavailable")
 	}
 	var encoded string
-	err := s.stateStore.DB.QueryRowContext(ctx, `SELECT to_json(domains)::text FROM storage.file_import_domain_revisions ORDER BY revision_no DESC LIMIT 1`).Scan(&encoded)
+	err := s.stateStore.DB.QueryRowContext(ctx, `SELECT to_json(domains)::text FROM storage.file_import_domain_revisions LIMIT 1`).Scan(&encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +148,7 @@ func (s *Server) latestImportDomainRevision(ctx context.Context) (importDomainRe
 	if s.stateStore == nil || s.stateStore.DB == nil {
 		return importDomainRevision{}, errors.New("database unavailable")
 	}
-	return scanImportDomainRevision(s.stateStore.DB.QueryRowContext(ctx, `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions ORDER BY revision_no DESC LIMIT 1`))
+	return scanImportDomainRevision(s.stateStore.DB.QueryRowContext(ctx, `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions LIMIT 1`))
 }
 
 func (s *Server) fileImportDomainsPublic(w http.ResponseWriter, r *http.Request) {
@@ -164,96 +171,24 @@ func (s *Server) adminFileImportDomains(w http.ResponseWriter, r *http.Request) 
 	httpx.Write(w, r, 200, rev)
 }
 
-func (s *Server) adminFileImportDomainsHistory(w http.ResponseWriter, r *http.Request) {
-	if s.stateStore == nil || s.stateStore.DB == nil {
-		httpx.Fail(w, r, 503, "database_error", "cannot read file import history", nil)
-		return
-	}
-	var before int64
-	if raw := r.URL.Query().Get("before"); raw != "" {
-		n, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil || n < 1 {
-			httpx.Fail(w, r, 400, "invalid_input", "before must be a positive revision number", nil)
-			return
-		}
-		before = n
-	}
-	rows, err := s.stateStore.DB.QueryContext(r.Context(), `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions WHERE ($1=0 OR revision_no<$1) ORDER BY revision_no DESC LIMIT 21`, before)
-	if err != nil {
-		httpx.Fail(w, r, 503, "database_error", "cannot read file import history", nil)
-		return
-	}
-	defer rows.Close()
-	items := make([]importDomainRevision, 0, 20)
-	for rows.Next() {
-		rev, e := scanImportDomainRevision(rows)
-		if e != nil {
-			httpx.Fail(w, r, 503, "database_error", "cannot read file import history", nil)
-			return
-		}
-		items = append(items, rev)
-	}
-	if rows.Err() != nil {
-		httpx.Fail(w, r, 503, "database_error", "cannot read file import history", nil)
-		return
-	}
-	resp := map[string]any{"items": items}
-	if len(items) > 20 {
-		resp["nextBefore"] = items[19].RevisionNo
-		items = items[:20]
-	}
-	resp["items"] = items
-	w.Header().Set("Cache-Control", "no-store")
-	httpx.Write(w, r, 200, resp)
-}
-
 func (s *Server) updateFileImportDomains(w http.ResponseWriter, r *http.Request) {
-	s.writeImportDomains(w, r, false)
-}
-func (s *Server) restoreFileImportDomains(w http.ResponseWriter, r *http.Request) {
-	s.writeImportDomains(w, r, true)
-}
-
-func (s *Server) writeImportDomains(w http.ResponseWriter, r *http.Request, restore bool) {
 	var input struct {
 		Domains        *[]string `json:"domains"`
 		BaseRevisionNo *int      `json:"baseRevisionNo"`
 		Reason         string    `json:"reason"`
 	}
-	if restore {
-		var body struct {
-			BaseRevisionNo *int   `json:"baseRevisionNo"`
-			Reason         string `json:"reason"`
-		}
-		if decode(r, &body) != nil {
-			httpx.Fail(w, r, 400, "invalid_input", "invalid restore request", nil)
-			return
-		}
-		input.BaseRevisionNo, input.Reason = body.BaseRevisionNo, body.Reason
-	} else if decode(r, &input) != nil {
+	if decode(r, &input) != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid domain list", nil)
 		return
 	}
-	if input.BaseRevisionNo == nil || *input.BaseRevisionNo < 1 || strings.TrimSpace(input.Reason) == "" || (!restore && input.Domains == nil) {
-		httpx.Fail(w, r, 400, "invalid_input", "baseRevisionNo and reason are required", nil)
+	if input.BaseRevisionNo == nil || *input.BaseRevisionNo < 1 || strings.TrimSpace(input.Reason) == "" || input.Domains == nil {
+		httpx.Fail(w, r, 400, "invalid_input", "domains, baseRevisionNo and reason are required", nil)
 		return
 	}
-	var target int
-	var domains []string
-	var err error
-	if restore {
-		target64, parseErr := strconv.ParseInt(chi.URLParam(r, "revisionNo"), 10, 32)
-		target = int(target64)
-		if parseErr != nil || target < 1 {
-			httpx.Fail(w, r, 400, "invalid_input", "invalid revision number", nil)
-			return
-		}
-	} else {
-		domains, err = normalizeImportDomains(*input.Domains)
-		if err != nil {
-			httpx.Fail(w, r, 400, "invalid_input", err.Error(), nil)
-			return
-		}
+	domains, err := normalizeImportDomains(*input.Domains)
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", err.Error(), nil)
+		return
 	}
 	if s.stateStore == nil || s.stateStore.DB == nil {
 		httpx.Fail(w, r, 503, "database_error", "cannot write file import domains", nil)
@@ -270,46 +205,25 @@ func (s *Server) writeImportDomains(w http.ResponseWriter, r *http.Request, rest
 		httpx.Fail(w, r, 503, "database_error", "cannot write file import domains", nil)
 		return
 	}
-	current, e := scanImportDomainRevision(tx.QueryRowContext(r.Context(), `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions ORDER BY revision_no DESC LIMIT 1`))
-	if e != nil {
+	current, err := scanImportDomainRevision(tx.QueryRowContext(r.Context(), `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions LIMIT 1 FOR UPDATE`))
+	if err != nil {
 		httpx.Fail(w, r, 503, "database_error", "cannot read file import domains", nil)
 		return
 	}
 	if current.RevisionNo != *input.BaseRevisionNo {
-		httpx.Fail(w, r, 409, "history_conflict", "file import domains changed", nil)
+		httpx.Fail(w, r, 409, "revision_conflict", "file import domains changed", nil)
 		return
 	}
-	if restore {
-		old, e := scanImportDomainRevision(tx.QueryRowContext(r.Context(), `SELECT revision_no,to_json(domains)::text,changed_by,reason,created_at FROM storage.file_import_domain_revisions WHERE revision_no=$1`, target))
-		if e != nil {
-			if errors.Is(e, sql.ErrNoRows) {
-				httpx.Fail(w, r, 404, "not_found", "revision not found", nil)
-			} else {
-				httpx.Fail(w, r, 503, "database_error", "cannot read file import history", nil)
-			}
-			return
-		}
-		domains = old.Domains
-	}
-	if !restore && equalStrings(current.Domains, domains) {
+	if equalStrings(current.Domains, domains) {
 		_ = tx.Rollback()
 		w.Header().Set("Cache-Control", "no-store")
 		httpx.Write(w, r, 200, current)
 		return
 	}
 	reason := strings.TrimSpace(input.Reason)
-	revision, err := scanImportDomainRevision(tx.QueryRowContext(r.Context(), `INSERT INTO storage.file_import_domain_revisions(revision_no,domains,changed_by,reason) VALUES($1,ARRAY(SELECT jsonb_array_elements_text($2::jsonb)),$3,$4) RETURNING revision_no,to_json(domains)::text,changed_by,reason,created_at`, current.RevisionNo+1, importDomainsJSON(domains), actor.ID, reason))
+	revisionNo := current.RevisionNo + 1
+	revision, err := scanImportDomainRevision(tx.QueryRowContext(r.Context(), `UPDATE storage.file_import_domain_revisions SET revision_no=$1,domains=ARRAY(SELECT jsonb_array_elements_text($2::jsonb)),changed_by=$3,reason=$4,created_at=now() RETURNING revision_no,to_json(domains)::text,changed_by,reason,created_at`, revisionNo, importDomainsJSON(domains), actor.ID, reason))
 	if err != nil {
-		httpx.Fail(w, r, 503, "database_error", "cannot write file import domains", nil)
-		return
-	}
-	action := "file_import_domains_update"
-	detail := map[string]any{"revisionNo": revision.RevisionNo}
-	if restore {
-		action = "file_import_domains_restore"
-		detail["restoredFromRevisionNo"] = target
-	}
-	if _, err = tx.ExecContext(r.Context(), `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`, uuid.New(), audit.SourceAdmin, action, actor.ID, "file_import_domains", "file_import_domains", "外部文件导入域名已更新", reason, importDomainsJSON(detail)); err != nil {
 		httpx.Fail(w, r, 503, "database_error", "cannot write file import domains", nil)
 		return
 	}

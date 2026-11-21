@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
+	teamModel "hsoj/internal/team"
 )
 
 func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
@@ -22,15 +22,15 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 	reader, readerToken := fixUser(t, s, "contest-workflow-reader@example.com")
 	tests := contestProblemFixture(t, s, owner.String(), "contest-workflow-private", false)
 	now := time.Now().UTC()
-	var contest domain.Contest
+	var contest teamModel.Contest
 	for _, format := range []string{"fully_open", "csp", "noi", "acm", "cf"} {
-		payload := fmt.Sprintf(`{"name":"Workflow %s","startsAt":%q,"endsAt":%q,"grants":[{"subjectKind":"domain","subjectId":"00000000-0000-0000-0000-000000000000","permission":"view","effect":"allow"}],"format":%q,"maxSubmissionsPerProblem":3,"problems":[{"label":"A","problemSlug":"contest-workflow-private","points":100}]}`, format, now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339), format)
+		payload := fmt.Sprintf(`{"name":"Workflow %s","startsAt":%q,"endsAt":%q,"grants":[{"subjectKind":"sitewide","permission":"view","effect":"allow"}],"format":%q,"maxSubmissionsPerProblem":3,"problems":[{"label":"A","problemSlug":"contest-workflow-private","points":100}]}`, format, now.Add(-time.Hour).Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339), format)
 		r := doJSON(t, s, "POST", "/contests", ownerToken, payload)
 		if r.Code != 201 {
 			t.Fatalf("create %s: %d %s", format, r.Code, r.Body.String())
 		}
 		var result struct {
-			Data domain.Contest `json:"data"`
+			Data teamModel.Contest `json:"data"`
 		}
 		if err := json.Unmarshal(r.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
@@ -46,7 +46,7 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 		if detail := doJSON(t, s, "GET", base, ownerToken, ""); detail.Code != 200 || !strings.Contains(detail.Body.String(), `"scoreboard":true`) {
 			t.Fatalf("%s manager has no scoreboard tab: %d %s", format, detail.Code, detail.Body.String())
 		}
-		if board := doJSON(t, s, "GET", "/domains/"+result.Data.DomainID.String()+base+"/scoreboard", ownerToken, ""); board.Code != 200 {
+		if board := doJSON(t, s, "GET", base+"/scoreboard", ownerToken, ""); board.Code != 200 {
 			t.Fatalf("%s manager cannot load scoreboard: %d %s", format, board.Code, board.Body.String())
 		}
 		if format == "csp" {
@@ -149,7 +149,7 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 		t.Fatal("no projected SSE snapshot", scanner.Err())
 	}
 	end := now.Add(-time.Second)
-	if _, err := s.domainService.UpdateContest(owner, contest.ID, domain.ContestUpdate{EndsAt: &end, Reason: "finish contest fixture"}); err != nil {
+	if _, err := s.teamService.UpdateContest(owner, contest.ID, teamModel.ContestUpdate{EndsAt: &end, Reason: "finish contest fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	if r := doJSON(t, s, "GET", "/submissions/"+v.ID.String(), readerToken, ""); r.Code != 200 || !strings.Contains(r.Body.String(), `"verdictCode":"compile_error"`) {
@@ -163,7 +163,7 @@ func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 	_, token := fixUser(t, s, "sealed-stream-contestant@example.com")
 	tests := contestProblemFixture(t, s, owner.String(), "sealed-stream", false)
 	now := time.Now().UTC()
-	c, err := s.domainService.CreateContest(owner, domain.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: domain.FormatCSP, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
+	c, err := s.teamService.CreateContest(owner, teamModel.ContestInput{Name: "Sealed stream", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Grants: []teamModel.ContestGrant{{SubjectKind: "sitewide", SubjectID: uuid.Nil, Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "sealed-stream", Points: 100}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestCSPStreamStopsChangingAtCompilation(t *testing.T) {
 		t.Fatal("participant's submission was not sealed immediately")
 	}
 	end := time.Now().UTC().Add(-time.Second)
-	if _, err := s.domainService.UpdateContest(owner, c.ID, domain.ContestUpdate{EndsAt: &end, Reason: "exercise aggregate stream"}); err != nil {
+	if _, err := s.teamService.UpdateContest(owner, c.ID, teamModel.ContestUpdate{EndsAt: &end, Reason: "exercise aggregate stream"}); err != nil {
 		t.Fatal(err)
 	}
 	event.Phase = judge.ProgressCaseStarted

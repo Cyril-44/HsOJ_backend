@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 // The comment component is shared verbatim by blog comments and discussion
@@ -54,7 +54,7 @@ type ReplyRevision struct {
 
 type storedReply struct {
 	Reply
-	domainID  uuid.UUID // owning domain, cached from the parent resource
+	teamID    uuid.UUID // owning domain, cached from the parent resource
 	targetID  uuid.UUID // owning blog/discussion
 	revisions []ReplyRevision
 }
@@ -69,10 +69,10 @@ type replyStore struct {
 	nextFloor  map[uuid.UUID]int
 	counts     map[uuid.UUID]int // active replies per target
 
-	moderatePermission domain.Permission
+	moderatePermission teamModel.Permission
 }
 
-func newReplyStore(moderatePermission domain.Permission, entityType string) replyStore {
+func newReplyStore(moderatePermission teamModel.Permission, entityType string) replyStore {
 	return replyStore{
 		entityType:         entityType,
 		items:              map[uuid.UUID]*storedReply{},
@@ -83,16 +83,16 @@ func newReplyStore(moderatePermission domain.Permission, entityType string) repl
 	}
 }
 
-func (s *Service) createReply(store *replyStore, actor, domainID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
+func (s *Service) createReply(store *replyStore, actor, teamID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createReplyLocked(store, actor, domainID, targetID, parentID, body)
+	return s.createReplyLocked(store, actor, teamID, targetID, parentID, body)
 }
 
 // createReplyLocked appends a reply while the caller holds s.mu. Keeping this
 // primitive separate lets blog lock checks and comment creation serialize in
 // the in-memory service just as they do in the SQL write unit.
-func (s *Service) createReplyLocked(store *replyStore, actor, domainID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
+func (s *Service) createReplyLocked(store *replyStore, actor, teamID, targetID, parentID uuid.UUID, body string) (ReplyView, error) {
 	if !validBody(body) {
 		return ReplyView{}, ErrInvalidInput
 	}
@@ -114,7 +114,7 @@ func (s *Service) createReplyLocked(store *replyStore, actor, domainID, targetID
 			ID: uuid.New(), ParentID: parentID, Floor: floor, AuthorID: actor,
 			Body: body, RevisionNo: 1, State: StateActive, CreatedAt: now, UpdatedAt: now,
 		},
-		domainID:  domainID,
+		teamID:    teamID,
 		targetID:  targetID,
 		revisions: []ReplyRevision{revision},
 	}
@@ -122,7 +122,7 @@ func (s *Service) createReplyLocked(store *replyStore, actor, domainID, targetID
 	store.order[targetID] = append(store.order[targetID], stored.ID)
 	store.counts[targetID]++
 	s.recordOperationLocked(store.entityType, stored.ID, "", ActionCreate, actor, "create", map[string]any{
-		"floor": stored.Floor, "domainId": domainID,
+		"floor": stored.Floor, "teamId": teamID,
 	})
 	return stored.view(s.names), nil
 }
@@ -139,6 +139,9 @@ func (s *Service) updateReply(store *replyStore, actor, replyID uuid.UUID, body,
 	}
 	if actor != stored.AuthorID || stored.DeletedAt != nil {
 		return ReplyView{}, ErrForbidden
+	}
+	if stored.State == StateActive && stored.Body == body {
+		return stored.view(s.names), nil
 	}
 	now := time.Now().UTC()
 	revision := ReplyRevision{
@@ -168,7 +171,7 @@ func (s *Service) retractReply(store *replyStore, actor, replyID uuid.UUID, reas
 	if !ok {
 		return ErrNotFound
 	}
-	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.teamID, store.moderatePermission) {
 		return ErrForbidden
 	}
 	if stored.DeletedAt != nil {
@@ -193,7 +196,7 @@ func (s *Service) restoreReply(store *replyStore, actor, replyID uuid.UUID, reas
 	if !ok {
 		return ReplyView{}, ErrNotFound
 	}
-	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.teamID, store.moderatePermission) {
 		return ReplyView{}, ErrForbidden
 	}
 	if stored.DeletedAt == nil {
@@ -242,12 +245,15 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 	if !ok {
 		return ReplyView{}, ErrNotFound
 	}
-	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.domainID, store.moderatePermission) {
+	if actor != stored.AuthorID && !s.permissions.Authorized(actor, stored.teamID, store.moderatePermission) {
 		return ReplyView{}, ErrForbidden
 	}
 	for _, historical := range stored.revisions {
 		if historical.ID != revisionID {
 			continue
+		}
+		if stored.State == StateActive && stored.Body == historical.Body {
+			return stored.view(s.names), nil
 		}
 		now := time.Now().UTC()
 		revision := ReplyRevision{

@@ -31,7 +31,7 @@ func multipartUpload(t *testing.T, s *Server, token, captcha, category, problemS
 	if err := form.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("POST", "/files/upload", &buf)
+	r := httptest.NewRequest("POST", "/personal/files/upload", &buf)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -88,7 +88,7 @@ func TestDriveUploadFromExternalLink(t *testing.T) {
 	// the sniffed content type and the provider filename as fallback name.
 	driveImport := func(body string) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest("POST", "/drives/me/entries", strings.NewReader(body))
+		r := httptest.NewRequest("POST", "/personal/drive/entries", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Recaptcha-Token", "file_write")

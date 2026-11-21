@@ -54,7 +54,8 @@ func TestProblemTestdataDownloadPolicySharesACLVersionAndPermissions(t *testing.
 		t.Fatal("grant edit reset the policy")
 	}
 	branches := []LocalizedContent{{Branch: "Default", Title: "Updated policy"}}
-	if _, err = s.PatchEditor(owner, p.Slug, EditorPatch{ExpectedRevision: p.CurrentRevision.RevisionNo, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "edit content"}}); err != nil {
+	editor, _ := s.Editor(owner, p.Slug)
+	if _, err = s.PatchEditor(owner, p.Slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: "edit content"}}); err != nil {
 		t.Fatal(err)
 	}
 	acl, _ = s.ACL(owner, p.Slug)

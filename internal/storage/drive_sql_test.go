@@ -495,7 +495,7 @@ func TestSQLDriveSharesPinnedSnapshotsAndOwnerControls(t *testing.T) {
 		t.Fatalf("share password appeared in %d audit event(s)", auditLeaks)
 	}
 	var storedHash string
-	if err := f.db.QueryRowContext(f.ctx, `SELECT password_hash FROM storage.drive_share_revisions WHERE share_id=$1 AND revision_no=1`, passwordShare.ID).Scan(&storedHash); err != nil {
+	if err := f.db.QueryRowContext(f.ctx, `SELECT password_hash FROM storage.drive_shares WHERE id=$1`, passwordShare.ID).Scan(&storedHash); err != nil {
 		t.Fatalf("read stored share credential hash: %v", err)
 	}
 	if storedHash == secret || !strings.HasPrefix(storedHash, "$2") {

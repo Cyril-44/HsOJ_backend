@@ -12,7 +12,7 @@ import (
 
 func TestFavoriteRoutesRequireLoginAndFailClosedWithoutDatabase(t *testing.T) {
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "favorites-test-a", JWTRefreshSecret: "favorites-test-r"})
-	for _, path := range []string{"/favorites", "/favorites/status?path=%2Fproblems%2Fabc"} {
+	for _, path := range []string{"/personal/favorites", "/personal/favorites/status?path=%2Fproblems%2Fabc"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
 		s.Router().ServeHTTP(rec, req)
@@ -24,7 +24,7 @@ func TestFavoriteRoutesRequireLoginAndFailClosedWithoutDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/favorites", nil)
+	req := httptest.NewRequest(http.MethodGet, "/personal/favorites", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)

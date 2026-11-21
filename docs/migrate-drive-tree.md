@@ -1,17 +1,20 @@
 # Personal drive tree conversion
 
 `cmd/migrate-drive-tree` converts legacy personal-drive node and version history
-into immutable whole-drive operation snapshots. It is a maintenance command;
-the runtime does not read the legacy tables.
+into immutable whole-drive operation snapshots. It is only for a database that
+has the current runtime schema plus retained legacy drive evidence tables; the
+runtime never reads those legacy tables. Use
+[`migrate-api-organization.md`](migrate-api-organization.md) for the current
+organization-schema conversion. Backups from earlier releases may need to be
+prepared with their matching historical release before this narrow conversion.
 
 ## Preparation
 
 Stop every API instance and other writer. Take and verify a private database
-backup. As the database owner, apply the additive structural migration
-[`db/migrations/file-manager.sql`](../db/migrations/file-manager.sql) to the
-existing database. Apply `db/api-permissions.sql` separately for the runtime
-API role. Do not apply the fresh-install `db/schema.sql` to an existing
-database.
+backup. Run this command only against the prepared offline database with the
+current canonical runtime tables and the legacy drive evidence tables still
+present. Do not apply a fresh-install schema to a populated database. Apply the
+current API permissions separately before starting runtime services.
 
 Use an owner-level connection only through `MAINTENANCE_DATABASE_URL`. The
 default command is read-only and prints a JSON preflight report. Review drive

@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	contract "hsoj/api"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
-	"hsoj/internal/recaptcha"
 )
 
 func TestSubmissionSharingIsIndependentReversibleAndACLBound(t *testing.T) {
@@ -92,7 +92,7 @@ func TestSubmissionSharingIsIndependentReversibleAndACLBound(t *testing.T) {
 	if view.Sharing.ID != restored.Data.ID {
 		t.Fatal("rejudge replaced sharing")
 	}
-	if op := recaptcha.Match(http.MethodPatch, path+"/sharing"); op == nil || op.ID != "submission_sharing" {
+	if op, ok := contract.Match(http.MethodPatch, "/submissions/{submissionId}/sharing"); !ok || op.Captcha == nil || op.Captcha.Action != "submission" {
 		t.Fatal("missing verification policy")
 	}
 }

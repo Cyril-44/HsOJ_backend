@@ -12,11 +12,11 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
 	"hsoj/internal/store"
+	teamModel "hsoj/internal/team"
 )
 
 type identities struct{ accounts *auth.Service }
@@ -60,7 +60,7 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	domains := domain.NewService(accounts)
+	domains := teamModel.NewService(accounts)
 	if err = domains.UseDatabase(db); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	editor, _ := problems.Editor(owner.ID, slug)
-	saved, err := problems.PatchEditor(owner.ID, slug, problem.EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: problem.ProblemUpdate{Reason: "data"}, Testdata: &problem.EditorTestdata{Groups: []problem.DraftGroup{{Name: "one", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(file.ID)}, ExpectedOutput: problem.Asset{Text: "2"}}}}}}})
+	saved, err := problems.PatchEditor(owner.ID, slug, problem.EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: problem.ProblemUpdate{Reason: "data"}, Testdata: &problem.EditorTestdata{Groups: []problem.DraftGroup{{Name: "one", Score: 100, ScoringType: "sum", Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{FileID: uuid.MustParse(file.ID)}, ExpectedOutput: problem.Asset{Text: "2"}}}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 		t.Fatal("ordinary submissions must not be copied as temporary data", err)
 	}
 	var oldSubmission, oldRevision string
-	contest, err := domains.CreateContest(owner.ID, domain.ContestInput{DomainID: domain.GlobalDomainID, Name: "Rename links", Slug: "contest-" + uuid.NewString(), StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: domain.FormatFullyOpen, Grants: []domain.ContestGrant{{SubjectKind: "domain", SubjectID: domain.GlobalDomainID, Permission: "view", Effect: "allow"}}, Problems: []domain.ContestProblem{{Label: "A", ProblemSlug: slug}}})
+	contest, err := domains.CreateContest(owner.ID, teamModel.ContestInput{TeamID: uuid.Nil, Name: "Rename links", Slug: "contest-" + uuid.NewString(), StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: teamModel.FormatFullyOpen, Grants: []teamModel.ContestGrant{{SubjectKind: "sitewide", Permission: "view", Effect: "allow"}}, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,8 +239,15 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 		t.Fatal("contest link was not renamed")
 	}
 	var audits int
-	if err = db.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='domain.contests' AND entity_id=$1 AND action='rename_problem' AND before_data->'problems'->0->>'problemSlug'=$2 AND after_data->'problems'->0->>'problemSlug'=$3`, contest.ID.String(), slug, target).Scan(&audits); err != nil || audits != 1 {
+	if err = db.QueryRow(`SELECT count(*) FROM audit.row_history WHERE table_name='contest.contests' AND entity_id=$1 AND action='rename_problem' AND before_data->'problems'->0->>'problemSlug'=$2 AND after_data->'problems'->0->>'problemSlug'=$3`, contest.ID.String(), slug, target).Scan(&audits); err != nil || audits != 1 {
 		t.Fatal("contest rename lacks immutable history", err)
+	}
+	var oldConfig, newConfig string
+	if err = db.QueryRow(`SELECT data->'problems'->0->>'problemSlug' FROM contest.config_revisions WHERE contest_id=$1 AND revision_no=1`, contest.ID.String()).Scan(&oldConfig); err != nil || oldConfig != slug {
+		t.Fatal("rename rewrote the original contest configuration snapshot", oldConfig, err)
+	}
+	if err = db.QueryRow(`SELECT data->'problems'->0->>'problemSlug' FROM contest.config_revisions WHERE contest_id=$1 AND revision_no=2`, contest.ID.String()).Scan(&newConfig); err != nil || newConfig != target {
+		t.Fatal("contest rename did not append a configuration snapshot", newConfig, err)
 	}
 	view, err := judging.View(owner.ID, submission.ID)
 	if err != nil || view.ProblemSlug != target {
@@ -270,6 +277,10 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 	rolledBack, _ := domains.Contest(contest.ID)
 	if rolledBack.Problems[0].ProblemSlug != slug {
 		t.Fatal("contest rollback failed")
+	}
+	var revisionCount int
+	if err = db.QueryRow(`SELECT count(*) FROM contest.config_revisions WHERE contest_id=$1`, contest.ID.String()).Scan(&revisionCount); err != nil || revisionCount != 3 {
+		t.Fatal("second rename did not append a new config snapshot", revisionCount, err)
 	}
 	if _, err = judging.View(owner.ID, submission.ID); err != nil {
 		t.Fatal("submission inaccessible after rollback", err)

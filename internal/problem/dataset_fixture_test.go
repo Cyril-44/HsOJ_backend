@@ -8,7 +8,7 @@ func publishDataset(s *Service, actor uuid.UUID, slug string, input datasetInput
 	if err != nil {
 		return datasetResult{}, err
 	}
-	patch := EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: ProblemUpdate{Reason: input.Reason}, Testdata: &EditorTestdata{SubtaskMode: input.SubtaskMode, Groups: input.Groups}}
+	patch := EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: input.Reason}, Testdata: &EditorTestdata{SubtaskMode: input.SubtaskMode, Groups: input.Groups}}
 	if input.TypeCode != "" {
 		patch.TypeCode = &input.TypeCode
 	}
@@ -33,7 +33,7 @@ func saveDatasetDraft(s *Service, actor uuid.UUID, slug string, input datasetInp
 	if err != nil {
 		return TestdataDraft{}, err
 	}
-	patch := EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: ProblemUpdate{Reason: input.Reason}, Testdata: &EditorTestdata{SubtaskMode: input.SubtaskMode, Groups: input.Groups}}
+	patch := EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: input.Reason}, Testdata: &EditorTestdata{SubtaskMode: input.SubtaskMode, Groups: input.Groups}}
 	if input.TypeCode != "" {
 		patch.TypeCode = &input.TypeCode
 	}
@@ -58,7 +58,7 @@ func grantProblem(s *Service, actor uuid.UUID, slug string, input GrantInput) ([
 	if err != nil {
 		return nil, err
 	}
-	return s.BatchGrants(actor, slug, BatchGrantInput{ExpectedRevision: acl.RevisionNo, Subjects: []GrantSubject{{Kind: input.Subject, ID: input.SubjectID}}, DomainRoles: input.DomainRoles, Permissions: []Permission{input.Permission}, Effect: string(input.Effect), ExpiresAt: input.ExpiresAt, Reason: input.Reason})
+	return s.BatchGrants(actor, slug, BatchGrantInput{ExpectedRevision: acl.RevisionNo, Subjects: []GrantSubject{{Kind: input.Subject, ID: input.SubjectID}}, TeamRoles: input.TeamRoles, Permissions: []Permission{input.Permission}, Effect: string(input.Effect), ExpiresAt: input.ExpiresAt, Reason: input.Reason})
 }
 func restoreStatement(s *Service, actor uuid.UUID, slug string, id uuid.UUID, reason string) (ProblemDetail, error) {
 	editor, err := s.Editor(actor, slug)
@@ -88,7 +88,7 @@ func putStatementBranch(s *Service, actor uuid.UUID, slug, branch string, conten
 	if !found {
 		branches = append(branches, content)
 	}
-	if _, err := s.PatchEditor(actor, slug, EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: reason}}); err != nil {
+	if _, err := s.PatchEditor(actor, slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: reason}}); err != nil {
 		return ProblemDetail{}, err
 	}
 	return s.Problem(actor, slug)
@@ -104,7 +104,7 @@ func deleteStatementBranch(s *Service, actor uuid.UUID, slug, branch, reason str
 			branches = append(branches, b)
 		}
 	}
-	if _, err := s.PatchEditor(actor, slug, EditorPatch{ExpectedRevision: editor.Version, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: reason}}); err != nil {
+	if _, err := s.PatchEditor(actor, slug, EditorPatch{ExpectedRevisions: editor.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &branches, Reason: reason}}); err != nil {
 		return ProblemDetail{}, err
 	}
 	return s.Problem(actor, slug)

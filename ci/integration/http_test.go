@@ -97,6 +97,13 @@ func TestSQLHTTPLoginCookieAndSettingsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
+	var settingsRows int
+	if err := db.DB.QueryRow(`SELECT count(*) FROM auth.login_settings`).Scan(&settingsRows); err != nil {
+		t.Fatal(err)
+	}
+	if settingsRows != 1 {
+		t.Fatalf("login settings rows after API restart=%d, want one", settingsRows)
+	}
 	restart := httptest.NewServer(http.StripPrefix("/api", second.Router()))
 	defer restart.Close()
 	endpoint = restart

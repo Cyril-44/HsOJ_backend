@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	teamModel "hsoj/internal/team"
 )
 
 func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error {
@@ -56,7 +57,7 @@ func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error 
 		raw        []byte
 	}
 	contests := []contestLink{}
-	rows, err := tx.QueryContext(ctx, `SELECT id,parent_id,data FROM domain.contests WHERE deleted_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(data->'problems') p WHERE p->>'problemSlug'=$1) FOR UPDATE`, from)
+	rows, err := tx.QueryContext(ctx, `SELECT id,parent_id,data FROM contest.contests WHERE deleted_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(data->'problems') p WHERE p->>'problemSlug'=$1) FOR UPDATE`, from)
 	if err != nil {
 		return err
 	}
@@ -136,13 +137,45 @@ func rename(ctx context.Context, db *sql.DB, from, to string, apply bool) error 
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE domain.contests SET data=$3,updated_at=now() WHERE parent_id=$1 AND id=$2`, c.parent, c.id, raw); err != nil {
+		var configVersion int
+		if err = json.Unmarshal(document["configVersion"], &configVersion); err != nil || configVersion < 1 {
+			return fmt.Errorf("contest %s has no valid current config version", c.id)
+		}
+		configVersion++
+		document["configVersion"], _ = json.Marshal(configVersion)
+		raw, err = json.Marshal(document)
+		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,'domain.contests',$2,$3,$4,$5,$6,'rename_problem',$7)`, operation, c.parent, c.id, c.raw, raw, actor, reason); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE contest.contests SET data=$3,updated_at=now() WHERE parent_id=$1 AND id=$2`, c.parent, c.id, raw); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO audit.events(id,source,action,actor_id,target_type,target_id,summary,reason,detail)VALUES($1,'contest','rename_problem',$2,'domain.contests',$3,'update problem identifier',$4,$5)`, uuid.New(), actor, c.id, reason, detail); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO audit.row_history(change_id,table_name,parent_id,entity_id,before_data,after_data,actor_id,action,reason)VALUES($1,'contest.contests',$2,$3,$4,$5,$6,'rename_problem',$7)`, operation, c.parent, c.id, c.raw, raw, actor, reason); err != nil {
+			return err
+		}
+		var previousRevision int
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM contest.config_revisions WHERE contest_id=$1`, c.id).Scan(&previousRevision); err != nil {
+			return err
+		}
+		if previousRevision+1 != configVersion {
+			return fmt.Errorf("contest %s config history is out of sync: current=%d history=%d", c.id, configVersion-1, previousRevision)
+		}
+		var contest teamModel.Contest
+		if err = json.Unmarshal(raw, &contest); err != nil {
+			return err
+		}
+		config := teamModel.ContestConfig{
+			Name: contest.Name, Description: contest.Description, StartsAt: contest.StartsAt, EndsAt: contest.EndsAt,
+			Format: contest.Format, ScoreBasis: contest.ScoreBasis, ScoreboardVisibility: contest.ScoreboardVisibility,
+			OwnScoreVisible: contest.OwnScoreVisible, FreezeMinutes: contest.FreezeMinutes,
+			PenaltyMinutes: contest.PenaltyMinutes, PenaltyMode: contest.PenaltyMode,
+			MaxSubmissionsPerProblem: contest.MaxSubmissionsPerProblem, Problems: contest.Problems,
+		}
+		configData, err := json.Marshal(config)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO contest.config_revisions(id,contest_id,revision_no,data,actor_id,reason) VALUES($1,$2,$3,$4,$5,$6)`, uuid.New(), c.id, configVersion, configData, actor, reason); err != nil {
 			return err
 		}
 	}

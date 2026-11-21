@@ -38,7 +38,7 @@ func TestProblemEditorSnapshotPermissionsAndLazyHistory(t *testing.T) {
 		if !permissions.Edit || permissions.AssignPermissions != (token == ownerToken) {
 			t.Fatal("incorrect permissions", permissions)
 		}
-		history := doJSON(t, server, "GET", "/problems/"+slug+"/history", token, "")
+		history := doJSON(t, server, "GET", "/problems/"+slug+"/history/statement", token, "")
 		if history.Code != 200 {
 			t.Fatal("history unavailable", history.Code)
 		}

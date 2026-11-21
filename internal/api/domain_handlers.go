@@ -10,19 +10,18 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"hsoj/internal/audit"
-	"hsoj/internal/domain"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
+	teamModel "hsoj/internal/team"
 )
 
 // contestProblemStore keeps ordinary reads unchanged and provides explicitly
 // scoped inputs for authorized contest submissions.
 type contestProblemStore struct {
 	judge.ProblemStore
-	system  systemProblemStore
-	domains *domain.Service
+	system systemProblemStore
+	teams  *teamModel.Service
 }
 
 // systemProblemStore is the internal read surface used only after checking
@@ -35,11 +34,11 @@ type systemProblemStore interface {
 // ContestInputs grants only the problem linked to this explicitly authorized
 // contest. Ordinary Problem/Can/TestData calls use the embedded normal store.
 func (s contestProblemStore) ContestInputs(actor, contestID uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
-	if err := s.domains.CheckContestSubmission(actor, contestID, slug, time.Now().UTC()); err != nil {
+	if err := s.teams.CheckContestSubmission(actor, contestID, slug, time.Now().UTC()); err != nil {
 		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
 	}
 	if s.system.ExplicitlyDenied(actor, slug) {
-		return problem.ProblemDetail{}, problem.TestDataRevision{}, domain.ErrForbidden
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, teamModel.ErrForbidden
 	}
 	return s.system.SystemPublishedInputs(slug)
 }
@@ -50,12 +49,12 @@ type contestSubmissionSource struct {
 	tx    *sql.Tx
 }
 
-func (s contestSubmissionSource) WithTransaction(tx *sql.Tx) domain.SubmissionSource {
+func (s contestSubmissionSource) WithTransaction(tx *sql.Tx) teamModel.SubmissionSource {
 	s.tx = tx
 	return s
 }
 
-func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domain.ContestSubmission {
+func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []teamModel.ContestSubmission {
 	var items []judge.ContestSubmission
 	if s.tx == nil {
 		items = s.judge.ContestSubmissions(contestID)
@@ -66,9 +65,9 @@ func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domai
 			panic(err)
 		}
 	}
-	out := make([]domain.ContestSubmission, 0, len(items))
+	out := make([]teamModel.ContestSubmission, 0, len(items))
 	for _, item := range items {
-		out = append(out, domain.ContestSubmission{
+		out = append(out, teamModel.ContestSubmission{
 			ID: item.ID, UserID: item.UserID, ProblemSlug: item.ProblemSlug,
 			CreatedAt: item.CreatedAt, Status: string(item.Status),
 			Verdict: item.Verdict, VerdictCode: item.VerdictCode, Score: item.Score, FinishedAt: item.FinishedAt, TotalTimeMS: item.TotalTimeMS,
@@ -77,35 +76,29 @@ func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []domai
 	return out
 }
 
-// parseDomainID accepts a UUID plus the `0` alias for the global root
-// domain.
-func parseDomainID(raw string) (uuid.UUID, error) {
-	raw = strings.TrimSpace(strings.ToLower(raw))
-	if raw == "" || raw == "0" || raw == uuid.Nil.String() {
-		return domain.GlobalDomainID, nil
-	}
-	return uuid.Parse(raw)
-}
-
-func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, domain.ErrContestACLConflict) {
+func (s *Server) writeTeamError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, teamModel.ErrContestACLConflict) {
 		httpx.Fail(w, r, 409, "revision_conflict", "contest authorization changed; reload and retry", nil)
 		return
 	}
-	if errors.Is(err, domain.ErrContestInvitation) {
+	if errors.Is(err, teamModel.ErrContestConfigConflict) {
+		httpx.Fail(w, r, 409, "revision_conflict", "contest configuration changed; reload and retry", nil)
+		return
+	}
+	if errors.Is(err, teamModel.ErrContestInvitation) {
 		httpx.Fail(w, r, 404, "invitation_unavailable", "invitation is expired, disabled or unavailable", nil)
 		return
 	}
-	if errors.Is(err, domain.ErrInvitationPassword) {
+	if errors.Is(err, teamModel.ErrInvitationPassword) {
 		httpx.Fail(w, r, 403, "invitation_password_invalid", "invitation password is incorrect", nil)
 		return
 	}
-	if errors.Is(err, domain.ErrInvitationRate) {
+	if errors.Is(err, teamModel.ErrInvitationRate) {
 		httpx.Fail(w, r, 429, "rate_limited", "too many invitation attempts; retry later", nil)
 		return
 	}
-	var rankErr *domain.RankError
-	var penaltyErr *domain.ContestPenaltyError
+	var rankErr *teamModel.RankError
+	var penaltyErr *teamModel.ContestPenaltyError
 	switch {
 	case errors.As(err, &penaltyErr):
 		httpx.Fail(w, r, http.StatusTooManyRequests, "contest_submission_locked", "this problem is temporarily locked after an unsuccessful submission", map[string]any{"until": penaltyErr.Until})
@@ -116,36 +109,36 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err er
 		}
 		httpx.Fail(w, r, http.StatusForbidden, "permission_hierarchy_violation",
 			"actor rank is insufficient for one or more targets", map[string]any{"userIds": offenders})
-	case errors.Is(err, domain.ErrInvalidInput):
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain request", nil)
-	case errors.Is(err, domain.ErrConflictingMasks):
+	case errors.Is(err, teamModel.ErrInvalidInput):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team request", nil)
+	case errors.Is(err, teamModel.ErrConflictingMasks):
 		httpx.Fail(w, r, http.StatusBadRequest, "conflicting_masks", "allow, deny and clear permissions must be disjoint", nil)
-	case errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrContestNotFound):
-		httpx.Fail(w, r, http.StatusNotFound, "not_found", "domain resource not found", nil)
-	case errors.Is(err, domain.ErrBlacklisted):
-		httpx.Fail(w, r, http.StatusForbidden, "domain_blacklisted", "user is permanently blacklisted in this domain", nil)
-	case errors.Is(err, domain.ErrJoinClosed):
+	case errors.Is(err, teamModel.ErrNotFound), errors.Is(err, teamModel.ErrContestNotFound):
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "team resource not found", nil)
+	case errors.Is(err, teamModel.ErrBlacklisted):
+		httpx.Fail(w, r, http.StatusForbidden, "team_blacklisted", "user is permanently blacklisted in this team", nil)
+	case errors.Is(err, teamModel.ErrJoinClosed):
 		httpx.Fail(w, r, http.StatusForbidden, "join_closed", "team does not accept joins", nil)
-	case errors.Is(err, domain.ErrNotRegistered):
+	case errors.Is(err, teamModel.ErrNotRegistered):
 		httpx.Fail(w, r, http.StatusConflict, "not_registered", "contest registration is required", nil)
-	case errors.Is(err, domain.ErrAlreadyRegistered):
+	case errors.Is(err, teamModel.ErrAlreadyRegistered):
 		httpx.Fail(w, r, http.StatusConflict, "already_registered", "already registered for this contest", nil)
-	case errors.Is(err, domain.ErrOwnerTransferOnly):
+	case errors.Is(err, teamModel.ErrOwnerTransferOnly):
 		httpx.Fail(w, r, http.StatusForbidden, "owner_immovable", "the team owner cannot be removed; transfer ownership first", nil)
-	case errors.Is(err, domain.ErrPromotionRequiresSuperAdmin):
+	case errors.Is(err, teamModel.ErrPromotionRequiresSuperAdmin):
 		httpx.Fail(w, r, http.StatusForbidden, "promotion_requires_super_admin", "promoting to admin requires a super admin or owner", nil)
-	case errors.Is(err, domain.ErrContestNotRunning):
+	case errors.Is(err, teamModel.ErrContestNotRunning):
 		httpx.Fail(w, r, http.StatusForbidden, "contest_not_running", "contest is not running", nil)
-	case errors.Is(err, domain.ErrSubmissionLimit):
+	case errors.Is(err, teamModel.ErrSubmissionLimit):
 		httpx.Fail(w, r, http.StatusForbidden, "submission_limit_exceeded", "contest submission limit reached", nil)
-	case errors.Is(err, domain.ErrScoreboardHidden):
+	case errors.Is(err, teamModel.ErrScoreboardHidden):
 		httpx.Fail(w, r, http.StatusForbidden, "scoreboard_hidden", "scoreboard is hidden until the contest ends", nil)
-	case errors.Is(err, domain.ErrRankInsufficient):
+	case errors.Is(err, teamModel.ErrRankInsufficient):
 		httpx.Fail(w, r, http.StatusForbidden, "rank_insufficient", "actor rank is insufficient for this member", nil)
-	case errors.Is(err, domain.ErrForbidden):
+	case errors.Is(err, teamModel.ErrForbidden):
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "permission denied", nil)
 	default:
-		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "domain operation failed", nil)
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "team operation failed", nil)
 	}
 }
 
@@ -165,59 +158,12 @@ func (s *Server) joinTeamByUUID(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team uuid", nil)
 		return
 	}
-	outcome, err := s.domainService.JoinByUUID(u.ID, teamID, input.InviteToken, input.Message)
+	outcome, err := s.teamService.JoinByUUID(u.ID, teamID, input.InviteToken, input.Message)
 	if err != nil {
-		s.writeDomainError(w, r, err)
+		s.writeTeamError(w, r, err)
 		return
 	}
-	s.auditLog.Record(audit.SourceTeam, "team_join", u.ID, "domain", teamID.String(), "join team", input.Message, map[string]any{"outcome": outcome})
 	httpx.Write(w, r, http.StatusOK, outcome)
-}
-
-func (s *Server) batchPermissions(w http.ResponseWriter, r *http.Request) {
-	u, _ := s.auth.ContextUser(r.Context())
-	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
-		return
-	}
-	var input struct {
-		Scope   string `json:"scope"`
-		Updates []struct {
-			UserID uuid.UUID `json:"userId"`
-			Allow  []string  `json:"allow"`
-			Deny   []string  `json:"deny"`
-			Clear  []string  `json:"clear"`
-		} `json:"updates"`
-		Reason string `json:"reason"`
-	}
-	if decode(r, &input) != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch permission request", nil)
-		return
-	}
-	// Sparse payloads are valid: only userId is required per entry and the
-	// allow/deny/clear lists are all optional; scope defaults to "domain".
-	if input.Scope == "" {
-		input.Scope = "domain"
-	}
-	updates := make([]domain.BatchPermissionUpdate, 0, len(input.Updates))
-	for _, item := range input.Updates {
-		updates = append(updates, domain.BatchPermissionUpdate{
-			UserID: item.UserID, Allow: item.Allow, Deny: item.Deny, Clear: item.Clear,
-		})
-	}
-	views, err := s.domainService.BatchUpdatePermissions(u.ID, domainID, input.Scope, updates, input.Reason)
-	if err != nil {
-		s.writeDomainError(w, r, err)
-		return
-	}
-	s.auditLog.Record(audit.SourcePermissions, "permissions_update", u.ID, "domain", domainID.String(),
-		"修改用户权限覆盖", input.Reason, map[string]any{
-			"count":  len(views),
-			"scope":  input.Scope,
-			"domain": domainID.String(),
-		})
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": views})
 }
 
 // Contest records use owner, editor and effective post-contest viewer policy.
@@ -228,8 +174,8 @@ func (s *Server) contestSubmissions(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid contest id", nil)
 		return
 	}
-	if _, err := s.domainService.ContestAccess(u.ID, id, time.Now().UTC()); err != nil {
-		s.writeDomainError(w, r, err)
+	if _, err := s.teamService.ContestAccess(u.ID, id, time.Now().UTC()); err != nil {
+		s.writeTeamError(w, r, err)
 		return
 	}
 	query := r.URL.Query()
@@ -261,7 +207,7 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	target, ok := s.domainService.ContestProblemByLabel(contestID, input.ProblemLabel)
+	target, ok := s.teamService.ContestProblemByLabel(contestID, input.ProblemLabel)
 	if !ok {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
 		return
@@ -272,8 +218,8 @@ func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 			existing++
 		}
 	}
-	if _, _, err := s.domainService.ResolveSubmitTarget(u.ID, contestID, input.ProblemLabel, existing, now); err != nil {
-		s.writeDomainError(w, r, err)
+	if _, _, err := s.teamService.ResolveSubmitTarget(u.ID, contestID, input.ProblemLabel, existing, now); err != nil {
+		s.writeTeamError(w, r, err)
 		return
 	}
 	var publisher judge.JobPublisher
@@ -312,27 +258,27 @@ func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
 		return
 	}
-	contest, ok := s.domainService.Contest(contestID)
-	if !ok || !s.domainService.CanViewContest(u.ID, contest) {
+	contest, ok := s.teamService.Contest(contestID)
+	if !ok || !s.teamService.CanViewContest(u.ID, contest) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
-	target, ok := s.domainService.ContestProblemByLabel(contestID, chi.URLParam(r, "problemLabel"))
+	target, ok := s.teamService.ContestProblemByLabel(contestID, chi.URLParam(r, "problemLabel"))
 	if !ok {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
 		return
 	}
-	access, err := s.domainService.ContestAccess(u.ID, contestID, time.Now().UTC())
+	access, err := s.teamService.ContestAccess(u.ID, contestID, time.Now().UTC())
 	if err != nil {
-		s.writeDomainError(w, r, err)
+		s.writeTeamError(w, r, err)
 		return
 	}
 	if !access.ReadProblems {
 		if !contest.Running(time.Now().UTC()) {
-			s.writeDomainError(w, r, domain.ErrContestNotRunning)
+			s.writeTeamError(w, r, teamModel.ErrContestNotRunning)
 			return
 		}
-		s.writeDomainError(w, r, domain.ErrNotRegistered)
+		s.writeTeamError(w, r, teamModel.ErrNotRegistered)
 		return
 	}
 	if s.problemService.ExplicitlyDenied(u.ID, target.ProblemSlug) {
@@ -362,52 +308,46 @@ func (s *Server) contestProblem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	domainID, err := parseDomainID(chi.URLParam(r, "domainId"))
-	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid domain id", nil)
-		return
-	}
 	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
 		return
 	}
-	board, err := s.domainService.Scoreboard(u.ID, domainID, contestID, time.Now().UTC())
+	board, err := s.teamService.Scoreboard(u.ID, contestID, time.Now().UTC())
 	if err != nil {
-		s.writeDomainError(w, r, err)
+		s.writeTeamError(w, r, err)
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, board)
 }
 
-// domainIdentities adapts the judge IdentityStore to the unified domain
-// model: a team subject is a team domain member.
-type domainIdentities struct {
+// teamIdentities adapts the judge IdentityStore to the team model: a team subject is a team member.
+type teamIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
 		IsActiveUser(id uuid.UUID) bool
 	}
-	domains *domain.Service
+	teams *teamModel.Service
 }
 
-func (i domainIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
-func (i domainIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
-	return i.domains.IsMember(teamID, userID)
+func (i teamIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
+func (i teamIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
+	return i.teams.IsMember(teamID, userID)
 }
 
 // problemIdentities resolves problem-grant identities: admins from the auth
-// directory, team subjects from the unified domain membership.
+// directory, team subjects from the team membership.
 type problemIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
 		IsActiveUser(id uuid.UUID) bool
 	}
-	domains *domain.Service
+	teams *teamModel.Service
 }
 
 func (i problemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
 func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
-	teams := i.domains.TeamsForUser(userID)
+	teams := i.teams.TeamsForUser(userID)
 	out := make([]uuid.UUID, 0, len(teams))
 	for _, team := range teams {
 		out = append(out, team.ID)
@@ -415,8 +355,8 @@ func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
 	return out
 }
 
-func (i problemIdentities) DomainRolesForUser(id uuid.UUID) map[uuid.UUID]domain.Role {
-	roles, err := i.domains.MemberRoles(id)
+func (i problemIdentities) TeamRolesForUser(id uuid.UUID) map[uuid.UUID]teamModel.Role {
+	roles, err := i.teams.MemberRoles(id)
 	if err != nil {
 		panic(err)
 	}

@@ -126,7 +126,7 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	}
 	if query.Scope == "team" {
 		team := param(query.TeamID.String())
-		where = append(where, `(s.data->'submission'->>'teamId'=`+team+` OR (COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000' AND EXISTS(SELECT 1 FROM domain.members m WHERE m.parent_id=`+team+` AND m.id=s.data->'submission'->>'userId' AND m.deleted_at IS NULL)))`)
+		where = append(where, `(s.data->'submission'->>'teamId'=`+team+` OR (COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000' AND EXISTS(SELECT 1 FROM team.members m WHERE m.parent_id=`+team+` AND m.id=s.data->'submission'->>'userId' AND m.deleted_at IS NULL)))`)
 		if query.Subject == "personal" {
 			where = append(where, "COALESCE(s.data->'submission'->>'teamId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000'")
 		}

@@ -4,9 +4,9 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_owner_directory ON problem.probl
 CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_revision_history ON problem.revisions(problem_id,revision_no DESC);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_revision_operation ON problem.revisions(problem_id,operation_id,revision_no DESC);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_user ON problem.acl_entries(user_id,revision_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_domain ON problem.acl_entries(domain_id,revision_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_team ON problem.acl_entries(team_id,revision_id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_member_user ON domain.members(id,parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS team_member_user ON team.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS judge_submission_contest ON judge.submissions((data->'submission'->>'contestId'),(data->'submission'->>'createdAt'),id) WHERE deleted_at IS NULL;
 CREATE INDEX CONCURRENTLY IF NOT EXISTS content_post_revisions_page ON content.post_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);

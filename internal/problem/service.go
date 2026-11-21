@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -13,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"hsoj/internal/domain"
+	teamModel "hsoj/internal/team"
 )
 
 var (
@@ -274,8 +275,9 @@ type TestDataRevision struct {
 type SubjectKind string
 
 const (
-	SubjectUser   SubjectKind = "user"
-	SubjectDomain SubjectKind = "domain"
+	SubjectUser     SubjectKind = "user"
+	SubjectTeam     SubjectKind = "team"
+	SubjectSitewide SubjectKind = "sitewide"
 )
 
 type Permission string
@@ -294,37 +296,95 @@ const (
 )
 
 type Grant struct {
-	DomainRoles []domain.Role `json:"domainRoles,omitempty"`
-	ID          uuid.UUID     `json:"id"`
-	ProblemID   uuid.UUID     `json:"problemId"`
-	Subject     SubjectKind   `json:"subjectKind"`
-	SubjectID   uuid.UUID     `json:"subjectId"`
-	Permission  Permission    `json:"permission"`
-	Effect      Effect        `json:"effect"`
-	ExpiresAt   *time.Time    `json:"expiresAt,omitempty"`
-	CreatedBy   uuid.UUID     `json:"createdBy"`
-	CreatedAt   time.Time     `json:"createdAt"`
+	TeamRoles  []teamModel.Role `json:"teamRoles,omitempty"`
+	ID         uuid.UUID        `json:"id"`
+	ProblemID  uuid.UUID        `json:"problemId"`
+	Subject    SubjectKind      `json:"subjectKind"`
+	SubjectID  uuid.UUID        `json:"-"`
+	Permission Permission       `json:"permission"`
+	Effect     Effect           `json:"effect"`
+	ExpiresAt  *time.Time       `json:"expiresAt,omitempty"`
+	CreatedBy  uuid.UUID        `json:"createdBy"`
+	CreatedAt  time.Time        `json:"createdAt"`
+}
+
+func (g Grant) MarshalJSON() ([]byte, error) {
+	type view struct {
+		TeamRoles  []teamModel.Role `json:"teamRoles,omitempty"`
+		ID         uuid.UUID        `json:"id"`
+		ProblemID  uuid.UUID        `json:"problemId"`
+		Subject    SubjectKind      `json:"subjectKind"`
+		SubjectID  *uuid.UUID       `json:"subjectId,omitempty"`
+		Permission Permission       `json:"permission"`
+		Effect     Effect           `json:"effect"`
+		ExpiresAt  *time.Time       `json:"expiresAt,omitempty"`
+		CreatedBy  uuid.UUID        `json:"createdBy"`
+		CreatedAt  time.Time        `json:"createdAt"`
+	}
+	var subjectID *uuid.UUID
+	if g.Subject != SubjectSitewide {
+		id := g.SubjectID
+		subjectID = &id
+	}
+	roles := g.TeamRoles
+	if g.Subject != SubjectTeam {
+		roles = nil
+	}
+	return json.Marshal(view{TeamRoles: roles, ID: g.ID, ProblemID: g.ProblemID, Subject: g.Subject, SubjectID: subjectID, Permission: g.Permission, Effect: g.Effect, ExpiresAt: g.ExpiresAt, CreatedBy: g.CreatedBy, CreatedAt: g.CreatedAt})
+}
+
+func (g *Grant) UnmarshalJSON(data []byte) error {
+	var value struct {
+		TeamRoles  []teamModel.Role `json:"teamRoles"`
+		ID         uuid.UUID        `json:"id"`
+		ProblemID  uuid.UUID        `json:"problemId"`
+		Subject    SubjectKind      `json:"subjectKind"`
+		SubjectID  *uuid.UUID       `json:"subjectId"`
+		Permission Permission       `json:"permission"`
+		Effect     Effect           `json:"effect"`
+		ExpiresAt  *time.Time       `json:"expiresAt"`
+		CreatedBy  uuid.UUID        `json:"createdBy"`
+		CreatedAt  time.Time        `json:"createdAt"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	g.TeamRoles = value.TeamRoles
+	g.ID = value.ID
+	g.ProblemID = value.ProblemID
+	g.Subject = value.Subject
+	g.SubjectID = uuid.Nil
+	if value.SubjectID != nil {
+		g.SubjectID = *value.SubjectID
+	}
+	g.Permission = value.Permission
+	g.Effect = value.Effect
+	g.ExpiresAt = value.ExpiresAt
+	g.CreatedBy = value.CreatedBy
+	g.CreatedAt = value.CreatedAt
+	return nil
 }
 
 type GrantInput struct {
-	DomainRoles []domain.Role `json:"domainRoles,omitempty"`
-	Subject     SubjectKind   `json:"subjectKind"`
-	SubjectID   uuid.UUID     `json:"subjectId"`
-	Permission  Permission    `json:"permission"`
-	Effect      Effect        `json:"effect"`
-	ExpiresAt   *time.Time    `json:"expiresAt,omitempty"`
-	Reason      string        `json:"reason,omitempty"`
+	TeamRoles  []teamModel.Role `json:"teamRoles,omitempty"`
+	Subject    SubjectKind      `json:"subjectKind"`
+	SubjectID  uuid.UUID        `json:"subjectId,omitempty"`
+	Permission Permission       `json:"permission"`
+	Effect     Effect           `json:"effect"`
+	ExpiresAt  *time.Time       `json:"expiresAt,omitempty"`
+	Reason     string           `json:"reason,omitempty"`
 }
 
 type storedProblem struct {
-	aclRevisionID uuid.UUID
+	aclRevisionID            uuid.UUID
 	testdataDownloadsEnabled bool
 	Problem
-	revisions    []Revision
-	grants       []Grant
-	aclHistory   []ACLRevision
-	draftHistory []storedDraft
-	meta         problemMeta
+	revisions      []Revision
+	grants         []Grant
+	aclHistory     []ACLRevision
+	draftHistory   []storedDraft
+	sectionHistory []SectionRevision
+	meta           problemMeta
 }
 
 type IdentityDirectory interface {
@@ -342,13 +402,15 @@ func (s *Service) SetTestAssetStore(store TestAssetStore) {
 }
 
 type Service struct {
-	db                    *sql.DB
-	transaction           *sql.Tx
-	draftComponents       map[uuid.UUID]storedDraft
-	testAssetStore        TestAssetStore
-	tagLookup             func(string) (Tag, bool, error)
-	statementPDFValidator func(uuid.UUID) error
-	mu                    sync.RWMutex
+	db                           *sql.DB
+	transaction                  *sql.Tx
+	draftComponents              map[uuid.UUID]storedDraft
+	testAssetStore               TestAssetStore
+	tagLookup                    func(string) (Tag, bool, error)
+	statementPDFValidator        func(uuid.UUID) error
+	statementAttachmentValidator func(actor uuid.UUID, slug string, id uuid.UUID, allowOwned bool) error
+	statementAttachmentBinder    func(tx *sql.Tx, actor, problemID uuid.UUID, slug string, ids []uuid.UUID) error
+	mu                           sync.RWMutex
 
 	banks       map[uuid.UUID]Bank
 	banksBySlug map[string]uuid.UUID
@@ -614,12 +676,12 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 	return issues
 }
 
-// ListFilter selects ACL-visible problems. DomainID filters ACL recipients;
+// ListFilter selects ACL-visible problems. TeamID filters ACL recipients;
 // OwnerID filters the immutable individual author.
 type ListFilter struct {
 	ProblemIDs []uuid.UUID
 	Scope      string
-	DomainID   *uuid.UUID
+	TeamID     *uuid.UUID
 	OwnerID    uuid.UUID
 	BankID     uuid.UUID
 	// BankIDs is the multi-bank form of BankID (a problem matches when it
@@ -708,6 +770,9 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		if err != nil {
 			return ProblemDetail{}, err
 		}
+		if _, err := s.validateStatementAttachments(actor, strings.ToLower(strings.TrimSpace(input.Slug)), branches, true); err != nil {
+			return ProblemDetail{}, ErrInvalidInput
+		}
 		input.Branches = branches
 		config, err := s.materializeTypeConfigLocked(actor, input.Slug, input.TypeConfig)
 		if err != nil {
@@ -787,6 +852,10 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if err != nil {
 		return ProblemDetail{}, err
 	}
+	attachmentIDs, err := s.validateStatementAttachments(actor, input.Slug, locales, true)
+	if err != nil {
+		return ProblemDetail{}, ErrInvalidInput
+	}
 	now := time.Now().UTC()
 	p := &storedProblem{Problem: Problem{
 		ID: uuid.New(), BankID: bank.ID, Slug: input.Slug, OwnerID: actor,
@@ -814,19 +883,29 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
+	for _, section := range []string{"statement", "config", "testdata"} {
+		if err := appendSectionRevision(p, section, revision.ID, actor, revision.Reason, now, sectionData(p, section)); err != nil {
+			return ProblemDetail{}, err
+		}
+	}
 	if len(input.Grants) > 200 {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	for _, g := range input.Grants {
-		if !validSubject(g.Subject) || g.Subject == SubjectUser && g.SubjectID == uuid.Nil || !validPermission(g.Permission) || !validEffect(g.Effect) || !validDomainRoles(g.DomainRoles) || (g.Subject == SubjectUser || g.SubjectID == uuid.Nil) && len(g.DomainRoles) > 0 || g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
+		if !validSubject(g.Subject) || g.Subject == SubjectUser && g.SubjectID == uuid.Nil || g.Subject == SubjectTeam && g.SubjectID == uuid.Nil || g.Subject == SubjectSitewide && g.SubjectID != uuid.Nil || !validPermission(g.Permission) || !validEffect(g.Effect) || !validTeamRoles(g.TeamRoles) || g.Subject != SubjectTeam && len(g.TeamRoles) > 0 || g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
 			return ProblemDetail{}, ErrInvalidInput
 		}
-		roles := append([]domain.Role{}, g.DomainRoles...)
+		roles := append([]teamModel.Role{}, g.TeamRoles...)
 		slices.Sort(roles)
-		p.grants = append(p.grants, Grant{ID: uuid.New(), ProblemID: p.ID, Subject: g.Subject, SubjectID: g.SubjectID, DomainRoles: roles, Permission: g.Permission, Effect: g.Effect, ExpiresAt: g.ExpiresAt, CreatedBy: actor, CreatedAt: now})
+		p.grants = append(p.grants, Grant{ID: uuid.New(), ProblemID: p.ID, Subject: g.Subject, SubjectID: g.SubjectID, TeamRoles: roles, Permission: g.Permission, Effect: g.Effect, ExpiresAt: g.ExpiresAt, CreatedBy: actor, CreatedAt: now})
 	}
 	if len(p.grants) > 0 {
 		p.appendACL(actor, input.Reason)
+	}
+	if s.transaction == nil && s.statementAttachmentBinder != nil {
+		if err := s.statementAttachmentBinder(nil, actor, p.ID, p.Slug, attachmentIDs); err != nil {
+			return ProblemDetail{}, ErrInvalidInput
+		}
 	}
 	s.problems[p.ID] = p
 	s.problemsBySlug[p.Slug] = p.ID
@@ -1058,6 +1137,9 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 	locales, err := s.normalizeBranches(next.Branches)
 	if err != nil {
 		return ProblemDetail{}, err
+	}
+	if _, err := s.validateStatementAttachments(actor, p.Slug, locales, false); err != nil {
+		return ProblemDetail{}, ErrInvalidInput
 	}
 	next.Branches = locales
 	return s.commitRevisionLocked(actor, p, next)
@@ -1429,6 +1511,10 @@ func (s *Service) commitRevisionLocked(actor uuid.UUID, p *storedProblem, revisi
 	if revision.metadata == nil {
 		revision.metadata = metadataOf(p)
 	}
+	var previous Revision
+	if current, ok := p.currentRevision(); ok {
+		previous = current
+	}
 	p.revisions = append(p.revisions, revision)
 	p.CurrentRevisionID = revision.ID
 	if revision.State == StateActive && revision.PublishedAt != nil {
@@ -1438,6 +1524,24 @@ func (s *Service) commitRevisionLocked(actor uuid.UUID, p *storedProblem, revisi
 	if metadata := revision.metadata; metadata != nil {
 		p.meta = cloneMetadata(metadata).Meta
 		p.Languages = append([]ProblemLanguage(nil), metadata.Languages...)
+	}
+	if previous.ID != uuid.Nil {
+		now := revision.CreatedAt
+		if !reflect.DeepEqual(previous.Branches, revision.Branches) {
+			if err := appendSectionRevision(p, "statement", revision.ID, actor, revision.Reason, now, sectionData(p, "statement")); err != nil {
+				return ProblemDetail{}, err
+			}
+		}
+		if previous.TypeCode != revision.TypeCode || !reflect.DeepEqual(previous.TypeConfig, revision.TypeConfig) || previous.TimeLimitMS != revision.TimeLimitMS || previous.MemoryLimitKB != revision.MemoryLimitKB || !reflect.DeepEqual(previous.metadata, revision.metadata) {
+			if err := appendSectionRevision(p, "config", revision.ID, actor, revision.Reason, now, sectionData(p, "config")); err != nil {
+				return ProblemDetail{}, err
+			}
+		}
+		if previous.TestdataID != revision.TestdataID || previous.FileManifestID != revision.FileManifestID {
+			if err := appendSectionRevision(p, "testdata", revision.ID, actor, revision.Reason, now, sectionData(p, "testdata")); err != nil {
+				return ProblemDetail{}, err
+			}
+		}
 	}
 
 	return s.actorDetailLocked(actor, p), nil
@@ -1521,6 +1625,9 @@ func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content Lo
 		return ProblemDetail{}, ErrInvalidCurrentRevision
 	}
 	if err := s.validateStatement(content); err != nil {
+		return ProblemDetail{}, ErrInvalidInput
+	}
+	if _, err := s.validateStatementAttachments(actor, slug, []LocalizedContent{content}, false); err != nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	locales := cloneBranches(current.Branches)
@@ -1753,7 +1860,7 @@ func normalizeRevisionReason(reason string) string {
 }
 
 func validSubject(subject SubjectKind) bool {
-	return subject == SubjectUser || subject == SubjectDomain
+	return subject == SubjectUser || subject == SubjectTeam || subject == SubjectSitewide
 }
 
 func validPermission(permission Permission) bool {

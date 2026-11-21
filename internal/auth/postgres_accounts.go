@@ -153,6 +153,49 @@ func (s *Service) sqlProfileHistory(id uuid.UUID) ([]ProfileRevision, bool) {
 	return out, true
 }
 
+func (s *Service) sqlPreferencesHistory(id uuid.UUID) ([]PreferencesRevision, bool) {
+	if _, ok := s.sqlUser(id); !ok {
+		return nil, false
+	}
+	rows, err := s.db.Query(`SELECT data FROM auth.preference_revisions WHERE user_id=$1 ORDER BY revision_no`, id)
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	out := []PreferencesRevision{}
+	for rows.Next() {
+		var raw []byte
+		var revision PreferencesRevision
+		if err := rows.Scan(&raw); err != nil {
+			panic(err)
+		}
+		if err := json.Unmarshal(raw, &revision); err != nil {
+			panic(err)
+		}
+		out = append(out, revision)
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	return out, true
+}
+
+func (s *Service) sqlPreferenceHistoryDetail(id, revisionID uuid.UUID) (PreferencesRevision, bool) {
+	var raw []byte
+	err := s.db.QueryRow(`SELECT data FROM auth.preference_revisions WHERE user_id=$1 AND id=$2`, id, revisionID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PreferencesRevision{}, false
+	}
+	if err != nil {
+		panic(err)
+	}
+	var revision PreferencesRevision
+	if err := json.Unmarshal(raw, &revision); err != nil {
+		panic(err)
+	}
+	return revision, true
+}
+
 func applyProfile(x *account, id uuid.UUID, input ProfileInput) error {
 	next := x.profile
 	if input.DisplayName != nil {
@@ -212,8 +255,37 @@ func (s *Service) sqlRestoreProfile(id, revisionID uuid.UUID, reason string) (Pr
 	return x.revisions[len(x.revisions)-1], nil
 }
 
+func (s *Service) sqlRestorePreferences(id, revisionID uuid.UUID, reason string) (PreferencesRevision, error) {
+	x, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error {
+		if !validRevisionReason(reason) {
+			return ErrInvalidProfile
+		}
+		for _, revision := range x.preferenceRevisions {
+			if revision.ID == revisionID {
+				before := Preferences{PreferredLocale: x.user.PreferredLocale, DefaultCodeOpen: x.user.DefaultCodeOpen}
+				x.user.PreferredLocale = revision.Preferences.PreferredLocale
+				x.user.DefaultCodeOpen = revision.Preferences.DefaultCodeOpen
+				appendPreferencesRevision(x, id, reason, before, true)
+				return nil
+			}
+		}
+		return ErrInvalidProfile
+	})
+	if err != nil {
+		return PreferencesRevision{}, err
+	}
+	if len(x.preferenceRevisions) == 0 {
+		return PreferencesRevision{}, ErrInvalidProfile
+	}
+	return x.preferenceRevisions[len(x.preferenceRevisions)-1], nil
+}
+
 func (s *Service) sqlPreferences(id uuid.UUID, input PreferencesInput) (User, error) {
 	x, err := s.sqlMutateAccount(id, func(x *account, _ *sql.Tx) error {
+		if !validRevisionReason(input.Reason) {
+			return ErrInvalidProfile
+		}
+		before := Preferences{PreferredLocale: x.user.PreferredLocale, DefaultCodeOpen: x.user.DefaultCodeOpen}
 		if input.PreferredLocale != nil {
 			locale := strings.TrimSpace(*input.PreferredLocale)
 			if !validLocale(locale) {
@@ -224,6 +296,7 @@ func (s *Service) sqlPreferences(id uuid.UUID, input PreferencesInput) (User, er
 		if input.DefaultCodeOpen != nil {
 			x.user.DefaultCodeOpen = *input.DefaultCodeOpen
 		}
+		appendPreferencesRevision(x, id, input.Reason, before, false)
 		return nil
 	})
 	if err != nil {
