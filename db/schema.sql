@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS audit.request_events (
 );
 CREATE INDEX IF NOT EXISTS audit_request_events_operation ON audit.request_events(operation_id,occurred_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS audit_request_events_actor ON audit.request_events(actor_id,occurred_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS audit_request_events_status ON audit.request_events(status_code,occurred_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS audit.log_settings (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), enabled jsonb NOT NULL,
  revision_no bigint NOT NULL CHECK(revision_no>0), updated_at timestamptz NOT NULL DEFAULT now()

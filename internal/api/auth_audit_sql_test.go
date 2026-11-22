@@ -182,6 +182,17 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	if logs.Code != http.StatusOK {
 		t.Fatalf("admin logs: %d %s", logs.Code, logs.Body.String())
 	}
+	clientErrors := authHTTP(t, s, http.MethodGet, "/admin/logs?statusCodes=4xx&from="+registered.OccurredAt.Format(time.RFC3339Nano), "", adminToken, nil, "127.0.0.1:1002", "")
+	if clientErrors.Code != http.StatusOK || !strings.Contains(clientErrors.Body.String(), failed.Header().Get("X-Request-ID")) || strings.Contains(clientErrors.Body.String(), response.Header().Get("X-Request-ID")) {
+		t.Fatalf("4xx status filter mismatch: %d %s", clientErrors.Code, clientErrors.Body.String())
+	}
+	exactStatus := authHTTP(t, s, http.MethodGet, "/admin/logs?statusCodes=201&operationIds="+operation.OperationID, "", adminToken, nil, "127.0.0.1:1002", "")
+	if exactStatus.Code != http.StatusOK || !strings.Contains(exactStatus.Body.String(), response.Header().Get("X-Request-ID")) {
+		t.Fatalf("exact status filter mismatch: %d %s", exactStatus.Code, exactStatus.Body.String())
+	}
+	if badStatus := authHTTP(t, s, http.MethodGet, "/admin/logs?statusCodes=999", "", adminToken, nil, "127.0.0.1:1002", ""); badStatus.Code != http.StatusBadRequest {
+		t.Fatalf("invalid statusCodes must return 400: %d %s", badStatus.Code, badStatus.Body.String())
+	}
 	if plainID == adminID {
 		t.Fatal("fixture users must differ")
 	}

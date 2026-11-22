@@ -27,9 +27,11 @@ type Settings struct {
 }
 
 type RequestFilter struct {
-	OperationIDs []string
-	ActorIDs     []string
-	From, To     *time.Time
+	OperationIDs  []string
+	ActorIDs      []string
+	StatusCodes   []int
+	StatusClasses []int
+	From, To      *time.Time
 }
 
 func InsertRequestEvent(ctx context.Context, db *sql.DB, event RequestEvent) error {
@@ -130,15 +132,25 @@ func QueryRequestEvents(ctx context.Context, db *sql.DB, filter RequestFilter, p
 	if actorIDs == nil {
 		actorIDs = []string{}
 	}
+	statusCodes := filter.StatusCodes
+	if statusCodes == nil {
+		statusCodes = []int{}
+	}
+	statusClasses := filter.StatusClasses
+	if statusClasses == nil {
+		statusClasses = []int{}
+	}
 	ops, _ := json.Marshal(operationIDs)
 	actors, _ := json.Marshal(actorIDs)
-	args := []any{string(ops), string(actors), filter.From, filter.To}
-	where := `WHERE ($1::jsonb='[]' OR operation_id IN (SELECT jsonb_array_elements_text($1::jsonb))) AND ($2::jsonb='[]' OR actor_id::text IN (SELECT jsonb_array_elements_text($2::jsonb))) AND ($3::timestamptz IS NULL OR occurred_at >= $3) AND ($4::timestamptz IS NULL OR occurred_at < $4)`
+	codes, _ := json.Marshal(statusCodes)
+	classes, _ := json.Marshal(statusClasses)
+	args := []any{string(ops), string(actors), filter.From, filter.To, string(codes), string(classes)}
+	where := `WHERE ($1::jsonb='[]' OR operation_id IN (SELECT jsonb_array_elements_text($1::jsonb))) AND ($2::jsonb='[]' OR actor_id::text IN (SELECT jsonb_array_elements_text($2::jsonb))) AND ($3::timestamptz IS NULL OR occurred_at >= $3) AND ($4::timestamptz IS NULL OR occurred_at < $4) AND (($5::jsonb='[]' AND $6::jsonb='[]') OR (status_code IS NOT NULL AND (status_code IN (SELECT value::int FROM jsonb_array_elements_text($5::jsonb)) OR (status_code / 100) IN (SELECT value::int FROM jsonb_array_elements_text($6::jsonb)))))`
 	var total int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM audit.request_events `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id,operation_id,type,detail,actor_id,status_code,occurred_at,request_id FROM audit.request_events `+where+` ORDER BY occurred_at DESC,id DESC LIMIT $5 OFFSET $6`, append(args, size, (page-1)*size)...)
+	rows, err := db.QueryContext(ctx, `SELECT id,operation_id,type,detail,actor_id,status_code,occurred_at,request_id FROM audit.request_events `+where+` ORDER BY occurred_at DESC,id DESC LIMIT $7 OFFSET $8`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return nil, 0, err
 	}

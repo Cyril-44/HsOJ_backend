@@ -868,6 +868,7 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/LogOperationIds'}
         - {$ref: '#/components/parameters/LogActors'}
+        - {$ref: '#/components/parameters/LogStatusCodes'}
         - {$ref: '#/components/parameters/LogFrom'}
         - {$ref: '#/components/parameters/LogTo'}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
@@ -7832,7 +7833,12 @@ components:
     LogActors:
       name: actorIds
       in: query
-      description: Comma-separated actor UUIDs. AND with operation and date filters.
+      description: Comma-separated actor UUIDs. AND with operation, status and date filters.
+      schema: {type: string}
+    LogStatusCodes:
+      name: statusCodes
+      in: query
+      description: Optional comma-separated HTTP status codes (100-599) or classes (1xx-5xx). Empty means all status codes.
       schema: {type: string}
     LogFrom:
       name: from
