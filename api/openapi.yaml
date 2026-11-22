@@ -10389,15 +10389,21 @@ components:
     ProblemPublishRequest:
       type: object
       properties:
-        expectedRevision:
-          type: integer
-          minimum: 1
+        expectedRevisions:
+          type: object
+          required: [statement, config, testdata]
+          additionalProperties: false
+          properties:
+            statement: {type: integer, minimum: 1}
+            config: {type: integer, minimum: 1}
+            testdata: {type: integer, minimum: 1}
+            acl: {type: integer, minimum: 1}
         reason:
           type: string
           minLength: 1
           maxLength: 2048
       required:
-      - expectedRevision
+      - expectedRevisions
       - reason
     Team:
       type: object

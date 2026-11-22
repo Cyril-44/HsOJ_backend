@@ -16,7 +16,7 @@ func publishDataset(s *Service, actor uuid.UUID, slug string, input datasetInput
 	if err != nil {
 		return datasetResult{}, err
 	}
-	_, err = s.PublishEditor(actor, slug, saved.Version, input.Reason)
+	_, err = s.PublishEditor(actor, slug, saved.SectionVersions, input.Reason)
 	if err != nil {
 		return datasetResult{}, err
 	}
@@ -47,7 +47,7 @@ func publishStatement(s *Service, actor uuid.UUID, slug string, _ uuid.UUID, rea
 	if err != nil {
 		return ProblemDetail{}, err
 	}
-	if _, err := s.PublishEditor(actor, slug, editor.Version, reason); err != nil {
+	if _, err := s.PublishEditor(actor, slug, editor.SectionVersions, reason); err != nil {
 		return ProblemDetail{}, err
 	}
 	return s.Problem(actor, slug)

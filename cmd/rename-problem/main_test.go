@@ -87,7 +87,7 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err := problems.PublishEditor(owner.ID, slug, saved.Version, "publish")
+	published, err := problems.PublishEditor(owner.ID, slug, saved.SectionVersions, "publish")
 	if err != nil {
 		t.Fatal(err)
 	}

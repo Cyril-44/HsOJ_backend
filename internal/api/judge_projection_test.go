@@ -40,7 +40,7 @@ func TestJudgeConfigReaderProjectionRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if record := doJSON(t, s, http.MethodPost, "/problems/projection-task/publish", ownerToken,
-		`{"expectedRevision":1,"reason":"publish fixture"}`); record.Code != http.StatusOK {
+		`{"expectedRevisions":{"statement":1,"config":1,"testdata":1},"reason":"publish fixture"}`); record.Code != http.StatusOK {
 		t.Fatalf("publish: %d %s", record.Code, record.Body.String())
 	}
 

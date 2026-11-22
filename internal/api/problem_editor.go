@@ -100,14 +100,14 @@ func (s *Server) restoreProblemSection(w http.ResponseWriter, r *http.Request) {
 func (s *Server) publishProblemEditor(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	var input struct {
-		ExpectedRevision int    `json:"expectedRevision"`
-		Reason           string `json:"reason"`
+		ExpectedRevisions problem.SectionVersions `json:"expectedRevisions"`
+		Reason            string                  `json:"reason"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "invalid publish request", nil)
 		return
 	}
-	data, err := s.problemService.PublishEditor(actor.ID, chi.URLParam(r, "slug"), input.ExpectedRevision, input.Reason)
+	data, err := s.problemService.PublishEditor(actor.ID, chi.URLParam(r, "slug"), input.ExpectedRevisions, input.Reason)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return

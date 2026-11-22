@@ -275,7 +275,7 @@ func (s *Service) stageProblem(p *storedProblem) *Service {
 	return work
 }
 
-func (s *Service) PublishEditor(actor uuid.UUID, slug string, expected int, reason string) (EditorAcknowledgement, error) {
+func (s *Service) PublishEditor(actor uuid.UUID, slug string, expected SectionVersions, reason string) (EditorAcknowledgement, error) {
 	if s.db != nil {
 		var out EditorAcknowledgement
 		err := s.runDatabase(slug, actor, true, "PublishEditor", reason, func(next *Service) error {
@@ -291,7 +291,10 @@ func (s *Service) PublishEditor(actor uuid.UUID, slug string, expected int, reas
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return EditorAcknowledgement{}, ErrNotFound
 	}
-	if p.Current().RevisionNo != expected {
+	versions := p.sectionVersions()
+	if expected.Statement == 0 || expected.Statement != versions.Statement ||
+		expected.Config == 0 || expected.Config != versions.Config ||
+		expected.Testdata == 0 || expected.Testdata != versions.Testdata {
 		return EditorAcknowledgement{}, ErrRevisionConflict
 	}
 	if strings.TrimSpace(reason) == "" || !validRevisionReason(reason) {

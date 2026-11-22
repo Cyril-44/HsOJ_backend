@@ -34,7 +34,7 @@ func workspaceFixture(t *testing.T) (*Service, *workspaceIdentities, uuid.UUID, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.PublishEditor(owner, p.Slug, p.CurrentRevision.RevisionNo, "initial publication"); err != nil {
+	if _, err := s.PublishEditor(owner, p.Slug, SectionVersions{Statement: 1, Config: 1, Testdata: 1}, "initial publication"); err != nil {
 		t.Fatal(err)
 	}
 	return s, identities, owner, reader, p.Slug
@@ -70,7 +70,7 @@ func TestWorkspaceAtomicPublicationAndRestore(t *testing.T) {
 	if err != nil || detail.Testdata == nil || detail.Testdata.Groups[0].Score != 100 {
 		t.Fatalf("testdata history lost: %v", err)
 	}
-	published, err := s.PublishEditor(owner, slug, saved.Version, "publish all modules")
+	published, err := s.PublishEditor(owner, slug, saved.SectionVersions, "publish all modules")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestWorkspaceAtomicPublicationAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published, err = s.PublishEditor(owner, slug, nextDraft.Version, "reuse unchanged dataset")
+	published, err = s.PublishEditor(owner, slug, nextDraft.SectionVersions, "reuse unchanged dataset")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestWorkspaceAtomicPublicationAndRestore(t *testing.T) {
 	if public.CurrentRevision.Branches[0].Title != "Content-only publication" {
 		t.Fatal("restore published automatically")
 	}
-	if _, err := s.PublishEditor(owner, slug, restored.Version, "publish empty original dataset"); err != nil {
+	if _, err := s.PublishEditor(owner, slug, restored.SectionVersions, "publish empty original dataset"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.LatestPublishedTestData(reader, slug); !errors.Is(err, ErrNotFound) {

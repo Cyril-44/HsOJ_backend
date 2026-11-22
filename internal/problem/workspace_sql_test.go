@@ -92,7 +92,11 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if _, err = second.ACLHistoryDetail(owner.ID, slug, uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatal("missing SQL ACL snapshot must return not found", err)
 	}
-	published, err := first.PublishEditor(owner.ID, slug, created.CurrentRevision.RevisionNo, "publish statement")
+	initialEditor, err := first.Editor(owner.ID, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := first.PublishEditor(owner.ID, slug, initialEditor.SectionVersions, "publish statement")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,10 +134,10 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if err != nil || visible.CurrentRevision.Branches[0].Title != "Original" {
 		t.Fatalf("draft leaked across instance: %v", err)
 	}
-	if _, err := second.PublishEditor(owner.ID, slug, published.Version, "stale publish"); !errors.Is(err, ErrRevisionConflict) {
+	if _, err := second.PublishEditor(owner.ID, slug, published.SectionVersions, "stale publish"); !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("stale publication accepted: %v", err)
 	}
-	active, err := second.PublishEditor(owner.ID, slug, saved.Version, "activate full revision")
+	active, err := second.PublishEditor(owner.ID, slug, saved.SectionVersions, "activate full revision")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +164,7 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 				publishedWrites <- err
 				return
 			}
-			if _, err := first.PublishEditor(owner.ID, slug, saved.Version, "concurrent atomic publication"); err != nil {
+			if _, err := first.PublishEditor(owner.ID, slug, saved.SectionVersions, "concurrent atomic publication"); err != nil {
 				publishedWrites <- err
 				return
 			}
@@ -205,11 +209,10 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	privateSlug := "roles-" + uuid.NewString()
-	private, err := first.CreateProblem(owner.ID, ProblemInput{Slug: privateSlug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Private"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
-	if err != nil {
+	if _, err := first.CreateProblem(owner.ID, ProblemInput{Slug: privateSlug, TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Private"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.PublishEditor(owner.ID, privateSlug, private.CurrentRevision.RevisionNo, "publish private"); err != nil {
+	if _, err := first.PublishEditor(owner.ID, privateSlug, SectionVersions{Statement: 1, Config: 1, Testdata: 1}, "publish private"); err != nil {
 		t.Fatal(err)
 	}
 	change := func(subject GrantSubject, permission Permission, effect string, expiry *time.Time, roles ...teamModel.Role) {
