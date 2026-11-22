@@ -103,8 +103,8 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	if registered == nil {
 		t.Fatalf("register request ID missing from logs: %#v", events)
 	}
-	if registered.Type != "/auth/register" {
-		t.Fatalf("request type = %q, want canonical route path", registered.Type)
+	if registered.Type != "POST /auth/register" {
+		t.Fatalf("request type = %q, want method and canonical route path", registered.Type)
 	}
 	if registered.Detail["path"] != "/auth/register" || registered.Detail["status"] != float64(http.StatusCreated) {
 		t.Fatalf("request detail did not preserve canonical path and HTTP status: %#v", registered.Detail)
@@ -123,12 +123,13 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 		t.Fatalf("request log leaked credentials: %s", encoded)
 	}
 
+	plainID, plainToken := fixUser(t, s, uuid.NewString()+"@request-audit.test")
 	userPath := "/admin/users/" + userID.String() + "/password"
 	passwordOperation, ok := contract.Match(http.MethodPatch, "/admin/users/{userId}/password")
 	if !ok {
 		t.Fatal("admin password route missing from operation catalog")
 	}
-	passwordResponse := authHTTP(t, s, http.MethodPatch, userPath+"?token=private-query-token", `{"newPassword":"private-new-password","reason":"fixture password rotation"}`, adminToken, nil, "127.0.0.1:1004", "")
+	passwordResponse := authHTTP(t, s, http.MethodPatch, userPath+"?token=private-query-token", `{"newPassword":"private-new-password","reason":"fixture password rotation"}`, plainToken, nil, "127.0.0.1:1004", "")
 	if passwordResponse.Code != http.StatusForbidden {
 		t.Fatalf("password route without CAPTCHA: %d %s", passwordResponse.Code, passwordResponse.Body.String())
 	}
@@ -146,7 +147,7 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	if passwordEvent == nil {
 		t.Fatal("password operation failure was not audited")
 	}
-	if passwordEvent.Type != "/admin/users/{userId}/password" || passwordEvent.Detail["path"] != "/admin/users/{userId}/password" {
+	if passwordEvent.Type != "PATCH /admin/users/{userId}/password" || passwordEvent.Detail["path"] != "/admin/users/{userId}/password" {
 		t.Fatalf("templated request path was not canonicalized: %+v", passwordEvent)
 	}
 	encoded, _ = json.Marshal(passwordEvent)
@@ -181,7 +182,6 @@ func TestSQLPerOperationAuditCapturesOutcomeActorAndSafeDetail(t *testing.T) {
 	if logs.Code != http.StatusOK {
 		t.Fatalf("admin logs: %d %s", logs.Code, logs.Body.String())
 	}
-	plainID, plainToken := fixUser(t, s, uuid.NewString()+"@request-audit.test")
 	if plainID == adminID {
 		t.Fatal("fixture users must differ")
 	}
@@ -194,6 +194,9 @@ func TestSQLAuditSettingsUseOptimisticRevisionAndCatalogValidation(t *testing.T)
 	s := sqlAuthAuditServer(t)
 	adminID, token := fixUser(t, s, uuid.NewString()+"@audit-settings.test")
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.stateStore.DB.Exec(`UPDATE audit.log_settings SET enabled=enabled || '{"retired_admin_operations":true}'::jsonb WHERE singleton=true`); err != nil {
 		t.Fatal(err)
 	}
 	get := authHTTP(t, s, http.MethodGet, "/admin/logs/settings", "", token, nil, "127.0.0.1:1100", "")
@@ -213,9 +216,21 @@ func TestSQLAuditSettingsUseOptimisticRevisionAndCatalogValidation(t *testing.T)
 	if settings.Data.RevisionNo < 1 || len(settings.Data.Catalog) == 0 || len(settings.Data.Enabled) == 0 {
 		t.Fatalf("settings response: %#v", settings.Data)
 	}
+	if _, ok := settings.Data.Enabled["retired_admin_operations"]; ok {
+		t.Fatal("settings GET returned a retired operation ID")
+	}
+	unknown := make(map[string]bool, len(settings.Data.Enabled)+1)
+	for id, enabled := range settings.Data.Enabled {
+		unknown[id] = enabled
+	}
+	unknown["unknown_client_operation"] = true
+	unknownBody, _ := json.Marshal(map[string]any{"catalog": settings.Data.Catalog, "enabled": unknown, "revisionNo": settings.Data.RevisionNo})
+	if rejected := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(unknownBody), token, nil, "127.0.0.1:1101", ""); rejected.Code != http.StatusBadRequest {
+		t.Fatalf("unknown operation status = %d, want 400: %s", rejected.Code, rejected.Body.String())
+	}
 	settings.Data.Enabled[settings.Data.Catalog[0].OperationID] = !settings.Data.Enabled[settings.Data.Catalog[0].OperationID]
 	body, _ := json.Marshal(map[string]any{"catalog": settings.Data.Catalog, "enabled": settings.Data.Enabled, "revisionNo": settings.Data.RevisionNo})
-	updated := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1101", "")
+	updated := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1102", "")
 	if updated.Code != http.StatusOK {
 		t.Fatalf("settings PUT: %d %s", updated.Code, updated.Body.String())
 	}
@@ -230,7 +245,26 @@ func TestSQLAuditSettingsUseOptimisticRevisionAndCatalogValidation(t *testing.T)
 	if after.Data.RevisionNo != settings.Data.RevisionNo+1 {
 		t.Fatalf("revisionNo = %d, want %d", after.Data.RevisionNo, settings.Data.RevisionNo+1)
 	}
-	stale := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1102", "")
+	confirmed := authHTTP(t, s, http.MethodGet, "/admin/logs/settings", "", token, nil, "127.0.0.1:1103", "")
+	if confirmed.Code != http.StatusOK {
+		t.Fatalf("round-trip settings GET: %d %s", confirmed.Code, confirmed.Body.String())
+	}
+	var roundTrip struct {
+		Data struct {
+			Enabled    map[string]bool `json:"enabled"`
+			RevisionNo int64           `json:"revisionNo"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(confirmed.Body.Bytes(), &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if roundTrip.Data.RevisionNo != after.Data.RevisionNo || roundTrip.Data.Enabled[settings.Data.Catalog[0].OperationID] != settings.Data.Enabled[settings.Data.Catalog[0].OperationID] {
+		t.Fatalf("settings GET/PUT round trip mismatch: %#v", roundTrip.Data)
+	}
+	if _, ok := roundTrip.Data.Enabled["retired_admin_operations"]; ok {
+		t.Fatal("settings round trip retained a retired operation ID")
+	}
+	stale := authHTTP(t, s, http.MethodPut, "/admin/logs/settings", string(body), token, nil, "127.0.0.1:1103", "")
 	if stale.Code != http.StatusConflict {
 		t.Fatalf("stale revision status = %d", stale.Code)
 	}

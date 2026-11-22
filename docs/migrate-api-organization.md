@@ -97,7 +97,7 @@ Once the new database has committed writes, do not switch back in a way that hid
 
 ## Retire legacy audit tables on an existing installation
 
-For a database already running the current request logger, stop API writers and take a verified backup before applying `db/migrations/retire-legacy-audit.sql` as the database owner. The cleanup removes only legacy request-event projections whose IDs match `audit.events` and whose `request_id` and `status_code` are both NULL. It converts surviving `http_request` entries to their recorded path, then drops `audit.events` and `audit.row_history`. Invalid paths abort the transaction. The migration does not update `audit.log_settings` or any other table.
+For a database already running the current request logger, stop API writers and take a verified backup before applying `db/migrations/retire-legacy-audit.sql` as the database owner. The cleanup removes only legacy request-event projections whose IDs match `audit.events` and whose `request_id` and `status_code` are both NULL. It converts surviving `http_request` entries to `HTTP method + space + OpenAPI path template` and copies the status code into `detail.status`, preserving the other detail fields, status column, and event ID. It then drops `audit.events` and `audit.row_history`. Missing status codes or malformed methods and paths, including paths with query strings, fragments, or control characters, abort the transaction. The migration preserves `audit.log_settings` values.
 
 Keep a rollback artifact of all three affected tables:
 

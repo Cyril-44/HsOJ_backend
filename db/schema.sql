@@ -10,7 +10,8 @@ CREATE SCHEMA IF NOT EXISTS site;
 
 
 CREATE TABLE IF NOT EXISTS audit.request_events (
- id uuid PRIMARY KEY, operation_id text NOT NULL, type text NOT NULL CHECK (type LIKE '/%'),
+ id uuid PRIMARY KEY, operation_id text NOT NULL,
+ type text NOT NULL CONSTRAINT request_events_type_operation CHECK (type ~ '^[A-Z]+ /[^[:space:][:cntrl:]?#]*$'),
  detail jsonb NOT NULL DEFAULT '{}'::jsonb, actor_id uuid,
  status_code integer, occurred_at timestamptz NOT NULL DEFAULT now(), request_id text
 );

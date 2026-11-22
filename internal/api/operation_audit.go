@@ -147,7 +147,7 @@ func (s *Server) auditOperation(next http.Handler) http.Handler {
 		if requestID == "" {
 			requestID = httpx.RequestID(r)
 		}
-		event := audit.RequestEvent{OperationID: op.OperationID, Type: op.Path, Detail: detail, ActorID: actorID, StatusCode: &statusCode, RequestID: &requestID}
+		event := audit.RequestEvent{OperationID: op.OperationID, Type: op.Method + " " + op.Path, Detail: detail, ActorID: actorID, StatusCode: &statusCode, RequestID: &requestID}
 		if err := audit.InsertRequestEvent(context.WithoutCancel(r.Context()), s.stateStore.DB, event); err != nil {
 			slog.Error("request audit insert failed", "requestId", *event.RequestID, "operationId", event.OperationID, "error", err)
 		}

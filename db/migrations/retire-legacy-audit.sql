@@ -14,8 +14,8 @@ WHERE request_event.id = legacy_event.id
   AND request_event.request_id IS NULL
   AND request_event.status_code IS NULL;
 
--- Current request events used a temporary sentinel type. Recover the path from
--- the request detail; malformed/missing paths abort this entire transaction.
+-- Current request events used a temporary sentinel type. Rebuild Type as the
+-- HTTP method and OpenAPI path template; invalid values abort this transaction.
 DO $$
 BEGIN
  IF EXISTS (
@@ -23,24 +23,28 @@ BEGIN
   FROM audit.request_events
   WHERE type = 'http_request'
     AND (
-     detail->>'path' IS NULL
-     OR detail->>'path' !~ '^/[^[:cntrl:]]*$'
+     detail->>'method' IS NULL
+     OR detail->>'method' !~ '^[A-Z]+$'
+     OR detail->>'path' IS NULL
+     OR detail->>'path' !~ '^/[^[:space:][:cntrl:]?#]*$'
+     OR status_code IS NULL
     )
  ) THEN
-  RAISE EXCEPTION 'request event contains an invalid path; legacy audit retirement aborted';
+  RAISE EXCEPTION 'request event contains an invalid method, path, or missing status; legacy audit retirement aborted';
  END IF;
 
  UPDATE audit.request_events
- SET type = detail->>'path'
+ SET type = (detail->>'method') || ' ' || (detail->>'path'),
+     detail = jsonb_set(detail, '{status}', to_jsonb(status_code), true)
  WHERE type = 'http_request';
 
- IF EXISTS (SELECT 1 FROM audit.request_events WHERE type !~ '^/[^[:cntrl:]]*$') THEN
-  RAISE EXCEPTION 'request event type is not a path; legacy audit retirement aborted';
+ IF EXISTS (SELECT 1 FROM audit.request_events WHERE type !~ '^[A-Z]+ /[^[:space:][:cntrl:]?#]*$') THEN
+  RAISE EXCEPTION 'request event type is not an HTTP operation; legacy audit retirement aborted';
  END IF;
 END $$;
 
 ALTER TABLE audit.request_events
- ADD CONSTRAINT request_events_type_path CHECK (type LIKE '/%');
+ ADD CONSTRAINT request_events_type_operation CHECK (type ~ '^[A-Z]+ /[^[:space:][:cntrl:]?#]*$');
 ALTER TABLE audit.request_events ENABLE TRIGGER immutable_request_events;
 
 DROP TABLE audit.events;

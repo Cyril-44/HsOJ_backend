@@ -64,8 +64,10 @@ func LoadSettings(ctx context.Context, db *sql.DB, defaults map[string]bool) (Se
 		return out, err
 	}
 	merged := cloneEnabled(defaults)
-	for id, enabled := range out.Enabled {
-		merged[id] = enabled
+	for id := range defaults {
+		if enabled, ok := out.Enabled[id]; ok {
+			merged[id] = enabled
+		}
 	}
 	out.Enabled = merged
 	return out, nil

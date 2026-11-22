@@ -292,9 +292,10 @@ change.
     mutations or downloads.
 
 28. Request audit logs are filtered by operation ID, actor, and date. The event
-    `type` is the OpenAPI path template; a validated client IP appears only in
-    `detail`, and recording follows the API logging switch. Business resource
-    history remains in its independent revision/history tables.
+    `type` is the HTTP method, a space, and the OpenAPI path template; a
+    validated client IP appears only in `detail`, and recording follows the API
+    logging switch. Business resource history remains in its independent
+    revision/history tables.
 
 29. Blog body history is author-only, including against administrators and
     editors who are not the author. Discussion OP/floor and blog comment history

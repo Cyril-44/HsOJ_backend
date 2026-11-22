@@ -8420,7 +8420,7 @@ components:
       properties:
         id: {type: string, format: uuid}
         operationId: {type: string}
-        type: {type: string, description: Canonical route path template from the operation catalog}
+        type: {type: string, pattern: '^[A-Z]+ /[^\s\x00-\x1F?#]*$', description: Uppercase HTTP method, one space, and canonical route path template from the operation catalog}
         actorId: {type: string, format: uuid, nullable: true, description: Absent for unauthenticated requests}
         statusCode: {type: integer, nullable: true}
         requestId: {type: string, nullable: true}
