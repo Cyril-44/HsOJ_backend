@@ -1204,7 +1204,7 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	var filter problem.ListFilter
 	if raw := r.URL.Query().Get("teamId"); raw != "" {
 		teamID, err := uuid.Parse(raw)
-		if err != nil {
+		if err != nil || teamID == uuid.Nil {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
 			return
 		}
@@ -1571,7 +1571,7 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		parsed, err := uuid.Parse(raw)
-		if err != nil {
+		if err != nil || (name == "teamId" && parsed == uuid.Nil) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid "+name, nil)
 			return
 		}
@@ -1808,6 +1808,10 @@ func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 	teamID := uuid.Nil
 	if input.TeamID != nil {
+		if *input.TeamID == uuid.Nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", map[string]any{"field": "teamId", "reason": "format"})
+			return
+		}
 		teamID = *input.TeamID
 	}
 	if !s.teamService.AllowedByDefault(u.ID, uuid.Nil, teamModel.PermSubmissionCreate) {

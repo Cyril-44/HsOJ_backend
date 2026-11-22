@@ -16,7 +16,7 @@ import (
 
 type Discussion struct {
 	ID                uuid.UUID       `json:"id"`
-	TeamID            uuid.UUID       `json:"teamId"`
+	TeamID            uuid.UUID       `json:"teamId,omitzero"`
 	AuthorID          uuid.UUID       `json:"authorId"`
 	Title             string          `json:"title"`
 	Body              string          `json:"body"`
@@ -119,9 +119,11 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.discussions[stored.ID] = stored
-	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionCreate, actor, "create", map[string]any{
-		"teamId": stored.TeamID,
-	})
+	detail := map[string]any{}
+	if stored.TeamID != uuid.Nil {
+		detail["teamId"] = stored.TeamID
+	}
+	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionCreate, actor, "create", detail)
 	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 

@@ -95,8 +95,8 @@ func TestSQLProblemSetMutations(t *testing.T) {
 	}
 	invalidGlobalTeam := doJSON(t, s, http.MethodPost, "/problem-sets", ownerToken,
 		`{"name":"Invalid global subject","description":"","isPublic":false,"teamId":"00000000-0000-0000-0000-000000000000"}`)
-	if invalidGlobalTeam.Code != http.StatusForbidden {
-		t.Fatalf("global domain accepted as team subject: %d %s", invalidGlobalTeam.Code, invalidGlobalTeam.Body.String())
+	if invalidGlobalTeam.Code != http.StatusBadRequest {
+		t.Fatalf("zero teamId accepted as team subject: %d %s", invalidGlobalTeam.Code, invalidGlobalTeam.Body.String())
 	}
 	firstProblem := makeProblem(ownerID, "set-visible-"+uuid.NewString()[:8], true)
 	secondProblem := makeProblem(ownerID, "set-visible-"+uuid.NewString()[:8], true)

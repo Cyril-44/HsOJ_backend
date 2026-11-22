@@ -67,6 +67,10 @@ func (s *Server) problemSetCreate(w http.ResponseWriter, r *http.Request) {
 	var owner any = actor.ID
 	var team any
 	if in.TeamID != nil {
+		if *in.TeamID == uuid.Nil {
+			httpx.Fail(w, r, 400, "invalid_input", "invalid teamId", nil)
+			return
+		}
 		ok, e := activeSetTeamMember(r.Context(), tx, *in.TeamID, actor.ID)
 		if e != nil {
 			httpx.Fail(w, r, 500, "database_error", "problem set unavailable", nil)

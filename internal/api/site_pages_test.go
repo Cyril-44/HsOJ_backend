@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,9 +110,9 @@ func TestSitePagesSQLReadRequiresEligibleAdminAuthor(t *testing.T) {
 		}
 	}()
 
-	insertPost := func(id uuid.UUID, author uuid.UUID, slug, visibility, moderation string, logicallyDeleted bool) {
+	insertPost := func(id uuid.UUID, author, teamID uuid.UUID, slug, visibility, moderation string, logicallyDeleted bool) {
 		t.Helper()
-		post := content.Post{ID: id, TeamID: uuid.Nil, AuthorID: author, Slug: slug, Title: "SQL " + slug, Body: "SQL body", Visibility: content.Visibility(visibility), ModerationState: content.ModerationState(moderation)}
+		post := content.Post{ID: id, TeamID: teamID, AuthorID: author, Slug: slug, Title: "SQL " + slug, Body: "SQL body", Visibility: content.Visibility(visibility), ModerationState: content.ModerationState(moderation)}
 		if logicallyDeleted {
 			deletedAt := time.Now().UTC()
 			post.DeletedAt = &deletedAt
@@ -120,23 +121,27 @@ func TestSitePagesSQLReadRequiresEligibleAdminAuthor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if teamID == uuid.Nil && strings.Contains(string(raw), `"teamId"`) {
+			t.Fatalf("sitewide post JSON must omit teamId: %s", raw)
+		}
 		if _, err := db.Exec(`INSERT INTO content.posts(parent_id,id,data,deleted_at) VALUES('', $1, $2::jsonb, NULL)`, id.String(), raw); err != nil {
 			t.Fatal(err)
 		}
 		postIDs = append(postIDs, id)
 	}
-	insertPost(adminID, adminID, "about-cn", "public", "published", false)
-	insertPost(ordinaryID, ordinaryID, "terms-of-service-cn", "public", "published", false)
+	insertPost(adminID, adminID, uuid.Nil, "about-cn", "public", "published", false)
+	insertPost(ordinaryID, ordinaryID, uuid.Nil, "terms-of-service-cn", "public", "published", false)
 	privateID := uuid.New()
-	insertPost(privateID, adminID, "privacy-policy-cn", "private", "published", false)
+	insertPost(privateID, adminID, uuid.Nil, "privacy-policy-cn", "private", "published", false)
 	hiddenID := uuid.New()
-	insertPost(hiddenID, adminID, "disclaimer-cn", "public", "published", true)
-	insertPost(uuid.New(), adminID, "about-en", "public", "hidden", false)
+	insertPost(hiddenID, adminID, uuid.Nil, "disclaimer-cn", "public", "published", true)
+	insertPost(uuid.New(), adminID, uuid.Nil, "about-en", "public", "hidden", false)
+	insertPost(uuid.New(), adminID, uuid.New(), "terms-of-service-en", "public", "published", false)
 
 	for _, tc := range []struct {
 		page string
 		code int
-	}{{"about?locale=zh-CN", http.StatusOK}, {"terms-of-service?locale=zh-CN", http.StatusNotFound}, {"privacy-policy?locale=zh-CN", http.StatusNotFound}, {"disclaimer?locale=zh-CN", http.StatusNotFound}, {"about?locale=en-US", http.StatusNotFound}} {
+	}{{"about?locale=zh-CN", http.StatusOK}, {"terms-of-service?locale=zh-CN", http.StatusNotFound}, {"privacy-policy?locale=zh-CN", http.StatusNotFound}, {"disclaimer?locale=zh-CN", http.StatusNotFound}, {"about?locale=en-US", http.StatusNotFound}, {"terms-of-service?locale=en-US", http.StatusNotFound}} {
 		record := doJSON(t, s, http.MethodGet, "/site-pages/"+tc.page, "", "")
 		if record.Code != tc.code {
 			t.Errorf("SQL page %s: got %d %s, want %d", tc.page, record.Code, record.Body.String(), tc.code)

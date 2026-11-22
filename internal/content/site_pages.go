@@ -29,12 +29,12 @@ func (s *Service) PublicSitePage(slug string) (SitePage, error) {
 			FROM content.posts AS p
 			JOIN auth.users AS u ON u.id::text = p.data->>'authorId'
 			WHERE p.data->>'slug' = $1
-			  AND p.data->>'teamId' = '00000000-0000-0000-0000-000000000000'
+			  AND p.data->>'teamId' IS NULL
 			  AND p.data->>'visibility' = 'public'
 			  AND p.data->>'moderationState' = 'published'
 			  AND p.deleted_at IS NULL
-		  AND COALESCE(p.data->>'deletedAt', '') = ''
-		  AND u.is_active = true AND u.role = 'admin'
+			  AND COALESCE(p.data->>'deletedAt', '') = ''
+			  AND u.is_active = true AND u.role = 'admin'
 			LIMIT 1`, slug).Scan(&title, &body)
 		if err == sql.ErrNoRows {
 			return SitePage{}, ErrNotFound

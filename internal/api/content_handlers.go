@@ -98,7 +98,7 @@ func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 	}
 	if raw := r.URL.Query().Get("teamId"); raw != "" {
 		id, err := uuid.Parse(raw)
-		if err != nil {
+		if err != nil || id == uuid.Nil {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
 			return
 		}
@@ -131,6 +131,10 @@ func (s *Server) createPost(w http.ResponseWriter, r *http.Request) {
 	}
 	teamID := uuid.Nil
 	if input.TeamID != nil {
+		if *input.TeamID == uuid.Nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
+			return
+		}
 		teamID = *input.TeamID
 	}
 	post, revisions, err := s.contentService.CreatePost(u.ID, content.PostInput{
@@ -542,7 +546,7 @@ func (s *Server) listDiscussions(w http.ResponseWriter, r *http.Request) {
 	}
 	if raw := r.URL.Query().Get("teamId"); raw != "" {
 		id, err := uuid.Parse(raw)
-		if err != nil {
+		if err != nil || id == uuid.Nil {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
 			return
 		}
@@ -573,6 +577,10 @@ func (s *Server) createDiscussion(w http.ResponseWriter, r *http.Request) {
 	}
 	teamID := uuid.Nil
 	if input.TeamID != nil {
+		if *input.TeamID == uuid.Nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid teamId", nil)
+			return
+		}
 		teamID = *input.TeamID
 	}
 	discussion, revisions, err := s.contentService.CreateDiscussion(u.ID, content.DiscussionInput{

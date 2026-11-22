@@ -1028,7 +1028,7 @@ func (s *Service) SetJoinType(domainID uuid.UUID, joinType JoinType) error {
 func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) Decision {
 	if s.db != nil {
 		var dbResult0 Decision
-		databaseError := s.runDatabase(domainID.String(), actor, false, "Authorize", "", func(rows *Service) error {
+		databaseError := s.runDatabase(databaseScope(domainID), actor, false, "Authorize", "", func(rows *Service) error {
 			dbResult0 = rows.Authorize(actor, domainID, permission)
 			return nil
 		})
@@ -1100,7 +1100,7 @@ func resolveDefaultFacts(global Override, role Role, member bool, isAdmin func()
 func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) bool {
 	if s.db != nil {
 		var dbResult0 bool
-		databaseError := s.runDatabase(domainID.String(), actor, false, "Authorized", "", func(rows *Service) error {
+		databaseError := s.runDatabase(databaseScope(domainID), actor, false, "Authorized", "", func(rows *Service) error {
 			dbResult0 = rows.Authorized(actor, domainID, permission)
 			return nil
 		})
@@ -1124,7 +1124,7 @@ func (s *Service) Authorized(actor, domainID uuid.UUID, permission Permission) b
 func (s *Service) AllowedByDefault(actor, domainID uuid.UUID, permission Permission) bool {
 	if s.db != nil {
 		var dbResult0 bool
-		databaseError := s.runDatabase(domainID.String(), actor, false, "AllowedByDefault", "", func(rows *Service) error {
+		databaseError := s.runDatabase(databaseScope(domainID), actor, false, "AllowedByDefault", "", func(rows *Service) error {
 			dbResult0 = rows.AllowedByDefault(actor, domainID, permission)
 			return nil
 		})
@@ -1234,7 +1234,7 @@ func (s *Service) BatchUpdatePermissions(actor, domainID uuid.UUID, scope string
 	if s.db != nil {
 		var dbResult0 []OverrideView
 		var dbResult1 error
-		databaseError := s.runDatabase(domainID.String(), actor, true, "BatchUpdatePermissions", reason, func(rows *Service) error {
+		databaseError := s.runDatabase(databaseScope(domainID), actor, true, "BatchUpdatePermissions", reason, func(rows *Service) error {
 			dbResult0, dbResult1 = rows.BatchUpdatePermissions(actor, domainID, scope, updates, reason)
 			return dbResult1
 		})
@@ -1389,7 +1389,7 @@ func codesForMask(mask Permission) []string {
 func (s *Service) OverridesFor(domainID, userID uuid.UUID, global bool) OverrideView {
 	if s.db != nil {
 		var dbResult0 OverrideView
-		databaseError := s.runDatabase(domainID.String(), uuid.Nil, false, "OverridesFor", "", func(rows *Service) error {
+		databaseError := s.runDatabase(databaseScope(domainID), uuid.Nil, false, "OverridesFor", "", func(rows *Service) error {
 			dbResult0 = rows.OverridesFor(domainID, userID, global)
 			return nil
 		})
@@ -1419,7 +1419,7 @@ func (s *Service) OverridesFor(domainID, userID uuid.UUID, global bool) Override
 func (s *Service) SiteOverridesFor(userID uuid.UUID) OverrideView {
 	if s.db != nil {
 		var result OverrideView
-		if err := s.runDatabase("", uuid.Nil, false, "SiteOverridesFor", "", func(rows *Service) error {
+		if err := s.runDatabase(siteDatabaseScope, uuid.Nil, false, "SiteOverridesFor", "", func(rows *Service) error {
 			result = rows.SiteOverridesFor(userID)
 			return nil
 		}); err != nil {

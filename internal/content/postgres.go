@@ -12,7 +12,7 @@ import (
 
 type replyRow struct {
 	Reply    Reply     `json:"reply"`
-	TeamID   uuid.UUID `json:"teamId"`
+	TeamID   uuid.UUID `json:"teamId,omitzero"`
 	TargetID uuid.UUID `json:"targetId"`
 }
 

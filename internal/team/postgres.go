@@ -25,6 +25,15 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 	return nil
 }
 
+const siteDatabaseScope = "site"
+
+func databaseScope(teamID uuid.UUID) string {
+	if teamID == uuid.Nil {
+		return siteDatabaseScope
+	}
+	return teamID.String()
+}
+
 // Assemble only the rows needed for this operation. The indexes belong to
 // this call and are discarded; the Service retains repositories and wiring.
 func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
@@ -60,92 +69,94 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		next.teams[d.ID] = &d
 		return nil
 	}
-	if err := load("team.teams", scope, loadTeam); err != nil {
-		return err
-	}
-	if err := load("contest.contests", scope, func(row store.Row) error {
-		c, err := store.DecodeRow[Contest](row)
-		if err != nil {
+	if scope != siteDatabaseScope {
+		if err := load("team.teams", scope, loadTeam); err != nil {
 			return err
 		}
-		next.contests[c.ID] = &c
-		next.bySlug[c.Slug] = c.ID
-		return nil
-	}); err != nil {
-		return err
-	}
-	domainScopes := []string{scope}
-	if scope != "" {
-		if id, err := uuid.Parse(scope); err == nil {
-			if c := next.contests[id]; c != nil && c.TeamID.String() != scope {
-				domainScopes = append(domainScopes, c.TeamID.String())
-				if err := load("team.teams", c.TeamID.String(), loadTeam); err != nil {
-					return err
+		if err := load("contest.contests", scope, func(row store.Row) error {
+			c, err := store.DecodeRow[Contest](row)
+			if err != nil {
+				return err
+			}
+			next.contests[c.ID] = &c
+			next.bySlug[c.Slug] = c.ID
+			return nil
+		}); err != nil {
+			return err
+		}
+		domainScopes := []string{scope}
+		if scope != "" {
+			if id, err := uuid.Parse(scope); err == nil {
+				if c := next.contests[id]; c != nil && c.TeamID != uuid.Nil && c.TeamID.String() != scope {
+					domainScopes = append(domainScopes, c.TeamID.String())
+					if err := load("team.teams", c.TeamID.String(), loadTeam); err != nil {
+						return err
+					}
 				}
 			}
 		}
-	}
-	for _, domainScope := range domainScopes {
-		for _, table := range []string{"team.members", "team.blacklists", "team.invites", "team.join_requests", "team.user_overrides"} {
-			if err := load(table, domainScope, func(row store.Row) error {
-				id, err := uuid.Parse(row.ID)
-				if table != "team.invites" && err != nil {
+		for _, domainScope := range domainScopes {
+			for _, table := range []string{"team.members", "team.blacklists", "team.invites", "team.join_requests", "team.user_overrides"} {
+				if err := load(table, domainScope, func(row store.Row) error {
+					id, err := uuid.Parse(row.ID)
+					if table != "team.invites" && err != nil {
+						return err
+					}
+					parent := uuid.Nil
+					if row.Parent != "" {
+						parent, err = uuid.Parse(row.Parent)
+						if err != nil {
+							return err
+						}
+					}
+					switch table {
+					case "team.members":
+						if next.members[parent] == nil {
+							next.members[parent] = map[uuid.UUID]Role{}
+						}
+						value, err := store.DecodeRow[Role](row)
+						if err != nil {
+							return err
+						}
+						next.members[parent][id] = value
+					case "team.blacklists":
+						if next.blacklists[parent] == nil {
+							next.blacklists[parent] = map[uuid.UUID]BlacklistEntry{}
+						}
+						value, err := store.DecodeRow[BlacklistEntry](row)
+						if err != nil {
+							return err
+						}
+						next.blacklists[parent][id] = value
+					case "team.invites":
+						if next.invites[parent] == nil {
+							next.invites[parent] = map[string]struct{}{}
+						}
+						next.invites[parent][row.ID] = struct{}{}
+					case "team.join_requests":
+						if next.joinRequests[parent] == nil {
+							next.joinRequests[parent] = map[uuid.UUID]*JoinRequest{}
+						}
+						value, err := store.DecodeRow[JoinRequest](row)
+						if err != nil {
+							return err
+						}
+						next.joinRequests[parent][id] = &value
+					case "team.user_overrides":
+						if next.teamOverrides[parent] == nil {
+							next.teamOverrides[parent] = map[uuid.UUID]Override{}
+						}
+						value, err := store.DecodeRow[Override](row)
+						if err != nil {
+							return err
+						}
+						next.teamOverrides[parent][id] = value
+
+					}
+					return nil
+				}); err != nil {
 					return err
 				}
-				parent := uuid.Nil
-				if row.Parent != "" {
-					parent, err = uuid.Parse(row.Parent)
-					if err != nil {
-						return err
-					}
-				}
-				switch table {
-				case "team.members":
-					if next.members[parent] == nil {
-						next.members[parent] = map[uuid.UUID]Role{}
-					}
-					value, err := store.DecodeRow[Role](row)
-					if err != nil {
-						return err
-					}
-					next.members[parent][id] = value
-				case "team.blacklists":
-					if next.blacklists[parent] == nil {
-						next.blacklists[parent] = map[uuid.UUID]BlacklistEntry{}
-					}
-					value, err := store.DecodeRow[BlacklistEntry](row)
-					if err != nil {
-						return err
-					}
-					next.blacklists[parent][id] = value
-				case "team.invites":
-					if next.invites[parent] == nil {
-						next.invites[parent] = map[string]struct{}{}
-					}
-					next.invites[parent][row.ID] = struct{}{}
-				case "team.join_requests":
-					if next.joinRequests[parent] == nil {
-						next.joinRequests[parent] = map[uuid.UUID]*JoinRequest{}
-					}
-					value, err := store.DecodeRow[JoinRequest](row)
-					if err != nil {
-						return err
-					}
-					next.joinRequests[parent][id] = &value
-				case "team.user_overrides":
-					if next.teamOverrides[parent] == nil {
-						next.teamOverrides[parent] = map[uuid.UUID]Override{}
-					}
-					value, err := store.DecodeRow[Override](row)
-					if err != nil {
-						return err
-					}
-					next.teamOverrides[parent][id] = value
-
-				}
-				return nil
-			}); err != nil {
-				return err
 			}
 		}
 	}
@@ -167,38 +178,40 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	}); err != nil {
 		return err
 	}
-	participantScopes := []string{""}
-	if scope != "" {
-		participantScopes = nil
-		for id := range next.contests {
-			participantScopes = append(participantScopes, id.String())
+	if scope != siteDatabaseScope {
+		participantScopes := []string{""}
+		if scope != "" {
+			participantScopes = nil
+			for id := range next.contests {
+				participantScopes = append(participantScopes, id.String())
+			}
 		}
-	}
-	for _, participantScope := range participantScopes {
-		if err := load("contest.participants", participantScope, func(row store.Row) error {
-			id, err := uuid.Parse(row.ID)
-			if err != nil {
+		for _, participantScope := range participantScopes {
+			if err := load("contest.participants", participantScope, func(row store.Row) error {
+				id, err := uuid.Parse(row.ID)
+				if err != nil {
+					return err
+				}
+				parent, err := uuid.Parse(row.Parent)
+				if err != nil {
+					return err
+				}
+				value, err := store.DecodeRow[bool](row)
+				if err != nil {
+					return err
+				}
+				if next.participants[parent] == nil {
+					next.participants[parent] = map[uuid.UUID]bool{}
+				}
+				next.participants[parent][id] = value
+				return nil
+			}); err != nil {
 				return err
 			}
-			parent, err := uuid.Parse(row.Parent)
-			if err != nil {
-				return err
-			}
-			value, err := store.DecodeRow[bool](row)
-			if err != nil {
-				return err
-			}
-			if next.participants[parent] == nil {
-				next.participants[parent] = map[uuid.UUID]bool{}
-			}
-			next.participants[parent][id] = value
-			return nil
-		}); err != nil {
+		}
+		if err := s.loadContestACL(u.Tx, next, actor); err != nil {
 			return err
 		}
-	}
-	if err := s.loadContestACL(u.Tx, next, actor); err != nil {
-		return err
 	}
 	if err := run(next); err != nil {
 		return err

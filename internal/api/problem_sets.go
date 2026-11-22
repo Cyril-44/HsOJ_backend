@@ -105,7 +105,7 @@ func (s *Server) problemSets(w http.ResponseWriter, r *http.Request) {
 	var team any
 	if raw := strings.TrimSpace(r.URL.Query().Get("teamId")); raw != "" {
 		id, e := uuid.Parse(raw)
-		if e != nil {
+		if e != nil || id == uuid.Nil {
 			httpx.Fail(w, r, 400, "invalid_input", "invalid teamId", nil)
 			return
 		}

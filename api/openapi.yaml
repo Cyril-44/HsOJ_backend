@@ -10834,10 +10834,10 @@ components:
       enum: [published, hidden, removed]
     Post:
       type: object
-      required: [id, teamId, authorId, slug, title, body, visibility, moderationState, isPinned, commentsLocked, revisionNo, commentCount, createdAt, updatedAt]
+      required: [id, authorId, slug, title, body, visibility, moderationState, isPinned, commentsLocked, revisionNo, commentCount, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
-        teamId: {type: string, format: uuid}
+        teamId: {type: string, format: uuid, description: Present only for team-owned posts.}
         authorId: {type: string, format: uuid}
         slug: {type: string}
         title: {type: string}
@@ -10855,10 +10855,10 @@ components:
         updatedAt: {type: string, format: date-time}
     PostListItem:
       type: object
-      required: [id, teamId, authorId, slug, title, visibility, moderationState, isPinned, commentsLocked, createdAt, updatedAt]
+      required: [id, authorId, slug, title, visibility, moderationState, isPinned, commentsLocked, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
-        teamId: {type: string, format: uuid}
+        teamId: {type: string, format: uuid, description: Present only for team-owned posts.}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
         slug: {type: string}
@@ -11071,10 +11071,10 @@ components:
         reason: {type: string, maxLength: 2048}
     Discussion:
       type: object
-      required: [id, teamId, authorId, title, body, isLocked, isPinned, moderationState, revisionNo, floorCount, createdAt, updatedAt]
+      required: [id, authorId, title, body, isLocked, isPinned, moderationState, revisionNo, floorCount, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
-        teamId: {type: string, format: uuid}
+        teamId: {type: string, format: uuid, description: Present only for team-owned discussions.}
         authorId: {type: string, format: uuid}
         title: {type: string}
         body: {type: string, description: Markdown OP}
@@ -11089,10 +11089,10 @@ components:
         updatedAt: {type: string, format: date-time}
     DiscussionListItem:
       type: object
-      required: [id, teamId, authorId, title, isLocked, isPinned, moderationState, floorCount, createdAt, updatedAt]
+      required: [id, authorId, title, isLocked, isPinned, moderationState, floorCount, createdAt, updatedAt]
       properties:
         id: {type: string, format: uuid}
-        teamId: {type: string, format: uuid}
+        teamId: {type: string, format: uuid, description: Present only for team-owned discussions.}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
         title: {type: string}
@@ -11178,7 +11178,7 @@ components:
       required: [title, body]
       additionalProperties: false
       properties:
-        teamId: {type: string, description: "Omitted, `0` or the zero UUID = root domain (normalized to the zero UUID); a user UUID = that user's personal domain (discussions forbidden); a team UUID = team"}
+        teamId: {type: string, format: uuid, description: Omitted for sitewide content; otherwise the owning team UUID.}
         title: {type: string, minLength: 1, maxLength: 200}
         body: {type: string, minLength: 1, maxLength: 65536, description: Markdown OP}
     DiscussionUpdateRequest:
@@ -11522,7 +11522,6 @@ components:
       properties:
         slug: {type: string}
         title: {type: string, description: Title of the retracted revision's best-matching branch (language hint + Accept-Language, else first titled).}
-        teamId: {type: string, format: uuid}
         deletedAt: {type: string, format: date-time}
         deletedBy: {type: string, format: uuid}
         reason: {type: string, description: Reason recorded on the retracted revision.}

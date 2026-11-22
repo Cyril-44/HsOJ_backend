@@ -121,9 +121,11 @@ func (s *Service) createReplyLocked(store *replyStore, actor, teamID, targetID, 
 	store.items[stored.ID] = stored
 	store.order[targetID] = append(store.order[targetID], stored.ID)
 	store.counts[targetID]++
-	s.recordOperationLocked(store.entityType, stored.ID, "", ActionCreate, actor, "create", map[string]any{
-		"floor": stored.Floor, "teamId": teamID,
-	})
+	detail := map[string]any{"floor": stored.Floor}
+	if teamID != uuid.Nil {
+		detail["teamId"] = teamID
+	}
+	s.recordOperationLocked(store.entityType, stored.ID, "", ActionCreate, actor, "create", detail)
 	return stored.view(s.names), nil
 }
 

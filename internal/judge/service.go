@@ -135,7 +135,7 @@ type Submission struct {
 	Temporary         bool              `json:"temporary,omitempty"`
 	ID                uuid.UUID         `json:"id"`
 	UserID            uuid.UUID         `json:"userId"`
-	TeamID            uuid.UUID         `json:"teamId,omitempty"`
+	TeamID            uuid.UUID         `json:"teamId,omitzero"`
 	ContestID         uuid.UUID         `json:"contestId,omitempty"`
 	ProblemID         uuid.UUID         `json:"problemId"`
 	ProblemSlug       string            `json:"problemSlug"`

@@ -125,7 +125,7 @@ func TestFixBatchPermissionsSparsePayload(t *testing.T) {
 	}
 }
 
-// Omitted teamId creates personal content and obsolete domainId is rejected.
+// Omitted teamId creates sitewide content without a teamId field, and zero teamId or obsolete domainId is rejected.
 func TestFixOptionalTeamIdAndRejectLegacyDomainId(t *testing.T) {
 	s := fixServer(t)
 	_, token := fixUser(t, s, "fix-spelling@hsoj.local")
@@ -133,15 +133,33 @@ func TestFixOptionalTeamIdAndRejectLegacyDomainId(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer "+token)
 	record := httptest.NewRecorder()
 	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"teamId":"00000000-0000-0000-0000-000000000000"`) {
-		t.Fatalf("omitted teamId should mean personal content: %d %s", record.Code, record.Body.String())
+	if record.Code != http.StatusCreated || strings.Contains(record.Body.String(), `"teamId"`) {
+		t.Fatalf("omitted teamId should create sitewide content without teamId: %d %s", record.Code, record.Body.String())
 	}
-	request = httptest.NewRequest(http.MethodPost, "/blogs", strings.NewReader(`{"teamId":"00000000-0000-0000-0000-000000000000","domainId":"00000000-0000-0000-0000-000000000000","slug":"legacy-domain-field","title":"S","body":"m"}`))
-	request.Header.Set("Authorization", "Bearer "+token)
-	record = httptest.NewRecorder()
-	s.Router().ServeHTTP(record, request)
-	if record.Code != http.StatusBadRequest {
-		t.Fatalf("obsolete domainId accepted: %d %s", record.Code, record.Body.String())
+	disc := doJSON(t, s, http.MethodPost, "/discussions", token, `{"title":"Site discussion","body":"body"}`)
+	if disc.Code != http.StatusCreated || strings.Contains(disc.Body.String(), `"teamId"`) {
+		t.Fatalf("omitted teamId should create sitewide discussion without teamId: %d %s", disc.Code, disc.Body.String())
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/blogs", `{"teamId":"00000000-0000-0000-0000-000000000000","slug":"zero-team-id","title":"S","body":"m"}`},
+		{http.MethodPost, "/blogs", `{"domainId":"00000000-0000-0000-0000-000000000000","slug":"legacy-domain-field","title":"S","body":"m"}`},
+		{http.MethodGet, "/blogs?teamId=00000000-0000-0000-0000-000000000000", ""},
+		{http.MethodPost, "/discussions", `{"teamId":"00000000-0000-0000-0000-000000000000","title":"Zero","body":"m"}`},
+		{http.MethodGet, "/discussions?teamId=00000000-0000-0000-0000-000000000000", ""},
+		{http.MethodGet, "/problems?teamId=00000000-0000-0000-0000-000000000000", ""},
+		{http.MethodGet, "/submissions?teamId=00000000-0000-0000-0000-000000000000", ""},
+		{http.MethodPost, "/submissions", `{"problemSlug":"missing","language":"cpp/17","source":"int main(){}","teamId":"00000000-0000-0000-0000-000000000000"}`},
+		{http.MethodGet, "/contests?teamId=00000000-0000-0000-0000-000000000000", ""},
+		{http.MethodGet, "/problem-sets?teamId=00000000-0000-0000-0000-000000000000", ""},
+	} {
+		record = doJSON(t, s, tc.method, tc.path, token, tc.body)
+		if record.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s (%s): got %d %s, want 400", tc.method, tc.path, tc.body, record.Code, record.Body.String())
+		}
 	}
 }
 

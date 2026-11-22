@@ -195,7 +195,7 @@ func optionalReason(reason string) bool { return len(strings.TrimSpace(reason)) 
 
 type Post struct {
 	ID                uuid.UUID       `json:"id"`
-	TeamID            uuid.UUID       `json:"teamId"`
+	TeamID            uuid.UUID       `json:"teamId,omitzero"`
 	AuthorID          uuid.UUID       `json:"authorId"`
 	Slug              string          `json:"slug"`
 	Title             string          `json:"title"`
@@ -356,9 +356,11 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 	}
 	s.posts[stored.ID] = stored
 	s.postBySlug[input.Slug] = stored.ID
-	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionCreate, actor, "create", map[string]any{
-		"visibility": stored.Visibility, "teamId": stored.TeamID,
-	})
+	detail := map[string]any{"visibility": stored.Visibility}
+	if stored.TeamID != uuid.Nil {
+		detail["teamId"] = stored.TeamID
+	}
+	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionCreate, actor, "create", detail)
 	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
 }
 
