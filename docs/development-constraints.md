@@ -91,9 +91,12 @@ change.
 
    Publish all subtasks of a submission together. Workers schedule individual
    test cases across subtasks and submissions within one configured global
-   execution/CPU budget; compilation shares that budget. Subtask scoring modes
-   and dependencies affect API score aggregation only, never execution order or
-   whether a case runs. Preserve original case numbers and per-case progress.
+   execution/CPU budget; compilation shares that budget. Workers may skip
+   unstarted cases after a judged zero in a Min group or a confirmed
+   prerequisite failure. Running cases finish normally and unresolved
+   prerequisites do not block scheduling. The API owns final aggregation.
+   Every prerequisite case must be accepted with 100% before weighting.
+   Preserve original case numbers and per-case progress.
 
 10. Store immutable objects in the configured private MinIO bucket under
     `<uuid>` only. Categories, virtual paths and versions live in PostgreSQL. Every public file

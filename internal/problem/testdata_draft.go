@@ -383,10 +383,6 @@ func draftAssetPresent(asset Asset) bool {
 	return asset.FileID != uuid.Nil || strings.TrimSpace(asset.Text) != ""
 }
 
-// validateDraftGroupDependencies enforces the multi-dependency contract:
-// every referenced name must exist in the same revision, self-dependencies
-// and dependency cycles are rejected.  Blank names are ignored (empty
-// array = no dependencies).
 // validateDraftGroupDependencies 只校验引用存在与去重；循环依赖是合法的
 // ——计分侧把依赖图缩点成强连通分量（SCC），分量内一点挂掉整环挂掉、
 // 环外下游随之挂掉（见 judge/scoring.go 的聚合）。

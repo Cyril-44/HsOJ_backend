@@ -118,7 +118,7 @@ type Test struct {
 	// job 级。Worker 严格校验任务字段，协议变更需同步发布。
 	Limits *Limits `json:"limits,omitempty"`
 	// Group identifies the subtask for fair case scheduling. Scoring and
-	// dependencies are metadata; only API aggregation applies these policies.
+	// dependencies let the Worker skip known no-credit cases before they start.
 	Group     int    `json:"group,omitempty"`
 	Scoring   string `json:"scoring,omitempty"`
 	DependsOn []int  `json:"depends_on,omitempty"`

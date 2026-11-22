@@ -103,8 +103,9 @@ type SubmissionRevision struct {
 	ExpectedCaseIDs []string            `json:"-"`
 	Progress        *SubmissionProgress `json:"progress,omitempty"`
 	scoreMeta       *scoreSnapshot      `json:"-"`
-	CreatedAt       time.Time           `json:"createdAt"`
-	FinishedAt      *time.Time          `json:"finishedAt,omitempty"`
+	partialCases    map[string]bool
+	CreatedAt       time.Time  `json:"createdAt"`
+	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
 }
 
 type CaseRecord struct {
@@ -1149,7 +1150,13 @@ func (s *Service) ApplyResult(result JobResult) error {
 				casePoints[record.CaseID] = record.Score
 				caseVerdicts[record.CaseID] = record.VerdictCode
 			}
-			subtasks := aggregateSubtasks(snapshot, casePoints, caseVerdicts)
+			partialCases := map[string]bool{}
+			for _, report := range result.CaseResults {
+				if VerdictCode(report.Verdict) == "accepted" && report.Score < 100 {
+					partialCases[report.CaseID] = true
+				}
+			}
+			subtasks := aggregateSubtasks(snapshot, casePoints, caseVerdicts, partialCases)
 			stored.revisions[i].SubtaskResults = subtasks
 			// Headline score: Σ subtask points under the pinned snapshot,
 			// so score and maxScore stay self-consistent even for custom
@@ -1179,6 +1186,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 			}
 		}
 		stored.revisions[i].FinishedAt = &now
+		stored.revisions[i].partialCases = nil
 		if progress := stored.revisions[i].Progress; progress != nil {
 			finished := *progress
 			finished.Phase, finished.Completed = "finished", finished.Total
@@ -1510,8 +1518,8 @@ func buildJob(ctx context.Context, objects ObjectStore, storage StorageEndpoint,
 		}
 	}
 	baseLimits := job.Limits
-	// Include every subtask in the same batch. The stable ordering is only for
-	// case numbering; Worker schedules cases independently of dependencies.
+	// Include every subtask in the same batch. The stable ordering fixes case
+	// numbering; the Worker need not wait for prerequisites before starting.
 	for _, group := range topoOrderGroups(testdata.Groups) {
 		// 组级时空覆盖（0 = 继承题目修订）；同一组内所有测试点共用。
 		groupLimits := baseLimits
@@ -2027,13 +2035,18 @@ func (s *Service) caseRecordsFromResultLocked(submissionID uuid.UUID, snapshot *
 	out := make([]CaseRecord, 0, len(results))
 	for _, result := range results {
 		checkerMessage := result.CheckerMessage
-		if code := VerdictCode(result.Verdict); code == "compile_error" || code == "system_error" || code == "uke" {
+		code := VerdictCode(result.Verdict)
+		if code == "compile_error" || code == "system_error" || code == "uke" {
 			checkerMessage = ""
+		}
+		status := statusFromVerdict(result.Verdict)
+		if code == "skipped" {
+			status = SubmissionStatusDone
 		}
 		record := CaseRecord{
 			CaseID: result.CaseID, CaseNo: result.CaseNo,
-			Status:  string(statusFromVerdict(result.Verdict)),
-			Verdict: normalizeVerdict(result.Verdict), VerdictCode: VerdictCode(result.Verdict),
+			Status:  string(status),
+			Verdict: normalizeVerdict(result.Verdict), VerdictCode: code,
 			Score:  result.Score,
 			TimeMS: result.TimeMS, WallTimeMS: result.WallTimeMS, MemoryKB: result.PeakMemoryKB,
 			StageATimeMS: result.StageATimeMS, StageBTimeMS: result.StageBTimeMS,

@@ -9764,8 +9764,9 @@ components:
         dependencyGroupNames:
           type: array
           description: |
-            Subtasks this group depends on; all must be fully accepted
-            before this group scores.  Cycles (A↔B) and self-dependencies
+            Every case in each prerequisite group must be accepted with
+            an unweighted score of 100% for this group to earn points.
+            Cycles (A↔B) and self-dependencies
             are legal: the dependency graph is condensed into strongly
             connected components — one failed member zeroes the whole
             component and everything downstream of it.  Every name must
@@ -10068,7 +10069,7 @@ components:
       properties:
         caseId: {type: string}
         caseNo: {type: integer, minimum: 1}
-        status: {type: string, enum: [queued, running, done]}
+        status: {type: string, enum: [queued, running, done], description: Skipped cases are done and carry a skipped verdict.}
         verdict: {type: string}
         verdictCode: {$ref: '#/components/schemas/SubmissionVerdict'}
         score: {type: number}
@@ -10135,16 +10136,16 @@ components:
           description: |
             Subtask (test-group) score aggregation computed server-side from
             the group scoring type (sum adds every case; group_min is
-            all-or-nothing: maxScore x the weakest case's percentage — 0
-            unless every case reaches full marks).  score and
+            maxScore times the weakest case's percentage). score and
             maxScore are in points of the submission's maxScore (Σ subtask
             maxima — the group scores configured on the testdata draft).  The
             aggregation is pinned to the testdata revision the submission was
             judged under; later testdata edits never rewrite history.
-            All subtasks are dispatched together and every case executes
-            independently. Dependencies gate server-side subtask scoring only:
-            an unsatisfied dependency yields zero and dependency_failed while
-            retaining each case's actual verdict, metrics and output.
+            All subtasks are dispatched together. The worker may skip unstarted
+            cases after a Min group reaches zero or after a confirmed
+            prerequisite failure. A group with a failed dependency has zero
+            points and verdict dependency_failed. Cases already running retain
+            their actual verdict, metrics and output.
           items:
             type: object
             required: [name, score, maxScore]

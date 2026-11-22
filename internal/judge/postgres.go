@@ -23,6 +23,7 @@ type revisionRow struct {
 	Revision        SubmissionRevision `json:"revision"`
 	ExpectedCaseIDs []string           `json:"expectedCaseIds"`
 	ScoreMeta       *scoreSnapshot     `json:"scoreMeta"`
+	PartialCases    map[string]bool    `json:"partialCases,omitempty"`
 }
 type requestRow struct {
 	Key    string
@@ -133,6 +134,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 				}
 				value.Revision.ExpectedCaseIDs = value.ExpectedCaseIDs
 				value.Revision.scoreMeta = value.ScoreMeta
+				value.Revision.partialCases = value.PartialCases
 				submission.revisions = append(submission.revisions, value.Revision)
 			case "judge.jobs":
 				jobID, err := uuid.Parse(row.ID)
@@ -188,7 +190,10 @@ func (s *Service) databaseRows() []store.Row {
 	for id, value := range s.items {
 		add("judge.submissions", "", id.String(), submissionRow{SharingHistory: value.sharingHistory, Temporary: value.temporary, Submission: value.Submission, Source: value.source, PartnerSource: value.partnerSource, Answers: value.answers})
 		for _, revision := range value.revisions {
-			add("judge.revisions", id.String(), revision.ID.String(), revisionRow{revision, revision.ExpectedCaseIDs, revision.scoreMeta})
+			add("judge.revisions", id.String(), revision.ID.String(), revisionRow{
+				Revision: revision, ExpectedCaseIDs: revision.ExpectedCaseIDs,
+				ScoreMeta: revision.scoreMeta, PartialCases: revision.partialCases,
+			})
 		}
 		for jobID := range value.jobs {
 			add("judge.jobs", id.String(), jobID.String(), id.String())

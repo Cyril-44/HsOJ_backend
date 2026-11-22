@@ -112,6 +112,7 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 		}
 		if r.Progress == nil || event.Phase == ProgressCompiling {
 			r.CaseResults = make([]CaseRecord, len(r.ExpectedCaseIDs))
+			r.partialCases = nil
 			for j, id := range r.ExpectedCaseIDs {
 				record := CaseRecord{CaseID: id, CaseNo: j + 1, Status: "queued", Verdict: "queued", VerdictCode: "pending"}
 				if r.scoreMeta != nil {
@@ -150,6 +151,14 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 				record.TimeMS, record.WallTimeMS, record.MemoryKB = c.TimeMS, c.WallTimeMS, c.MemoryKB
 				record.StageATimeMS, record.StageBTimeMS = c.StageATimeMS, c.StageBTimeMS
 				record.Score = c.Score
+				if r.scoreMeta != nil && record.VerdictCode == "accepted" && c.Score < 100 {
+					if r.partialCases == nil {
+						r.partialCases = make(map[string]bool)
+					}
+					r.partialCases[c.CaseID] = true
+				} else {
+					delete(r.partialCases, c.CaseID)
+				}
 				if record.MaxScore != nil {
 					record.Score = *record.MaxScore * c.Score / 100
 				}
@@ -173,7 +182,7 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 		if r.scoreMeta != nil {
 			max := r.scoreMeta.TotalMax
 			r.MaxScore = &max
-			r.SubtaskResults = aggregateSubtasks(r.scoreMeta, points, verdicts)
+			r.SubtaskResults = aggregateSubtasks(r.scoreMeta, points, verdicts, r.partialCases)
 			r.Score = 0
 			for _, g := range r.SubtaskResults {
 				r.Score += g.Score

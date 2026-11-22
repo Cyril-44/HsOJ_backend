@@ -336,14 +336,17 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 // percentages (0-100); casePoints carries the points they convert to under
 // the pinned snapshot.  group_min is all-or-nothing: the subtask earns
 // maxScore × the weakest case's percentage (0 unless every case passes).
-func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, caseVerdicts map[string]string) []SubtaskResult {
+// partialCases records AC scores below 100% before conversion to weighted points.
+func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, caseVerdicts map[string]string, partialCases map[string]bool) []SubtaskResult {
 	if snapshot == nil {
 		return nil
 	}
 	out := make([]SubtaskResult, 0, len(snapshot.Groups))
-	for _, group := range snapshot.Groups {
+	nonFull := make([]bool, len(snapshot.Groups))
+	for i, group := range snapshot.Groups {
 		result := SubtaskResult{Name: group.Name, Ordinal: group.Ordinal, MaxScore: group.MaxScore, VerdictCode: "accepted"}
 		minPercent := -1.0
+		pending := false
 		for _, caseID := range group.CaseIDs {
 			points := caseScores[caseID]
 			result.Score += points
@@ -354,9 +357,22 @@ func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, c
 			if minPercent < 0 || percent < minPercent {
 				minPercent = percent
 			}
-			if verdict := caseVerdicts[caseID]; verdict != "" && verdict != "accepted" && result.VerdictCode == "accepted" {
-				result.VerdictCode = verdict
+			switch verdict := caseVerdicts[caseID]; verdict {
+			case "", "pending":
+				pending = true
+			case "accepted":
+				nonFull[i] = nonFull[i] || partialCases[caseID]
+			case "skipped":
+				nonFull[i] = true
+			default:
+				nonFull[i] = true
+				if result.VerdictCode == "accepted" {
+					result.VerdictCode = verdict
+				}
 			}
+		}
+		if pending && result.VerdictCode == "accepted" {
+			result.VerdictCode = "pending"
 		}
 		if group.ScoringType == "group_min" {
 			result.Score = group.MaxScore * minPercent / 100
@@ -366,30 +382,39 @@ func aggregateSubtasks(snapshot *scoreSnapshot, caseScores map[string]float64, c
 		}
 		out = append(out, result)
 	}
-	// Dependency gating（缩点语义）：依赖图按强连通分量（SCC）理解——
-	// 分量内任一成员未全对，整环清零为 dependency_failed；环外下游沿依赖
-	// 边级联清零。fixpoint 循环天然实现该语义：失败沿依赖边传播至不动点，
-	// 环上成员互相拉挂，无需显式 Tarjan。
-	index := map[string]int{}
+	// An observed non-full result invalidates all dependents, including any
+	// cycle containing the failed group. Pending cases do not prove failure.
+	index := make(map[string]int, len(snapshot.Groups))
 	for i, group := range snapshot.Groups {
 		index[group.Name] = i
 	}
-	gated := make([]bool, len(out))
-	for changed := true; changed; {
-		changed = false
-		for i, group := range snapshot.Groups {
-			if gated[i] {
-				continue
+	dependents := make([][]int, len(out))
+	markBlocked := func(i int) {
+		out[i].Score = 0
+		out[i].VerdictCode = "dependency_failed"
+	}
+	for i, group := range snapshot.Groups {
+		for _, dep := range group.DependencyNames {
+			if j, ok := index[dep]; ok {
+				dependents[j] = append(dependents[j], i)
+			} else {
+				markBlocked(i)
+				nonFull[i] = true
 			}
-			for _, dep := range group.DependencyNames {
-				j, ok := index[dep]
-				if !ok || gated[j] || out[j].VerdictCode != "accepted" {
-					out[i].Score = 0
-					out[i].VerdictCode = "dependency_failed"
-					gated[i] = true
-					changed = true
-					break
-				}
+		}
+	}
+	var failed []int
+	for i, bad := range nonFull {
+		if bad {
+			failed = append(failed, i)
+		}
+	}
+	for head := 0; head < len(failed); head++ {
+		for _, child := range dependents[failed[head]] {
+			markBlocked(child)
+			if !nonFull[child] {
+				nonFull[child] = true
+				failed = append(failed, child)
 			}
 		}
 	}
