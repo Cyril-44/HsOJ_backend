@@ -153,6 +153,38 @@ func TestBlogHTTPFlow(t *testing.T) {
 	_ = authorID
 }
 
+func TestBlogVisibilityStrictContract(t *testing.T) {
+	s := contentTestServer(t)
+	ownerID, ownerToken := registerContentUser(t, s, "vis-owner@example.com")
+	memberID, memberToken := registerContentUser(t, s, "vis-member@example.com")
+	team, err := s.teamService.CreateTeam(ownerID, teamModel.TeamInput{Name: "Visibility Team", JoinType: teamModel.JoinOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.teamService.JoinByUUID(memberID, team.ID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if record := doJSON(t, s, http.MethodPost, "/blogs", ownerToken,
+		`{"teamId":"`+team.ID.String()+`","slug":"legacy-vis","title":"Legacy","body":"body","visibility":"domain"}`); record.Code != http.StatusBadRequest {
+		t.Fatalf("legacy visibility=domain on create must return 400: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodPost, "/blogs", ownerToken,
+		`{"teamId":"`+team.ID.String()+`","slug":"team-vis","title":"Team post","body":"body","visibility":"team"}`); record.Code != http.StatusCreated || !strings.Contains(record.Body.String(), `"visibility":"team"`) {
+		t.Fatalf("create team blog: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/blogs?visibility=team", memberToken, ""); record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"slug":"team-vis"`) {
+		t.Fatalf("filter team blogs: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodGet, "/blogs?visibility=domain", memberToken, ""); record.Code != http.StatusBadRequest {
+		t.Fatalf("legacy visibility=domain filter must return 400: %d %s", record.Code, record.Body.String())
+	}
+	if record := doJSON(t, s, http.MethodPatch, "/blogs/team-vis", ownerToken,
+		`{"visibility":"domain","reason":"legacy"}`); record.Code != http.StatusBadRequest {
+		t.Fatalf("legacy visibility=domain on patch must return 400: %d %s", record.Code, record.Body.String())
+	}
+}
+
 func TestBlogCommentsSearchAndSortHTTP(t *testing.T) {
 	s := contentTestServer(t)
 	_, authorToken := registerContentUser(t, s, "author@example.com")

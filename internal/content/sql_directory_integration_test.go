@@ -86,6 +86,10 @@ func TestSQLDirectoriesFilterBeforePagingAndPreserveACLAndPinnedOrder(t *testing
 	if page.Total != 1 || len(page.Items.([]PostListItem)) != 1 || page.Items.([]PostListItem)[0].ID != ids[1] {
 		t.Fatalf("date/search/ACL paging mismatch: %+v", page)
 	}
+	invalidVisibility := Visibility("domain")
+	if _, err := service.ListPosts(reader, PostQuery{Visibility: &invalidVisibility}); err != ErrInvalidInput {
+		t.Fatalf("SQL list must reject legacy visibility=domain: %v", err)
+	}
 	if _, err := service.SetPostSettings(reader, oldSlug, PostSettings{Pinned: boolPtr(true), Reason: "forbidden"}); err != ErrForbidden {
 		t.Fatalf("non-admin settings write: %v", err)
 	}

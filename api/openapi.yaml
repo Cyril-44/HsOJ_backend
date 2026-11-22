@@ -5141,7 +5141,7 @@ paths:
         - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Case-insensitive substring match over markdown titles and bodies}
         - {name: sort, in: query, schema: {type: string, enum: [createdAt, updatedAt, title], default: createdAt}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
-        - {name: teamId, in: query, schema: {type: string}, description: Filter by owning domain; `0` is the global root domain}
+        - {name: teamId, in: query, schema: {type: string, format: uuid}, description: Filter by owning team UUID}
         - {name: authorId, in: query, schema: {type: string, format: uuid}}
         - {name: visibility, in: query, schema: {type: string, enum: [public, team, private]}}
         - {name: createdFrom, in: query, schema: {type: string, format: date-time}, description: Inclusive RFC3339 creation time lower bound.}
@@ -5168,7 +5168,7 @@ paths:
         Tier gates: personal blogs in the global domain default-allow for
         active users (site-wide deny overrides still block); blogs inside a
         team require the blog.create role bit. Visibility is public
-        (site-wide), domain (domain members) or private (author only).
+        (site-wide), team (team members) or private (author only).
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /posts, action: content_publish, minScore: 0.50}
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]

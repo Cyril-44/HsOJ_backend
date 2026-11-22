@@ -737,6 +737,9 @@ type PostListItem struct {
 }
 
 func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
+	if query.Visibility != nil && !validVisibility(*query.Visibility) {
+		return Page{}, ErrInvalidInput
+	}
 	if s.db != nil {
 		return s.listPostsSQL(actor, query)
 	}

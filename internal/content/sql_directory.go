@@ -13,6 +13,9 @@ import (
 // filters before decoding; Go then applies the existing per-resource ACL
 // checks before count and pagination.
 func (s *Service) listPostsSQL(actor uuid.UUID, query PostQuery) (Page, error) {
+	if query.Visibility != nil && !validVisibility(*query.Visibility) {
+		return Page{}, ErrInvalidInput
+	}
 	normalized, offset, err := normalizeListQuery(query.ListQuery)
 	if err != nil {
 		return Page{}, err
