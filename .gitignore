@@ -12,3 +12,4 @@ db/backups/
 # local build artifacts
 /tc-import
 /bin/
+import-state.json
