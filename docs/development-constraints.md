@@ -313,3 +313,20 @@ change.
 
 
 30. External file imports use administrator-managed current domain settings, not a browser or code hardcoded provider list. Root domains are canonical ASCII DNS/ACE names, permit only themselves and dot-delimited subdomains, exclude public suffixes and localhost, and reject schemes, ports, IPs and wildcards; an empty set disables imports. Each fetch snapshots rules once and checks HTTPS/443 initial, rewritten and redirected URLs. The API resolves DNS and rejects failed, private or mixed answers before connecting. Direct, HTTP(S) CONNECT and SOCKS5 routes connect or tunnel only to validated public IP literals and retain hostname TLS identity. SOCKS5H sends the normalized hostname to the configured proxy, while retaining hostname TLS identity; because the API cannot inspect DNS answers visible only inside that proxy, it relies on the operator-configured proxy to block private destination routing. `FILE_IMPORT_PROXY` overrides `file_import.proxy`, supports HTTP(S)/SOCKS5/SOCKS5H, and explicit blank means direct while ignoring global HTTP proxy variables for downloads. Proxy failures never fall back and proxy configuration/errors never reach browser responses; callers never receive the proxy URL or credentials. Trusted private proxy infrastructure is permitted; imports require local DNS and public egress, while startup and direct uploads do not require Internet. Effective settings changes update one current row using a monotonic revision CAS and take effect across instances immediately; an unchanged canonical PUT returns the current revision without updating it. No settings history or restore endpoint exists. Apply `db/migrations/file-import-domains.sql` as database owner before replacing the live API; the migration retains only the selected current allowlist and installs the scoped API grant. Fresh schema includes the settings. No runtime compatibility path is supported.
+
+31. Ordinary problem-backed submission views apply current problem testcase-download
+    permission after submission visibility. Active platform administrators and effective
+    problem editors may read case output, stage-A output, stderr and interaction feed;
+    other current problem viewers may read them only while testcase downloads are enabled.
+    Being the submission author alone does not grant this permission. Apply this projection
+    to detail, result, history, SSE, and every historical
+    revision without changing stored history. Hide runtime-error messages that copy
+    contestant stderr, including the revision-level message. Keep score, verdict, metrics,
+    submitted source/answers, checker diagnostics and compilation artifacts under their
+    existing permissions. Preview endpoints must deny these four output kinds before
+    reading object-storage bytes when permission is absent. Generic raw, download-url and batch routes may
+    serve judge artifacts only when their exact file UUID remains in the authorized
+    projected compile or case artifacts; remembered hidden UUIDs grant no access. Preserve
+    dedicated contest and temporary submission rules. Return ACL-dependent detail/result/
+    history responses as private, no-store. The OpenAPI descriptions must document these
+    rules; no route or response-shape change is required.

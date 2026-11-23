@@ -20,6 +20,24 @@ func (s *Service) ArtifactDownloadDecision(actor, fileID uuid.UUID) (recognized,
 		return true, false, false, err
 	}
 	if view.ContestID == uuid.Nil {
+		if !view.Temporary {
+			for _, revision := range view.Revisions {
+				if revision.CompileOutput != nil && revision.CompileOutput.FileID == fileID {
+					return true, true, false, nil
+				}
+				for _, record := range revision.CaseResults {
+					if record.Artifacts == nil {
+						continue
+					}
+					for _, artifact := range []*Artifact{record.Artifacts.Output, record.Artifacts.StageAOutput, record.Artifacts.Stderr, record.Artifacts.Feed, record.Artifacts.CheckerOutput} {
+						if artifact != nil && artifact.FileID == fileID {
+							return true, true, false, nil
+						}
+					}
+				}
+			}
+			return true, false, false, nil
+		}
 		return true, true, false, nil
 	}
 	manage, _, _, _, _ := s.contestAccess(actor, view.ContestID)

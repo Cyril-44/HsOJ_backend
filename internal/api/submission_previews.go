@@ -53,8 +53,10 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 	files := view.Files
 	previews := map[string]caseFilePreview{}
 	canReadTests := view.Temporary && (actor.ID == view.UserID || s.auth.IsAdmin(actor.ID))
-	if !view.Temporary {
-		canReadTests = view.CaseFilesAvailable || s.problemService.CanDownloadSubmissionTestdata(actor.ID, view.ProblemSlug)
+	if view.ContestID != uuid.Nil {
+		canReadTests = view.CaseFilesAvailable
+	} else if !view.Temporary {
+		canReadTests = s.problemService.CanDownloadSubmissionTestdata(actor.ID, view.ProblemSlug)
 	}
 	values := make([]caseFilePreview, len(files))
 	var group sync.WaitGroup
@@ -76,7 +78,8 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submission, file judge.CaseFile, canReadTests bool) caseFilePreview {
 	value := caseFilePreview{Status: "unavailable", Bytes: file.Artifact.Bytes, Truncated: file.Artifact.Truncated}
 	test := file.Kind == "input" || file.Kind == "answer"
-	if test && !canReadTests {
+	protectedOutput := file.Kind == "output" || file.Kind == "stageAOutput" || file.Kind == "stderr" || file.Kind == "feed"
+	if (test || protectedOutput) && !canReadTests {
 		value.Status = "forbidden"
 		return value
 	}

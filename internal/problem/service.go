@@ -1682,6 +1682,18 @@ func (s *Service) CanDownloadSubmissionTestdata(actor uuid.UUID, slug string) bo
 	return p != nil && p.DeletedAt == nil && (s.canLocked(actor, p, PermissionEdit) || p.testdataDownloadsEnabled && s.canLocked(actor, p, PermissionView))
 }
 
+// CanDownloadSubmissionTestdataTx evaluates the same current ACL policy using
+// an existing SQL snapshot, without acquiring another connection from s.db.
+func (s *Service) CanDownloadSubmissionTestdataTx(tx *sql.Tx, actor uuid.UUID, slug string) bool {
+	if tx == nil {
+		return s.CanDownloadSubmissionTestdata(actor, slug)
+	}
+	if s.db != nil {
+		return s.databaseTestdataDownloadPermissionOn(tx, actor, slug)
+	}
+	return s.CanDownloadSubmissionTestdata(actor, slug)
+}
+
 // validTypeLocked parses the raw TypeConfig into the typed JudgeConfig and
 // enforces the per-type contract (see judgeconfig.go).
 func (s *Service) validTypeLocked(code string, config map[string]any) bool {

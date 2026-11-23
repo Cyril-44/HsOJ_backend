@@ -37,6 +37,7 @@ type ProblemStore interface {
 	Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error)
 	PublishedInputs(actor uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
 	Can(actor uuid.UUID, slug string, permission problem.Permission) bool
+	CanDownloadSubmissionTestdataTx(tx *sql.Tx, actor uuid.UUID, slug string) bool
 }
 
 type IdentityStore interface {
@@ -1261,13 +1262,35 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 		Revisions:        append([]SubmissionRevision(nil), stored.revisions...),
 		ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: true,
 	}
+	canReadOutput := true
+	if !stored.Temporary && stored.ContestID == uuid.Nil {
+		canReadOutput = s.problems.CanDownloadSubmissionTestdataTx(s.tx, actor, stored.ProblemSlug)
+	}
+	currentRevisionID := view.CurrentRevision.ID
 	// Views and queued SSE notifications must not share mutable progress rows.
 	for i := range view.Revisions {
 		view.Revisions[i].CaseResults = append([]CaseRecord(nil), view.Revisions[i].CaseResults...)
-		for _, record := range view.Revisions[i].CaseResults {
+		for j := range view.Revisions[i].CaseResults {
+			record := &view.Revisions[i].CaseResults[j]
+			if !canReadOutput && (record.VerdictCode == "runtime_error" || record.Verdict == "runtime_error") {
+				record.Message = ""
+			}
+			if record.Artifacts != nil {
+				artifacts := *record.Artifacts
+				record.Artifacts = &artifacts
+				if !canReadOutput {
+					artifacts.Output = nil
+					artifacts.StageAOutput = nil
+					artifacts.Stderr = nil
+					artifacts.Feed = nil
+				}
+			}
 			view.Revisions[i].MaxTimeMS = max(view.Revisions[i].MaxTimeMS, record.TimeMS)
 		}
-		if view.Revisions[i].ID == view.CurrentRevisionID {
+		if !canReadOutput && (view.Revisions[i].VerdictCode == "runtime_error" || view.Revisions[i].Verdict == "runtime_error") {
+			view.Revisions[i].Message = ""
+		}
+		if view.Revisions[i].ID == currentRevisionID {
 			view.CurrentRevision = view.Revisions[i]
 		}
 	}

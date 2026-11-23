@@ -55,7 +55,10 @@ func TestSQLSubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy(t *testi
 		t.Fatal(err)
 	}
 	caseRecord := map[string]any{"caseId": caseID, "caseNo": 1, "status": "finished", "verdict": "accepted", "score": 100,
-		"artifacts": map[string]any{"input": map[string]any{"bytes": len(content), "truncated": true}}}
+		"artifacts": map[string]any{
+			"input":  map[string]any{"bytes": len(content), "truncated": true},
+			"output": map[string]any{"preview": "sql-protected-output", "bytes": len("sql-protected-output"), "truncated": false},
+		}}
 	revisionData, err := json.Marshal(map[string]any{
 		"revision":  map[string]any{"id": revisionID, "revisionNo": 1, "cases": []any{caseRecord}},
 		"scoreMeta": map[string]any{"Cases": map[string]any{caseID: map[string]any{"InputBytes": len(content), "InputText": content}}},
@@ -71,7 +74,7 @@ func TestSQLSubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy(t *testi
 	}
 
 	base := fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s", submissionID, revisionID, caseID)
-	preview := func(token string) (int, caseFilePreview) {
+	preview := func(token, kind string) (int, caseFilePreview) {
 		t.Helper()
 		record := doJSON(t, s, http.MethodGet, base+"/previews", token, "")
 		if record.Code != http.StatusOK {
@@ -85,14 +88,41 @@ func TestSQLSubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy(t *testi
 		if err := json.Unmarshal(record.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
-		return record.Code, response.Data.Artifacts["input"]
+		return record.Code, response.Data.Artifacts[kind]
 	}
-	_, ownerPreview := preview(ownerToken)
+	_, ownerPreview := preview(ownerToken, "input")
 	if ownerPreview.Status != "ready" || !ownerPreview.Downloadable || ownerPreview.Preview == nil || len(*ownerPreview.Preview) > 1024 || !ownerPreview.Truncated || ownerPreview.Bytes != int64(len(content)) {
 		t.Fatalf("owner inline preview metadata mismatch: %+v", ownerPreview)
 	}
+	s.stateStore.DB.SetMaxOpenConns(1)
+	ownerResult := doJSON(t, s, http.MethodGet, fmt.Sprintf("/submissions/%s/result", submissionID), ownerToken, "")
+	s.stateStore.DB.SetMaxOpenConns(8)
+	if ownerResult.Code != http.StatusOK {
+		t.Fatalf("owner SQL result view with one pool connection: %d %s", ownerResult.Code, ownerResult.Body.String())
+	}
 	if record := doJSON(t, s, http.MethodGet, base+"/testdata/input", viewerToken, ""); record.Code != http.StatusForbidden {
 		t.Fatalf("viewer downloaded while policy disabled: %d %s", record.Code, record.Body.String())
+	}
+	_, hiddenOutput := preview(viewerToken, "output")
+	if hiddenOutput.Status != "forbidden" || hiddenOutput.Preview != nil {
+		t.Fatalf("SQL output preview escaped while downloads were disabled: %+v", hiddenOutput)
+	}
+	result := doJSON(t, s, http.MethodGet, fmt.Sprintf("/submissions/%s/result", submissionID), viewerToken, "")
+	if result.Code != http.StatusOK {
+		t.Fatalf("SQL result view status=%d body=%s", result.Code, result.Body.String())
+	}
+	var resultBody struct {
+		Data struct {
+			CaseResults []struct {
+				Artifacts map[string]json.RawMessage `json:"artifacts"`
+			} `json:"cases"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(result.Body.Bytes(), &resultBody); err != nil || len(resultBody.Data.CaseResults) != 1 {
+		t.Fatalf("decode SQL result projection: cases=%d err=%v", len(resultBody.Data.CaseResults), err)
+	}
+	if _, exists := resultBody.Data.CaseResults[0].Artifacts["output"]; exists {
+		t.Fatal("SQL result exposed an output descriptor while downloads were disabled")
 	}
 	if record := doJSON(t, s, http.MethodGet, base+"/previews", outsiderToken, ""); record.Code != http.StatusForbidden {
 		t.Fatalf("outsider read submission preview: %d", record.Code)
@@ -101,9 +131,13 @@ func TestSQLSubmissionInlineTestdataDownloadUsesPinnedRevisionAndPolicy(t *testi
 	if _, err := s.problemService.SetTestdataDownloadsEnabled(owner, slug, acl.RevisionNo, true, "enable inline testcase download regression"); err != nil {
 		t.Fatal(err)
 	}
-	_, viewerPreview := preview(viewerToken)
+	_, viewerPreview := preview(viewerToken, "input")
 	if viewerPreview.Status != "ready" || !viewerPreview.Downloadable || viewerPreview.Preview == nil || len(*viewerPreview.Preview) > 1024 {
 		t.Fatalf("policy-authorized viewer preview metadata mismatch: %+v", viewerPreview)
+	}
+	_, visibleOutput := preview(viewerToken, "output")
+	if visibleOutput.Status != "ready" || visibleOutput.Preview == nil || *visibleOutput.Preview != "sql-protected-output" {
+		t.Fatalf("SQL output preview did not follow enabled policy: %+v", visibleOutput)
 	}
 	record := doJSON(t, s, http.MethodGet, base+"/testdata/input", viewerToken, "")
 	if record.Code != http.StatusOK || record.Body.String() != content {

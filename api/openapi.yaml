@@ -4797,7 +4797,17 @@ paths:
       security: [{bearerAuth: []}]
       responses:
         "200":
-          description: Submission with current results and immutable history. After a contest ends, eligible ordinary contest viewers receive aggregate results without testcase details; contest editors retain testcase details and artifacts.
+          description: >-
+            Submission with current results and immutable history, returned private and no-store.
+            Ordinary case output, stage-A output, stderr and interaction feed require current
+            problem testcase-download permission: effective problem editors and platform
+            administrators always qualify, and other current problem viewers qualify when
+            testcase downloads are enabled. Being the submission author alone does not grant
+            this permission. The same current rule applies to every historical revision; score,
+            verdict, checker diagnostics, compilation artifacts, source and submitted answers
+            retain their existing permissions. After a contest ends, eligible ordinary contest
+            viewers receive aggregate results without testcase details; contest editors retain
+            testcase details and artifacts.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionEnvelope'}
@@ -4944,7 +4954,7 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         "200":
-          description: Current result revision. Post-contest ordinary viewers receive aggregate results without testcase details.
+          description: Current result revision, returned private and no-store. Ordinary case output, stage-A output, stderr and interaction feed require current problem testcase-download permission; the submission author alone does not qualify. Post-contest contest viewers receive aggregate results without testcase details.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionRevisionEnvelope'}
@@ -4966,7 +4976,7 @@ paths:
           schema: {type: string, format: uuid}
       responses:
         "200":
-          description: Immutable submit/rejudge history. Post-contest ordinary viewers receive aggregate results without testcase details.
+          description: Immutable submit/rejudge history, returned private and no-store. Ordinary case output, stage-A output, stderr and interaction feed require current problem testcase-download permission, including on historical revisions; the submission author alone does not qualify. Post-contest contest viewers receive aggregate results without testcase details.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionRevisionListEnvelope'}
@@ -4983,8 +4993,11 @@ paths:
       summary: Read a bounded preview of the files from one pinned testcase
       description: |
         Requires submission visibility and file_read verification (one reusable read proof).
-        Input and answer additionally require problem edit permission or current problem
-        testdata download access. Effective contest editors and platform administrators may
+        Input, answer, output, stage-A output, stderr and interaction feed additionally
+        require current problem testcase-download permission. That permission includes
+        effective problem editors and platform administrators, and other problem viewers
+        only while testcase downloads are enabled. Checker diagnostics retain their existing
+        visibility. Effective contest editors and platform administrators may
         inspect pinned contest testcase files, but contest files are not downloadable here.
         Ordinary contest viewers cannot access testcase previews.
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.

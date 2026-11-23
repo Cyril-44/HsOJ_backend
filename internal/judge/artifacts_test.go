@@ -32,6 +32,51 @@ func TestErrorDiagnosticsAreNotCheckerArtifacts(t *testing.T) {
 	}
 }
 
+func TestOutputProjectionHidesRuntimeStderrEvenWithoutArtifactBundle(t *testing.T) {
+	s, problems, identities, owner, _, _, _ := newJudgeFixture(t)
+	viewer, _, err := identities.Register("artifact-viewer@example.com", "password1234", "Viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, err := problems.ACL(owner, "judge-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.BatchGrants(owner, "judge-task", problem.BatchGrantInput{ExpectedRevision: acl.RevisionNo, Subjects: []problem.GrantSubject{{Kind: problem.SubjectUser, ID: viewer.ID}}, Permissions: []problem.Permission{problem.PermissionView}, Effect: "allow", Reason: "grant viewer access"}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.Create(context.Background(), SubmissionInput{Actor: owner, ProblemSlug: "judge-task", Language: "python/3", SourceText: "print(2)"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := s.items[view.ID]
+	stored.Sharing.IsPublic = true
+	stored.revisions[0].Verdict, stored.revisions[0].VerdictCode = "runtime_error", "runtime_error"
+	stored.revisions[0].Message = "stderr copied to revision"
+	stored.revisions[0].CaseResults = []CaseRecord{
+		{CaseID: "with-artifacts", Verdict: "runtime_error", VerdictCode: "runtime_error", Message: "stderr copied to case", Artifacts: &Artifacts{Output: &Artifact{Preview: "secret"}, Stderr: &Artifact{Preview: "secret"}, Feed: &Artifact{Preview: "secret"}, StageAOutput: &Artifact{Preview: "secret"}, CheckerOutput: &Artifact{Preview: "diagnostic"}}},
+		{CaseID: "without-artifacts", Verdict: "runtime_error", VerdictCode: "runtime_error", Message: "stderr copied without artifact bundle"},
+	}
+	projected, err := s.View(viewer.ID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projected.CurrentRevision.Message != "" || len(projected.CurrentRevision.CaseResults) != 2 {
+		t.Fatalf("revision stderr remained visible: %+v", projected.CurrentRevision)
+	}
+	for _, record := range projected.CurrentRevision.CaseResults {
+		if record.Message != "" {
+			t.Fatalf("runtime stderr message remained visible: %+v", record)
+		}
+		if record.Artifacts != nil && (record.Artifacts.Output != nil || record.Artifacts.Stderr != nil || record.Artifacts.Feed != nil || record.Artifacts.StageAOutput != nil || record.Artifacts.CheckerOutput == nil) {
+			t.Fatalf("artifact projection hid diagnostics or exposed output: %+v", record.Artifacts)
+		}
+	}
+	if stored.revisions[0].CaseResults[0].Artifacts.Output == nil || stored.revisions[0].CaseResults[1].Message == "" {
+		t.Fatal("view projection mutated stored history")
+	}
+}
+
 func TestColoredCompilerLogPreservesRawBytesAndBoundedPreview(t *testing.T) {
 	s, _, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
 	log := "\x1b[1;31merror:\x1b[0m " + strings.Repeat("details\n", 1000)

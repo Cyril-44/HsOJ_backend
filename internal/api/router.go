@@ -1699,6 +1699,7 @@ func (s *Server) writeSubmissionOrResult(w http.ResponseWriter, r *http.Request,
 		s.writeJudgeError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	if resultOnly {
 		httpx.Write(w, r, http.StatusOK, view.CurrentRevision)
 		return
@@ -1718,6 +1719,7 @@ func (s *Server) submissionRevisions(w http.ResponseWriter, r *http.Request) {
 		s.writeJudgeError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": view.Revisions})
 }
 
