@@ -31,7 +31,7 @@ END $$;
 -- and current account/resource rows remain mutable through audited operations.
 REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,
  problem.acl_revisions,problem.acl_entries,audit.request_events,
- auth.profile_revisions,auth.preference_revisions,
+ auth.profile_revisions,auth.preference_revisions,auth.user_tag_revisions,
  storage.problem_file_revisions,storage.problem_file_entries,
  storage.problem_statement_attachments,
  storage.drive_operations,storage.drive_operation_entries,

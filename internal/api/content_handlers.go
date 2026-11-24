@@ -301,6 +301,23 @@ func (s *Server) moderatePost(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, map[string]any{"post": post})
 }
 
+func (s *Server) setPostVote(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	var input struct {
+		Vote string `json:"vote"`
+	}
+	if decode(r, &input) != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid vote request", nil)
+		return
+	}
+	summary, err := s.contentService.SetPostVote(u.ID, chi.URLParam(r, "slug"), input.Vote)
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, summary)
+}
+
 // postReasonAction reads {"reason":...} bodies for DELETE handlers.
 func (s *Server) postReasonAction(w http.ResponseWriter, r *http.Request, run func(actor uuid.UUID, slug, reason string) error, _ any) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -994,6 +1011,47 @@ func (s *Server) restoreFloor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusOK, view)
+}
+
+func (s *Server) setCommentReaction(w http.ResponseWriter, r *http.Request) {
+	s.setReplyReaction(w, r, false)
+}
+
+func (s *Server) setFloorReaction(w http.ResponseWriter, r *http.Request) {
+	s.setReplyReaction(w, r, true)
+}
+
+func (s *Server) setReplyReaction(w http.ResponseWriter, r *http.Request, floor bool) {
+	u, _ := s.auth.ContextUser(r.Context())
+	replyID, err := pathUUID(r, "id")
+	if err != nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid id", nil)
+		return
+	}
+	if !s.requireReplyRouteParent(w, r, u.ID, replyID, floor) {
+		return
+	}
+	var input struct {
+		Emoji   string `json:"emoji"`
+		Reacted *bool  `json:"reacted"`
+	}
+	if decode(r, &input) != nil || input.Reacted == nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid reaction request", nil)
+		return
+	}
+	var reactions []content.ReactionSummary
+	if floor {
+		reactions, err = s.contentService.SetFloorReaction(u.ID, replyID, input.Emoji, *input.Reacted)
+	} else {
+		reactions, err = s.contentService.SetCommentReaction(u.ID, replyID, input.Emoji, *input.Reacted)
+	}
+	if err != nil {
+		s.writeContentError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{
+		"reactions": reactions,
+	})
 }
 
 func (s *Server) floorRevisions(w http.ResponseWriter, r *http.Request) {

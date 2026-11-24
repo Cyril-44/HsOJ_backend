@@ -552,3 +552,110 @@ func TestContentRoutesFailClosedOnCaptcha(t *testing.T) {
 		t.Fatalf("/blogs must require read verification: %d %s", record.Code, record.Body.String())
 	}
 }
+
+func TestUserTagsAndContentVotesReactionsRoutes(t *testing.T) {
+	s := contentTestServer(t)
+	adminID, adminToken := registerContentUser(t, s, "tagadmin@example.com")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	peerID, _ := registerContentUser(t, s, "peeradmin@example.com")
+	if err := s.auth.SetRole(peerID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	userID, userToken := registerContentUser(t, s, "taguser@example.com")
+
+	// Non-admin rejected from tag edits
+	record := doJSON(t, s, http.MethodPut, "/admin/users/"+userID.String()+"/tags", userToken, `{"tags":["hack"],"reason":"nope"}`)
+	if record.Code != http.StatusForbidden {
+		t.Fatalf("non-admin tag update must 403, got %d %s", record.Code, record.Body.String())
+	}
+	// Admin updates user, peer admin, and self tags
+	record = doJSON(t, s, http.MethodPut, "/admin/users/"+userID.String()+"/tags", adminToken, `{"tags":["出题人","ICPC"],"reason":"badges"}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), "出题人") {
+		t.Fatalf("admin set tags: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPut, "/admin/users/"+adminID.String()+"/tags", adminToken, `{"tags":["Maintainer"],"reason":"self"}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("admin set own tags: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPut, "/admin/users/"+peerID.String()+"/tags", adminToken, `{"tags":["Reviewer"],"reason":"peer"}`)
+	if record.Code != http.StatusOK {
+		t.Fatalf("admin set peer admin tags: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/users/"+userID.String()+"/profile", userToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"出题人"`) {
+		t.Fatalf("public profile missing tags: %d %s", record.Code, record.Body.String())
+	}
+
+	// Create blog, vote, and comment reaction
+	record = doJSON(t, s, http.MethodPost, "/blogs", userToken, `{"slug":"route-vote","title":"Route Vote","body":"hello","visibility":"public"}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create blog: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPut, "/blogs/route-vote/vote", adminToken, `{"vote":"like"}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"likeCount":1`) {
+		t.Fatalf("vote like: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodGet, "/blogs", userToken, "")
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"likeCount":1`) || !strings.Contains(record.Body.String(), `"出题人"`) {
+		t.Fatalf("blog list missing votes or authorTags: %d %s", record.Code, record.Body.String())
+	}
+
+	record = doJSON(t, s, http.MethodPost, "/blogs/route-vote/comments", userToken, `{"body":"nice"}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create comment: %d %s", record.Code, record.Body.String())
+	}
+	var created struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	record = doJSON(t, s, http.MethodPut, "/blogs/route-vote/comments/"+created.Data.ID+"/reactions", adminToken, `{"emoji":"👍","reacted":true}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"count":1`) {
+		t.Fatalf("comment reaction: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPut, "/blogs/route-vote/comments/"+created.Data.ID+"/reactions", userToken, `{"emoji":"nope","reacted":true}`)
+	if record.Code != http.StatusBadRequest {
+		t.Fatalf("invalid emoji must 400: %d %s", record.Code, record.Body.String())
+	}
+
+	// Discussion floor reaction + parent check
+	record = doJSON(t, s, http.MethodPost, "/discussions", userToken, `{"title":"Thread","body":"body"}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create discussion: %d %s", record.Code, record.Body.String())
+	}
+	var disc struct {
+		Data struct {
+			Discussion struct {
+				ID string `json:"id"`
+			} `json:"discussion"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &disc); err != nil {
+		t.Fatal(err)
+	}
+	record = doJSON(t, s, http.MethodPost, "/discussions/"+disc.Data.Discussion.ID+"/replies", adminToken, `{"body":"floor 1"}`)
+	if record.Code != http.StatusCreated {
+		t.Fatalf("create floor: %d %s", record.Code, record.Body.String())
+	}
+	var fl struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(record.Body.Bytes(), &fl); err != nil {
+		t.Fatal(err)
+	}
+	record = doJSON(t, s, http.MethodPut, "/discussions/"+disc.Data.Discussion.ID+"/replies/"+fl.Data.ID+"/reactions", userToken, `{"emoji":"🔥","reacted":true}`)
+	if record.Code != http.StatusOK || !strings.Contains(record.Body.String(), `"count":1`) {
+		t.Fatalf("floor reaction: %d %s", record.Code, record.Body.String())
+	}
+	record = doJSON(t, s, http.MethodPut, "/discussions/"+uuid.New().String()+"/replies/"+fl.Data.ID+"/reactions", userToken, `{"emoji":"🔥","reacted":true}`)
+	if record.Code != http.StatusNotFound {
+		t.Fatalf("mismatched parent discussion must 404: %d %s", record.Code, record.Body.String())
+	}
+}

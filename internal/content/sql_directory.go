@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -98,17 +99,26 @@ func (s *Service) listPostsSQL(actor uuid.UUID, query PostQuery) (Page, error) {
 		}
 		return cmp < 0
 	})
-	return postPage(s.names, items, query, offset), nil
+	offset = min(offset, len(items))
+	end := offset + min(query.Limit, len(items)-offset)
+	pagedIDs := make([]uuid.UUID, 0, max(0, end-offset))
+	for i := offset; i < end; i++ {
+		pagedIDs = append(pagedIDs, items[i].ID)
+	}
+	votes, err := queryPostVotesTx(context.Background(), s.db, pagedIDs, actor)
+	if err != nil {
+		return Page{}, err
+	}
+	return postPage(s.names, items, query, offset, votes), nil
 }
 
-func postPage(names Names, items []storedPost, query PostQuery, offset int) Page {
+func postPage(names Names, items []storedPost, query PostQuery, offset int, votes map[uuid.UUID]PostVoteSummary) Page {
 	out := make([]PostListItem, 0, query.Limit)
 	offset = min(offset, len(items))
 	end := offset + min(query.Limit, len(items)-offset)
 	for i := offset; i < end; i++ {
-		item := PostListItem{Post: items[i].Post}
+		item := PostListItem{Post: items[i].Post.withHydratedMeta(names, votes[items[i].ID])}
 		item.Body = ""
-		item.AuthorDisplayName = names.DisplayName(item.AuthorID)
 		out = append(out, item)
 	}
 	next := ""
@@ -204,9 +214,8 @@ func (s *Service) listDiscussionsSQL(actor uuid.UUID, query DiscussionQuery) (Pa
 	offset = min(offset, len(items))
 	end := offset + min(query.Limit, len(items)-offset)
 	for i := offset; i < end; i++ {
-		item := DiscussionListItem{Discussion: items[i].Discussion}
+		item := DiscussionListItem{Discussion: items[i].Discussion.withHydratedMeta(s.names)}
 		item.Body = ""
-		item.AuthorDisplayName = s.names.DisplayName(item.AuthorID)
 		out = append(out, item)
 	}
 	next := ""

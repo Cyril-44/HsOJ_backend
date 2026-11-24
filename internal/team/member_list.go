@@ -14,6 +14,7 @@ type MemberRow struct {
 	UserID             uuid.UUID `json:"userId"`
 	Role               Role      `json:"role"`
 	DisplayName        string    `json:"displayName"`
+	Tags               []string  `json:"tags"`
 	IsActive           bool      `json:"isActive"`
 	AllowPermissions   []string  `json:"allowPermissions"`
 	DenyPermissions    []string  `json:"denyPermissions"`
@@ -44,13 +45,18 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 			ids = append(ids, id)
 		}
 		overrides := s.OverridesForUsers(team, ids)
+		tagProvider, _ := s.identities.(interface{ UserTags(uuid.UUID) []string })
 		for id, memberRole := range members {
 			name := s.identities.DisplayName(id)
 			if role != "" && role != memberRole || !strings.Contains(strings.ToLower(name+" "+id.String()), strings.ToLower(query)) {
 				continue
 			}
 			o := overrides[id]
-			result.Items = append(result.Items, MemberRow{UserID: id, Role: memberRole, DisplayName: name, IsActive: s.identities.IsActiveUser(id), AllowPermissions: o.AllowPermissions, DenyPermissions: o.DenyPermissions})
+			tags := []string{}
+			if tagProvider != nil {
+				tags = tagProvider.UserTags(id)
+			}
+			result.Items = append(result.Items, MemberRow{UserID: id, Role: memberRole, DisplayName: name, Tags: tags, IsActive: s.identities.IsActiveUser(id), AllowPermissions: o.AllowPermissions, DenyPermissions: o.DenyPermissions})
 		}
 		sort.Slice(result.Items, func(i, j int) bool {
 			a, b := result.Items[i], result.Items[j]
@@ -108,7 +114,7 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 	if err = tx.QueryRowContext(ctx, `SELECT count(*)`+base, args...).Scan(&result.Total); err != nil {
 		return result, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT u.id,m.data#>>'{}',u.display_name,u.is_active,
+	rows, err := tx.QueryContext(ctx, `SELECT u.id,m.data#>>'{}',u.display_name,to_json(u.tags),u.is_active,
  COALESCE((SELECT o.data FROM team.user_overrides o WHERE o.parent_id=m.parent_id AND o.id=m.id AND o.deleted_at IS NULL),'{}'::jsonb)`+base+` ORDER BY u.display_name,u.id LIMIT $4 OFFSET $5`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return result, err
@@ -116,10 +122,18 @@ func (s *Service) ListMembersPage(ctx context.Context, actor, team uuid.UUID, qu
 	defer rows.Close()
 	for rows.Next() {
 		var item MemberRow
-		var raw []byte
+		var tagsRaw, raw []byte
 		var overrides Override
-		if err = rows.Scan(&item.UserID, &item.Role, &item.DisplayName, &item.IsActive, &raw); err != nil {
+		if err = rows.Scan(&item.UserID, &item.Role, &item.DisplayName, &tagsRaw, &item.IsActive, &raw); err != nil {
 			return result, err
+		}
+		if len(tagsRaw) > 0 {
+			if err = json.Unmarshal(tagsRaw, &item.Tags); err != nil {
+				return result, err
+			}
+		}
+		if item.Tags == nil {
+			item.Tags = []string{}
 		}
 		if err = json.Unmarshal(raw, &overrides); err != nil {
 			return result, err

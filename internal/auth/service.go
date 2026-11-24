@@ -31,6 +31,7 @@ type User struct {
 	DisplayName     string    `json:"displayName"`
 	PreferredLocale string    `json:"preferredLocale"`
 	Role            string    `json:"role"`
+	Tags            []string  `json:"tags"`
 	IsActive        bool      `json:"isActive"`
 	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
 }
@@ -40,6 +41,8 @@ type PublicProfile struct {
 	Bio         string    `json:"bio"`
 	Signature   string    `json:"signature"`
 	AvatarURL   string    `json:"avatarUrl"`
+	Role        string    `json:"role,omitempty"`
+	Tags        []string  `json:"tags"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 type ProfileRevision struct {
@@ -152,8 +155,8 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 		// fresh deployment is operable without manual SQL.
 		role = "admin"
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, IsActive: true}
-	p := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, Tags: []string{}, IsActive: true}
+	p := PublicProfile{UserID: u.ID, DisplayName: name, Role: role, Tags: []string{}, UpdatedAt: time.Now().UTC()}
 	now := time.Now().UTC()
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
 		ID: uuid.New(), RevisionNo: 1, Profile: p, ChangedBy: u.ID, Reason: "register",
@@ -331,6 +334,7 @@ type AdminUser struct {
 	Email     string    `json:"email"`
 	Username  string    `json:"displayName"`
 	Role      string    `json:"role"`
+	Tags      []string  `json:"tags"`
 	IsActive  bool      `json:"isActive"`
 	CreatedAt time.Time `json:"createdAt"`
 }
@@ -359,7 +363,7 @@ func (s *Service) ListAdminUsers(query, role string, active *bool) []AdminUser {
 		}
 		out = append(out, AdminUser{
 			ID: x.user.ID, Email: x.user.Email, Username: x.user.DisplayName,
-			Role: x.user.Role, IsActive: x.user.IsActive, CreatedAt: x.profile.UpdatedAt,
+			Role: x.user.Role, Tags: cloneTags(x.user.Tags), IsActive: x.user.IsActive, CreatedAt: x.profile.UpdatedAt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -508,6 +512,25 @@ func (s *Service) DisplayName(id uuid.UUID) string {
 	return u.DisplayName
 }
 
+// UserTags returns a copy of a user's display tags.
+func (s *Service) UserTags(id uuid.UUID) []string {
+	u, ok := s.UserByID(id)
+	if !ok {
+		return []string{}
+	}
+	return cloneTags(u.Tags)
+}
+
+// UserBadges returns display name, site role, and display tags for rendering
+// user badges behind author names across discussions, blogs, and comments.
+func (s *Service) UserBadges(id uuid.UUID) (string, string, []string) {
+	u, ok := s.UserByID(id)
+	if !ok {
+		return "", "", []string{}
+	}
+	return u.DisplayName, u.Role, cloneTags(u.Tags)
+}
+
 // Email resolves the account email (admin listing / search join keys).
 func (s *Service) Email(id uuid.UUID) string {
 	u, ok := s.UserByID(id)
@@ -524,6 +547,7 @@ type PublicUserSummary struct {
 	DisplayName string    `json:"displayName"`
 	Signature   string    `json:"signature,omitempty"`
 	Role        string    `json:"role,omitempty"`
+	Tags        []string  `json:"tags"`
 	IsActive    bool      `json:"isActive"`
 	CreatedAt   time.Time `json:"createdAt,omitempty"`
 }
@@ -545,6 +569,7 @@ type UserSearchHit struct {
 	DisplayName string    `json:"displayName"`
 	Signature   string    `json:"signature,omitempty"`
 	Role        string    `json:"role,omitempty"`
+	Tags        []string  `json:"tags"`
 	Email       string    `json:"email,omitempty"`
 }
 
@@ -595,7 +620,7 @@ func (s *Service) SearchUsers(q string, limit int) []UserSearchHit {
 		}
 		hit := UserSearchHit{
 			ID: x.user.ID, DisplayName: x.profile.DisplayName,
-			Signature: x.profile.Signature, Role: x.user.Role,
+			Signature: x.profile.Signature, Role: x.user.Role, Tags: cloneTags(x.user.Tags),
 		}
 		if emailMatch {
 			hit.Email = x.user.Email
@@ -649,7 +674,7 @@ func (s *Service) PublicUsers(q, cursor string, limit int) PublicUserPage {
 		}
 		entries = append(entries, PublicUserSummary{
 			ID: x.user.ID, DisplayName: x.profile.DisplayName,
-			Signature: x.profile.Signature, Role: x.user.Role,
+			Signature: x.profile.Signature, Role: x.user.Role, Tags: cloneTags(x.user.Tags),
 			IsActive: x.user.IsActive, CreatedAt: createdAt,
 		})
 	}
@@ -685,6 +710,8 @@ func (s *Service) PublicProfileByID(id uuid.UUID) (PublicProfile, bool) {
 	for _, x := range s.users {
 		if x.user.ID == id {
 			profile := x.profile
+			profile.Role = x.user.Role
+			profile.Tags = cloneTags(x.user.Tags)
 			return profile, true
 		}
 	}
@@ -731,7 +758,7 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 		!validRevisionReason(input.Reason) {
 		return ProfileRevision{}, ErrInvalidProfile
 	}
-	if next == x.profile {
+	if sameProfile(next, x.profile) {
 		return x.revisions[len(x.revisions)-1], nil
 	}
 	x.user.DisplayName = next.DisplayName
@@ -745,6 +772,19 @@ func (s *Service) UpdateProfile(id uuid.UUID, input ProfileInput) (ProfileRevisi
 	x.revisions = append(x.revisions, r)
 	return r, nil
 }
+func sameProfile(a, b PublicProfile) bool {
+	if a.UserID != b.UserID || a.DisplayName != b.DisplayName || a.Bio != b.Bio ||
+		a.Signature != b.Signature || a.AvatarURL != b.AvatarURL || !a.UpdatedAt.Equal(b.UpdatedAt) || len(a.Tags) != len(b.Tags) {
+		return false
+	}
+	for i := range a.Tags {
+		if a.Tags[i] != b.Tags[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) RestoreProfile(id, revisionID uuid.UUID, reason string) (ProfileRevision, error) {
 	if s.db != nil {
 		return s.sqlRestoreProfile(id, revisionID, reason)

@@ -27,7 +27,7 @@ func (s *Service) sqlAdminUsers(query, role string, active *bool, page, pageSize
 	if pageSize < 1 {
 		pageSize = 50
 	}
-	rows, err := s.db.Query(`SELECT id,email,display_name,role::text,is_active,created_at FROM auth.users `+where+` ORDER BY created_at,id LIMIT $4 OFFSET $5`, query, role, active, pageSize, (page-1)*pageSize)
+	rows, err := s.db.Query(`SELECT id,email,display_name,role::text,to_json(tags),is_active,created_at FROM auth.users `+where+` ORDER BY created_at,id LIMIT $4 OFFSET $5`, query, role, active, pageSize, (page-1)*pageSize)
 	if err != nil {
 		panic(err)
 	}
@@ -35,9 +35,16 @@ func (s *Service) sqlAdminUsers(query, role string, active *bool, page, pageSize
 	out := []AdminUser{}
 	for rows.Next() {
 		var u AdminUser
-		if err := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.IsActive, &u.CreatedAt); err != nil {
+		var tagsRaw []byte
+		if err := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Role, &tagsRaw, &u.IsActive, &u.CreatedAt); err != nil {
 			panic(err)
 		}
+		if len(tagsRaw) > 0 {
+			if err := json.Unmarshal(tagsRaw, &u.Tags); err != nil {
+				panic(err)
+			}
+		}
+		u.Tags = cloneTags(u.Tags)
 		out = append(out, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -54,7 +61,7 @@ func (s *Service) sqlSearchUsers(query string, limit int) []UserSearchHit {
 	if limit < 1 || limit > 50 {
 		limit = 20
 	}
-	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,CASE WHEN lower(email)=lower($1) THEN email ELSE '' END FROM auth.users WHERE lower(email)=lower($1) OR strpos(lower(display_name),lower($1))>0 ORDER BY CASE WHEN lower(email)=lower($1) THEN 0 WHEN strpos(lower(display_name),lower($1))=1 THEN 1 ELSE 2 END,created_at DESC,id LIMIT $2`, query, limit)
+	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,to_json(tags),CASE WHEN lower(email)=lower($1) THEN email ELSE '' END FROM auth.users WHERE lower(email)=lower($1) OR strpos(lower(display_name),lower($1))>0 ORDER BY CASE WHEN lower(email)=lower($1) THEN 0 WHEN strpos(lower(display_name),lower($1))=1 THEN 1 ELSE 2 END,created_at DESC,id LIMIT $2`, query, limit)
 	if err != nil {
 		panic(err)
 	}
@@ -62,9 +69,16 @@ func (s *Service) sqlSearchUsers(query string, limit int) []UserSearchHit {
 	out := []UserSearchHit{}
 	for rows.Next() {
 		var u UserSearchHit
-		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.Email); err != nil {
+		var tagsRaw []byte
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &tagsRaw, &u.Email); err != nil {
 			panic(err)
 		}
+		if len(tagsRaw) > 0 {
+			if err := json.Unmarshal(tagsRaw, &u.Tags); err != nil {
+				panic(err)
+			}
+		}
+		u.Tags = cloneTags(u.Tags)
 		out = append(out, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -89,16 +103,23 @@ func (s *Service) sqlPublicUsers(query, cursor string, limit int) PublicUserPage
 	if err := s.db.QueryRow(`SELECT count(*) FROM auth.users `+where, query).Scan(&p.Total); err != nil {
 		panic(err)
 	}
-	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,is_active,created_at FROM auth.users `+where+` ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`, query, limit, offset)
+	rows, err := s.db.Query(`SELECT id,display_name,COALESCE(profile->>'signature',''),role::text,to_json(tags),is_active,created_at FROM auth.users `+where+` ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`, query, limit, offset)
 	if err != nil {
 		panic(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var u PublicUserSummary
-		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &u.IsActive, &u.CreatedAt); err != nil {
+		var tagsRaw []byte
+		if err := rows.Scan(&u.ID, &u.DisplayName, &u.Signature, &u.Role, &tagsRaw, &u.IsActive, &u.CreatedAt); err != nil {
 			panic(err)
 		}
+		if len(tagsRaw) > 0 {
+			if err := json.Unmarshal(tagsRaw, &u.Tags); err != nil {
+				panic(err)
+			}
+		}
+		u.Tags = cloneTags(u.Tags)
 		p.Items = append(p.Items, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -111,8 +132,9 @@ func (s *Service) sqlPublicUsers(query, cursor string, limit int) PublicUserPage
 }
 
 func (s *Service) sqlProfile(id uuid.UUID) (PublicProfile, bool) {
-	var raw []byte
-	err := s.db.QueryRow(`SELECT profile FROM auth.users WHERE id=$1`, id).Scan(&raw)
+	var raw, tagsRaw []byte
+	var role string
+	err := s.db.QueryRow(`SELECT profile,role::text,to_json(tags) FROM auth.users WHERE id=$1`, id).Scan(&raw, &role, &tagsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicProfile{}, false
 	}
@@ -123,6 +145,13 @@ func (s *Service) sqlProfile(id uuid.UUID) (PublicProfile, bool) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		panic(err)
 	}
+	p.Role = role
+	if len(tagsRaw) > 0 {
+		if err := json.Unmarshal(tagsRaw, &p.Tags); err != nil {
+			panic(err)
+		}
+	}
+	p.Tags = cloneTags(p.Tags)
 	return p, true
 }
 
@@ -213,7 +242,7 @@ func applyProfile(x *account, id uuid.UUID, input ProfileInput) error {
 	if next.DisplayName == "" || len(next.DisplayName) > 128 || len(next.Bio) > 4096 || len(next.Signature) > 512 || !validAvatarURL(next.AvatarURL) || !validRevisionReason(input.Reason) {
 		return ErrInvalidProfile
 	}
-	if next == x.profile {
+	if sameProfile(next, x.profile) {
 		return nil
 	}
 	next.UserID = id

@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS auth.users (
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
  preferred_locale text NOT NULL DEFAULT 'en-US', default_code_open boolean NOT NULL DEFAULT false,
+ tags text[] NOT NULL DEFAULT '{}' CONSTRAINT users_tags_limit CHECK (cardinality(tags) <= 10),
  profile jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS auth.profile_revisions (
@@ -92,6 +93,18 @@ CREATE TABLE IF NOT EXISTS auth.preference_revisions (
  revision_no integer NOT NULL CHECK(revision_no>0), data jsonb NOT NULL,
  UNIQUE(user_id,revision_no)
 );
+CREATE TABLE IF NOT EXISTS auth.user_tag_revisions (
+ id uuid PRIMARY KEY,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ revision_no integer NOT NULL CHECK (revision_no > 0),
+ tags text[] NOT NULL CHECK (cardinality(tags) <= 10),
+ changed_by uuid NOT NULL REFERENCES auth.users(id),
+ reason text NOT NULL CHECK (length(btrim(reason)) BETWEEN 1 AND 2048),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE (user_id, revision_no)
+);
+CREATE OR REPLACE TRIGGER immutable_user_tag_revisions BEFORE UPDATE OR DELETE ON auth.user_tag_revisions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS auth.login_settings (
  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
  revision_no integer UNIQUE NOT NULL, id uuid UNIQUE NOT NULL, persistence_days integer NOT NULL CHECK(persistence_days BETWEEN 1 AND 3650),
@@ -573,3 +586,31 @@ DO $$ BEGIN
  FOREIGN KEY(id,revision_no) REFERENCES content.paste_revisions(paste_id,revision_no)
  DEFERRABLE INITIALLY DEFERRED;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS content.reply_reactions (
+ target_kind text NOT NULL CHECK (target_kind IN ('comment', 'floor')),
+ reply_id uuid NOT NULL,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ emoji text NOT NULL CHECK (octet_length(emoji) BETWEEN 1 AND 32),
+ active boolean NOT NULL DEFAULT true,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (target_kind, reply_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS content_reply_reactions_lookup
+ ON content.reply_reactions (target_kind, reply_id) WHERE active;
+CREATE OR REPLACE TRIGGER no_physical_reply_reactions_delete BEFORE DELETE ON content.reply_reactions
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+
+CREATE TABLE IF NOT EXISTS content.post_votes (
+ post_id uuid NOT NULL,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ vote text NOT NULL CHECK (vote IN ('none', 'like', 'dislike')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY (post_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS content_post_votes_lookup
+ ON content.post_votes (post_id, vote) WHERE vote <> 'none';
+CREATE OR REPLACE TRIGGER no_physical_post_votes_delete BEFORE DELETE ON content.post_votes
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();

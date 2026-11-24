@@ -29,9 +29,12 @@ type Reply struct {
 
 type ReplyView struct {
 	Reply
-	AuthorDisplayName string           `json:"authorDisplayName,omitempty"`
-	ChildCount        int              `json:"childCount"`
-	Parent            *ReplyParentView `json:"parent,omitempty"`
+	AuthorDisplayName string            `json:"authorDisplayName,omitempty"`
+	AuthorRole        string            `json:"authorRole,omitempty"`
+	AuthorTags        []string          `json:"authorTags,omitempty"`
+	Reactions         []ReactionSummary `json:"reactions"`
+	ChildCount        int               `json:"childCount"`
+	Parent            *ReplyParentView  `json:"parent,omitempty"`
 }
 
 // ReplyParentView contains only the parent floor metadata needed to jump to it.
@@ -68,6 +71,7 @@ type replyStore struct {
 	order      map[uuid.UUID][]uuid.UUID
 	nextFloor  map[uuid.UUID]int
 	counts     map[uuid.UUID]int // active replies per target
+	reactions  map[uuid.UUID]map[string]map[uuid.UUID]time.Time
 
 	moderatePermission teamModel.Permission
 }
@@ -79,6 +83,7 @@ func newReplyStore(moderatePermission teamModel.Permission, entityType string) r
 		order:              map[uuid.UUID][]uuid.UUID{},
 		nextFloor:          map[uuid.UUID]int{},
 		counts:             map[uuid.UUID]int{},
+		reactions:          map[uuid.UUID]map[string]map[uuid.UUID]time.Time{},
 		moderatePermission: moderatePermission,
 	}
 }
@@ -143,7 +148,7 @@ func (s *Service) updateReply(store *replyStore, actor, replyID uuid.UUID, body,
 		return ReplyView{}, ErrForbidden
 	}
 	if stored.State == StateActive && stored.Body == body {
-		return stored.view(s.names), nil
+		return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 	}
 	now := time.Now().UTC()
 	revision := ReplyRevision{
@@ -158,7 +163,7 @@ func (s *Service) updateReply(store *replyStore, actor, replyID uuid.UUID, body,
 	s.recordOperationLocked(store.entityType, replyID, "", ActionUpdate, actor, reason, map[string]any{
 		"revisionNo": revision.RevisionNo,
 	})
-	return stored.view(s.names), nil
+	return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 }
 
 // retractReply hides a reply (logical delete).  The author may retract their
@@ -202,7 +207,7 @@ func (s *Service) restoreReply(store *replyStore, actor, replyID uuid.UUID, reas
 		return ReplyView{}, ErrForbidden
 	}
 	if stored.DeletedAt == nil {
-		return stored.view(s.names), nil
+		return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 	}
 	now := time.Now().UTC()
 	stored.DeletedAt = nil
@@ -210,7 +215,7 @@ func (s *Service) restoreReply(store *replyStore, actor, replyID uuid.UUID, reas
 	stored.UpdatedAt = now
 	store.counts[stored.TargetOf()]++
 	s.recordOperationLocked(store.entityType, replyID, "", ActionRestore, actor, reason, nil)
-	return stored.view(s.names), nil
+	return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 }
 
 func (s *Service) replyRevisions(store *replyStore, actor, replyID uuid.UUID) ([]ReplyRevision, error) {
@@ -255,7 +260,7 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 			continue
 		}
 		if stored.State == StateActive && stored.Body == historical.Body {
-			return stored.view(s.names), nil
+			return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 		}
 		now := time.Now().UTC()
 		revision := ReplyRevision{
@@ -272,7 +277,7 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 		s.recordOperationLocked(store.entityType, replyID, "", ActionRevisionRestore, actor, reason, map[string]any{
 			"fromRevisionNo": historical.RevisionNo, "toRevisionNo": revision.RevisionNo,
 		})
-		return stored.view(s.names), nil
+		return s.decorateReplyLocked(store, actor, stored.view(s.names)), nil
 	}
 	return ReplyView{}, ErrNotFound
 }
@@ -280,7 +285,7 @@ func (s *Service) restoreReplyRevision(store *replyStore, actor, replyID, revisi
 // listReplies is the shared search/sort endpoint core.  canView is decided
 // by the caller (blog visibility or discussion readability); the floor store
 // additionally accepts any active reader of the thread.
-func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) {
+func (s *Service) listReplies(store *replyStore, actor uuid.UUID, query ListQuery) (Page, error) {
 	if query.Page == 0 && query.PageSize == 0 && query.Cursor == "" {
 		query.Page = 1
 		query.PageSize = defaultPageSize
@@ -323,7 +328,7 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 	}
 	s.mu.RUnlock()
 	for i := range views {
-		views[i] = s.decorateReply(store, views[i])
+		views[i] = s.decorateReply(store, actor, views[i])
 	}
 	sort.Slice(views, func(i, j int) bool {
 		cmp := compareReplies(views[i], views[j], query.Sort)
@@ -346,9 +351,13 @@ func (s *Service) listReplies(store *replyStore, query ListQuery) (Page, error) 
 
 func ptrUUID(id uuid.UUID) *uuid.UUID { return &id }
 
-func (s *Service) decorateReply(store *replyStore, view ReplyView) ReplyView {
+func (s *Service) decorateReply(store *replyStore, actor uuid.UUID, view ReplyView) ReplyView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.decorateReplyLocked(store, actor, view)
+}
+
+func (s *Service) decorateReplyLocked(store *replyStore, actor uuid.UUID, view ReplyView) ReplyView {
 	for _, child := range store.items {
 		if child.ParentID == view.ID && child.State == StateActive {
 			view.ChildCount++
@@ -357,6 +366,7 @@ func (s *Service) decorateReply(store *replyStore, view ReplyView) ReplyView {
 	if parent, ok := store.items[view.ParentID]; ok && parent.State == StateActive {
 		view.Parent = &ReplyParentView{ID: parent.ID, Floor: parent.Floor, AuthorID: parent.AuthorID, AuthorDisplayName: s.names.DisplayName(parent.AuthorID)}
 	}
+	view.Reactions = store.reactionsForLocked(view.ID, actor)
 	return view
 }
 
@@ -378,7 +388,14 @@ func compareReplies(a, b ReplyView, key string) int {
 }
 
 func (stored *storedReply) view(names Names) ReplyView {
-	view := ReplyView{Reply: stored.Reply, AuthorDisplayName: names.DisplayName(stored.AuthorID)}
+	displayName, role, tags := applyAuthorMeta(names, stored.AuthorID)
+	view := ReplyView{
+		Reply:             stored.Reply,
+		AuthorDisplayName: displayName,
+		AuthorRole:        role,
+		AuthorTags:        tags,
+		Reactions:         []ReactionSummary{},
+	}
 	if stored.ParentID == uuid.Nil {
 		view.ParentID = uuid.Nil
 	}

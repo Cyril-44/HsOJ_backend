@@ -19,6 +19,9 @@ type Discussion struct {
 	ID                uuid.UUID       `json:"id"`
 	TeamID            uuid.UUID       `json:"teamId,omitzero"`
 	AuthorID          uuid.UUID       `json:"authorId"`
+	AuthorDisplayName string          `json:"authorDisplayName,omitempty"`
+	AuthorRole        string          `json:"authorRole,omitempty"`
+	AuthorTags        []string        `json:"authorTags,omitempty"`
 	Title             string          `json:"title"`
 	Body              string          `json:"body"`
 	IsLocked          bool            `json:"isLocked"`
@@ -32,9 +35,20 @@ type Discussion struct {
 	UpdatedAt         time.Time       `json:"updatedAt"`
 }
 
+func (d Discussion) withHydratedMeta(names Names) Discussion {
+	d.AuthorDisplayName, d.AuthorRole, d.AuthorTags = applyAuthorMeta(names, d.AuthorID)
+	return d
+}
+
+func (d Discussion) persisted() Discussion {
+	d.AuthorDisplayName = ""
+	d.AuthorRole = ""
+	d.AuthorTags = nil
+	return d
+}
+
 type DiscussionListItem struct {
 	Discussion
-	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
 }
 
 type DiscussionRevision struct {
@@ -125,7 +139,7 @@ func (s *Service) CreateDiscussion(actor uuid.UUID, input DiscussionInput) (Disc
 		detail["teamId"] = stored.TeamID
 	}
 	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionCreate, actor, "create", detail)
-	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
+	return stored.Discussion.withHydratedMeta(s.names), append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
 func (s *Service) Discussion(actor, discussionID uuid.UUID) (Discussion, []DiscussionRevision, error) {
@@ -149,7 +163,7 @@ func (s *Service) Discussion(actor, discussionID uuid.UUID) (Discussion, []Discu
 	if !ok || !s.canReadDiscussionLocked(actor, stored) {
 		return Discussion{}, nil, ErrNotFound
 	}
-	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
+	return stored.Discussion.withHydratedMeta(s.names), append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
 func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update DiscussionUpdate) (Discussion, []DiscussionRevision, error) {
@@ -190,7 +204,7 @@ func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update Discuss
 		return Discussion{}, nil, ErrInvalidInput
 	}
 	if next.Title == stored.Title && next.Body == stored.Body {
-		return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
+		return stored.Discussion.withHydratedMeta(s.names), append([]DiscussionRevision(nil), stored.revisions...), nil
 	}
 	now := time.Now().UTC()
 	revision := DiscussionRevision{
@@ -207,7 +221,7 @@ func (s *Service) UpdateDiscussion(actor, discussionID uuid.UUID, update Discuss
 	s.recordOperationLocked(EntityDiscussion, stored.ID, "", ActionUpdate, actor, revision.Reason, map[string]any{
 		"revisionNo": revision.RevisionNo,
 	})
-	return stored.Discussion, append([]DiscussionRevision(nil), stored.revisions...), nil
+	return stored.Discussion.withHydratedMeta(s.names), append([]DiscussionRevision(nil), stored.revisions...), nil
 }
 
 func (s *Service) DeleteDiscussion(actor, discussionID uuid.UUID, reason string) error {
@@ -538,9 +552,8 @@ func (s *Service) ListDiscussions(actor uuid.UUID, query DiscussionQuery) (Page,
 	offset = min(offset, len(items))
 	end := offset + min(query.Limit, len(items)-offset)
 	for index := offset; index < len(items) && index < end; index++ {
-		item := DiscussionListItem{Discussion: items[index].Discussion}
+		item := DiscussionListItem{Discussion: items[index].Discussion.withHydratedMeta(s.names)}
 		item.Body = ""
-		item.AuthorDisplayName = s.names.DisplayName(item.AuthorID)
 		out = append(out, item)
 	}
 	next := ""
@@ -671,7 +684,7 @@ func (s *Service) ListFloors(actor, discussionID uuid.UUID, query ListQuery) (Pa
 	if !readable {
 		return Page{}, ErrForbidden
 	}
-	return s.listReplies(&s.floorStore, query)
+	return s.listReplies(&s.floorStore, actor, query)
 }
 
 func (s *Service) Floor(actor, floorID uuid.UUID) (ReplyView, error) {
@@ -690,7 +703,7 @@ func (s *Service) Floor(actor, floorID uuid.UUID) (ReplyView, error) {
 	}
 	view := stored.view(s.names)
 	s.mu.RUnlock()
-	return s.decorateReply(&s.floorStore, view), nil
+	return s.decorateReply(&s.floorStore, actor, view), nil
 }
 
 func (s *Service) UpdateFloor(actor, floorID uuid.UUID, body, reason string) (ReplyView, error) {
@@ -889,7 +902,7 @@ func (s *Service) ListComments(actor uuid.UUID, slug string, query ListQuery) (P
 	if !readable {
 		return Page{}, ErrForbidden
 	}
-	return s.listReplies(&s.commentStore, query)
+	return s.listReplies(&s.commentStore, actor, query)
 }
 
 func (s *Service) Comment(actor, commentID uuid.UUID) (ReplyView, error) {
@@ -908,7 +921,7 @@ func (s *Service) Comment(actor, commentID uuid.UUID) (ReplyView, error) {
 	}
 	view := stored.view(s.names)
 	s.mu.RUnlock()
-	return s.decorateReply(&s.commentStore, view), nil
+	return s.decorateReply(&s.commentStore, actor, view), nil
 }
 
 func (s *Service) UpdateComment(actor, commentID uuid.UUID, body, reason string) (ReplyView, error) {

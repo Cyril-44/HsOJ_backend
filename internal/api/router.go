@@ -595,6 +595,9 @@ func (s *Server) Router() http.Handler {
 			r.Get("/discussions/{discussionId}/replies/{id}/revisions", s.floorRevisions)
 			r.Get("/discussions/{discussionId}/replies/{id}/revisions/{revisionNo}", s.floorRevision)
 			r.Get("/discussions/{discussionId}/replies/{id}/operations", s.floorOperations)
+			r.Put("/blogs/{slug}/vote", s.setPostVote)
+			r.Put("/blogs/{slug}/comments/{id}/reactions", s.setCommentReaction)
+			r.Put("/discussions/{discussionId}/replies/{id}/reactions", s.setFloorReaction)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Post("/pastes", s.pastes)
@@ -647,6 +650,7 @@ func (s *Server) Router() http.Handler {
 						r.Use(s.requireReason)
 						r.Put("/admin/file-import-domains", s.updateFileImportDomains)
 						r.Post("/admin/users/permissions", s.siteBatchPermissions)
+						r.Put("/admin/users/{userId}/tags", s.adminSetUserTags)
 						r.Patch("/admin/site-pages/home", s.updateHomepage)
 						r.Patch("/admin/auth/settings", s.updateLoginSettings)
 						r.Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)

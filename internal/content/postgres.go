@@ -202,13 +202,13 @@ func (s *Service) databaseRows() []store.Row {
 	rows := []store.Row{}
 	add := func(table, parent, id string, value any) { rows = append(rows, store.NewRow(table, parent, id, value)) }
 	for id, p := range s.posts {
-		add("content.posts", "", id.String(), p.Post)
+		add("content.posts", "", id.String(), p.Post.persisted())
 		for _, r := range p.revisions {
 			add("content.post_revisions", id.String(), r.ID.String(), r)
 		}
 	}
 	for id, d := range s.discussions {
-		add("content.discussions", "", id.String(), d.Discussion)
+		add("content.discussions", "", id.String(), d.Discussion.persisted())
 		for _, r := range d.revisions {
 			add("content.discussion_revisions", id.String(), r.ID.String(), r)
 		}

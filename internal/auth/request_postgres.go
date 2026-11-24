@@ -67,11 +67,11 @@ func (s *Service) sqlRegisterRequest(ctx context.Context, req AuthRequest, email
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth.users)`).Scan(&exists); err != nil {
 		return IssuedSession{}, err
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", IsActive: true}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", Tags: []string{}, IsActive: true}
 	if !exists {
 		u.Role = "admin"
 	}
-	profile := PublicProfile{UserID: u.ID, DisplayName: name, UpdatedAt: time.Now().UTC()}
+	profile := PublicProfile{UserID: u.ID, DisplayName: name, Role: u.Role, Tags: []string{}, UpdatedAt: time.Now().UTC()}
 	raw, err := json.Marshal(profile)
 	if err != nil {
 		return IssuedSession{}, err

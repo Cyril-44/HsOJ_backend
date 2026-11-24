@@ -46,6 +46,32 @@ type Names interface {
 	DisplayName(id uuid.UUID) string
 }
 
+// UserBadgeProvider optionally resolves role and custom tags alongside the
+// display name; *auth.Service satisfies it while plain test fakes remain valid.
+type UserBadgeProvider interface {
+	UserBadges(id uuid.UUID) (displayName, role string, tags []string)
+}
+
+func (s *Service) authorMeta(id uuid.UUID) (string, string, []string) {
+	if s.names == nil {
+		return "", "", nil
+	}
+	if provider, ok := s.names.(UserBadgeProvider); ok {
+		return provider.UserBadges(id)
+	}
+	return s.names.DisplayName(id), "", nil
+}
+
+func applyAuthorMeta(names Names, id uuid.UUID) (string, string, []string) {
+	if names == nil {
+		return "", "", nil
+	}
+	if provider, ok := names.(UserBadgeProvider); ok {
+		return provider.UserBadges(id)
+	}
+	return names.DisplayName(id), "", nil
+}
+
 type Visibility string
 
 const (
@@ -198,6 +224,9 @@ type Post struct {
 	ID                uuid.UUID       `json:"id"`
 	TeamID            uuid.UUID       `json:"teamId,omitzero"`
 	AuthorID          uuid.UUID       `json:"authorId"`
+	AuthorDisplayName string          `json:"authorDisplayName,omitempty"`
+	AuthorRole        string          `json:"authorRole,omitempty"`
+	AuthorTags        []string        `json:"authorTags,omitempty"`
 	Slug              string          `json:"slug"`
 	Title             string          `json:"title"`
 	Body              string          `json:"body"`
@@ -209,15 +238,35 @@ type Post struct {
 	CurrentRevisionID uuid.UUID       `json:"currentRevisionId"`
 	RevisionNo        int             `json:"revisionNo"`
 	CommentCount      int             `json:"commentCount"`
+	LikeCount         int             `json:"likeCount"`
+	DislikeCount      int             `json:"dislikeCount"`
+	MyVote            string          `json:"myVote,omitempty"`
 	DeletedAt         *time.Time      `json:"deletedAt,omitempty"`
 	CreatedAt         time.Time       `json:"createdAt"`
 	UpdatedAt         time.Time       `json:"updatedAt"`
 }
 
+func (p Post) withHydratedMeta(names Names, votes PostVoteSummary) Post {
+	p.AuthorDisplayName, p.AuthorRole, p.AuthorTags = applyAuthorMeta(names, p.AuthorID)
+	p.LikeCount = votes.LikeCount
+	p.DislikeCount = votes.DislikeCount
+	p.MyVote = votes.MyVote
+	return p
+}
+
+func (p Post) persisted() Post {
+	p.AuthorDisplayName = ""
+	p.AuthorRole = ""
+	p.AuthorTags = nil
+	p.LikeCount = 0
+	p.DislikeCount = 0
+	p.MyVote = ""
+	return p
+}
+
 type PostSummary struct {
 	Post
-	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
-	Body              string `json:"-"`
+	Body string `json:"-"`
 }
 
 type PostRevision struct {
@@ -257,6 +306,7 @@ type Service struct {
 
 	posts      map[uuid.UUID]*storedPost
 	postBySlug map[string]uuid.UUID
+	postVotes  map[uuid.UUID]map[uuid.UUID]string
 
 	// replyStore is the reusable comment component: blog comments and
 	// discussion floors each own one instance.
@@ -272,6 +322,7 @@ func NewService(permissions Permissions, names Names) *Service {
 		names:        names,
 		posts:        map[uuid.UUID]*storedPost{},
 		postBySlug:   map[string]uuid.UUID{},
+		postVotes:    map[uuid.UUID]map[uuid.UUID]string{},
 		commentStore: newReplyStore(teamModel.PermBlogModerate, EntityComment),
 		floorStore:   newReplyStore(teamModel.PermDiscussionModerate, EntityDiscussionPost),
 		discussions:  map[uuid.UUID]*storedDiscussion{},
@@ -389,7 +440,7 @@ func (s *Service) CreatePost(actor uuid.UUID, input PostInput) (Post, []PostRevi
 		detail["teamId"] = stored.TeamID
 	}
 	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionCreate, actor, "create", detail)
-	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	return stored.Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(stored.ID, actor)), append([]PostRevision(nil), stored.revisions...), nil
 }
 
 func (s *Service) Post(actor uuid.UUID, slug string) (Post, []PostRevision, error) {
@@ -416,7 +467,7 @@ func (s *Service) Post(actor uuid.UUID, slug string) (Post, []PostRevision, erro
 	if !s.canReadPostLocked(actor, stored) {
 		return Post{}, nil, ErrNotFound
 	}
-	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	return stored.Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(stored.ID, actor)), append([]PostRevision(nil), stored.revisions...), nil
 }
 
 func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (Post, []PostRevision, error) {
@@ -466,13 +517,13 @@ func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (P
 	contentChanged := next.Title != stored.Title || next.Body != stored.Body
 	visibilityChanged := visibility != stored.Visibility
 	if !contentChanged && !visibilityChanged {
-		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+		return stored.Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(stored.ID, actor)), append([]PostRevision(nil), stored.revisions...), nil
 	}
 	now := time.Now().UTC()
 	stored.Visibility = visibility
 	if !contentChanged {
 		stored.UpdatedAt = now
-		return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+		return stored.Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(stored.ID, actor)), append([]PostRevision(nil), stored.revisions...), nil
 	}
 	revision := PostRevision{
 		ID: uuid.New(), RevisionNo: len(stored.revisions) + 1, Title: next.Title,
@@ -488,7 +539,7 @@ func (s *Service) UpdatePost(actor uuid.UUID, slug string, update PostUpdate) (P
 	s.recordOperationLocked(EntityPost, stored.ID, stored.Slug, ActionUpdate, actor, revision.Reason, map[string]any{
 		"revisionNo": revision.RevisionNo,
 	})
-	return stored.Post, append([]PostRevision(nil), stored.revisions...), nil
+	return stored.Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(stored.ID, actor)), append([]PostRevision(nil), stored.revisions...), nil
 }
 
 // DeletePost retracts the blog (logical delete); privileged write requiring a
@@ -784,7 +835,6 @@ func (s *Service) applyPostSettings(actor uuid.UUID, slug string, settings PostS
 
 type PostListItem struct {
 	Post
-	AuthorDisplayName string `json:"authorDisplayName,omitempty"`
 }
 
 func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
@@ -814,7 +864,6 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 		}
 		items = append(items, *stored)
 	}
-	s.mu.RUnlock()
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].IsPinned != items[j].IsPinned {
 			return items[i].IsPinned
@@ -829,11 +878,11 @@ func (s *Service) ListPosts(actor uuid.UUID, query PostQuery) (Page, error) {
 	offset = min(offset, len(items))
 	end := offset + min(query.Limit, len(items)-offset)
 	for index := offset; index < len(items) && index < end; index++ {
-		item := PostListItem{Post: items[index].Post}
+		item := PostListItem{Post: items[index].Post.withHydratedMeta(s.names, s.postVoteSummaryLocked(items[index].ID, actor))}
 		item.Body = ""
-		item.AuthorDisplayName = s.names.DisplayName(item.AuthorID)
 		out = append(out, item)
 	}
+	s.mu.RUnlock()
 	next := ""
 	if end < len(items) {
 		next = encodeCursor(end)

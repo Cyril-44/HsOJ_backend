@@ -150,7 +150,11 @@ func (s *Service) PostCurrent(actor uuid.UUID, slug string) (Post, error) {
 	if !s.canReadPostLocked(actor, &storedPost{Post: p}) {
 		return Post{}, ErrNotFound
 	}
-	return p, nil
+	votes, err := queryPostVotesTx(context.Background(), tx, []uuid.UUID{p.ID}, actor)
+	if err != nil {
+		return Post{}, err
+	}
+	return p.withHydratedMeta(s.names, votes[p.ID]), nil
 }
 
 func (s *Service) DiscussionCurrent(actor, id uuid.UUID) (Discussion, error) {
@@ -170,7 +174,7 @@ func (s *Service) DiscussionCurrent(actor, id uuid.UUID) (Discussion, error) {
 	if !s.canReadDiscussionLocked(actor, &storedDiscussion{Discussion: d}) {
 		return Discussion{}, ErrNotFound
 	}
-	return d, nil
+	return d.withHydratedMeta(s.names), nil
 }
 
 func (s *Service) PostRevisionPage(actor uuid.UUID, slug string, page, size int) (Page, error) {

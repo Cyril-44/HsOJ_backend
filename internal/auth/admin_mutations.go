@@ -3,7 +3,10 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
@@ -120,4 +123,117 @@ func authorizeAccountMutationTx(tx *sql.Tx, actor, target uuid.UUID, targetRole 
 		return ErrForbidden
 	}
 	return nil
+}
+
+const (
+	maxUserTagCount = 10
+	maxUserTagRunes = 32
+)
+
+func cloneTags(tags []string) []string {
+	if len(tags) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(tags))
+	copy(out, tags)
+	return out
+}
+
+func normalizeUserTags(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		tag := strings.TrimSpace(entry)
+		if tag == "" || utf8.RuneCountInString(tag) > maxUserTagRunes {
+			return nil, ErrInvalidProfile
+		}
+		for _, r := range tag {
+			if r < 0x20 || r == 0x7f {
+				return nil, ErrInvalidProfile
+			}
+		}
+		if _, dup := seen[tag]; dup {
+			continue
+		}
+		seen[tag] = struct{}{}
+		out = append(out, tag)
+		if len(out) > maxUserTagCount {
+			return nil, ErrInvalidProfile
+		}
+	}
+	return out, nil
+}
+
+// AdminSetTags replaces a user's site display tags. Platform administrators may
+// update tags on any user including themselves and peer admins; every change
+// appends an immutable revision row.
+func (s *Service) AdminSetTags(ctx context.Context, actor, target uuid.UUID, rawTags []string, reason string) ([]string, error) {
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" || len(trimmedReason) > 2048 {
+		return nil, ErrInvalidProfile
+	}
+	tags, err := normalizeUserTags(rawTags)
+	if err != nil {
+		return nil, err
+	}
+	if s.db == nil {
+		if !s.IsAdmin(actor) {
+			return nil, ErrForbidden
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		x := s.accountByIDLocked(target)
+		if x == nil {
+			return nil, ErrUnauthorized
+		}
+		x.user.Tags = cloneTags(tags)
+		x.profile.Tags = cloneTags(tags)
+		return cloneTags(tags), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var actorRole string
+	var actorActive bool
+	err = tx.QueryRowContext(ctx, `SELECT role::text,is_active FROM auth.users WHERE id=$1`, actor).Scan(&actorRole, &actorActive)
+	if err == sql.ErrNoRows {
+		return nil, ErrForbidden
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !actorActive || actorRole != "admin" {
+		return nil, ErrForbidden
+	}
+	var currentTagsRaw []byte
+	err = tx.QueryRowContext(ctx, `SELECT to_json(tags) FROM auth.users WHERE id=$1 FOR UPDATE`, target).Scan(&currentTagsRaw)
+	if err == sql.ErrNoRows {
+		return nil, ErrUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+	tagsJSON, err := json.Marshal(tags)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE auth.users SET tags=ARRAY(SELECT jsonb_array_elements_text($2::jsonb)) WHERE id=$1`, target, tagsJSON); err != nil {
+		return nil, err
+	}
+	var nextRev int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision_no),0)+1 FROM auth.user_tag_revisions WHERE user_id=$1`, target).Scan(&nextRev); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.user_tag_revisions(id,user_id,revision_no,tags,changed_by,reason,created_at) VALUES($1,$2,$3,ARRAY(SELECT jsonb_array_elements_text($4::jsonb)),$5,$6,$7)`, uuid.New(), target, nextRev, tagsJSON, actor, trimmedReason, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return cloneTags(tags), nil
 }

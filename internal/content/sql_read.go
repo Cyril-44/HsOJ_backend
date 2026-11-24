@@ -108,6 +108,7 @@ func (s *Service) listRepliesSQL(actor, targetID uuid.UUID, isFloor bool, query 
 	}
 	defer rows.Close()
 	items := []ReplyView{}
+	replyIDs := []uuid.UUID{}
 	for rows.Next() {
 		var raw []byte
 		var children int
@@ -119,7 +120,15 @@ func (s *Service) listRepliesSQL(actor, targetID uuid.UUID, isFloor bool, query 
 		if err = json.Unmarshal(raw, &row); err != nil {
 			return Page{}, err
 		}
-		v := ReplyView{Reply: row.Reply, AuthorDisplayName: s.names.DisplayName(row.Reply.AuthorID), ChildCount: children}
+		displayName, authorRole, authorTags := applyAuthorMeta(s.names, row.Reply.AuthorID)
+		v := ReplyView{
+			Reply:             row.Reply,
+			AuthorDisplayName: displayName,
+			AuthorRole:        authorRole,
+			AuthorTags:        authorTags,
+			Reactions:         []ReactionSummary{},
+			ChildCount:        children,
+		}
 		if parentID.Valid {
 			pid, e1 := uuid.Parse(parentID.String)
 			floorNo, e2 := strconv.Atoi(parentFloor.String)
@@ -130,9 +139,26 @@ func (s *Service) listRepliesSQL(actor, targetID uuid.UUID, isFloor bool, query 
 			v.Parent = &ReplyParentView{ID: pid, Floor: floorNo, AuthorID: author, AuthorDisplayName: s.names.DisplayName(author)}
 		}
 		items = append(items, v)
+		replyIDs = append(replyIDs, v.ID)
 	}
 	if err = rows.Err(); err != nil {
 		return Page{}, err
+	}
+	if err = rows.Close(); err != nil {
+		return Page{}, err
+	}
+	kind := ReactionTargetComment
+	if isFloor {
+		kind = ReactionTargetFloor
+	}
+	reactions, err := queryReplyReactionsTx(context.Background(), tx, kind, replyIDs, actor)
+	if err != nil {
+		return Page{}, err
+	}
+	for i := range items {
+		if list := reactions[items[i].ID]; list != nil {
+			items[i].Reactions = list
+		}
 	}
 	next := ""
 	if offset+len(items) < total {
@@ -202,7 +228,26 @@ func (s *Service) replySQL(actor, id uuid.UUID, isFloor bool) (ReplyView, error)
 	if err = tx.QueryRow(`SELECT count(*) FROM `+table+` WHERE parent_id=$1 AND deleted_at IS NULL AND data->'reply'->>'state'='active' AND data->'reply'->>'parentId'=$2`, targetID.String(), id.String()).Scan(&childCount); err != nil {
 		return ReplyView{}, err
 	}
-	v := ReplyView{Reply: row.Reply, AuthorDisplayName: s.names.DisplayName(row.Reply.AuthorID), ChildCount: childCount}
+	displayName, authorRole, authorTags := applyAuthorMeta(s.names, row.Reply.AuthorID)
+	v := ReplyView{
+		Reply:             row.Reply,
+		AuthorDisplayName: displayName,
+		AuthorRole:        authorRole,
+		AuthorTags:        authorTags,
+		Reactions:         []ReactionSummary{},
+		ChildCount:        childCount,
+	}
+	kind := ReactionTargetComment
+	if isFloor {
+		kind = ReactionTargetFloor
+	}
+	reactions, err := queryReplyReactionsTx(context.Background(), tx, kind, []uuid.UUID{id}, actor)
+	if err != nil {
+		return ReplyView{}, err
+	}
+	if list := reactions[id]; list != nil {
+		v.Reactions = list
+	}
 	if row.Reply.ParentID != uuid.Nil {
 		var parentID, parentFloor, parentAuthor string
 		if err = tx.QueryRow(`SELECT data->'reply'->>'id',data->'reply'->>'floor',data->'reply'->>'authorId' FROM `+table+` WHERE parent_id=$1 AND id=$2 AND deleted_at IS NULL AND data->'reply'->>'state'='active'`, targetID.String(), row.Reply.ParentID.String()).Scan(&parentID, &parentFloor, &parentAuthor); err == nil {

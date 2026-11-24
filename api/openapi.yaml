@@ -1013,6 +1013,54 @@ paths:
           version: 3
           action: admin
           defaultEnabled: true
+  /admin/users/{userId}/tags:
+    put:
+      summary: Set a user's display tags
+      description: Platform administrators may replace site display tags on any user account including themselves and peer admins. Requires a non-empty audit reason and appends an immutable tag revision.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters:
+        - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tags, reason]
+              properties:
+                tags:
+                  type: array
+                  maxItems: 10
+                  items: {type: string, minLength: 1, maxLength: 32}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Updated user display tags
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [userId, tags]
+                    properties:
+                      userId: {type: string, format: uuid}
+                      tags: {type: array, items: {type: string}}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        '400': {description: Invalid tags or missing reason}
+        '403': {description: Platform administrator required}
+        '404': {description: User not found}
+      operationId: update_admin_users_by_userId_tags
+      x-hsoj-family: admin
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: admin
+          defaultEnabled: true
           legacyOperation: user_manage
   /personal/drive:
     get:
@@ -2315,6 +2363,7 @@ paths:
                             userId: {type: string, format: uuid}
                             role: {type: string}
                             displayName: {type: string}
+                            tags: {type: array, items: {type: string}}
                             email: {type: string, description: Present for member viewers.}
                       total: {type: integer}
                       page: {type: integer}
@@ -5511,6 +5560,38 @@ paths:
           action: content_publish
           defaultEnabled: true
           legacyOperation: post_write
+  /blogs/{slug}/vote:
+    parameters:
+      - {name: slug, in: path, required: true, schema: {type: string}}
+    put:
+      summary: Set or clear the caller's like/dislike vote on a blog
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vote]
+              properties:
+                vote: {type: string, enum: [like, dislike, none]}
+      responses:
+        "200":
+          description: Updated public blog vote summary
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BlogVoteEnvelope'}
+        "400": {description: Invalid vote}
+        "403": {description: Blog not readable}
+        "404": {description: Blog not found}
+      operationId: update_blogs_by_slug_vote
+      x-hsoj-family: blogs
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: content_publish
+          defaultEnabled: false
   /blogs/{slug}/comments:
     parameters:
       - {name: slug, in: path, required: true, schema: {type: string}}
@@ -5637,6 +5718,35 @@ paths:
           action: comment_publish
           defaultEnabled: true
           legacyOperation: comment_write
+  /blogs/{slug}/comments/{id}/reactions:
+    parameters:
+      - {name: slug, in: path, required: true, schema: {type: string}}
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    put:
+      summary: Add or remove the caller's emoji reaction on a blog comment
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyReactionRequest'}
+      responses:
+        "200":
+          description: Aggregated emoji reactions sorted by count descending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyReactionListEnvelope'}
+        "400": {description: Unsupported emoji}
+        "403": {description: Parent blog not readable}
+        "404": {description: Comment or parent blog not found}
+        "409": {description: Blog comments are locked}
+      operationId: update_blogs_by_slug_comments_by_id_reactions
+      x-hsoj-family: blogs
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: comment_publish
+          defaultEnabled: false
   /blogs/{slug}/comments/{id}/restore:
     post:
       summary: Restore a retracted comment
@@ -6161,6 +6271,35 @@ paths:
           action: discussion_publish
           defaultEnabled: true
           legacyOperation: floor_write
+  /discussions/{discussionId}/replies/{id}/reactions:
+    parameters:
+      - {name: discussionId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    put:
+      summary: Add or remove the caller's emoji reaction on a discussion floor
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplyReactionRequest'}
+      responses:
+        "200":
+          description: Aggregated emoji reactions sorted by count descending
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReplyReactionListEnvelope'}
+        "400": {description: Unsupported emoji}
+        "403": {description: Parent discussion not readable}
+        "404": {description: Floor or discussion not found}
+        "409": {description: Discussion is locked}
+      operationId: update_discussions_by_discussionId_replies_by_id_reactions
+      x-hsoj-family: discussions
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: discussion_publish
+          defaultEnabled: false
   /discussions/{discussionId}/replies/{id}/restore:
     post:
       summary: Restore a retracted floor
@@ -8651,6 +8790,7 @@ components:
         displayName: {type: string, maxLength: 128}
         preferredLocale: {type: string, enum: [zh-CN, en-US]}
         role: {type: string, enum: [user, moderator, admin]}
+        tags: {type: array, items: {type: string}}
         isActive: {type: boolean}
         defaultCodeOpen: {type: boolean, description: Default open-source choice for new submissions.}
     AuthMe:
@@ -8729,6 +8869,8 @@ components:
           maxLength: 512
           description: Signature visible to every authenticated viewer.
         avatarUrl: {type: string, maxLength: 2048, description: 'Empty means no avatar; accepts HTTP(S) URLs or an exact origin-relative /files/{canonical UUID}/raw reference.'}
+        role: {type: string, enum: [user, moderator, admin]}
+        tags: {type: array, items: {type: string}}
         updatedAt: {type: string, format: date-time}
     PublicProfileEnvelope:
       type: object
@@ -8748,6 +8890,7 @@ components:
         displayName: {type: string, maxLength: 128}
         signature: {type: string}
         role: {type: string, enum: [user, moderator, admin]}
+        tags: {type: array, items: {type: string}}
         isActive: {type: boolean, description: False when the account is suspended.}
         createdAt: {type: string, format: date-time}
     PublicUserList:
@@ -8783,6 +8926,7 @@ components:
         displayName: {type: string}
         signature: {type: string}
         role: {type: string}
+        tags: {type: array, items: {type: string}}
         email: {type: string, format: email}
     PublicUserListEnvelope:
       type: object
@@ -10901,6 +11045,9 @@ components:
         id: {type: string, format: uuid}
         teamId: {type: string, format: uuid, description: Present only for team-owned posts.}
         authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+        authorRole: {type: string, enum: [user, moderator, admin]}
+        authorTags: {type: array, items: {type: string}}
         slug: {type: string}
         title: {type: string}
         body: {type: string, description: Markdown}
@@ -10912,6 +11059,9 @@ components:
         currentRevisionId: {type: string, format: uuid}
         revisionNo: {type: integer}
         commentCount: {type: integer}
+        likeCount: {type: integer, minimum: 0}
+        dislikeCount: {type: integer, minimum: 0}
+        myVote: {type: string, enum: ['', like, dislike]}
         deletedAt: {type: string, format: date-time, nullable: true}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
@@ -10923,6 +11073,8 @@ components:
         teamId: {type: string, format: uuid, description: Present only for team-owned posts.}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
+        authorRole: {type: string, enum: [user, moderator, admin]}
+        authorTags: {type: array, items: {type: string}}
         slug: {type: string}
         title: {type: string}
         visibility: {$ref: '#/components/schemas/PostVisibility'}
@@ -10930,8 +11082,25 @@ components:
         isPinned: {type: boolean}
         commentsLocked: {type: boolean}
         commentCount: {type: integer}
+        likeCount: {type: integer, minimum: 0}
+        dislikeCount: {type: integer, minimum: 0}
+        myVote: {type: string, enum: ['', like, dislike]}
         createdAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
+    BlogVoteSummary:
+      type: object
+      required: [likeCount, dislikeCount, myVote]
+      properties:
+        likeCount: {type: integer, minimum: 0}
+        dislikeCount: {type: integer, minimum: 0}
+        myVote: {type: string, enum: ['', like, dislike]}
+    BlogVoteEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/BlogVoteSummary'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     PostRevision:
       type: object
       required: [id, revisionNo, title, body, state, changedBy, createdAt]
@@ -11028,6 +11197,33 @@ components:
       properties:
         state: {$ref: '#/components/schemas/ModerationState'}
         reason: {type: string, minLength: 1, maxLength: 2048}
+    ReplyReactionSummary:
+      type: object
+      required: [emoji, count, reacted]
+      properties:
+        emoji: {type: string}
+        count: {type: integer, minimum: 1}
+        reacted: {type: boolean}
+    ReplyReactionRequest:
+      type: object
+      required: [emoji, reacted]
+      additionalProperties: false
+      properties:
+        emoji: {type: string, minLength: 1, maxLength: 32}
+        reacted: {type: boolean}
+    ReplyReactionListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [reactions]
+          properties:
+            reactions:
+              type: array
+              items: {$ref: '#/components/schemas/ReplyReactionSummary'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
     Reply:
       type: object
       required: [id, floor, authorId, body, revisionNo, state, createdAt, updatedAt, childCount]
@@ -11037,6 +11233,11 @@ components:
         floor: {type: integer, minimum: 1}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
+        authorRole: {type: string, enum: [user, moderator, admin]}
+        authorTags: {type: array, items: {type: string}}
+        reactions:
+          type: array
+          items: {$ref: '#/components/schemas/ReplyReactionSummary'}
         childCount: {type: integer, minimum: 0}
         parent: {$ref: '#/components/schemas/ReplyParent'}
         body: {type: string, description: Markdown}
@@ -11138,6 +11339,9 @@ components:
         id: {type: string, format: uuid}
         teamId: {type: string, format: uuid, description: Present only for team-owned discussions.}
         authorId: {type: string, format: uuid}
+        authorDisplayName: {type: string}
+        authorRole: {type: string, enum: [user, moderator, admin]}
+        authorTags: {type: array, items: {type: string}}
         title: {type: string}
         body: {type: string, description: Markdown OP}
         isLocked: {type: boolean}
@@ -11157,6 +11361,8 @@ components:
         teamId: {type: string, format: uuid, description: Present only for team-owned discussions.}
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
+        authorRole: {type: string, enum: [user, moderator, admin]}
+        authorTags: {type: array, items: {type: string}}
         title: {type: string}
         isLocked: {type: boolean}
         isPinned: {type: boolean}
@@ -11552,6 +11758,7 @@ components:
         email: {type: string, format: email}
         displayName: {type: string}
         role: {type: string, enum: [user, moderator, admin]}
+        tags: {type: array, items: {type: string}}
         isActive: {type: boolean}
         createdAt: {type: string, format: date-time}
     AdminUserEnvelope:

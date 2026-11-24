@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -147,5 +149,69 @@ func TestRotateGraceWindow(t *testing.T) {
 	s.mu.Unlock()
 	if _, _, err := s.RotateRefreshToken(refresh); err == nil {
 		t.Fatal("expired grace replay must be rejected")
+	}
+}
+
+func TestAdminSetTags(t *testing.T) {
+	s := New("a", "r", time.Minute, time.Hour)
+	admin1, _, err := s.Register("admin1@example.com", "password1234", "Admin One")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin2, _, err := s.Register("admin2@example.com", "password1234", "Admin Two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _, err := s.Register("member-tag@example.com", "password1234", "Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRole(admin1.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRole(admin2.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.AdminSetTags(context.Background(), member.ID, admin1.ID, []string{"x"}, "nope"); err != ErrForbidden {
+		t.Fatalf("non-admin must be forbidden: %v", err)
+	}
+	if _, err := s.AdminSetTags(context.Background(), admin1.ID, member.ID, []string{"ICPC"}, " "); err != ErrInvalidProfile {
+		t.Fatalf("empty reason must fail: %v", err)
+	}
+	tooMany := []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}
+	if _, err := s.AdminSetTags(context.Background(), admin1.ID, member.ID, tooMany, "too many"); err != ErrInvalidProfile {
+		t.Fatalf("over 10 tags must fail: %v", err)
+	}
+	if _, err := s.AdminSetTags(context.Background(), admin1.ID, member.ID, []string{strings.Repeat("a", 33)}, "too long"); err != ErrInvalidProfile {
+		t.Fatalf("over 32 runes tag must fail: %v", err)
+	}
+
+	// Trimming & deduplication + self/peer admin editing are allowed for platform admins.
+	got, err := s.AdminSetTags(context.Background(), admin1.ID, member.ID, []string{" 出题人 ", "ICPC", "出题人"}, "assign badges")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "出题人" || got[1] != "ICPC" {
+		t.Fatalf("unexpected tags: %#v", got)
+	}
+	if _, err := s.AdminSetTags(context.Background(), admin1.ID, admin1.ID, []string{"Maintainer"}, "self badge"); err != nil {
+		t.Fatalf("self tag edit must succeed: %v", err)
+	}
+	if _, err := s.AdminSetTags(context.Background(), admin1.ID, admin2.ID, []string{"Reviewer"}, "peer badge"); err != nil {
+		t.Fatalf("peer admin tag edit must succeed: %v", err)
+	}
+
+	profile, ok := s.PublicProfileByID(member.ID)
+	if !ok || len(profile.Tags) != 2 || profile.Tags[0] != "出题人" {
+		t.Fatalf("public profile missing tags: %+v (%v)", profile, ok)
+	}
+	if tags := s.UserTags(admin1.ID); len(tags) != 1 || tags[0] != "Maintainer" {
+		t.Fatalf("UserTags(admin1) = %#v", tags)
+	}
+	// Clear tags
+	cleared, err := s.AdminSetTags(context.Background(), admin1.ID, member.ID, []string{}, "clear")
+	if err != nil || len(cleared) != 0 {
+		t.Fatalf("clear tags failed: %#v (%v)", cleared, err)
 	}
 }

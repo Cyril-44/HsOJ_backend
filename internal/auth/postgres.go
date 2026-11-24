@@ -36,13 +36,13 @@ type accountQuery interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-const accountColumns = `id,email,display_name,role::text,is_active,preferred_locale,default_code_open,password_hash,profile`
+const accountColumns = `id,email,display_name,role::text,is_active,preferred_locale,default_code_open,to_json(tags),password_hash,profile`
 
 func scanAccount(row interface{ Scan(...any) error }) (*account, error) {
 	x := &account{}
 	var hash string
-	var profile []byte
-	err := row.Scan(&x.user.ID, &x.user.Email, &x.user.DisplayName, &x.user.Role, &x.user.IsActive, &x.user.PreferredLocale, &x.user.DefaultCodeOpen, &hash, &profile)
+	var tagsRaw, profile []byte
+	err := row.Scan(&x.user.ID, &x.user.Email, &x.user.DisplayName, &x.user.Role, &x.user.IsActive, &x.user.PreferredLocale, &x.user.DefaultCodeOpen, &tagsRaw, &hash, &profile)
 	if err != nil {
 		return nil, err
 	}
@@ -50,6 +50,14 @@ func scanAccount(row interface{ Scan(...any) error }) (*account, error) {
 	if err := json.Unmarshal(profile, &x.profile); err != nil {
 		return nil, err
 	}
+	if len(tagsRaw) > 0 {
+		if err := json.Unmarshal(tagsRaw, &x.user.Tags); err != nil {
+			return nil, err
+		}
+	}
+	x.user.Tags = cloneTags(x.user.Tags)
+	x.profile.Role = x.user.Role
+	x.profile.Tags = cloneTags(x.user.Tags)
 	return x, nil
 }
 
@@ -328,7 +336,11 @@ func (s *Service) sqlMutateAccountWithSession(ctx context.Context, id uuid.UUID,
 	if err != nil {
 		return nil, IssuedSession{}, err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE auth.users SET email=$2,display_name=$3,password_hash=$4,role=$5,is_active=$6,preferred_locale=$7,default_code_open=$8,profile=$9 WHERE id=$1`, id, x.user.Email, x.user.DisplayName, string(x.hash), x.user.Role, x.user.IsActive, x.user.PreferredLocale, x.user.DefaultCodeOpen, profile)
+	tagsJSON, err := json.Marshal(cloneTags(x.user.Tags))
+	if err != nil {
+		return nil, IssuedSession{}, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE auth.users SET email=$2,display_name=$3,password_hash=$4,role=$5,is_active=$6,preferred_locale=$7,default_code_open=$8,profile=$9,tags=ARRAY(SELECT jsonb_array_elements_text($10::jsonb)) WHERE id=$1`, id, x.user.Email, x.user.DisplayName, string(x.hash), x.user.Role, x.user.IsActive, x.user.PreferredLocale, x.user.DefaultCodeOpen, profile, tagsJSON)
 	if err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "23505" {

@@ -614,4 +614,111 @@ func TestModeratedDiscussionVisibility(t *testing.T) {
 
 func ptr[T any](value T) *T { return &value }
 
+func TestPostVotesAndReplyReactions(t *testing.T) {
+	service, _, identities, _, owner, member, outsider := newFixture(t)
+	post, _, err := service.CreatePost(owner, PostInput{
+		Slug: "vote-post", Title: "Vote Post", Body: "body", Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if post.AuthorDisplayName == "" {
+		t.Fatalf("CreatePost must hydrate authorDisplayName: %+v", post)
+	}
+
+	// Vote validation & toggle
+	if _, err := service.SetPostVote(member, "vote-post", "invalid"); err != ErrInvalidInput {
+		t.Fatalf("invalid vote expected ErrInvalidInput, got %v", err)
+	}
+	s1, err := service.SetPostVote(member, "vote-post", VoteLike)
+	if err != nil || s1.LikeCount != 1 || s1.DislikeCount != 0 || s1.MyVote != VoteLike {
+		t.Fatalf("member like: %+v (%v)", s1, err)
+	}
+	s2, err := service.SetPostVote(outsider, "vote-post", VoteLike)
+	if err != nil || s2.LikeCount != 2 || s2.DislikeCount != 0 || s2.MyVote != VoteLike {
+		t.Fatalf("outsider like: %+v (%v)", s2, err)
+	}
+	s1, err = service.SetPostVote(member, "vote-post", VoteDislike)
+	if err != nil || s1.LikeCount != 1 || s1.DislikeCount != 1 || s1.MyVote != VoteDislike {
+		t.Fatalf("member switch dislike: %+v (%v)", s1, err)
+	}
+	fetched, _, err := service.Post(outsider, "vote-post")
+	if err != nil || fetched.LikeCount != 1 || fetched.DislikeCount != 1 || fetched.MyVote != VoteLike {
+		t.Fatalf("Post view votes mismatch: %+v (%v)", fetched, err)
+	}
+	s1, err = service.SetPostVote(member, "vote-post", VoteNone)
+	if err != nil || s1.LikeCount != 1 || s1.DislikeCount != 0 || s1.MyVote != "" {
+		t.Fatalf("clear vote: %+v (%v)", s1, err)
+	}
+
+	// Private post hides voting from non-readers
+	if _, _, err := service.CreatePost(owner, PostInput{
+		Slug: "secret-post", Title: "Secret", Body: "body", Visibility: VisibilityPrivate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetPostVote(outsider, "secret-post", VoteLike); err != ErrForbidden {
+		t.Fatalf("unreadable post vote expected ErrForbidden, got %v", err)
+	}
+
+	// Comment reactions & sorting
+	comment, err := service.CreateComment(member, "vote-post", uuid.Nil, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetCommentReaction(member, comment.ID, "not-an-emoji", true); err != ErrInvalidInput {
+		t.Fatalf("disallowed emoji expected ErrInvalidInput, got %v", err)
+	}
+	if _, err := service.SetCommentReaction(member, comment.ID, "🎉", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetCommentReaction(member, comment.ID, "👍", true); err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := service.SetCommentReaction(outsider, comment.ID, "👍", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reactions) != 2 || reactions[0].Emoji != "👍" || reactions[0].Count != 2 || !reactions[0].Reacted || reactions[1].Emoji != "🎉" || reactions[1].Count != 1 || reactions[1].Reacted {
+		t.Fatalf("unexpected sorted reactions: %+v", reactions)
+	}
+	// Duplicate add is idempotent
+	reactions, err = service.SetCommentReaction(outsider, comment.ID, "👍", true)
+	if err != nil || reactions[0].Count != 2 {
+		t.Fatalf("duplicate reaction must stay idempotent: %+v (%v)", reactions, err)
+	}
+	// Toggle off
+	reactions, err = service.SetCommentReaction(outsider, comment.ID, "👍", false)
+	if err != nil || reactions[0].Count != 1 || reactions[0].Reacted {
+		t.Fatalf("toggle off reaction: %+v (%v)", reactions, err)
+	}
+
+	// Locked blog comments block reactions; discussion floor reactions work until locked
+	platformAdmin := uuid.Nil
+	for id, isAdmin := range identities.admins {
+		if isAdmin {
+			platformAdmin = id
+		}
+	}
+	if _, err := service.SetPostSettings(platformAdmin, "vote-post", PostSettings{CommentsLocked: ptr(true), Reason: "lock"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SetCommentReaction(member, comment.ID, "👍", false); err != ErrCommentsLocked {
+		t.Fatalf("locked comments must reject reaction: %v", err)
+	}
+
+	thread, _, err := service.CreateDiscussion(owner, DiscussionInput{Title: "Thread", Body: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor, err := service.CreateFloor(member, thread.ID, uuid.Nil, "first floor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fReactions, err := service.SetFloorReaction(outsider, floor.ID, "🚀", true)
+	if err != nil || len(fReactions) != 1 || fReactions[0].Emoji != "🚀" {
+		t.Fatalf("floor reaction: %+v (%v)", fReactions, err)
+	}
+}
+
 var _ = strings.ToLower

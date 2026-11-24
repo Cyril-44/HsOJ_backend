@@ -144,6 +144,42 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, 200, map[string]bool{"passwordChanged": true})
 }
 
+func (s *Server) adminSetUserTags(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	target, err := uuid.Parse(chi.URLParam(r, "userId"))
+	if err != nil {
+		httpx.Fail(w, r, 400, "invalid_input", "invalid user id", nil)
+		return
+	}
+	var input struct {
+		Tags   []string `json:"tags"`
+		Reason string   `json:"reason"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, 400, "invalid_input", "tags and a non-empty reason are required", nil)
+		return
+	}
+	tags, err := s.auth.AdminSetTags(r.Context(), actor.ID, target, input.Tags, input.Reason)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidProfile):
+			httpx.Fail(w, r, 400, "invalid_tags", err.Error(), nil)
+		case errors.Is(err, auth.ErrForbidden):
+			httpx.Fail(w, r, 403, "forbidden", err.Error(), nil)
+		case errors.Is(err, auth.ErrUnauthorized):
+			httpx.Fail(w, r, 404, "not_found", "user not found", nil)
+		default:
+			slog.Error("admin user tags update failed", "target", target, "error", err)
+			httpx.Fail(w, r, 500, "internal_error", "user tags update failed", nil)
+		}
+		return
+	}
+	httpx.Write(w, r, 200, map[string]any{
+		"userId": target,
+		"tags":   tags,
+	})
+}
+
 type adminLogItem struct {
 	audit.RequestEvent
 	IPLocation *iplocation.Location `json:"ipLocation,omitempty"`
