@@ -8,6 +8,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -247,6 +248,7 @@ type PostInput struct {
 // validation. No business objects are retained between production requests.
 type Service struct {
 	db            *sql.DB
+	transaction   *sql.Tx
 	operationSink func(Operation)
 	mu            sync.RWMutex
 	permissions   Permissions
@@ -274,6 +276,32 @@ func NewService(permissions Permissions, names Names) *Service {
 		floorStore:   newReplyStore(teamModel.PermDiscussionModerate, EntityDiscussionPost),
 		discussions:  map[uuid.UUID]*storedDiscussion{},
 	}
+}
+
+func (s *Service) canManageTrash(ctx context.Context, actor uuid.UUID) bool {
+	if s.transaction != nil {
+		allowed, err := teamModel.HasAdminPermission(ctx, s.transaction, actor, "admin.trash.manage")
+		return err == nil && allowed
+	}
+	if s.permissions != nil && s.permissions.IsPlatformAdmin(actor) {
+		return true
+	}
+	resolver, ok := s.permissions.(interface {
+		AdminPermissions(context.Context, uuid.UUID) ([]string, error)
+	})
+	if !ok {
+		return false
+	}
+	permissions, err := resolver.AdminPermissions(ctx, actor)
+	if err != nil {
+		return false
+	}
+	for _, code := range permissions {
+		if code == "admin.trash.manage" {
+			return true
+		}
+	}
+	return false
 }
 
 type PostUpdate struct {
@@ -503,12 +531,26 @@ func (s *Service) DeletePost(actor uuid.UUID, slug, reason string) error {
 
 // RestorePost un-retracts a blog by creating a new active revision.
 func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []PostRevision, error) {
+	return s.restorePost(context.Background(), actor, slug, reason, false)
+}
+
+// RestorePostFromTrash restores a deleted blog for a caller with the site
+// trash capability, appending the same immutable revision as ordinary restore.
+func (s *Service) RestorePostFromTrash(ctx context.Context, actor uuid.UUID, slug, reason string) (Post, []PostRevision, error) {
+	return s.restorePost(ctx, actor, slug, reason, true)
+}
+
+func (s *Service) restorePost(ctx context.Context, actor uuid.UUID, slug, reason string, trashMode bool) (Post, []PostRevision, error) {
 	if s.db != nil {
 		var dbResult0 Post
 		var dbResult1 []PostRevision
 		var dbResult2 error
-		databaseError := s.runDatabase(slug, actor, true, "RestorePost", reason, func(rows *Service) error {
-			dbResult0, dbResult1, dbResult2 = rows.RestorePost(actor, slug, reason)
+		action := "RestorePost"
+		if trashMode {
+			action = "RestorePostFromTrash"
+		}
+		databaseError := s.runDatabaseContext(ctx, slug, actor, true, action, reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.restorePost(ctx, actor, slug, reason, trashMode)
 			return dbResult2
 		})
 		if databaseError != nil {
@@ -526,7 +568,14 @@ func (s *Service) RestorePost(actor uuid.UUID, slug, reason string) (Post, []Pos
 	if err != nil {
 		return Post{}, nil, err
 	}
-	if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
+	if trashMode {
+		if stored.DeletedAt == nil {
+			return Post{}, nil, ErrNotFound
+		}
+		if !s.canManageTrash(ctx, actor) {
+			return Post{}, nil, ErrForbidden
+		}
+	} else if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
 		return Post{}, nil, ErrForbidden
 	}
 	if stored.DeletedAt == nil && !s.canManagePostLocked(actor, stored) {

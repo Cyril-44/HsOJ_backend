@@ -20,7 +20,7 @@ func (s *Service) RestoreDeletedContest(ctx context.Context, actor, id uuid.UUID
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.identities == nil || !s.identities.IsAdmin(actor) {
+		if s.identities == nil || !s.identities.IsAdmin(actor) && !s.hasMemoryAdminPermission(ctx, actor, "admin.trash.manage") {
 			return Contest{}, ErrForbidden
 		}
 		c, ok := s.contests[id]
@@ -39,11 +39,11 @@ func (s *Service) RestoreDeletedContest(ctx context.Context, actor, id uuid.UUID
 	}
 	defer u.Tx.Rollback()
 
-	var isAdmin bool
-	if err = u.Tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active AND role='admin')`, actor).Scan(&isAdmin); err != nil {
-		return Contest{}, err
+	allowed, permissionErr := HasAdminPermission(ctx, u.Tx, actor, "admin.trash.manage")
+	if permissionErr != nil {
+		return Contest{}, permissionErr
 	}
-	if !isAdmin {
+	if !allowed {
 		return Contest{}, ErrForbidden
 	}
 
@@ -79,4 +79,23 @@ func (s *Service) RestoreDeletedContest(ctx context.Context, actor, id uuid.UUID
 		return Contest{}, err
 	}
 	return contest, nil
+}
+
+func (s *Service) hasMemoryAdminPermission(ctx context.Context, actor uuid.UUID, permission string) bool {
+	resolver, ok := s.identities.(interface {
+		AdminPermissions(context.Context, uuid.UUID) ([]string, error)
+	})
+	if !ok {
+		return false
+	}
+	permissions, err := resolver.AdminPermissions(ctx, actor)
+	if err != nil {
+		return false
+	}
+	for _, code := range permissions {
+		if code == permission {
+			return true
+		}
+	}
+	return false
 }

@@ -92,14 +92,14 @@ func (s *Service) updateBankDatabase(actor, id uuid.UUID, input BankUpdateInput)
 		return Bank{}, err
 	}
 	defer u.Tx.Rollback()
-	var isAdmin bool
 	if actor == uuid.Nil {
 		return Bank{}, ErrUnauthorized
 	}
-	if err := u.Tx.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active AND role='admin')`, actor).Scan(&isAdmin); err != nil {
+	allowed, err := teamModel.HasAdminPermission(context.Background(), u.Tx, actor, "admin.problem_banks.manage")
+	if err != nil {
 		return Bank{}, err
 	}
-	if !isAdmin {
+	if !allowed {
 		return Bank{}, ErrUnauthorized
 	}
 	row, err := u.LoadOne("problem.banks", "", id.String())
@@ -128,10 +128,11 @@ func (s *Service) updateBankDatabase(actor, id uuid.UUID, input BankUpdateInput)
 }
 
 type requestFacts struct {
-	actor  uuid.UUID
-	admin  bool
-	active bool
-	roles  map[uuid.UUID]teamModel.Role
+	actor            uuid.UUID
+	admin            bool
+	active           bool
+	roles            map[uuid.UUID]teamModel.Role
+	adminPermissions []string
 }
 
 func (f requestFacts) IsActiveUser(id uuid.UUID) bool { return id == f.actor && f.active }
@@ -150,6 +151,12 @@ func (f requestFacts) TeamRolesForUser(id uuid.UUID) map[uuid.UUID]teamModel.Rol
 		return f.roles
 	}
 	return nil
+}
+func (f requestFacts) AdminPermissions(ctx context.Context, id uuid.UUID) ([]string, error) {
+	if id != f.actor {
+		return nil, nil
+	}
+	return append([]string(nil), f.adminPermissions...), nil
 }
 func factsIn(tx *sql.Tx, actor uuid.UUID) (requestFacts, error) {
 	f := requestFacts{actor: actor, roles: map[uuid.UUID]teamModel.Role{}}
@@ -214,6 +221,15 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	facts, err := factsIn(tx, actor)
 	if err != nil {
 		return err
+	}
+	if action == "CreateBank" && !facts.admin {
+		allowed, permissionErr := teamModel.HasAdminPermission(context.Background(), tx, actor, "admin.problem_banks.manage")
+		if permissionErr != nil {
+			return permissionErr
+		}
+		if allowed {
+			facts.adminPermissions = append(facts.adminPermissions, "admin.problem_banks.manage")
+		}
 	}
 	next := NewService(facts)
 	next.transaction = tx

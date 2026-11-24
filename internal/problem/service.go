@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -503,7 +504,7 @@ func (s *Service) CreateBank(actor uuid.UUID, input BankInput) (Bank, error) {
 	if actor == uuid.Nil {
 		return Bank{}, ErrUnauthorized
 	}
-	if s.identities == nil || !s.identities.IsAdmin(actor) {
+	if !s.hasMemoryAdminPermission(actor, "admin.problem_banks.manage") {
 		return Bank{}, ErrUnauthorized
 	}
 	input.Slug = strings.ToLower(strings.TrimSpace(input.Slug))
@@ -569,7 +570,7 @@ func (s *Service) UpdateBank(actor, id uuid.UUID, input BankUpdateInput) (Bank, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if actor == uuid.Nil || s.identities == nil || !s.identities.IsAdmin(actor) {
+	if actor == uuid.Nil || !s.hasMemoryAdminPermission(actor, "admin.problem_banks.manage") {
 		return Bank{}, ErrUnauthorized
 	}
 	bank, ok := s.banks[id]
@@ -1192,11 +1193,19 @@ func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
 }
 
 func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemDetail, error) {
+	return s.restoreProblem(context.Background(), actor, slug, reason, false)
+}
+
+func (s *Service) restoreProblem(ctx context.Context, actor uuid.UUID, slug, reason string, trashMode bool) (ProblemDetail, error) {
 	if s.db != nil {
 		var dbResult0 ProblemDetail
 		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, true, "RestoreProblem", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.RestoreProblem(actor, slug, reason)
+		action := "RestoreProblem"
+		if trashMode {
+			action = "RestoreProblemFromTrash"
+		}
+		databaseError := s.runDatabase(slug, actor, true, action, reason, func(rows *Service) error {
+			dbResult0, dbResult1 = rows.restoreProblem(ctx, actor, slug, reason, trashMode)
 			return dbResult1
 		})
 		if databaseError != nil {
@@ -1210,7 +1219,15 @@ func (s *Service) RestoreProblem(actor uuid.UUID, slug, reason string) (ProblemD
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.identities == nil || !s.identities.IsAdmin(actor) {
+	if trashMode {
+		allowed, err := s.canManageTrash(ctx, actor)
+		if err != nil {
+			return ProblemDetail{}, err
+		}
+		if !allowed {
+			return ProblemDetail{}, ErrUnauthorized
+		}
+	} else if s.identities == nil || !s.identities.IsAdmin(actor) {
 		return ProblemDetail{}, ErrUnauthorized
 	}
 	p := s.problemBySlugLocked(slug)

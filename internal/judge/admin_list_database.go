@@ -36,6 +36,13 @@ func (s *Service) adminListDatabase(q SubmissionQuery) ([]SubmissionView, int, e
 	args := []any{}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	w := []string{"s.deleted_at IS NULL"}
+	if q.RestrictedAdmin {
+		w = append(w, `(COALESCE(s.data->'submission'->>'contestId','') IN ('','00000000-0000-0000-0000-000000000000') OR EXISTS (
+ SELECT 1 FROM contest.contests c
+ WHERE c.id::text=s.data->'submission'->>'contestId' AND c.deleted_at IS NULL
+ AND COALESCE(c.data->>'deletedAt','')=''
+ AND (c.data->>'endsAt')::timestamptz<=now()))`)
+	}
 	if text := strings.ToLower(strings.TrimSpace(q.Q)); text != "" {
 		p := param(text)
 		w = append(w, "(strpos(lower(COALESCE(p.slug,s.data->'submission'->>'problemSlug')),"+p+")>0 OR strpos(lower(COALESCE(s.data->'submission'->>'problemTitle','')),"+p+")>0 OR starts_with(lower(s.id::text),"+p+"))")
@@ -125,7 +132,11 @@ func (s *Service) adminListDatabase(q SubmissionQuery) ([]SubmissionView, int, e
 		rev.CaseResults = nil
 		rev.CompileOutput = nil
 		rev.Progress = nil
-		out = append(out, SubmissionView{Submission: sub, SourceAvailable: true, CodePermission: "admin", CurrentRevision: rev, Revisions: []SubmissionRevision{rev}, ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: true})
+		view := SubmissionView{Submission: sub, SourceAvailable: !q.RestrictedAdmin, CodePermission: "admin", CurrentRevision: rev, Revisions: []SubmissionRevision{rev}, ResultVisibility: "full", CaseFilesAvailable: !q.RestrictedAdmin, CanRejudge: !q.RestrictedAdmin}
+		if q.RestrictedAdmin {
+			view.CodePermission = "none"
+		}
+		out = append(out, view)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err

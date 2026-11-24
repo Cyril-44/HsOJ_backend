@@ -32,12 +32,17 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 }
 
 func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
-	u, err := store.BeginUnit(s.db, context.Background(), write, actor, action, reason)
+	return s.runDatabaseContext(context.Background(), scope, actor, write, action, reason, run)
+}
+
+func (s *Service) runDatabaseContext(ctx context.Context, scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
+	u, err := store.BeginUnit(s.db, ctx, write, actor, action, reason)
 	if err != nil {
 		return err
 	}
 	defer u.Tx.Rollback()
 	next := NewService(s.permissions, s.names)
+	next.transaction = u.Tx
 	load := func(table, scope string, decode func(store.Row) error) error {
 		rows, err := u.Load(table, scope)
 		if err != nil {

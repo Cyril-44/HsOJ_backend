@@ -21,6 +21,7 @@ import (
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
+var ErrForbidden = errors.New("forbidden")
 var ErrEmailExists = errors.New("email already exists")
 var ErrInvalidProfile = errors.New("invalid profile")
 
@@ -446,6 +447,15 @@ func (s *Service) IsAdmin(id uuid.UUID) bool {
 func (s *Service) IsActiveUser(id uuid.UUID) bool {
 	u, ok := s.UserByID(id)
 	return ok && u.IsActive
+}
+
+// Role returns the current account role for authorization projections.
+func (s *Service) Role(id uuid.UUID) string {
+	user, ok := s.UserByID(id)
+	if !ok {
+		return ""
+	}
+	return user.Role
 }
 
 // SearchUserIDsByName returns the IDs of every user whose display name

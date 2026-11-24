@@ -634,41 +634,58 @@ func (s *Server) Router() http.Handler {
 			// Platform administration.
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/submissions", s.adminSubmissions)
 				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
-				r.Get("/admin/users", s.adminListUsers)
 				r.Get("/admin/auth/settings", s.loginSettings)
-				r.Get("/admin/recaptcha", s.recaptchaPolicy)
-				r.Get("/admin/logs", s.adminLogs)
 				r.Get("/admin/logs/settings", s.auditSettings)
-				r.Get("/admin/translate/tasks", s.adminTranslateTasks)
-				r.Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
-				r.Get("/admin/trash", s.adminTrash)
-				r.Get("/admin/problems/trash", s.adminProblemTrash)
 				r.Get("/admin/llm", s.adminGetLLMConfig)
-				r.Patch("/admin/users/{userId}", s.adminPatchUser)
-				r.Patch("/admin/users/{userId}/password", s.adminSetPassword)
-				r.Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
-				r.Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
-				r.Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
 				r.Put("/admin/llm", s.adminPutLLMConfig)
 				r.Post("/admin/llm/test", s.adminTestLLMConfig)
 				r.Group(func(r chi.Router) {
 					r.Use(s.withIdempotency)
-					r.Post("/admin/problem-banks", s.createProblemBank)
 					r.Put("/admin/logs/settings", s.updateAuditSettings)
 					r.Group(func(r chi.Router) {
 						r.Use(s.requireReason)
 						r.Put("/admin/file-import-domains", s.updateFileImportDomains)
-						r.Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
 						r.Post("/admin/users/permissions", s.siteBatchPermissions)
 						r.Patch("/admin/site-pages/home", s.updateHomepage)
 						r.Patch("/admin/auth/settings", s.updateLoginSettings)
-						r.Put("/admin/recaptcha", s.updateRecaptcha)
-						r.Post("/admin/trash/{type}/{id}/restore", s.adminTrashRestore)
 						r.Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)
 						r.Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
 					})
+				})
+			})
+
+			// Scoped platform capabilities. The middleware re-reads role and the
+			// effective site override rows on every request.
+			r.Group(func(r chi.Router) {
+				r.With(s.requireAdminCapability("admin.logs.view")).Get("/admin/logs", s.adminLogs)
+				r.With(s.requireAdminCapability("admin.submissions.view")).Get("/admin/submissions", s.adminSubmissions)
+				r.With(s.requireAdminCapability("admin.users.manage")).Get("/admin/users", s.adminListUsers)
+				r.With(s.requireAdminCapability("admin.users.manage")).Patch("/admin/users/{userId}", s.adminPatchUser)
+				r.With(s.requireAdminCapability("admin.users.manage")).Patch("/admin/users/{userId}/password", s.adminSetPassword)
+				r.With(s.requireAdminCapability("admin.recaptcha.manage")).Get("/admin/recaptcha", s.recaptchaPolicy)
+				r.With(s.requireAdminCapability("admin.translate.manage")).Get("/admin/translate/tasks", s.adminTranslateTasks)
+				r.With(s.requireAdminCapability("admin.translate.manage")).Get("/admin/translate/concurrency", s.adminTranslateConcurrency)
+				r.With(s.requireAdminCapability("admin.translate.manage")).Post("/admin/translate/tasks/{taskId}/cancel", s.adminTranslateTaskCancel)
+				r.With(s.requireAdminCapability("admin.translate.manage")).Post("/admin/translate/tasks/{taskId}/retry", s.adminTranslateTaskRetry)
+				r.With(s.requireAdminCapability("admin.translate.manage")).Put("/admin/translate/concurrency", s.adminPutTranslateConcurrency)
+				r.With(s.requireAdminCapability("admin.trash.manage")).Get("/admin/trash", s.adminTrash)
+				r.With(s.requireAdminCapability("admin.trash.manage")).Get("/admin/problems/trash", s.adminProblemTrash)
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireAdminCapability("admin.trash.manage"))
+					r.Use(s.withIdempotency)
+					r.With(s.requireReason).Post("/admin/trash/{type}/{id}/restore", s.adminTrashRestore)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireAdminCapability("admin.problem_banks.manage"))
+					r.Use(s.withIdempotency)
+					r.Post("/admin/problem-banks", s.createProblemBank)
+					r.With(s.requireReason).Patch("/admin/problem-banks/{bankId}", s.updateProblemBank)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(s.requireAdminCapability("admin.recaptcha.manage"))
+					r.Use(s.withIdempotency)
+					r.With(s.requireReason).Put("/admin/recaptcha", s.updateRecaptcha)
 				})
 			})
 		})
@@ -822,13 +839,20 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	overrides := s.teamService.OverridesFor(uuid.Nil, u.ID, true)
 	siteOverrides := s.teamService.SiteOverridesFor(u.ID)
+	adminPermissions, err := s.teamService.AdminPermissions(r.Context(), u.ID)
+	if err != nil {
+		slog.Error("auth me admin permission resolution failed", "user", u.ID, "error", err)
+		httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "account could not be loaded", nil)
+		return
+	}
 	httpx.Write(w, r, 200, struct {
 		auth.User
 		AllowPermissions     []string `json:"allowPermissions"`
 		DenyPermissions      []string `json:"denyPermissions"`
 		SiteAllowPermissions []string `json:"siteAllowPermissions"`
 		SiteDenyPermissions  []string `json:"siteDenyPermissions"`
-	}{User: u, AllowPermissions: overrides.AllowPermissions, DenyPermissions: overrides.DenyPermissions, SiteAllowPermissions: siteOverrides.AllowPermissions, SiteDenyPermissions: siteOverrides.DenyPermissions})
+		AdminPermissions     []string `json:"adminPermissions"`
+	}{User: u, AllowPermissions: overrides.AllowPermissions, DenyPermissions: overrides.DenyPermissions, SiteAllowPermissions: siteOverrides.AllowPermissions, SiteDenyPermissions: siteOverrides.DenyPermissions, AdminPermissions: adminPermissions})
 }
 
 // adminProblemTrash serves GET /admin/problems/trash: every problem whose
@@ -957,7 +981,7 @@ func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch chi.URLParam(r, "type") {
 	case "problems":
-		_, err = s.problemService.RestoreProblem(u.ID, id, input.Reason)
+		_, err = s.problemService.RestoreProblemFromTrash(r.Context(), u.ID, id, input.Reason)
 	case "contests":
 		var contestID uuid.UUID
 		contestID, err = uuid.Parse(id)
@@ -980,7 +1004,7 @@ func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_, _, err = s.contentService.RestorePost(u.ID, slug, input.Reason)
+		_, _, err = s.contentService.RestorePostFromTrash(r.Context(), u.ID, slug, input.Reason)
 	case "discussions":
 		var discussionID uuid.UUID
 		discussionID, err = uuid.Parse(id)
@@ -988,7 +1012,7 @@ func (s *Server) adminTrashRestore(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, 400, "invalid_input", "id must be a UUID", nil)
 			return
 		}
-		_, _, err = s.contentService.RestoreDiscussion(u.ID, discussionID, input.Reason)
+		_, _, err = s.contentService.RestoreDiscussionFromTrash(r.Context(), u.ID, discussionID, input.Reason)
 	case "pastes":
 		var pasteID uuid.UUID
 		pasteID, err = uuid.Parse(id)
@@ -1647,6 +1671,7 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminSubmissions(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	query := judge.SubmissionQuery{Q: r.URL.Query().Get("q"), Languages: r.URL.Query()["language"]}
+	query.RestrictedAdmin = !s.auth.IsAdmin(u.ID)
 	for _, status := range r.URL.Query()["status"] {
 		if !validSubmissionListStatus(status) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission status filter", map[string]any{"field": "status"})

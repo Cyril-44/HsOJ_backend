@@ -10,6 +10,98 @@ import (
 	"github.com/google/uuid"
 )
 
+type permissionRowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// HasAdminPermission resolves one capability from current account and site
+// override facts. Both *sql.DB and *sql.Tx satisfy the query interface.
+func HasAdminPermission(ctx context.Context, db permissionRowQueryer, actor uuid.UUID, code string) (bool, error) {
+	_, _, mask, err := ResolveAdminPermissionState(ctx, db, actor)
+	if err != nil {
+		return false, err
+	}
+	bit, ok := permissionCodes[code]
+	return ok && bit&adminPermissionMask != 0 && mask&bit != 0, nil
+}
+
+// ResolveAdminPermissionState reads current account state and site capability
+// bits in one targeted query. Both *sql.DB and *sql.Tx satisfy the interface.
+func ResolveAdminPermissionState(ctx context.Context, db permissionRowQueryer, actor uuid.UUID) (string, bool, Permission, error) {
+	var active bool
+	var role string
+	var siteRaw, globalRaw []byte
+	err := db.QueryRowContext(ctx, `SELECT u.is_active,u.role::text,
+ COALESCE((SELECT data FROM auth.user_overrides WHERE parent_id='site' AND id=u.id::text AND deleted_at IS NULL),'{}'::jsonb),
+ COALESCE((SELECT data FROM auth.user_overrides WHERE parent_id='' AND id=u.id::text AND deleted_at IS NULL),'{}'::jsonb)
+ FROM auth.users u WHERE u.id=$1`, actor).Scan(&active, &role, &siteRaw, &globalRaw)
+	if err != nil {
+		return "", false, 0, err
+	}
+	mask, err := resolveAdminPermissionMask(active, role, siteRaw, globalRaw)
+	if err != nil {
+		return "", false, 0, err
+	}
+	return role, active, mask, nil
+}
+
+func resolveAdminPermissionMask(active bool, role string, siteRaw, globalRaw []byte) (Permission, error) {
+	if !active {
+		return 0, nil
+	}
+	if role == "admin" {
+		return adminPermissionMask, nil
+	}
+	if role != "moderator" {
+		return 0, nil
+	}
+	var site, global Override
+	if err := json.Unmarshal(siteRaw, &site); err != nil {
+		return 0, err
+	}
+	if err := json.Unmarshal(globalRaw, &global); err != nil {
+		return 0, err
+	}
+	effective := effectiveSiteOverride(site, global)
+	return effective.Allow & adminPermissionMask &^ effective.Deny, nil
+}
+
+// AdminPermissions resolves the current site capability set for one account.
+// It reads only that account's role and site override rows; callers must not
+// retain the result across requests.
+func (s *Service) AdminPermissions(ctx context.Context, actor uuid.UUID) ([]string, error) {
+	if s.db == nil {
+		if !s.identities.IsActiveUser(actor) {
+			return []string{}, nil
+		}
+		if s.identities.IsAdmin(actor) {
+			return append([]string{}, AdminPermissionCodes...), nil
+		}
+		role, ok := s.identities.(interface{ Role(uuid.UUID) string })
+		if !ok || role.Role(actor) != "moderator" {
+			return []string{}, nil
+		}
+		override := s.SiteOverridesFor(actor)
+		return adminCodesFromLists(override.AllowPermissions, override.DenyPermissions), nil
+	}
+	_, _, mask, err := ResolveAdminPermissionState(ctx, s.db, actor)
+	if err != nil {
+		return nil, err
+	}
+	return codesForMask(mask), nil
+}
+
+func adminCodesFromLists(allow, deny []string) []string {
+	var allowed, denied Permission
+	for _, code := range allow {
+		allowed |= permissionCodes[code]
+	}
+	for _, code := range deny {
+		denied |= permissionCodes[code]
+	}
+	return codesForMask(allowed & adminPermissionMask &^ denied)
+}
+
 type permissionQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }

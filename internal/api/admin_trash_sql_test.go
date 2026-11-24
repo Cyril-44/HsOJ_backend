@@ -28,6 +28,10 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
 		t.Fatal(err)
 	}
+	moderatorID, moderatorToken := fixUser(t, s, uuid.NewString()+"@example.test")
+	if err := s.auth.SetRole(moderatorID, "moderator"); err != nil {
+		t.Fatal(err)
+	}
 	ownerID, ownerToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	_, viewerToken := fixUser(t, s, uuid.NewString()+"@example.test")
 
@@ -53,6 +57,10 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		}
 		return envelope.Data
 	}
+	req(http.MethodPost, "/admin/users/permissions", adminToken, map[string]any{
+		"reason":  "grant focused trash restore fixture capability",
+		"updates": []any{map[string]any{"userId": moderatorID, "allow": []string{"admin.trash.manage"}}},
+	}, http.StatusOK)
 	listing := func(kind, q string, page, size int) struct {
 		Items []map[string]any `json:"items"`
 		Total int              `json:"total"`
@@ -69,13 +77,16 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		json.Unmarshal(req(http.MethodGet, path, adminToken, nil, 200), &result)
 		return result
 	}
-	restore := func(kind string, id uuid.UUID, reason string, expected int) {
+	restoreAs := func(token, kind string, id uuid.UUID, reason string, expected int) {
 		t.Helper()
 		var body any = map[string]any{"reason": reason}
 		if expected > 0 {
 			body = map[string]any{"reason": reason, "expectedVersion": expected}
 		}
-		req(http.MethodPost, "/admin/trash/"+kind+"/"+id.String()+"/restore", adminToken, body, 200)
+		req(http.MethodPost, "/admin/trash/"+kind+"/"+id.String()+"/restore", token, body, 200)
+	}
+	restore := func(kind string, id uuid.UUID, reason string, expected int) {
+		restoreAs(adminToken, kind, id, reason, expected)
 	}
 	req(http.MethodPost, "/admin/trash/contests/not-a-uuid/restore", adminToken, map[string]string{"reason": "bad id"}, 400)
 
@@ -125,10 +136,11 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatalf("paste trash entry missing deletion facts: %+v", pasteTrash)
 	}
 	req(http.MethodPost, "/admin/trash/pastes/"+paste.ID.String()+"/restore", ownerToken, map[string]any{"reason": "unauthorized", "expectedVersion": 2}, 403)
-	restore("pastes", paste.ID, "admin restored clipboard", 2)
+	restoreAs(moderatorToken, "pastes", paste.ID, "moderator restored clipboard", 2)
+	restore("pastes", sibling.ID, "admin restored sibling clipboard", 1)
 	remaining := listing("pastes", "public current", 1, 1)
-	if remaining.Total != 1 || remaining.Items[0]["id"] != sibling.ID.String() {
-		t.Fatalf("restored paste remained in recycle bin: %+v", remaining)
+	if remaining.Total != 0 {
+		t.Fatalf("restored pastes remained in recycle bin: %+v", remaining)
 	}
 	var restoredPaste social.Paste
 	json.Unmarshal(req(http.MethodGet, pastePath, ownerToken, nil, 200), &restoredPaste)
@@ -154,7 +166,8 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatalf("blog trash listing: %+v", blogs)
 	}
 	req(http.MethodPost, "/blogs/"+post.Slug+"/restore", ownerToken, map[string]string{"reason": "owner bypass"}, 403)
-	restore("blogs", post.ID, "admin blog restore", 0)
+	req(http.MethodPost, "/admin/trash/blogs/"+post.ID.String()+"/restore", ownerToken, map[string]string{"reason": "ordinary user bypass"}, 403)
+	restoreAs(moderatorToken, "blogs", post.ID, "moderator blog restore", 0)
 	if _, err = s.contentService.PostRevisionPage(ownerID, post.Slug, 1, 20); err != nil {
 		t.Fatalf("blog history missing after restore: %v", err)
 	}
@@ -170,7 +183,8 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	if discussions.Total != 1 || discussions.Items[0]["id"] != disc.ID.String() || discussions.Items[0]["deletedBy"] != ownerID.String() {
 		t.Fatalf("discussion trash listing: %+v", discussions)
 	}
-	restore("discussions", disc.ID, "admin discussion restore", 0)
+	req(http.MethodPost, "/admin/trash/discussions/"+disc.ID.String()+"/restore", viewerToken, map[string]string{"reason": "ordinary user bypass"}, 403)
+	restoreAs(moderatorToken, "discussions", disc.ID, "moderator discussion restore", 0)
 	if _, err = s.contentService.DiscussionRevisionPage(ownerID, disc.ID, 1, 20); err != nil {
 		t.Fatalf("discussion history missing after restore: %v", err)
 	}
@@ -192,7 +206,8 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatal("problem owner restored deleted record")
 	}
 	path := "/admin/trash/problems/" + slug + "/restore"
-	req(http.MethodPost, path, adminToken, map[string]string{"reason": "admin problem restore"}, 200)
+	req(http.MethodPost, path, viewerToken, map[string]string{"reason": "ordinary user bypass"}, 403)
+	req(http.MethodPost, path, moderatorToken, map[string]string{"reason": "moderator problem restore"}, 200)
 	if _, err = s.problemService.Problem(ownerID, slug); err != nil {
 		t.Fatalf("problem not restored: %v", err)
 	}
@@ -208,7 +223,8 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	if contests.Total != 1 || contests.Items[0]["id"] != contest.ID.String() || contests.Items[0]["deletedBy"] != adminID.String() || contests.Items[0]["reason"] != "contest delete reason" {
 		t.Fatalf("contest trash listing: %+v", contests)
 	}
-	restore("contests", contest.ID, "admin contest restore", 0)
+	req(http.MethodPost, "/admin/trash/contests/"+contest.ID.String()+"/restore", viewerToken, map[string]string{"reason": "ordinary user bypass"}, 403)
+	restoreAs(moderatorToken, "contests", contest.ID, "moderator contest restore", 0)
 	var deletedAt string
 	if err = s.stateStore.DB.QueryRow(`SELECT COALESCE(data->>'deletedAt','') FROM contest.contests WHERE id=$1`, contest.ID.String()).Scan(&deletedAt); err != nil || deletedAt != "" {
 		t.Fatalf("contest not restored: deletedAt=%v err=%v", deletedAt, err)

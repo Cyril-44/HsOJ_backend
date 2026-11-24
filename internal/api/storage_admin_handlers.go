@@ -31,14 +31,53 @@ func (s *Server) requirePlatformAdmin(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) requireAdminCapability(code string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, ok := s.auth.ContextUser(r.Context())
+			if !ok {
+				httpx.Fail(w, r, http.StatusForbidden, "forbidden", "administrator capability required", nil)
+				return
+			}
+			permissions, err := s.teamService.AdminPermissions(r.Context(), u.ID)
+			if err != nil {
+				slog.Error("admin capability resolution failed", "user", u.ID, "code", code, "error", err)
+				httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "authorization could not be checked", nil)
+				return
+			}
+			for _, permission := range permissions {
+				if permission == code {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			httpx.Fail(w, r, http.StatusForbidden, "forbidden", "administrator capability required", nil)
+		})
+	}
+}
+
 func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	current, exists := s.auth.UserByID(actor.ID)
+	if !exists || !current.IsActive {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "active administrator required", nil)
+		return
+	}
 	var active *bool
 	if raw := r.URL.Query().Get("active"); raw != "" {
 		value := raw == "true"
 		active = &value
 	}
 	page, pageSize := parsePageParams(r, 50, 100)
-	users, total := s.auth.ListAdminUsersPage(r.URL.Query().Get("q"), r.URL.Query().Get("role"), active, page, pageSize)
+	requestedRole := r.URL.Query().Get("role")
+	if current.Role != "admin" {
+		if requestedRole != "" && requestedRole != "user" {
+			requestedRole = "__no_match__"
+		} else {
+			requestedRole = "user"
+		}
+	}
+	users, total := s.auth.ListAdminUsersPage(r.URL.Query().Get("q"), requestedRole, active, page, pageSize)
 	ids := make([]uuid.UUID, 0, len(users))
 	for _, user := range users {
 		ids = append(ids, user.ID)
@@ -91,6 +130,10 @@ func (s *Server) adminSetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, auth.ErrUnauthorized) {
 		httpx.Fail(w, r, 404, "not_found", "user not found", nil)
+		return
+	}
+	if errors.Is(err, auth.ErrForbidden) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "account cannot be managed by this administrator", nil)
 		return
 	}
 	if err != nil {
@@ -237,14 +280,35 @@ func (s *Server) adminPatchUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Role != nil {
+		if current, ok := s.auth.UserByID(actor.ID); !ok || !current.IsActive || current.Role != "admin" {
+			httpx.Fail(w, r, http.StatusForbidden, "forbidden", "only platform administrators may change site roles", nil)
+			return
+		}
 		if err := s.auth.AdminSetRole(actor.ID, targetID, *input.Role, input.Reason); err != nil {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "role must be user, moderator or admin", nil)
+			switch {
+			case errors.Is(err, auth.ErrInvalidProfile):
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "role must be user or moderator", nil)
+			case errors.Is(err, auth.ErrForbidden):
+				httpx.Fail(w, r, http.StatusForbidden, "forbidden", "role change is not allowed", nil)
+			case errors.Is(err, auth.ErrUnauthorized):
+				httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
+			default:
+				slog.Error("admin role update failed", "target", targetID, "error", err)
+				httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "role update failed", nil)
+			}
 			return
 		}
 		slog.Info("admin role changed", "target", targetID, "role", *input.Role, "actor", actor.ID, "reason", input.Reason)
 	} else {
 		if err := s.auth.AdminSetActive(actor.ID, targetID, *input.IsActive, input.Reason); err != nil {
-			httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
+			if errors.Is(err, auth.ErrForbidden) {
+				httpx.Fail(w, r, http.StatusForbidden, "forbidden", "account cannot be managed by this administrator", nil)
+			} else if errors.Is(err, auth.ErrUnauthorized) {
+				httpx.Fail(w, r, http.StatusNotFound, "not_found", "user not found", nil)
+			} else {
+				slog.Error("admin account state update failed", "target", targetID, "error", err)
+				httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "account state update failed", nil)
+			}
 			return
 		}
 		slog.Info("admin account state changed", "target", targetID, "active", *input.IsActive, "actor", actor.ID, "reason", input.Reason)

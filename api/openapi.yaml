@@ -36,6 +36,7 @@ paths:
   /admin/trash:
     "get":
       "summary": "Page the platform recycle bin by resource type"
+      "description": "Platform administrators and active moderators with admin.trash.manage may list deleted platform resources."
       "security": [{"bearerAuth":[]}]
       "parameters":
         - {"name":"type","in":"query","required":true,"schema":{"type":"string","enum":["problems","contests","discussions","blogs","pastes"]}}
@@ -45,7 +46,7 @@ paths:
       "responses":
         "200": {"description":"Page of deleted resources and total count"}
         "401": {"description":"Authentication required"}
-        "403": {"description":"Platform administrator required"}
+        "403": {"description":"Platform administrator or active moderator with admin.trash.manage required"}
       operationId: get_admin_trash
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -57,6 +58,7 @@ paths:
   /admin/trash/{type}/{id}/restore:
     "post":
       "summary": "Restore a deleted resource as a platform administrator"
+      "description": "Platform administrators and active moderators with admin.trash.manage may restore deleted resources. Restore appends history and preserves expectedVersion validation."
       "security": [{"bearerAuth":[]}]
       "x-hsoj-recaptcha": {"version":"v3_score", "action":"admin", "operation":"trash_restore"}
       "parameters":
@@ -74,7 +76,7 @@ paths:
         "200": {"description":"Resource restored with append-only history"}
         "400": {"description":"Invalid input"}
         "401": {"description":"Authentication required"}
-        "403": {"description":"Platform administrator required"}
+        "403": {"description":"Platform administrator or active moderator with admin.trash.manage required"}
         "404": {"description":"Resource not found"}
         "409": {"description":"Version conflict"}
       operationId: create_admin_trash_by_type_by_id_restore
@@ -125,10 +127,15 @@ paths:
       x-hsoj-family: site-pages
   /admin/submissions:
     get:
-      summary: List submissions across the platform
+      summary: List platform submissions
       description: >-
         Active platform administrators receive metadata-only rows across private,
-        contest, and temporary submissions. q searches problem slug/title and the
+        contest, and temporary submissions. Active moderators with
+        admin.submissions.view receive bounded metadata only. Moderator listings
+        omit contest submissions while a contest is active or its end time is
+        unknown, and may include them after the contest ends. This capability
+        does not change ordinary detail, source, code, artifact, or file access.
+        q searches problem slug/title and the
         submission UUID prefix. Repeated status and language values are ORed within
         each filter; different filter groups are ANDed. The creation interval is
         inclusive at createdFrom and exclusive at createdBefore. Source, answers,
@@ -149,7 +156,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.submissions.view required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "400": {description: Invalid filter, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_submissions
       x-hsoj-family: admin
@@ -161,16 +168,17 @@ paths:
           legacyOperation: admin_read
   /admin/recaptcha:
     get:
-      summary: Read verification policy and nine-group operation catalog
+      summary: Read verification policy and operation catalog
       description: >-
-        The current revision projects persisted selections onto the current catalog:
+        Platform administrators and active moderators with
+        admin.recaptcha.manage may read the policy. The current revision projects persisted selections onto the current catalog:
         newly catalogued operations use their declared defaults and retired operation
         IDs are omitted. The immutable history endpoint retains each revision's
         original stored selections.
       security: [{bearerAuth: []}]
       responses:
         "200": {description: Admin policy, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaSettingsEnvelope'}}}}
-        "403": {description: Platform administrator required}
+        "403": {description: Platform administrator or active moderator with admin.recaptcha.manage required}
       operationId: get_admin_recaptcha
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -181,7 +189,7 @@ paths:
           legacyOperation: admin_read
     put:
       summary: Append an immutable verification policy revision
-      description: Verification uses the current policy before the update; a changed base revision returns history_conflict. Every catalog operation must have a boolean selection. Authentication and permissions are unaffected.
+      description: Platform administrators and active moderators with admin.recaptcha.manage may update the policy. Verification uses the current policy before the update; a changed base revision returns history_conflict. Every catalog operation must have a boolean selection. Authentication and permissions are unaffected.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: admin, operation: recaptcha_settings}
       parameters:
@@ -201,7 +209,7 @@ paths:
       responses:
         "200": {description: Saved revision, content: {application/json: {schema: {$ref: '#/components/schemas/RecaptchaRevisionEnvelope'}}}}
         "400": {description: Invalid selections or reason}
-        "403": {description: Administrator or verification required}
+        "403": {description: Platform administrator or active moderator with admin.recaptcha.manage required, or reCAPTCHA verification failed}
         "409": {description: history_conflict — reload the current policy}
       operationId: replace_admin_recaptcha
       x-hsoj-family: admin
@@ -775,7 +783,8 @@ paths:
     get:
       summary: Problem recycle bin — all deleted (retracted) problems
       description: |
-        Platform administrators only. Lists every problem whose current
+        Platform administrators and active moderators with admin.trash.manage
+        may list every problem whose current
         revision is retracted (soft-deleted), ordered by deletedAt
         descending. Data is never destroyed: restoring is the regular
         POST /problems/{slug}/restore, which creates a new active revision.
@@ -792,7 +801,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DeletedProblemListEnvelope'}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.trash.manage required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_problems_trash
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -857,9 +866,11 @@ paths:
           legacyOperation: login_settings
   /admin/logs:
     get:
-      summary: Site-wide audit log (platform administrators)
+      summary: Read the site-wide audit log
       description: |
-        Immutable request audit rows, newest first. Type is the canonical
+        Platform administrators and active moderators with admin.logs.view may
+        read this endpoint; this capability does not grant access to audit
+        settings or other administrator operations. Immutable request audit rows, newest first. Type is the canonical
         catalog route template (including path parameters), never the concrete
         request URL. Detail contains the method, route template, outcome,
         HTTP status, client IP, and a supplied reason when available;
@@ -890,7 +901,7 @@ paths:
                       total: {type: integer}
                       page: {type: integer}
                       pageSize: {type: integer}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.logs.view required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_logs
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -901,7 +912,8 @@ paths:
           legacyOperation: admin_read
   /admin/users:
     get:
-      summary: List the user directory (platform administrators)
+      summary: List the user directory
+      description: Platform administrators may list all accounts. Active moderators with admin.users.manage receive SQL-filtered ordinary user accounts only; administrator and moderator accounts are excluded. Listing does not grant role-change authority.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /admin, action: admin, minScore: 0.50}
       parameters:
@@ -916,7 +928,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/AdminUserListEnvelope'}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.users.manage required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_users
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -927,9 +939,13 @@ paths:
           legacyOperation: user_search
   /admin/users/{userId}:
     patch:
-      summary: Change one user's role or suspend/activate their account
+      summary: Change a user's role or account status
       description: |
-        Exactly one of role/isActive per call with a mandatory reason.
+        Exactly one of role/isActive per call with a mandatory reason. Only
+        platform administrators may change roles; writable roles are user and
+        moderator, so an existing administrator may be demoted but this route
+        cannot assign administrator. Active moderators with admin.users.manage
+        may only suspend or activate ordinary non-self user accounts.
         Administrators cannot modify their own account here. Suspending
         revokes all refresh sessions immediately.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
@@ -949,7 +965,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/AdminUserEnvelope'}
         "400": {description: Exactly one field required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "403": {description: Platform administrator required or self-modification, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator required for role changes; admin.users.manage permits active moderators to change ordinary non-self account status only, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: update_admin_users_by_userId
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -960,8 +976,8 @@ paths:
           legacyOperation: user_manage
   /admin/users/{userId}/password:
     patch:
-      summary: Set another user's password as a platform administrator
-      description: Requires a reason and a new password of 12-72 UTF-8 bytes. Revokes the target's refresh sessions in the same transaction and appends a password_reset audit event without password material. Self changes use /auth/password. This endpoint does not store or replay the credential through idempotency records.
+      summary: Set another user's password
+      description: Platform administrators may set passwords for any other account. Active moderators with admin.users.manage may set passwords only for ordinary non-self user accounts. Requires a reason and a new password of 12-72 UTF-8 bytes. Revokes the target's refresh sessions in the same transaction and appends a password_reset audit event without password material. Self changes use /auth/password. This endpoint does not store or replay the credential through idempotency records.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - {name: userId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -988,7 +1004,7 @@ paths:
                   meta: {$ref: '#/components/schemas/RequestMeta'}
                   error: {nullable: true}
         '400': {description: Invalid password or missing reason}
-        '403': {description: Platform administrator required or self change forbidden}
+        '403': {description: Platform administrator or active moderator with admin.users.manage on an ordinary non-self target required}
         '404': {description: User not found}
       operationId: update_admin_users_by_userId_password
       x-hsoj-family: admin
@@ -3168,7 +3184,8 @@ paths:
           legacyOperation: problem_list
   /admin/problem-banks:
     post:
-      summary: Admin-only creation of another built-in local bank; remote adapters are reserved
+      summary: Create another built-in local problem bank
+      description: Platform administrators and active moderators with admin.problem_banks.manage may create built-in local banks. Remote adapters remain reserved.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
@@ -3183,7 +3200,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemBankEnvelope'}
         "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "403": {description: Administrator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.problem_banks.manage required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "409": {description: Slug exists, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "422": {description: Remote adapter not implemented, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: create_admin_problem_banks
@@ -3197,6 +3214,7 @@ paths:
   /admin/problem-banks/{bankId}:
     patch:
       summary: Rename a problem bank or enable/disable a non-primary local bank
+      description: Platform administrators and active moderators with admin.problem_banks.manage may update banks. Existing validation and primary-bank restrictions apply.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       parameters:
         - name: bankId
@@ -3216,7 +3234,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProblemBankEnvelope'}
         "400": {description: Invalid input, including attempts to disable the primary bank, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "403": {description: Administrator permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator or active moderator with admin.problem_banks.manage required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Problem bank not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "422": {description: Remote banks cannot be changed, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: update_admin_problem_banks_by_bankId
@@ -4084,7 +4102,7 @@ paths:
           legacyOperation: translation_read
   /admin/translate/concurrency:
     get:
-      summary: Translation worker-pool size (platform admins)
+      summary: Read translation worker-pool size
       security: [{bearerAuth: []}]
       responses:
         "200":
@@ -4098,6 +4116,7 @@ paths:
                     type: object
                     properties:
                       concurrency: {type: integer, minimum: 1, maximum: 16}
+        "403": {description: Platform administrator or active moderator with admin.translate.manage required}
       operationId: get_admin_translate_concurrency
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -4107,9 +4126,10 @@ paths:
           defaultEnabled: false
           legacyOperation: admin_read
     put:
-      summary: Resize the translation worker pool (platform admins)
+      summary: Resize the translation worker pool
       description: |
-        Applies immediately (growing spawns workers at once; shrinking lets
+        Platform administrators and active moderators with admin.translate.manage
+        may resize the pool. Applies immediately (growing spawns workers at once; shrinking lets
         surplus workers exit after their current task) and persists via the
         LLM config entity.
       security: [{bearerAuth: []}]
@@ -4127,6 +4147,7 @@ paths:
         "200":
           description: Updated concurrency
         "400": {description: concurrency out of range}
+        "403": {description: Platform administrator or active moderator with admin.translate.manage required}
       operationId: replace_admin_translate_concurrency
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -4137,9 +4158,10 @@ paths:
           legacyOperation: translation_manage
   /admin/translate/tasks/{taskId}/cancel:
     post:
-      summary: Stop a pending/running translation (platform admins)
+      summary: Stop a pending or running translation
       description: |
-        Marks the task terminally failed with "stopped by administrator".
+        Platform administrators and active moderators with admin.translate.manage
+        may cancel tasks. Marks the task terminally failed with "stopped by administrator".
         An in-flight LLM request finishes, but the task leaves the queue and
         no AI branch is applied for it.
       security: [{bearerAuth: []}]
@@ -4152,6 +4174,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TranslationTask'}
         "404": {description: Unknown task}
+        "403": {description: Platform administrator or active moderator with admin.translate.manage required}
       operationId: create_admin_translate_tasks_by_taskId_cancel
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -4162,9 +4185,10 @@ paths:
           legacyOperation: translation_manage
   /admin/translate/tasks/{taskId}/retry:
     post:
-      summary: Re-queue a translation (platform admins)
+      summary: Re-queue a translation
       description: |
-        Enqueues a NEW task with the same problem, source branch and target
+        Platform administrators and active moderators with admin.translate.manage
+        may retry tasks. Enqueues a NEW task with the same problem, source branch and target
         locale as the referenced one (failed, stopped or completed); the old
         record is replaced.
       security: [{bearerAuth: []}]
@@ -4177,6 +4201,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TranslationTask'}
         "400": {description: Translation provider not configured (503) or unknown task}
+        "403": {description: Platform administrator or active moderator with admin.translate.manage required}
       operationId: create_admin_translate_tasks_by_taskId_retry
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -4187,9 +4212,11 @@ paths:
           legacyOperation: translation_manage
   /admin/translate/tasks:
     get:
-      summary: Translation queue snapshot (platform admins)
+      summary: Read the translation queue
       description: |
-        A bounded server page of translation tasks newest-first with live queue positions for
+        Platform administrators and active moderators with admin.translate.manage
+        may inspect and operate the queue, including cancellation, retry and
+        concurrency controls. A bounded server page of translation tasks newest-first with live queue positions for
         the pending ones (1 = next to run); running tasks carry position 0.
         Pending/running counts cover the entire queue; concurrency is administrator-configured.
       security: [{bearerAuth: []}]
@@ -4216,7 +4243,7 @@ paths:
                       items:
                         type: array
                         items: {$ref: '#/components/schemas/TranslationTask'}
-        "403": {description: Platform admins only}
+        "403": {description: Platform administrator or active moderator with admin.translate.manage required}
       operationId: get_admin_translate_tasks
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -7661,10 +7688,23 @@ paths:
           legacyOperation: submission_rejudge
   /admin/users/permissions:
     post:
-      summary: POST /admin/users/permissions
+      summary: Grant, deny, or clear user permissions
+      description: Only existing platform administrators may change permission overrides. The admin.* codes grant separate platform-moderator capabilities only when the target is an active platform moderator; targets must not be ordinary users or administrators. The codes are rejected in /teams/... permission operations. Existing reason validation, allow/deny/clear semantics, overlap rejection, history, and idempotency behavior apply. A clear removes the explicit override and does not imply a grant.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchPermissionsRequest'}
       responses:
         '200':
-          description: Successful response
+          description: Updated explicit allow and deny overrides
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BatchPermissionsResultEnvelope'}
+        '400': {description: Invalid or overlapping permission updates, invalid moderator target for an admin capability, or admin capability used in team scope}
+        '403': {description: Existing platform administrator required}
+        '404': {description: Target user not found}
       operationId: create_admin_users_permissions
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -8617,8 +8657,14 @@ components:
       allOf:
         - {$ref: '#/components/schemas/User'}
         - type: object
-          required: [allowPermissions, denyPermissions, siteAllowPermissions, siteDenyPermissions]
+          required: [allowPermissions, denyPermissions, siteAllowPermissions, siteDenyPermissions, adminPermissions]
           properties:
+            adminPermissions:
+              type: array
+              description: Always present. Platform administrators receive all moderator capability codes; active platform moderators receive only their active grants; all other users receive an empty array. This field is only on AuthMe, not User or directory responses.
+              items:
+                type: string
+                enum: [admin.logs.view, admin.submissions.view, admin.trash.manage, admin.users.manage, admin.recaptcha.manage, admin.translate.manage, admin.problem_banks.manage]
             allowPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}, description: Explicit global overrides.}
             denyPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}, description: Explicit global overrides.}
             siteAllowPermissions: {type: array, items: {$ref: '#/components/schemas/PermissionCode'}, description: Explicit site-wide overrides.}
@@ -10541,13 +10587,16 @@ components:
         error: {nullable: true}
     PermissionCode:
       type: string
-      description: Domain permission catalogue. Problem viewing, editing and ACL management use resource ACL decisions.
+      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. Problem viewing, editing and ACL management use resource ACL decisions.
       enum:
         [problem.create,
          contest.create,
          discussion.view, discussion.create, discussion.reply, discussion.moderate,
          blog.view, blog.create, blog.comment, blog.moderate,
-         submission.create, team.join, domain.manage]
+         submission.create, team.join, domain.manage,
+         admin.logs.view, admin.submissions.view, admin.trash.manage,
+         admin.users.manage, admin.recaptcha.manage, admin.translate.manage,
+         admin.problem_banks.manage]
     BatchPermissionUpdate:
       type: object
       required: [userId]
@@ -11559,7 +11608,7 @@ components:
       required: [reason]
       additionalProperties: false
       properties:
-        role: {type: string, enum: [user, moderator, admin], description: Provide exactly one of role/isActive}
+        role: {type: string, enum: [user, moderator], description: Platform-admin-only role update. Provide exactly one of role/isActive. Administrator assignment is not available through platform account management.}
         isActive: {type: boolean}
         reason: {type: string, minLength: 1, maxLength: 2048}
     Drive:

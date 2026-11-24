@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -246,12 +247,26 @@ func (s *Service) DeleteDiscussion(actor, discussionID uuid.UUID, reason string)
 }
 
 func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string) (Discussion, []DiscussionRevision, error) {
+	return s.restoreDiscussion(context.Background(), actor, discussionID, reason, false)
+}
+
+// RestoreDiscussionFromTrash restores a deleted discussion for a caller with
+// the site trash capability, appending the same immutable revision.
+func (s *Service) RestoreDiscussionFromTrash(ctx context.Context, actor, discussionID uuid.UUID, reason string) (Discussion, []DiscussionRevision, error) {
+	return s.restoreDiscussion(ctx, actor, discussionID, reason, true)
+}
+
+func (s *Service) restoreDiscussion(ctx context.Context, actor, discussionID uuid.UUID, reason string, trashMode bool) (Discussion, []DiscussionRevision, error) {
 	if s.db != nil {
 		var dbResult0 Discussion
 		var dbResult1 []DiscussionRevision
 		var dbResult2 error
-		databaseError := s.runDatabase(discussionID.String(), actor, true, "RestoreDiscussion", reason, func(rows *Service) error {
-			dbResult0, dbResult1, dbResult2 = rows.RestoreDiscussion(actor, discussionID, reason)
+		action := "RestoreDiscussion"
+		if trashMode {
+			action = "RestoreDiscussionFromTrash"
+		}
+		databaseError := s.runDatabaseContext(ctx, discussionID.String(), actor, true, action, reason, func(rows *Service) error {
+			dbResult0, dbResult1, dbResult2 = rows.restoreDiscussion(ctx, actor, discussionID, reason, trashMode)
 			return dbResult2
 		})
 		if databaseError != nil {
@@ -269,7 +284,14 @@ func (s *Service) RestoreDiscussion(actor, discussionID uuid.UUID, reason string
 	if !ok {
 		return Discussion{}, nil, ErrNotFound
 	}
-	if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
+	if trashMode {
+		if stored.DeletedAt == nil {
+			return Discussion{}, nil, ErrNotFound
+		}
+		if !s.canManageTrash(ctx, actor) {
+			return Discussion{}, nil, ErrForbidden
+		}
+	} else if stored.DeletedAt != nil && (s.permissions == nil || !s.permissions.IsPlatformAdmin(actor)) {
 		return Discussion{}, nil, ErrForbidden
 	}
 	if stored.DeletedAt == nil && !s.canManageDiscussionLocked(actor, stored) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/internal/team"
 )
 
 // DeletedProblemSummary is one recycle-bin entry: a problem whose current
@@ -28,9 +29,6 @@ type DeletedProblemSummary struct {
 // case-insensitive slug/title substring; acceptLanguage steers the title
 // locale selection (RFC 7231 Accept-Language, "*" and q-values honored).
 func (s *Service) AdminProblemTrashPage(actor uuid.UUID, acceptLanguage, q string, page, size int) ([]DeletedProblemSummary, int, error) {
-	if s.identities == nil || !s.identities.IsAdmin(actor) {
-		return nil, 0, ErrNotFound
-	}
 	needle := strings.ToLower(strings.TrimSpace(q))
 	if s.db != nil {
 		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
@@ -38,6 +36,13 @@ func (s *Service) AdminProblemTrashPage(actor uuid.UUID, acceptLanguage, q strin
 			return nil, 0, err
 		}
 		defer tx.Rollback()
+		allowed, err := team.HasAdminPermission(context.Background(), tx, actor, "admin.trash.manage")
+		if err != nil {
+			return nil, 0, err
+		}
+		if !allowed {
+			return nil, 0, ErrNotFound
+		}
 		prefix := `WITH matches AS (SELECT p.slug,p.deleted_at,r.created_by,r.reason,c.summary->'branches' branches FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN problem.content_versions c ON c.id=r.content_id WHERE p.deleted_at IS NOT NULL AND ($1='' OR strpos(lower(p.slug),$1)>0 OR EXISTS(SELECT 1 FROM jsonb_array_elements(c.summary->'branches') b WHERE strpos(lower(b->>'title'),$1)>0)))`
 		var total int
 		if err := tx.QueryRow(prefix+` SELECT count(*) FROM matches`, needle).Scan(&total); err != nil {
@@ -70,6 +75,9 @@ func (s *Service) AdminProblemTrashPage(actor uuid.UUID, acceptLanguage, q strin
 		}
 		return out, total, tx.Commit()
 	}
+	if !s.hasMemoryAdminPermission(actor, "admin.trash.manage") {
+		return nil, 0, ErrNotFound
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entries := make([]DeletedProblemSummary, 0)
@@ -98,6 +106,41 @@ func (s *Service) AdminProblemTrashPage(actor uuid.UUID, acceptLanguage, q strin
 	})
 	start := min((page-1)*size, len(entries))
 	return entries[start:min(start+size, len(entries))], len(entries), nil
+}
+
+// RestoreProblemFromTrash restores a deleted problem only for a caller with
+// the site trash capability. Authorization and the restore share one SQL tx.
+func (s *Service) RestoreProblemFromTrash(ctx context.Context, actor uuid.UUID, slug, reason string) (ProblemDetail, error) {
+	return s.restoreProblem(ctx, actor, slug, reason, true)
+}
+
+func (s *Service) hasMemoryAdminPermission(actor uuid.UUID, permission string) bool {
+	if s.identities != nil && s.identities.IsAdmin(actor) {
+		return true
+	}
+	resolver, ok := s.identities.(interface {
+		AdminPermissions(context.Context, uuid.UUID) ([]string, error)
+	})
+	if !ok {
+		return false
+	}
+	permissions, err := resolver.AdminPermissions(context.Background(), actor)
+	if err != nil {
+		return false
+	}
+	for _, code := range permissions {
+		if code == permission {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) canManageTrash(ctx context.Context, actor uuid.UUID) (bool, error) {
+	if s.transaction != nil {
+		return team.HasAdminPermission(ctx, s.transaction, actor, "admin.trash.manage")
+	}
+	return s.hasMemoryAdminPermission(actor, "admin.trash.manage"), nil
 }
 
 // trashMatches reports whether the q needle hits the slug or ANY locale

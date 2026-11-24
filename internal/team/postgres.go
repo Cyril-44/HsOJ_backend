@@ -303,6 +303,11 @@ func (i transactionIdentities) IsActiveUser(id uuid.UUID) bool {
 	err := i.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active)`, id).Scan(&yes)
 	return err == nil && yes
 }
+func (i transactionIdentities) Role(id uuid.UUID) string {
+	var role string
+	_ = i.tx.QueryRow(`SELECT role::text FROM auth.users WHERE id=$1`, id).Scan(&role)
+	return role
+}
 func (i transactionIdentities) DisplayName(id uuid.UUID) string {
 	var name string
 	_ = i.tx.QueryRow(`SELECT display_name FROM auth.users WHERE id=$1`, id).Scan(&name)

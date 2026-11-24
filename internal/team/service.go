@@ -85,6 +85,15 @@ const (
 	PermSubmissionCreate   Permission = 1 << 15
 	PermTeamJoin           Permission = 1 << 16
 	PermTeamManage         Permission = 1 << 17
+	// Site-only administrator capabilities. These bits are persisted in the
+	// existing user override rows and are never included in team-role baselines.
+	PermAdminLogsView           Permission = 1 << 18
+	PermAdminSubmissionsView    Permission = 1 << 19
+	PermAdminTrashManage        Permission = 1 << 20
+	PermAdminUsersManage        Permission = 1 << 21
+	PermAdminRecaptchaManage    Permission = 1 << 22
+	PermAdminTranslateManage    Permission = 1 << 23
+	PermAdminProblemBanksManage Permission = 1 << 24
 )
 
 var permissionCodes = map[string]Permission{
@@ -95,8 +104,20 @@ var permissionCodes = map[string]Permission{
 	"blog.view": PermBlogView, "blog.create": PermBlogCreate,
 	"blog.comment": PermBlogComment, "blog.moderate": PermBlogModerate,
 	"submission.create": PermSubmissionCreate, "team.join": PermTeamJoin,
-	"team.manage": PermTeamManage,
+	"team.manage":                PermTeamManage,
+	"admin.logs.view":            PermAdminLogsView,
+	"admin.submissions.view":     PermAdminSubmissionsView,
+	"admin.trash.manage":         PermAdminTrashManage,
+	"admin.users.manage":         PermAdminUsersManage,
+	"admin.recaptcha.manage":     PermAdminRecaptchaManage,
+	"admin.translate.manage":     PermAdminTranslateManage,
+	"admin.problem_banks.manage": PermAdminProblemBanksManage,
 }
+
+const adminPermissionMask Permission = PermAdminLogsView | PermAdminSubmissionsView | PermAdminTrashManage | PermAdminUsersManage | PermAdminRecaptchaManage | PermAdminTranslateManage | PermAdminProblemBanksManage
+
+// AdminPermissionCodes is the stable ordered list exposed to clients.
+var AdminPermissionCodes = []string{"admin.logs.view", "admin.submissions.view", "admin.trash.manage", "admin.users.manage", "admin.recaptcha.manage", "admin.translate.manage", "admin.problem_banks.manage"}
 
 func ParsePermission(code string) (Permission, bool) {
 	permission, ok := permissionCodes[strings.TrimSpace(code)]
@@ -1291,6 +1312,17 @@ func (s *Service) BatchUpdatePermissions(actor, domainID uuid.UUID, scope string
 		allowBits, denyBits, clearBits, err := parseMaskLists(update)
 		if err != nil {
 			return nil, err
+		}
+		if teamScope && (allowBits|denyBits|clearBits)&adminPermissionMask != 0 {
+			return nil, ErrInvalidInput
+		}
+		if global && (allowBits|denyBits|clearBits)&adminPermissionMask != 0 {
+			// Administrative capabilities are explicit site overrides for active
+			// moderators only. They cannot be smuggled through a mixed batch.
+			role, ok := s.identities.(interface{ Role(uuid.UUID) string })
+			if !s.identities.IsActiveUser(update.UserID) || !ok || role.Role(update.UserID) != "moderator" {
+				return nil, ErrInvalidInput
+			}
 		}
 		// Rank protection: an actor may only manage strictly lower-ranked
 		// members.  Admin cannot touch SuperAdmin/Owner or peers; SuperAdmin

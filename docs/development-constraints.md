@@ -330,3 +330,40 @@ change.
     dedicated contest and temporary submission rules. Return ACL-dependent detail/result/
     history responses as private, no-store. The OpenAPI descriptions must document these
     rules; no route or response-shape change is required.
+
+32. Platform moderator capabilities are explicit grants separate from the
+    platform `admin` role. `/auth/me` always includes `adminPermissions` as an
+    array: platform administrators receive every moderator capability, active
+    moderators receive only their active grants, and all other users receive an
+    empty array. Keep the field off the general `User` response. Only an
+    existing platform administrator may grant, deny or clear these capabilities
+    through `/admin/users/permissions`; capability targets must be active
+    platform moderators, and these codes are invalid for team-scoped permission
+    updates. Preserve reason requirements, the configured per-API request audit,
+    allow/deny/clear semantics, overlap rejection, and idempotency behavior.
+    Stored moderator overrides are effective only while the account's role is
+    `moderator` and the account is active. Role changes update only the role;
+    existing overrides remain recorded and become effective again if the
+    account later resumes the moderator role.
+
+    Platform account role updates accept only `user` or `moderator`; they cannot
+    assign `admin`. Existing administrators may be demoted. Role changes remain
+    administrator-only. `admin.users.manage` permits a moderator to list only
+    ordinary accounts through SQL and to change status or password only for
+    ordinary non-self accounts. Other account and permission management remains
+    administrator-only.
+
+    Capability scopes are narrow: `admin.logs.view` reads only `GET /admin/logs`;
+    `admin.submissions.view` reads only bounded metadata from
+    `GET /admin/submissions`, omitting contests that are active or have unknown
+    end times, and does not alter ordinary detail/source/code/file ACLs;
+    `admin.trash.manage` reads `/admin/trash` and `/admin/problems/trash` and
+    restores through the existing platform trash restore route;
+    `admin.recaptcha.manage` reads and updates `/admin/recaptcha` while retaining
+    revision validation and the current CAPTCHA policy extension;
+    `admin.translate.manage` covers existing translation queue, cancel, retry,
+    and concurrency routes; and `admin.problem_banks.manage` covers only the
+    existing POST/PATCH `/admin/problem-banks` routes. Audit settings, role and
+    capability changes, authentication and LLM settings, external-domain
+    allowlists, and every other platform-administration operation remain
+    administrator-only. Do not add routes or schema migrations for these grants.

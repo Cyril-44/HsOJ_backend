@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/internal/team"
 )
 
 type Paste struct {
@@ -192,7 +193,7 @@ func (s *Service) DeletePaste(ctx context.Context, actor, id uuid.UUID, expected
 }
 
 // RestorePaste appends a revision containing the latest body and reactivates
-// the paste. Authorization is enforced by the platform-admin route.
+// the paste. Authorization is checked against the current site trash grant.
 func (s *Service) RestorePaste(ctx context.Context, actor, id uuid.UUID, expected int, reason string) (Paste, error) {
 	reason = strings.TrimSpace(reason)
 	if expected < 1 || reason == "" || !validText(reason, 2048) {
@@ -203,6 +204,13 @@ func (s *Service) RestorePaste(ctx context.Context, actor, id uuid.UUID, expecte
 		return Paste{}, err
 	}
 	defer tx.Rollback()
+	allowed, err := team.HasAdminPermission(ctx, tx, actor, "admin.trash.manage")
+	if err != nil {
+		return Paste{}, err
+	}
+	if !allowed {
+		return Paste{}, ErrForbidden
+	}
 	var owner uuid.UUID
 	var version int
 	var deleted *time.Time

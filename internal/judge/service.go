@@ -453,12 +453,15 @@ type SubmissionQuery struct {
 	// Q is a substring search over the problem slug and the submission id
 	// (case-insensitive); UserIDs narrows to submissions authored by any of
 	// the listed users (the API layer resolves name searches into IDs).
-	Q             string
-	UserIDs       []uuid.UUID
-	Statuses      []string // canonical verdict codes plus queued, running, submitted
-	Languages     []string // canonical language IDs (for example cpp, python)
-	CreatedFrom   *time.Time
-	CreatedBefore *time.Time
+	Q           string
+	UserIDs     []uuid.UUID
+	Statuses    []string // canonical verdict codes plus queued, running, submitted
+	Languages   []string // canonical language IDs (for example cpp, python)
+	CreatedFrom *time.Time
+	// RestrictedAdmin excludes active or unknown contest rows and strips
+	// privileged source, artifact, and rejudge projections for delegated lists.
+	RestrictedAdmin bool
+	CreatedBefore   *time.Time
 	// Offset pagination (1-based): when PageSize > 0 the caller gets a
 	// random-access page plus the match total instead of a cursor run.
 	Page     int
@@ -629,7 +632,14 @@ func (s *Service) AdminListPaged(actor uuid.UUID, query SubmissionQuery) ([]Subm
 		if !matchesAdminListQuery(v, query) {
 			continue
 		}
+		if query.RestrictedAdmin && v.ContestID != uuid.Nil {
+			continue // fixture equivalent of fail-closed contest filtering
+		}
 		v.Source, v.Answers = nil, nil
+		if query.RestrictedAdmin {
+			v.SourceAvailable, v.CaseFilesAvailable, v.CanRejudge = false, false, false
+			v.CodePermission = "none"
+		}
 		v.CurrentRevision.JobID, v.CurrentRevision.RunID = uuid.Nil, ""
 		v.CurrentRevision.ProblemRevisionID, v.CurrentRevision.TestdataRevisionID = uuid.Nil, uuid.Nil
 		v.CurrentRevision.SourceSHA256, v.CurrentRevision.Reason, v.CurrentRevision.Message = "", "", ""
