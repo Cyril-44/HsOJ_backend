@@ -136,8 +136,8 @@ type Problem struct {
 	// user. Reader views use the last published metadata snapshot.
 	Tags          []string   `json:"tags"`
 	Difficulty    Difficulty `json:"difficulty,omitempty"`
-	MetaUpdatedBy uuid.UUID  `json:"metaUpdatedBy,omitempty"`
-	MetaUpdatedAt time.Time  `json:"metaUpdatedAt,omitempty"`
+	MetaUpdatedBy uuid.UUID  `json:"metaUpdatedBy,omitzero"`
+	MetaUpdatedAt time.Time  `json:"metaUpdatedAt,omitzero"`
 	// Languages pins the exact executors the problem accepts, each with
 	// optional compile options and a starter template (templates are
 	// served on the detail view; list summaries strip them).

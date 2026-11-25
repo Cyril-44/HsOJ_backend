@@ -1,6 +1,8 @@
 package problem
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -70,5 +72,38 @@ func TestEditsAndConfigurationStayDraftUntilPublication(t *testing.T) {
 	view, err = s.ReaderProblem(reader, created.Slug)
 	if err != nil || view.CurrentRevisionID != published.CurrentRevisionID || len(view.Languages) != 0 {
 		t.Fatal("restoring history changed the published version")
+	}
+}
+
+func TestMetaUpdatedOmittedWhenZero(t *testing.T) {
+	s := NewService()
+	owner := uuid.New()
+	created, err := s.CreateProblem(owner, problemInput("meta-zero", "traditional", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	if strings.Contains(body, `"metaUpdatedBy"`) || strings.Contains(body, `"metaUpdatedAt"`) {
+		t.Fatalf("expected unset metaUpdatedBy/metaUpdatedAt to be omitted from JSON, got: %s", body)
+	}
+
+	updated, err := s.ProblemMetaUpdateRequest(owner, created.Slug, ProblemMetaUpdate{Tags: &[]string{"dp"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedRaw, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedBody := string(updatedRaw)
+	if !strings.Contains(updatedBody, `"metaUpdatedBy":"`+owner.String()+`"`) {
+		t.Fatalf("expected metaUpdatedBy after meta update, got: %s", updatedBody)
+	}
+	if !strings.Contains(updatedBody, `"metaUpdatedAt":"`) {
+		t.Fatalf("expected metaUpdatedAt after meta update, got: %s", updatedBody)
 	}
 }

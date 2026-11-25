@@ -77,8 +77,8 @@ func validDifficulty(d Difficulty) bool {
 type problemMeta struct {
 	TagNames   []string   `json:"tagNames"`
 	Difficulty Difficulty `json:"difficulty"`
-	UpdatedBy  uuid.UUID  `json:"updatedBy,omitempty"`
-	UpdatedAt  time.Time  `json:"updatedAt,omitempty"`
+	UpdatedBy  uuid.UUID  `json:"updatedBy,omitzero"`
+	UpdatedAt  time.Time  `json:"updatedAt,omitzero"`
 }
 
 // ProblemMetaUpdateRequest validates and applies the meta update.  The
