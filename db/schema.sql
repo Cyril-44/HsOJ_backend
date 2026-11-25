@@ -591,7 +591,7 @@ CREATE TABLE IF NOT EXISTS content.reply_reactions (
  target_kind text NOT NULL CHECK (target_kind IN ('comment', 'floor')),
  reply_id uuid NOT NULL,
  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
- emoji text NOT NULL CHECK (octet_length(emoji) BETWEEN 1 AND 32),
+ emoji text NOT NULL CHECK (octet_length(emoji) BETWEEN 1 AND 64),
  active boolean NOT NULL DEFAULT true,
  created_at timestamptz NOT NULL DEFAULT now(),
  updated_at timestamptz NOT NULL DEFAULT now(),

@@ -11209,7 +11209,11 @@ components:
       required: [emoji, reacted]
       additionalProperties: false
       properties:
-        emoji: {type: string, minLength: 1, maxLength: 32}
+        emoji:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Single standard Unicode emoji sequence
         reacted: {type: boolean}
     ReplyReactionListEnvelope:
       type: object

@@ -719,6 +719,22 @@ func TestPostVotesAndReplyReactions(t *testing.T) {
 	if err != nil || len(fReactions) != 1 || fReactions[0].Emoji != "🚀" {
 		t.Fatalf("floor reaction: %+v (%v)", fReactions, err)
 	}
+
+	// Extended Unicode emojis (ZWJ, skin tones > 32 bytes, flags, keycaps)
+	for _, extended := range []string{"🦄", "🥑", "👍🏽", "🇨🇳", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "#️⃣", "👨‍👩‍👧‍👦", "👩🏻‍❤️‍💋‍👨🏿", "🐦‍🔥", "©️"} {
+		res, err := service.SetFloorReaction(outsider, floor.ID, extended, true)
+		if err != nil {
+			t.Fatalf("extended emoji %q must be accepted: %v", extended, err)
+		}
+		if len(res) == 0 {
+			t.Fatalf("extended emoji %q missing in result", extended)
+		}
+	}
+	for _, invalid := range []string{"", "a", "hello", "1", "中文", "😀😀", "😀 ", " ", "\u200d", "😀\u200d", "👩🏻‍❤️‍💋‍👨🏿👩🏻‍❤️‍💋‍👨🏿"} {
+		if _, err := service.SetFloorReaction(outsider, floor.ID, invalid, true); err != ErrInvalidInput {
+			t.Fatalf("invalid reaction %q expected ErrInvalidInput, got %v", invalid, err)
+		}
+	}
 }
 
 var _ = strings.ToLower

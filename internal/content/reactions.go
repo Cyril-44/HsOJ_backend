@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -22,15 +23,151 @@ const (
 	VoteDislike = "dislike"
 )
 
-var allowedReactionEmojis = map[string]bool{
-	"👍": true, "👎": true, "❤️": true, "😂": true, "😮": true, "😢": true,
-	"🎉": true, "🚀": true, "🔥": true, "👀": true, "💯": true, "👏": true,
-	"🤔": true, "🙏": true, "✨": true, "⚡": true, "💪": true, "🤝": true,
-	"🥳": true, "😎": true, "😭": true, "🤯": true, "✅": true, "❌": true,
-}
+const maxReactionEmojiBytes = 64
 
 func validReactionEmoji(emoji string) bool {
-	return allowedReactionEmojis[emoji]
+	if len(emoji) == 0 || len(emoji) > maxReactionEmojiBytes || !utf8.ValidString(emoji) {
+		return false
+	}
+	runes := make([]rune, 0, len(emoji))
+	for _, r := range emoji {
+		if r == utf8.RuneError && !utf8.ValidRune(r) {
+			return false
+		}
+		if r <= 0x20 || r == 0x7F {
+			return false
+		}
+		runes = append(runes, r)
+	}
+	return isKeycapEmoji(runes) ||
+		isRegionalFlagEmoji(runes) ||
+		isSubdivisionFlagEmoji(runes) ||
+		isZWJEmojiSequence(runes)
+}
+
+func isKeycapEmoji(runes []rune) bool {
+	if len(runes) < 2 || len(runes) > 3 {
+		return false
+	}
+	base := runes[0]
+	if !((base >= '0' && base <= '9') || base == '#' || base == '*') {
+		return false
+	}
+	if len(runes) == 2 {
+		return runes[1] == 0x20E3
+	}
+	return runes[1] == 0xFE0F && runes[2] == 0x20E3
+}
+
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+func isRegionalFlagEmoji(runes []rune) bool {
+	return len(runes) == 2 && isRegionalIndicator(runes[0]) && isRegionalIndicator(runes[1])
+}
+
+func isSubdivisionFlagEmoji(runes []rune) bool {
+	if len(runes) < 3 || runes[0] != 0x1F3F4 || runes[len(runes)-1] != 0xE007F {
+		return false
+	}
+	for _, r := range runes[1 : len(runes)-1] {
+		if r < 0xE0020 || r > 0xE007E {
+			return false
+		}
+	}
+	return true
+}
+
+func isSkinToneModifier(r rune) bool {
+	return r >= 0x1F3FB && r <= 0x1F3FF
+}
+
+func isEmojiBaseRune(r rune) bool {
+	if isSkinToneModifier(r) || isRegionalIndicator(r) {
+		return false
+	}
+	switch r {
+	case 0x00A9, 0x00AE,
+		0x203C, 0x2049,
+		0x2122, 0x2139,
+		0x2328, 0x23CF,
+		0x24C2,
+		0x25B6, 0x25C0,
+		0x2B50, 0x2B55,
+		0x3030, 0x303D,
+		0x3297, 0x3299,
+		0x1F004, 0x1F0CF,
+		0x1F18E, 0x1F21A, 0x1F22F:
+		return true
+	}
+	switch {
+	case r >= 0x2194 && r <= 0x21AA:
+		return true
+	case r >= 0x231A && r <= 0x231B:
+		return true
+	case r >= 0x23E9 && r <= 0x23FA:
+		return true
+	case r >= 0x25AA && r <= 0x25FE:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x2934 && r <= 0x2935:
+		return true
+	case r >= 0x2B05 && r <= 0x2B1C:
+		return true
+	case r >= 0x1F170 && r <= 0x1F171:
+		return true
+	case r >= 0x1F17E && r <= 0x1F17F:
+		return true
+	case r >= 0x1F191 && r <= 0x1F19A:
+		return true
+	case r >= 0x1F201 && r <= 0x1F202:
+		return true
+	case r >= 0x1F232 && r <= 0x1F23A:
+		return true
+	case r >= 0x1F250 && r <= 0x1F251:
+		return true
+	case r >= 0x1F300 && r <= 0x1FAFF:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSingleEmojiComponent(runes []rune) bool {
+	if len(runes) == 0 || !isEmojiBaseRune(runes[0]) {
+		return false
+	}
+	hasVS16 := false
+	hasTone := false
+	for _, r := range runes[1:] {
+		switch {
+		case r == 0xFE0F && !hasVS16:
+			hasVS16 = true
+		case isSkinToneModifier(r) && !hasTone:
+			hasTone = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isZWJEmojiSequence(runes []rune) bool {
+	if len(runes) == 0 {
+		return false
+	}
+	start := 0
+	for i, r := range runes {
+		if r == 0x200D {
+			if !isSingleEmojiComponent(runes[start:i]) {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	return isSingleEmojiComponent(runes[start:])
 }
 
 func normalizeVote(raw string) (string, bool) {
