@@ -142,6 +142,7 @@ type Submission struct {
 	ProblemSlug       string            `json:"problemSlug"`
 	ProblemTitle      string            `json:"problemTitle,omitempty"`
 	Language          string            `json:"language"`
+	CodeBytes         int64             `json:"codeBytes"`
 	CurrentRevisionID uuid.UUID         `json:"currentRevisionId"`
 	CreatedAt         time.Time         `json:"createdAt"`
 	UpdatedAt         time.Time         `json:"updatedAt"`
@@ -396,6 +397,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		}
 		revision.SourceSHA256 = answerDigest(input.Answers)
 	}
+	stored.Submission.CodeBytes = submissionCodeBytes(input.SourceText, input.PartnerSourceText, stored.answers)
 	_, languageOptions := resolveLanguageOptions(detail.Languages, stored.Language)
 	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText, languageOptions)
 	if err != nil {
@@ -1259,6 +1261,16 @@ func (s *Service) removeSubscriberLocked(id uuid.UUID, subscriberID int64) {
 	}
 }
 
+func submissionCodeBytes(source, partnerSource string, answers []SubmittedAnswer) int64 {
+	total := int64(len(source)) + int64(len(partnerSource))
+	for _, ans := range answers {
+		if ans.Bytes > 0 {
+			total += ans.Bytes
+		}
+	}
+	return total
+}
+
 func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (SubmissionView, error) {
 	if !s.canViewSubmission(actor, stored) {
 		return SubmissionView{}, ErrSubmissionForbidden
@@ -1303,6 +1315,9 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 		if view.Revisions[i].ID == currentRevisionID {
 			view.CurrentRevision = view.Revisions[i]
 		}
+	}
+	if view.CodeBytes == 0 {
+		view.CodeBytes = submissionCodeBytes(stored.source, stored.partnerSource, stored.answers)
 	}
 	if canSeeCode {
 		view.Answers = append([]SubmittedAnswer(nil), stored.answers...)

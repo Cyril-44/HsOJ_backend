@@ -379,6 +379,7 @@ type GrantInput struct {
 type storedProblem struct {
 	aclRevisionID            uuid.UUID
 	testdataDownloadsEnabled bool
+	forkedFromSlug           string
 	Problem
 	revisions      []Revision
 	grants         []Grant
@@ -411,6 +412,7 @@ type Service struct {
 	statementPDFValidator        func(uuid.UUID) error
 	statementAttachmentValidator func(actor uuid.UUID, slug string, id uuid.UUID, allowOwned bool) error
 	statementAttachmentBinder    func(tx *sql.Tx, actor, problemID uuid.UUID, slug string, ids []uuid.UUID) error
+	forkAttachmentBinder         func(tx *sql.Tx, actor, problemID uuid.UUID, slug, sourceSlug string, ids []uuid.UUID) error
 	mu                           sync.RWMutex
 
 	banks       map[uuid.UUID]Bank
@@ -759,6 +761,10 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 }
 
 func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDetail, error) {
+	return s.createProblem(actor, input, "")
+}
+
+func (s *Service) createProblem(actor uuid.UUID, input ProblemInput, forkSourceSlug string) (ProblemDetail, error) {
 	if s.db != nil {
 		var exists bool
 		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem.problems WHERE slug=$1)`, strings.ToLower(strings.TrimSpace(input.Slug))).Scan(&exists); err != nil {
@@ -771,7 +777,13 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		if err != nil {
 			return ProblemDetail{}, err
 		}
-		if _, err := s.validateStatementAttachments(actor, strings.ToLower(strings.TrimSpace(input.Slug)), branches, true); err != nil {
+		var attachErr error
+		if forkSourceSlug != "" {
+			_, attachErr = s.validateForkStatementAttachments(actor, forkSourceSlug, strings.ToLower(strings.TrimSpace(input.Slug)), branches)
+		} else {
+			_, attachErr = s.validateStatementAttachments(actor, strings.ToLower(strings.TrimSpace(input.Slug)), branches, true)
+		}
+		if attachErr != nil {
 			return ProblemDetail{}, ErrInvalidInput
 		}
 		input.Branches = branches
@@ -784,7 +796,7 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 		var dbResult0 ProblemDetail
 		var dbResult1 error
 		databaseError := s.runDatabase(input.Slug, actor, true, "CreateProblem", input.Reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.CreateProblem(actor, input)
+			dbResult0, dbResult1 = rows.createProblem(actor, input, forkSourceSlug)
 			return dbResult1
 		})
 		if databaseError != nil {
@@ -853,15 +865,23 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if err != nil {
 		return ProblemDetail{}, err
 	}
-	attachmentIDs, err := s.validateStatementAttachments(actor, input.Slug, locales, true)
+	var attachmentIDs []uuid.UUID
+	if forkSourceSlug != "" {
+		attachmentIDs, err = s.validateForkStatementAttachments(actor, forkSourceSlug, input.Slug, locales)
+	} else {
+		attachmentIDs, err = s.validateStatementAttachments(actor, input.Slug, locales, true)
+	}
 	if err != nil {
 		return ProblemDetail{}, ErrInvalidInput
 	}
 	now := time.Now().UTC()
-	p := &storedProblem{Problem: Problem{
-		ID: uuid.New(), BankID: bank.ID, Slug: input.Slug, OwnerID: actor,
-		CreatedAt: now, UpdatedAt: now,
-	}}
+	p := &storedProblem{
+		forkedFromSlug: forkSourceSlug,
+		Problem: Problem{
+			ID: uuid.New(), BankID: bank.ID, Slug: input.Slug, OwnerID: actor,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
 	if len(names) > 0 {
 		for i, name := range names {
 			names[i] = s.ensureTagLocked(name)
@@ -903,9 +923,15 @@ func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDet
 	if len(p.grants) > 0 {
 		p.appendACL(actor, input.Reason)
 	}
-	if s.transaction == nil && s.statementAttachmentBinder != nil {
-		if err := s.statementAttachmentBinder(nil, actor, p.ID, p.Slug, attachmentIDs); err != nil {
-			return ProblemDetail{}, ErrInvalidInput
+	if s.transaction == nil {
+		if forkSourceSlug != "" && s.forkAttachmentBinder != nil {
+			if err := s.forkAttachmentBinder(nil, actor, p.ID, p.Slug, forkSourceSlug, attachmentIDs); err != nil {
+				return ProblemDetail{}, ErrInvalidInput
+			}
+		} else if s.statementAttachmentBinder != nil {
+			if err := s.statementAttachmentBinder(nil, actor, p.ID, p.Slug, attachmentIDs); err != nil {
+				return ProblemDetail{}, ErrInvalidInput
+			}
 		}
 	}
 	s.problems[p.ID] = p

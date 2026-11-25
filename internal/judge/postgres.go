@@ -110,6 +110,9 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		if slug, ok := slugs[value.Submission.ProblemID]; ok {
 			value.Submission.ProblemSlug = slug
 		}
+		if value.Submission.CodeBytes == 0 {
+			value.Submission.CodeBytes = submissionCodeBytes(value.Source, value.PartnerSource, value.Answers)
+		}
 		next.items[value.Submission.ID] = &StoredSubmission{sharingHistory: value.SharingHistory, Submission: value.Submission, temporary: value.Temporary, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
 		return nil
 	}); err != nil {

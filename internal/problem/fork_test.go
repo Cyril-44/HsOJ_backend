@@ -1,6 +1,7 @@
 package problem
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 
@@ -82,5 +83,97 @@ func TestForkRejectsInvalidOrExistingSlugBeforeCopying(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatal("invalid/existing target copied files")
+	}
+}
+
+func TestCollaboratorForkPreservesOwnerStatementPDF(t *testing.T) {
+	s, _, owner, _, slug := workspaceFixture(t)
+	collaborator := uuid.New()
+	if _, err := grantProblem(s, owner, slug, GrantInput{Subject: SubjectUser, SubjectID: collaborator, Permission: PermissionEdit, Effect: EffectAllow, Reason: "collab"}); err != nil {
+		t.Fatal(err)
+	}
+	pdfID := uuid.New()
+	bindings := map[string]map[uuid.UUID]bool{
+		slug: {pdfID: true},
+	}
+	owners := map[uuid.UUID]uuid.UUID{
+		pdfID: owner,
+	}
+	s.SetStatementPDFValidator(func(id uuid.UUID) error {
+		if id != pdfID {
+			return ErrInvalidInput
+		}
+		return nil
+	})
+	s.SetStatementAttachmentValidator(func(actor uuid.UUID, pSlug string, id uuid.UUID, allowOwned bool) error {
+		if allowOwned && owners[id] == actor {
+			return nil
+		}
+		if bindings[pSlug][id] {
+			return nil
+		}
+		return ErrInvalidInput
+	})
+	s.SetStatementAttachmentBinder(func(_ *sql.Tx, actor, _ uuid.UUID, pSlug string, ids []uuid.UUID) error {
+		for _, id := range ids {
+			if owners[id] != actor {
+				return ErrInvalidInput
+			}
+			if bindings[pSlug] == nil {
+				bindings[pSlug] = map[uuid.UUID]bool{}
+			}
+			bindings[pSlug][id] = true
+		}
+		return nil
+	})
+	s.SetForkStatementAttachmentBinder(func(_ *sql.Tx, actor, _ uuid.UUID, pSlug, sourceSlug string, ids []uuid.UUID) error {
+		for _, id := range ids {
+			if owners[id] != actor && !bindings[sourceSlug][id] {
+				return ErrInvalidInput
+			}
+			if bindings[pSlug] == nil {
+				bindings[pSlug] = map[uuid.UUID]bool{}
+			}
+			bindings[pSlug][id] = true
+		}
+		return nil
+	})
+
+	view, err := s.Editor(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches := cloneBranches(view.CurrentRevision.Branches)
+	branches[0].StatementMode = "pdf"
+	branches[0].Statement = ""
+	branches[0].InputSpec = ""
+	branches[0].OutputSpec = ""
+	branches[0].Samples = nil
+	branches[0].PDFFileID = &pdfID
+	saved, err := s.PatchEditor(owner, slug, EditorPatch{
+		ExpectedRevisions: view.SectionVersions,
+		ProblemUpdate:     ProblemUpdate{Reason: "pdf statement", Branches: &branches},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct CreateProblem by collaborator using owner's PDF still fails.
+	if _, err := s.CreateProblem(collaborator, ProblemInput{
+		Slug: "stolen-pdf", TypeCode: "traditional", Branches: branches, TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	}); err != ErrInvalidInput {
+		t.Fatalf("direct CreateProblem with foreign PDF expected ErrInvalidInput, got %v", err)
+	}
+
+	// Collaborator Fork of source problem succeeds and binds PDF to forked problem.
+	forked, err := s.Fork(collaborator, slug, "pdf-fork-copy", saved.RevisionID, nil)
+	if err != nil {
+		t.Fatalf("collaborator fork with owner PDF failed: %v", err)
+	}
+	if !bindings["pdf-fork-copy"][pdfID] {
+		t.Fatal("forked problem missing PDF binding")
+	}
+	if forked.CurrentRevision.Branches[0].PDFFileID == nil || *forked.CurrentRevision.Branches[0].PDFFileID != pdfID {
+		t.Fatalf("forked PDF statement mismatch: %+v", forked.CurrentRevision.Branches[0])
 	}
 }

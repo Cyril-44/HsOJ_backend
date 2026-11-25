@@ -164,6 +164,9 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	problemService.SetStatementAttachmentBinder(func(tx *sql.Tx, actor, problemID uuid.UUID, slug string, ids []uuid.UUID) error {
 		return storageService.BindInitialStatementAttachments(context.Background(), tx, actor, problemID, slug, ids)
 	})
+	problemService.SetForkStatementAttachmentBinder(func(tx *sql.Tx, actor, problemID uuid.UUID, slug, sourceSlug string, ids []uuid.UUID) error {
+		return storageService.BindForkStatementAttachments(context.Background(), tx, actor, problemID, slug, sourceSlug, ids)
+	})
 	problemService.SetStatementPDFValidator(func(id uuid.UUID) error {
 		record, err := storageService.Record(id.String())
 		if err != nil || record.Category != storage.Assets {

@@ -546,3 +546,37 @@ func TestMaterializerRejectsForeignCategoryAssets(t *testing.T) {
 		t.Fatalf("own testdata asset must be accepted: %v", err)
 	}
 }
+
+func TestSubmissionRecordsCodeBytes(t *testing.T) {
+	service, _, identities, ownerID, _, _, _ := newJudgeFixture(t)
+	outsider, _, err := identities.Register("codebytes-viewer@example.com", "password1234", "Viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := "#include <iostream>\nint main() { return 0; }\n"
+	created, err := service.Create(context.Background(), SubmissionInput{
+		Actor: ownerID, ProblemSlug: "judge-task", Language: "cpp/17", SourceText: code,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.CodeBytes != int64(len(code)) {
+		t.Fatalf("expected codeBytes=%d, got %d", len(code), created.CodeBytes)
+	}
+	// Hidden-source viewer must still receive codeBytes even when Source is withheld.
+	public := true
+	open := false
+	privateSub, err := service.Create(context.Background(), SubmissionInput{
+		Actor: ownerID, ProblemSlug: "judge-task", Language: "cpp/17", SourceText: code, Public: &public, OpenSource: &open,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.View(outsider.ID, privateSub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Source != nil || view.CodeBytes != int64(len(code)) {
+		t.Fatalf("expected withheld source with codeBytes=%d, got source=%v codeBytes=%d", len(code), view.Source, view.CodeBytes)
+	}
+}

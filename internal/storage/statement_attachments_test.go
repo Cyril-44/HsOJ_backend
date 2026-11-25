@@ -68,3 +68,34 @@ func TestStatementAttachmentValidationAndCreateBinding(t *testing.T) {
 		t.Fatal("attachment binding was accepted for another problem")
 	}
 }
+
+func TestStatementAttachmentForkBinding(t *testing.T) {
+	s, err := New("", "", "", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, collaborator := uuid.New(), uuid.New()
+	boundPDF, err := s.PutStatementAttachment(context.Background(), owner, "source-prob", "statement.pdf", "%PDF-1.4", "application/pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unboundAsset, err := s.Put(context.Background(), Assets, owner, "", "secret", "application/pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfID := uuid.MustParse(boundPDF.ID)
+	unboundID := uuid.MustParse(unboundAsset.ID)
+
+	if err := s.BindForkStatementAttachments(context.Background(), nil, collaborator, uuid.New(), "forked-prob", "source-prob", []uuid.UUID{unboundID}); err == nil {
+		t.Fatal("fork must reject asset neither owned by actor nor bound to source problem")
+	}
+	if err := s.BindForkStatementAttachments(context.Background(), nil, collaborator, uuid.New(), "forked-prob", "source-prob", []uuid.UUID{pdfID}); err != nil {
+		t.Fatalf("fork should bind source problem attachment for collaborator: %v", err)
+	}
+	if !s.IsStatementAttachment(context.Background(), "forked-prob", boundPDF.ID) {
+		t.Fatal("forked problem missing independent attachment binding")
+	}
+	if err := s.ValidateStatementAttachment(context.Background(), collaborator, "forked-prob", pdfID, false); err != nil {
+		t.Fatalf("collaborator edit validation on forked problem failed: %v", err)
+	}
+}

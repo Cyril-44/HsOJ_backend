@@ -94,6 +94,7 @@ func (s *Service) adminListDatabase(q SubmissionQuery) ([]SubmissionView, int, e
 	 'temporary',s.data->'submission'->'temporary','problemId',s.data->'submission'->'problemId',
 	 'problemSlug',COALESCE(to_jsonb(p.slug),s.data->'submission'->'problemSlug'),
 	 'problemTitle',s.data->'submission'->'problemTitle','language',s.data->'submission'->'language',
+	 'codeBytes',COALESCE(NULLIF((s.data->'submission'->>'codeBytes')::bigint,0),octet_length(COALESCE(s.data->>'source',''))+octet_length(COALESCE(s.data->>'partnerSource',''))+COALESCE((SELECT sum((a->>'bytes')::bigint) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.data->'answers')='array' THEN s.data->'answers' ELSE '[]'::jsonb END) a),0)),
 	 'currentRevisionId',s.data->'submission'->'currentRevisionId',
 	 'createdAt',s.data->'submission'->'createdAt','updatedAt',s.data->'submission'->'updatedAt'),
 	 jsonb_build_object(

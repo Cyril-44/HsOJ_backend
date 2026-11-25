@@ -237,6 +237,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	next.statementPDFValidator = nil
 	next.statementAttachmentValidator = s.statementAttachmentValidator
 	next.statementAttachmentBinder = s.statementAttachmentBinder
+	next.forkAttachmentBinder = s.forkAttachmentBinder
 	next.banks = map[uuid.UUID]Bank{}
 	next.banksBySlug = map[string]uuid.UUID{}
 	next.types = map[string]TypeDefinition{}
@@ -515,11 +516,13 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			if _, err := tx.Exec(`INSERT INTO problem.problems(id,slug,owner_id,bank_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6)`, p.ID, p.Slug, p.OwnerID, p.BankID.String(), p.CreatedAt, p.UpdatedAt); err != nil {
 				return err
 			}
-			if next.statementAttachmentBinder != nil {
-				ids, err := statementAttachmentIDs(p.Current().Branches)
-				if err != nil {
+			if ids, err := statementAttachmentIDs(p.Current().Branches); err != nil {
+				return err
+			} else if p.forkedFromSlug != "" && next.forkAttachmentBinder != nil {
+				if err := next.forkAttachmentBinder(tx, p.OwnerID, p.ID, p.Slug, p.forkedFromSlug, ids); err != nil {
 					return err
 				}
+			} else if next.statementAttachmentBinder != nil {
 				if err := next.statementAttachmentBinder(tx, p.OwnerID, p.ID, p.Slug, ids); err != nil {
 					return err
 				}

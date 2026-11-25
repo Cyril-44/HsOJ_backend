@@ -91,6 +91,63 @@ func TestProblemForkCopiesFilesOnceAndRetainsSource(t *testing.T) {
 	}
 }
 
+func TestCollaboratorForkWithOwnerPDFAttachment(t *testing.T) {
+	s := fixServer(t)
+	owner, _ := fixUser(t, s, "pdf-owner@example.com")
+	collaborator, collabToken := fixUser(t, s, "pdf-collab@example.com")
+
+	created, err := s.problemService.CreateProblem(owner, problem.ProblemInput{
+		Slug:          "pdf-source",
+		Branches:      []problem.LocalizedContent{{Branch: "Default", Title: "PDF Source"}},
+		TypeCode:      "traditional",
+		TimeLimitMS:   1000,
+		MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfRecord, err := s.storageService.PutStatementAttachment(context.Background(), owner, created.Slug, "statement.pdf", "%PDF-1.4\n%%EOF\n", "application/pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdfID := uuid.MustParse(pdfRecord.ID)
+
+	editor, err := s.problemService.Editor(owner, created.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches := problem.Revision{Branches: editor.CurrentRevision.Branches}.Branches
+	branches[0].StatementMode = "pdf"
+	branches[0].Statement = ""
+	branches[0].InputSpec = ""
+	branches[0].OutputSpec = ""
+	branches[0].Samples = nil
+	branches[0].PDFFileID = &pdfID
+	saved, err := s.problemService.PatchEditor(owner, created.Slug, problem.EditorPatch{
+		ExpectedRevisions: editor.SectionVersions,
+		ProblemUpdate:     problem.ProblemUpdate{Reason: "attach pdf", Branches: &branches},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grantProblem(s.problemService, owner, created.Slug, problem.GrantInput{
+		Subject: problem.SubjectUser, SubjectID: collaborator, Permission: problem.PermissionEdit, Effect: problem.EffectAllow, Reason: "collaborator",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	response := doJSON(t, s, "POST", "/problems/pdf-source/fork", collabToken, fmt.Sprintf(`{"revisionId":%q,"slug":"pdf-collab-copy"}`, saved.RevisionID))
+	if response.Code != 201 {
+		t.Fatalf("collaborator fork with owner PDF expected 201, got %d: %s", response.Code, response.Body.String())
+	}
+
+	// Forked problem has an authorized attachment binding so the collaborator can download the PDF from the fork.
+	download := doJSON(t, s, "GET", "/problems/pdf-collab-copy/editor/attachments/"+pdfRecord.ID, collabToken, "")
+	if download.Code != 200 || !strings.HasPrefix(download.Body.String(), "%PDF-1.4") {
+		t.Fatalf("expected 200 PDF download on forked problem, got %d: %s", download.Code, download.Body.String())
+	}
+}
+
 func TestTemporaryForkCopiesFilesConcurrentlyWithBoundedPreviews(t *testing.T) {
 	var copying atomic.Bool
 	var active, peak, copies, previews atomic.Int32

@@ -75,7 +75,7 @@ func (s *Service) Fork(actor uuid.UUID, slug, targetSlug string, revisionID uuid
 				return err
 			}
 		}
-		detail, err := next.CreateProblem(actor, input)
+		detail, err := next.createProblem(actor, input, slug)
 		if err != nil {
 			return err
 		}

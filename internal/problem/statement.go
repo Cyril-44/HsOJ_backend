@@ -54,6 +54,14 @@ func (s *Service) SetStatementAttachmentBinder(bind func(tx *sql.Tx, actor, prob
 	s.statementAttachmentBinder = bind
 }
 
+// SetForkStatementAttachmentBinder persists forked-problem asset bindings from
+// an authorized source problem inside the creation transaction.
+func (s *Service) SetForkStatementAttachmentBinder(bind func(tx *sql.Tx, actor, problemID uuid.UUID, slug, sourceSlug string, ids []uuid.UUID) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forkAttachmentBinder = bind
+}
+
 func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
 	seen := map[uuid.UUID]bool{}
 	ids := []uuid.UUID{}
@@ -120,6 +128,26 @@ func (s *Service) validateStatementAttachments(actor uuid.UUID, slug string, bra
 		if err := s.statementAttachmentValidator(actor, slug, id, allowOwned); err != nil {
 			return nil, ErrInvalidInput
 		}
+	}
+	return ids, nil
+}
+
+func (s *Service) validateForkStatementAttachments(actor uuid.UUID, sourceSlug, targetSlug string, branches []LocalizedContent) ([]uuid.UUID, error) {
+	ids, err := statementAttachmentIDs(branches)
+	if err != nil {
+		return nil, err
+	}
+	if s.statementAttachmentValidator == nil {
+		return ids, nil
+	}
+	for _, id := range ids {
+		if err := s.statementAttachmentValidator(actor, sourceSlug, id, false); err == nil {
+			continue
+		}
+		if err := s.statementAttachmentValidator(actor, targetSlug, id, true); err == nil {
+			continue
+		}
+		return nil, ErrInvalidInput
 	}
 	return ids, nil
 }

@@ -134,7 +134,7 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 			where = append(where, "s.data->'submission'->>'teamId'="+team)
 		}
 	}
-	rows, err := s.db.Query(`SELECT (s.data->'submission')||jsonb_build_object('problemSlug',COALESCE(p.slug,s.data->'submission'->>'problemSlug')),
+	rows, err := s.db.Query(`SELECT (s.data->'submission')||jsonb_build_object('problemSlug',COALESCE(p.slug,s.data->'submission'->>'problemSlug'),'codeBytes',COALESCE(NULLIF((s.data->'submission'->>'codeBytes')::bigint,0),octet_length(COALESCE(s.data->>'source',''))+octet_length(COALESCE(s.data->>'partnerSource',''))+COALESCE((SELECT sum((a->>'bytes')::bigint) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.data->'answers')='array' THEN s.data->'answers' ELSE '[]'::jsonb END) a),0))),
  (r.data->'revision')-'cases'-'compileOutput'-'progress' || jsonb_build_object('cases','[]'::jsonb,'maxTimeMs',COALESCE((SELECT max((c->>'timeMs')::bigint) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.data->'revision'->'cases')='array' THEN r.data->'revision'->'cases' ELSE '[]'::jsonb END) c),0))
  FROM judge.submissions s LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE `+strings.Join(where, " AND "), args...)
 	if err != nil {

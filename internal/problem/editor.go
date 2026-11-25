@@ -245,6 +245,7 @@ func (s *Service) stageProblem(p *storedProblem) *Service {
 	work.statementPDFValidator = s.statementPDFValidator
 	work.statementAttachmentValidator = s.statementAttachmentValidator
 	work.statementAttachmentBinder = s.statementAttachmentBinder
+	work.forkAttachmentBinder = s.forkAttachmentBinder
 	work.tagLookup = s.tagLookup
 	work.tagsByKey = map[string]Tag{}
 	for k, v := range s.tagsByKey {
