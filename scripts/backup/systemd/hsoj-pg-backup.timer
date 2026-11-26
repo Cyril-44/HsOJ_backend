@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HsOJ PostgreSQL incremental backup to Alist every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=hsoj-pg-backup.service
+
+[Install]
+WantedBy=timers.target

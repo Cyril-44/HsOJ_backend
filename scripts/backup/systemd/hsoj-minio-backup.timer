@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HsOJ MinIO incremental backup to Alist daily at 03:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=hsoj-minio-backup.service
+
+[Install]
+WantedBy=timers.target

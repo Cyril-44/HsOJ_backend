@@ -1,0 +1,13 @@
+[Unit]
+Description=HsOJ PostgreSQL incremental backup to Alist
+After=network-online.target postgresql.service postgresql@18-main.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/cyril/HsOJ/api/scripts/backup/hsoj-pg-backup.py --env-file /etc/hsoj/backup.env
+StandardOutput=journal
+StandardError=journal
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
