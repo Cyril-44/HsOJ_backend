@@ -105,8 +105,32 @@ func TestStatementAssetsRequireExactProblemBinding(t *testing.T) {
 	if _, err := s.UpdateProblem(owner, created.Slug, ProblemUpdate{Branches: &bad, Reason: "bad reference"}); err != ErrInvalidInput {
 		t.Fatalf("unbound asset reference accepted: %v", err)
 	}
-	if _, err := statementAttachmentIDs([]LocalizedContent{{Statement: "https://example.test/assets/" + owned.String()}}); err == nil {
-		t.Fatal("absolute URL passed the relative reference parser")
+	if ids, err := statementAttachmentIDs([]LocalizedContent{{Statement: "https://example.test/assets/" + owned.String()}}); err != nil || len(ids) != 0 {
+		t.Fatalf("external URL path was treated as a local attachment: %v %v", ids, err)
+	}
+	for _, remote := range []string{
+		"https://cdn.example.test/img?key=/assets/" + owned.String(),
+		"//cdn.example.test/assets/" + owned.String(),
+	} {
+		if ids, err := statementAttachmentIDs([]LocalizedContent{{Statement: "![remote](" + remote + ")"}}); err != nil || len(ids) != 0 {
+			t.Fatalf("remote image URL path was treated as a local attachment: %q %v %v", remote, ids, err)
+		}
+	}
+	if _, err := statementAttachmentIDs([]LocalizedContent{{Statement: "![bad](/assets/not-a-uuid)"}}); err == nil {
+		t.Fatal("malformed local reference accepted")
+	}
+
+	id := uuid.New()
+	branches = []LocalizedContent{{
+		InputSpec:   "![input spec](/assets/" + id.String() + ")",
+		OutputSpec:  "[output](</assets/" + id.String() + ">)",
+		Constraints: "![constraint](/assets/" + id.String() + ")",
+		Samples:     []StatementSample{{Input: pointer("/assets/" + foreign.String()), Output: pointer("verbatim"), Explanation: "![sample explanation](/assets/" + id.String() + ")"}},
+		Sections:    []StatementSection{{Type: "sample", Sample: &StatementSample{Input: pointer("raw"), Output: pointer("raw"), Explanation: "![custom explanation](/assets/" + id.String() + ")"}}},
+	}}
+	ids, err := statementAttachmentIDs(branches)
+	if err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("rendered Markdown references not collected/deduplicated: %v %v", ids, err)
 	}
 }
 

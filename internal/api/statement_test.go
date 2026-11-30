@@ -143,3 +143,17 @@ func TestProblemStatementAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestStatementAttachmentReferenceUsesRenderedMarkdownFields(t *testing.T) {
+	id := uuid.New()
+	branch := problem.LocalizedContent{InputSpec: "![spec](/assets/" + id.String() + ")"}
+	if !referencedStatementAttachment([]problem.LocalizedContent{branch}, id) {
+		t.Fatal("attachment in inputSpec was not associated with the statement")
+	}
+	if referencedStatementAttachment([]problem.LocalizedContent{{Statement: "https://cdn.example/assets/" + id.String()}}, id) {
+		t.Fatal("external URL path established a local attachment association")
+	}
+	if referencedStatementAttachment([]problem.LocalizedContent{{Statement: "![other](/assets/" + uuid.NewString() + ")"}}, id) {
+		t.Fatal("attachment absent from the selected revision was associated")
+	}
+}

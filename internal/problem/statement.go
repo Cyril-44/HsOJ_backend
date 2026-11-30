@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 )
 
-var statementAssetURI = regexp.MustCompile(`/assets/([^\s()<>"']+)`)
+var statementAssetURI = regexp.MustCompile(`/assets/([^\s()<>"']*)`)
 
 // StatementSample keeps input/output verbatim, including empty strings and
 // trailing newlines. Pointers distinguish an empty value from a missing field.
@@ -81,9 +81,15 @@ func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
 				return nil, err
 			}
 		}
-		texts := []string{branch.Statement}
+		texts := []string{branch.Statement, branch.InputSpec, branch.OutputSpec, branch.Constraints}
+		for _, sample := range branch.Samples {
+			texts = append(texts, sample.Explanation)
+		}
 		for _, section := range branch.Sections {
 			texts = append(texts, section.Markdown)
+			if section.Sample != nil {
+				texts = append(texts, section.Sample.Explanation)
+			}
 			if section.PDFFileID != nil {
 				if err := add(*section.PDFFileID); err != nil {
 					return nil, err
@@ -93,7 +99,17 @@ func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
 		for _, source := range texts {
 			for _, match := range statementAssetURI.FindAllStringSubmatchIndex(source, -1) {
 				start, end := match[0], match[1]
-				if start > 0 && !strings.ContainsRune(" \t\r\n([=\"'", rune(source[start-1])) {
+				// A path occurring inside an absolute URL is ordinary external
+				// Markdown. It must not establish a binding to this problem.
+				tokenStart := start
+				for tokenStart > 0 && !strings.ContainsRune(" \t\r\n([\"'<>", rune(source[tokenStart-1])) {
+					tokenStart--
+				}
+				urlPrefix := source[tokenStart:start]
+				if strings.Contains(urlPrefix, "://") || strings.HasPrefix(urlPrefix, "//") {
+					continue
+				}
+				if start > 0 && !strings.ContainsRune(" \t\r\n([=\"'<>", rune(source[start-1])) {
 					return nil, ErrInvalidInput
 				}
 				rawID := source[match[2]:match[3]]
@@ -114,6 +130,12 @@ func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
 		}
 	}
 	return ids, nil
+}
+
+// StatementAttachmentIDs returns the canonical assets referenced by rendered
+// statement Markdown and PDF sections. Sample input/output remain verbatim data.
+func StatementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
+	return statementAttachmentIDs(branches)
 }
 
 func (s *Service) validateStatementAttachments(actor uuid.UUID, slug string, branches []LocalizedContent, allowOwned bool) ([]uuid.UUID, error) {

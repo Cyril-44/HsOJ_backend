@@ -408,7 +408,7 @@ def html_to_markdown_assets(body, uploaded):
         display_name = safe_display_name(name)
         suffix = Path(safe_upload_name(name)).suffix.lower()
         safe_raster = suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
-        link = f"/files/{file_id}/raw"
+        link = f"/assets/{file_id}"
         label = markdown_label(display_name)
         appendix.append(f"\n\n![{label}]({link})" if safe_raster else
                         f"\n\n[Original attachment: {label}]({link})")
@@ -607,8 +607,8 @@ def upload_source_assets(client, record, source_root, existing_editor):
 def existing_attachment_id(markdown, display_name):
     label = re.escape(markdown_label(display_name))
     patterns = (
-        r"!\[" + label + r"\]\(/files/([0-9a-fA-F-]{36})/raw\)",
-        r"\[Original attachment: " + label + r"\]\(/files/([0-9a-fA-F-]{36})/raw\)",
+        r"!\[" + label + r"\]\(/assets/([0-9a-fA-F-]{36})\)",
+        r"\[Original attachment: " + label + r"\]\(/assets/([0-9a-fA-F-]{36})\)",
     )
     for source in patterns:
         match = re.search(source, markdown)
@@ -850,11 +850,11 @@ def selftest(manifest_records=None):
     markdown = branch["sections"][0]["markdown"]
     if (branch["statementMode"] != "custom" or len(branch["sections"]) != 2 or
             "../file/" in markdown or "  <main>" in markdown or "\n\t" in markdown or
-            "![a.png](/files/00000000-0000-0000-0000-000000000002/raw)" not in markdown or
-            "![diagram.jpg](/files/00000000-0000-0000-0000-000000000004/raw)" not in markdown):
+            "![a.png](/assets/00000000-0000-0000-0000-000000000002)" not in markdown or
+            "![diagram.jpg](/assets/00000000-0000-0000-0000-000000000004)" not in markdown):
         raise ImportErrorSafe("statement attachment fixture failed")
     if existing_attachment_id(
-            "math $x^2$ ![plot\\[1\\].png](/files/00000000-0000-0000-0000-000000000007/raw)",
+            "math $x^2$ ![plot\\[1\\].png](/assets/00000000-0000-0000-0000-000000000007)",
             "plot[1].png") != "00000000-0000-0000-0000-000000000007":
         raise ImportErrorSafe("existing attachment ID fixture failed")
 
@@ -928,7 +928,7 @@ def selftest(manifest_records=None):
                       for item in record["statementAttachments"]}
             statement = html_to_markdown_assets(record["bodyHtml"], mapped)
             for file_id in mapped.values():
-                if statement.count(f"/files/{file_id}/raw") != 1:
+                if statement.count(f"/assets/{file_id}") != 1:
                     raise ImportErrorSafe(f"displayId {record['displayId']}: manifest media fixture failed")
             media_count += len(mapped)
     print(f"selftest ok: media={media_count} attachments, default comparison, multipart upload")

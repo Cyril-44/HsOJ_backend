@@ -5,7 +5,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -17,28 +16,14 @@ import (
 	teamModel "hsoj/internal/team"
 )
 
-var statementAssetReference = regexp.MustCompile(`(?:^|[\s(])(/assets/([0-9a-fA-F-]{36}))(?:$|[\s),])`)
-
 func referencedStatementAttachment(branches []problem.LocalizedContent, fileID uuid.UUID) bool {
-	containsReference := func(markdown string) bool {
-		for _, match := range statementAssetReference.FindAllStringSubmatch(markdown, -1) {
-			if parsed, err := uuid.Parse(match[2]); err == nil && parsed == fileID {
-				return true
-			}
-		}
+	ids, err := problem.StatementAttachmentIDs(branches)
+	if err != nil {
 		return false
 	}
-	for _, branch := range branches {
-		if branch.PDFFileID != nil && *branch.PDFFileID == fileID {
+	for _, id := range ids {
+		if id == fileID {
 			return true
-		}
-		if containsReference(branch.Statement) {
-			return true
-		}
-		for _, section := range branch.Sections {
-			if section.PDFFileID != nil && *section.PDFFileID == fileID || containsReference(section.Markdown) {
-				return true
-			}
 		}
 	}
 	return false
