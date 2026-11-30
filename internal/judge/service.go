@@ -499,35 +499,6 @@ func (s *Service) SetTeamAccessSource(source TeamAccessSource) {
 // and the cursor stays empty (compatibility with the unfiltered contract).
 // scope=team additionally requires teamId and team-view authorization.
 func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, string, error) {
-	if s.db != nil {
-		offset := 0
-		if query.Cursor != "" {
-			raw, err := base64.URLEncoding.DecodeString(query.Cursor)
-			if err != nil {
-				return nil, "", ErrInvalidSubmission
-			}
-			offset, err = strconv.Atoi(strings.TrimPrefix(string(raw), "o:"))
-			if err != nil || offset < 0 {
-				return nil, "", ErrInvalidSubmission
-			}
-		}
-		query.Page, query.PageSize = 1, int(^uint(0)>>1)
-		items, _, err := s.listDatabase(actor, query)
-		if err != nil {
-			return nil, "", err
-		}
-		offset = min(offset, len(items))
-		end := len(items)
-		if query.Limit > 0 {
-			end = offset + min(query.Limit, len(items)-offset)
-		}
-		next := ""
-		if end < len(items) {
-			next = base64.URLEncoding.EncodeToString([]byte(fmt.Sprintf("o:%d", end)))
-		}
-		return items[offset:end], next, nil
-	}
-
 	offset := 0
 	if query.Cursor != "" {
 		decoded, err := base64.URLEncoding.DecodeString(query.Cursor)
@@ -559,6 +530,12 @@ func (s *Service) ListPage(actor uuid.UUID, query SubmissionQuery) ([]Submission
 // ListPaged returns one random-access page (1-based) of visible
 // submissions plus the total match count, newest first.
 func (s *Service) ListPaged(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
+	if query.Scope == "all" && (s.identities == nil || !s.identities.IsAdmin(actor)) {
+		return nil, 0, ErrSubmissionForbidden
+	}
+	if query.Scope == "all" && strings.TrimSpace(query.ProblemSlug) == "" {
+		return nil, 0, ErrInvalidSubmission
+	}
 	if s.db != nil {
 		return s.listDatabase(actor, query)
 	}

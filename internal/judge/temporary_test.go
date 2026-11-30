@@ -121,6 +121,39 @@ func TestSubmissionMetricSortingPrecedesPagination(t *testing.T) {
 	}
 }
 
+func TestAllProblemSubmissionScopeRequiresAdminAndShowsPrivateAttempts(t *testing.T) {
+	s, _, identities, owner, _, _, _ := newJudgeFixture(t)
+	other, _, err := identities.Register("judge-other@example.com", "password1234", "Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(context.Background(), SubmissionInput{Actor: other.ID, ProblemSlug: "judge-task", Language: "python/3", SourceText: "print(2)"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ListPaged(owner, SubmissionQuery{Scope: "all", ProblemSlug: "judge-task", Page: 1, PageSize: 10}); err != ErrSubmissionForbidden {
+		t.Fatalf("ordinary account all-scope error = %v", err)
+	}
+	if _, _, err := s.ListPaged(owner, SubmissionQuery{Scope: "all"}); err != ErrSubmissionForbidden {
+		t.Fatalf("unauthorized missing-slug query error = %v", err)
+	}
+	if err := identities.SetRole(owner, "moderator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ListPaged(owner, SubmissionQuery{Scope: "all", ProblemSlug: "judge-task"}); err != ErrSubmissionForbidden {
+		t.Fatalf("moderator all-scope error = %v", err)
+	}
+	if err := identities.SetRole(owner, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	items, total, err := s.ListPaged(owner, SubmissionQuery{Scope: "all", ProblemSlug: "judge-task", Page: 1, PageSize: 10})
+	if err != nil || total != 1 || len(items) != 1 || items[0].UserID != other.ID {
+		t.Fatalf("admin all-scope did not expose the private cross-account attempt: items=%d total=%d err=%v", len(items), total, err)
+	}
+	if _, _, err := s.ListPaged(owner, SubmissionQuery{Scope: "all", ProblemSlug: "   ", Page: 1, PageSize: 10}); err != ErrInvalidSubmission {
+		t.Fatalf("admin missing-slug query error = %v", err)
+	}
+}
+
 func TestTemporaryFileRolesAndOwnership(t *testing.T) {
 	s, _, _, owner, _, _, objects := newJudgeFixture(t)
 	add := func(name, content string) TemporaryFile {

@@ -1582,6 +1582,10 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 		ProblemSlug: r.URL.Query().Get("problemSlug"),
 		Cursor:      r.URL.Query().Get("cursor"),
 	}
+	if query.Scope == "all" && !s.auth.IsAdmin(u.ID) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "platform administrator access required", nil)
+		return
+	}
 	var sortErr error
 	query.Sort, sortErr = judge.ParseSubmissionSort(r.URL.Query().Get("sort"))
 	query.Subject = r.URL.Query().Get("subject")
@@ -1592,9 +1596,16 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	if query.Scope == "" {
 		query.Scope = "mine"
 	}
-	if query.Scope != "mine" && query.Scope != "public" && query.Scope != "team" {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be mine, public or team", map[string]any{"field": "scope", "reason": "pattern"})
+	if query.Scope != "mine" && query.Scope != "public" && query.Scope != "team" && query.Scope != "all" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "scope must be mine, public, team or all", map[string]any{"field": "scope", "reason": "pattern"})
 		return
+	}
+	if query.Scope == "all" && strings.TrimSpace(query.ProblemSlug) == "" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "problemSlug is required with scope=all", map[string]any{"field": "problemSlug", "reason": "required"})
+		return
+	}
+	if query.Scope == "all" {
+		w.Header().Set("Cache-Control", "private, no-store")
 	}
 	for name, target := range map[string]*uuid.UUID{"contestId": &query.ContestID, "teamId": &query.TeamID} {
 		raw := r.URL.Query().Get(name)

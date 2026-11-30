@@ -4671,7 +4671,7 @@ paths:
           legacyOperation: file_download
   /submissions:
     get:
-      summary: List submissions (own history, public plaza, or per problem/contest/team)
+      summary: List submissions (own history, public plaza, per problem/contest/team, or administrator problem view)
       description: |
         Filters. `scope=mine` (default, also when no parameters are given)
         returns the caller's own submissions. In a specific contest, managers
@@ -4686,6 +4686,12 @@ paths:
         Source openness is independent of record visibility. Contest submissions
         never appear in this scope. Team membership does not bypass a submission's
         visibility or source policy.
+        `scope=all&problemSlug={slug}` is restricted to active platform
+        administrators and lists all non-temporary attempts for that problem,
+        including private attempts from other users. It uses administrator
+        projections and bypasses contest result visibility for this scoped view.
+        Other administrator-like capabilities do not grant access. Responses are
+        private and non-cacheable; missing problemSlug returns 400.
         `problemSlug` scopes to one problem (problem submission history
         page); `contestId` to one contest; `teamId` alone to a team subject.
         Contest result projections apply to every list scope. CSP participant
@@ -4707,7 +4713,7 @@ paths:
       parameters:
         - {name: sort, in: query, schema: {type: string}, example: 'maxTimeMs:asc,peakMemoryKb:asc', description: Ordered distinct metric keys; requires problemSlug. Invalid keys/directions return 400.}
         - {name: subject, in: query, schema: {type: string, enum: [all, personal, team], default: all}, description: Valid only with scope=team; filters the submission subject on the server.}
-        - {name: scope, in: query, schema: {type: string, enum: [mine, public, team], default: mine}}
+        - {name: scope, in: query, schema: {type: string, enum: [mine, public, team, all], default: mine}}
         - {name: problemSlug, in: query, schema: {type: string}}
         - {name: contestId, in: query, schema: {type: string, format: uuid}}
         - {name: teamId, in: query, schema: {type: string, format: uuid}}
@@ -4733,6 +4739,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/SubmissionListEnvelope'
         "401": {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "400": {description: Invalid submission filters, including a missing problemSlug for scope=all, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: scope=all requires an active platform administrator, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_submissions
       x-hsoj-family: submissions
       x-hsoj-operation:

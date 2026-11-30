@@ -171,6 +171,9 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 		query.TeamID = uuid.Nil
 		query.Subject = ""
 	}
+	if query.Scope == "all" {
+		query.Scope = ""
+	}
 	return next.ListPaged(actor, query)
 }
 

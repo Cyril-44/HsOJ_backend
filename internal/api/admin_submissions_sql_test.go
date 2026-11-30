@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"hsoj/internal/platform/config"
+	"hsoj/internal/problem"
 )
 
 func TestSQLAdminSubmissionListFiltersAndPaging(t *testing.T) {
@@ -26,13 +27,24 @@ func TestSQLAdminSubmissionListFiltersAndPaging(t *testing.T) {
 	}
 	user, userToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	prefix := "adm-fixture-" + uuid.NewString()[:8]
+	linkedProblem, err := s.problemService.CreateProblem(user, problem.ProblemInput{
+		Slug: prefix, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Private submission fixture"}},
+		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	ids := make([]uuid.UUID, 0, 3)
 	insert := func(kind, lang, status string, at time.Time) uuid.UUID {
 		t.Helper()
 		sid, rid := uuid.New(), uuid.New()
 		ids = append(ids, sid)
-		sub := map[string]any{"id": sid, "userId": user, "problemId": uuid.Nil, "problemSlug": prefix, "problemTitle": prefix, "language": lang, "currentRevisionId": rid, "createdAt": at, "temporary": kind == "temporary", "sharing": map[string]any{"isPublic": false}}
+		problemID := uuid.Nil
+		if kind == "ordinary" {
+			problemID = linkedProblem.ID
+		}
+		sub := map[string]any{"id": sid, "userId": user, "problemId": problemID, "problemSlug": prefix, "problemTitle": prefix, "language": lang, "currentRevisionId": rid, "createdAt": at, "temporary": kind == "temporary", "sharing": map[string]any{"isPublic": false}}
 		if kind == "contest" {
 			sub["contestId"] = uuid.New()
 		}
@@ -66,6 +78,24 @@ func TestSQLAdminSubmissionListFiltersAndPaging(t *testing.T) {
 	}
 	if userData := read(userToken, "/admin/submissions", http.StatusForbidden); userData != nil {
 		t.Fatal("non-admin unexpectedly received admin list")
+	}
+	read(userToken, "/submissions?scope=all&problemSlug="+url.QueryEscape(prefix), http.StatusForbidden)
+	read(adminToken, "/submissions?scope=all", http.StatusBadRequest)
+	allScope := read(adminToken, "/submissions?scope=all&problemSlug="+url.QueryEscape(prefix), http.StatusOK)
+	var allItems []map[string]any
+	if err := json.Unmarshal(allScope["items"], &allItems); err != nil {
+		t.Fatal(err)
+	}
+	if len(allItems) != 1 || allItems[0]["id"] != ids[0].String() || allItems[0]["userId"] != user.String() {
+		t.Fatalf("all-scope query did not return the linked private attempt exactly: %#v", allItems)
+	}
+	publicScope := read(adminToken, "/submissions?scope=public&problemSlug="+url.QueryEscape(prefix), http.StatusOK)
+	var publicItems []map[string]any
+	if err := json.Unmarshal(publicScope["items"], &publicItems); err != nil {
+		t.Fatal(err)
+	}
+	if len(publicItems) != 0 {
+		t.Fatalf("private attempt appeared in public scope: %#v", publicItems)
 	}
 	path := "/admin/submissions?q=" + url.QueryEscape(prefix) + "&page=1&pageSize=2"
 	var page struct {

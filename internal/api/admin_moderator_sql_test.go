@@ -180,6 +180,7 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 		me([]string{capability.code})
 		request(http.MethodGet, capability.path, moderatorToken, nil, http.StatusOK)
 		if capability.code == "admin.submissions.view" {
+			request(http.MethodGet, "/submissions?scope=all&problemSlug=judge-task", moderatorToken, nil, http.StatusForbidden)
 			listing := request(http.MethodGet, "/admin/submissions?q="+contestSlug, moderatorToken, nil, http.StatusOK)
 			if strings.Contains(listing.Body.String(), submissionID.String()) {
 				t.Errorf("moderator can see active contest submission metadata: %s", listing.Body.String())
