@@ -39,12 +39,69 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def install_fixture_service_shims(bin_dir: Path, pg_data: Path, pg_sock: Path, pg_port: int, pg_user: str, marker: Path) -> None:
+    """Install narrowly scoped systemctl/sudo stand-ins for the restore lifecycle test."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / "service-shim.py"
+    shim.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"pg_data = {str(pg_data)!r}; pg_sock = {str(pg_sock)!r}; pg_port = {pg_port}; pg_user = {pg_user!r}; marker = {str(marker)!r}\n"
+        "argv = sys.argv[1:]; name = Path(sys.argv[0]).name\n"
+        "def _fixture_exception(exc_type, exc, tb):\n"
+        "  Path(marker + '.error').write_text(str(exc))\n"
+        "  sys.__excepthook__(exc_type, exc, tb)\n"
+        "sys.excepthook = _fixture_exception\n"
+        "if name == 'sudo':\n"
+        "  while argv and argv[0] in ('-n',): argv.pop(0)\n"
+        "  if len(argv) < 3 or argv[0] != '-u' or argv[1] != pg_user: sys.exit('fixture sudo rejected user/command')\n"
+        "  argv = argv[2:]\n"
+        "  if argv and argv[0] == 'env':\n"
+        "    argv.pop(0)\n"
+        "    while argv and '=' in argv[0] and not argv[0].startswith('/'): argv.pop(0)\n"
+        "  if not argv: sys.exit('fixture sudo rejected empty command')\n"
+        "  if argv[0] == 'systemctl' and len(argv) == 4 and argv[1] == '--user' and argv[3] == os.environ['FIXTURE_API_UNIT']: os.execvp(argv[0], argv)\n"
+        "  if (argv[0] == '/usr/lib/postgresql/18/bin/psql' and '-h' in argv and argv[argv.index('-h') + 1] == pg_sock\n"
+        "      and '-p' in argv and argv[argv.index('-p') + 1] == str(pg_port)): os.execvp(argv[0], argv)\n"
+        "  sys.exit('fixture sudo rejected command: ' + repr(argv))\n"
+        "if name != 'systemctl': sys.exit('unexpected shim invocation')\n"
+        "user_mode = bool(argv and argv[0] == '--user')\n"
+        "if user_mode: argv = argv[1:]\n"
+        "if len(argv) != 2 or argv[1] not in (os.environ['FIXTURE_PG_UNIT'], os.environ['FIXTURE_API_UNIT']): sys.exit('fixture shim rejected unit: ' + repr(argv))\n"
+        "action, unit = argv\n"
+        "if unit == os.environ['FIXTURE_PG_UNIT']:\n"
+        "  ctl = ['/usr/lib/postgresql/18/bin/pg_ctl', '-D', pg_data]\n"
+        "  if action == 'stop':\n"
+        "    status = subprocess.run(ctl + ['status'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    sys.exit(subprocess.run(ctl + ['stop', '-m', 'fast'], check=False).returncode if status.returncode == 0 else 0)\n"
+        "  if action != 'start': sys.exit('unsupported PG action: ' + action)\n"
+        "  with open(Path(pg_data) / 'postgresql.auto.conf', 'a') as f: f.write(f\"\\nport = {pg_port}\\nunix_socket_directories = '{pg_sock}'\\nlisten_addresses = ''\\narchive_mode = off\\nlogging_collector = off\\n\")\n"
+        "  sys.exit(subprocess.run(ctl + ['-l', str(Path(pg_data).parent / 'restored.log'), 'start'], check=False).returncode)\n"
+        "if not user_mode or action != 'start': sys.exit(0)\n"
+        "psql = ['/usr/lib/postgresql/18/bin/psql', '-h', pg_sock, '-p', str(pg_port), '-U', pg_user, '-d', 'hsoj', '-At', '-c']\n"
+        "recovery = subprocess.check_output(psql + ['SELECT pg_is_in_recovery();'], text=True).strip()\n"
+        "rows = subprocess.check_output(psql + ['SELECT name FROM items ORDER BY id;'], text=True).strip().splitlines()\n"
+        "conf = (Path(pg_data) / 'postgresql.auto.conf').read_text()\n"
+        "assert recovery in ('f', 'false'), recovery\n"
+        "assert rows == ['initial', 'base-upload-race', 'multi-target-wal'], rows\n"
+        "assert not any(line.strip().startswith(k + ' =') for line in conf.splitlines() for k in ('restore_command','recovery_target_time','recovery_target_timeline','recovery_target_action')), conf\n"
+        "Path(marker).write_text('api-started-after-promotion-and-reset')\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    for name in ("systemctl", "sudo"):
+        (bin_dir / name).symlink_to(shim)
+
+
 class MockAlistState:
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = root_dir
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.valid_tokens = {"static-test-token"}
         self.put_log: list[str] = []
+        self.on_put = None
+        self.put_failures: dict[str, int] = {}
 
     def fs_path(self, remote_path: str) -> Path:
         norm = normalize_remote_path(remote_path).lstrip("/")
@@ -158,10 +215,18 @@ class MockAlistHandler(http.server.BaseHTTPRequestHandler):
         file_path = urllib.parse.unquote(self.headers.get("File-Path", ""))
         length = int(self.headers.get("Content-Length") or "0")
         data = self.rfile.read(length)
+        normalized_path = normalize_remote_path(file_path)
+        remaining_failures = self.state.put_failures.get(normalized_path, 0)
+        if remaining_failures:
+            self.state.put_failures[normalized_path] = remaining_failures - 1
+            self._send_json({"code": 500, "message": "fixture injected PUT failure"}, status=500)
+            return
         dst = self.state.fs_path(file_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(data)
         self.state.put_log.append(normalize_remote_path(file_path))
+        if self.state.on_put is not None:
+            self.state.on_put(normalize_remote_path(file_path))
         self._send_json({"code": 200, "message": "success"})
 
     def do_GET(self) -> None:  # noqa: N802
@@ -297,20 +362,69 @@ def test_postgres_multi_target_lifecycle(base_url: str, state: MockAlistState, t
             "--lock-file", str(pg_work / "pg.lock"),
         ]
 
+        # Archive a segment while the base tar is being uploaded. The upload
+        # callback runs after the HTTP body lands, before the client gets ACK.
+        raced_segments: list[str] = []
+        raced = False
+
+        def archive_wal_during_base_upload(remote_path: str) -> None:
+            nonlocal raced
+            if raced or not remote_path.endswith("/base.tar.zst"):
+                return
+            raced = True
+            psql_prefix = [f"{PG_BIN}/psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", str(src_sock),
+                           "-p", str(src_port), "-U", user, "-d", "hsoj"]
+            subprocess.run(psql_prefix + ["-c", "INSERT INTO items(name) VALUES ('base-upload-race');"],
+                           check=True, stdout=subprocess.DEVNULL)
+            switch = subprocess.run(psql_prefix + ["-At", "-c", "SELECT pg_walfile_name(pg_switch_wal());"],
+                                    check=True, capture_output=True, text=True)
+            switched_segment = switch.stdout.strip()
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if (wal_spool / switched_segment).is_file():
+                    raced_segments[:] = [switched_segment]
+                    return
+                time.sleep(0.1)
+            raise AssertionError("WAL segment was not archived during base upload")
+
+        state.on_put = archive_wal_during_base_upload
         # Run 1: aligned basebackup uploaded to BOTH targets
         puts_before = len(state.put_log)
         subprocess.run(common_pg_args, check=True)
+        state.on_put = None
         run1_puts = state.put_log[puts_before:]
         assert any(p.startswith("/pg-target-a/postgres/") and p.endswith("/base.tar.zst") for p in run1_puts)
         assert any(p.startswith("/pg-target-b/postgres/") and p.endswith("/base.tar.zst") for p in run1_puts)
 
-        # Run 2: idle -> 0 uploads
+        assert raced_segments, "base upload callback did not archive a WAL segment"
+        assert all((wal_spool / name).exists() for name in raced_segments), "base backup must not acknowledge WAL"
+
+        # The next ordinary invocation (without --force-wal) must see and
+        # publish the segment that arrived during the base upload. Fail one
+        # mirror's index acknowledgement and prove durable local retry state.
+        state.put_failures["/pg-target-b/postgres/index.json"] = 3
+        puts_before = len(state.put_log)
+        failed_flush = subprocess.run(common_pg_args, capture_output=True, text=True)
+        assert failed_flush.returncode != 0, "injected mirror index failure unexpectedly succeeded"
+        run2_puts = state.put_log[puts_before:]
+        assert any(p.startswith("/pg-target-a/postgres/") and "/wal/wal_" in p for p in run2_puts), run2_puts
+        assert any(p.startswith("/pg-target-b/postgres/") and "/wal/wal_" in p for p in run2_puts), run2_puts
+        assert all((wal_spool / name).exists() for name in raced_segments), "partial mirror ACK must retain raw WAL"
+        assert list(wal_pending.glob("wal_*.meta.json")), "partial mirror ACK must retain durable pending manifest"
+        subprocess.run(common_pg_args, check=True)
+        for target in ("/pg-target-a", "/pg-target-b"):
+            index = json.loads(state.fs_path(target + "/postgres/index.json").read_text(encoding="utf-8"))
+            all_segments = {seg for gen in index["generations"] for wal in gen.get("wals", []) for seg in wal.get("segments", [])}
+            assert set(raced_segments).issubset(all_segments), f"{target} index did not acknowledge raced WAL"
+        assert not any((wal_spool / name).exists() for name in raced_segments), "acknowledged WAL should be removed from spool"
+
+        # Run 3: idle -> 0 uploads
         puts_before = len(state.put_log)
         res_skip = subprocess.run(common_pg_args, check=True, capture_output=True, text=True)
         assert len(state.put_log) == puts_before, f"Expected zero uploads on idle DB, got {state.put_log[puts_before:]}"
         assert "skipping upload" in res_skip.stdout or "skipping upload" in res_skip.stderr
 
-        # Run 3: insert row -> WAL uploaded to BOTH targets
+        # Run 4: insert row -> WAL uploaded to BOTH targets
         subprocess.run(
             [f"{PG_BIN}/psql", "-h", str(src_sock), "-p", str(src_port), "-U", user, "-d", "hsoj", "-c", "INSERT INTO items(name) VALUES ('multi-target-wal');"],
             check=True,
@@ -321,6 +435,37 @@ def test_postgres_multi_target_lifecycle(base_url: str, state: MockAlistState, t
         new_puts = state.put_log[puts_before:]
         assert any(p.startswith("/pg-target-a/postgres/") and "/wal/wal_" in p for p in new_puts)
         assert any(p.startswith("/pg-target-b/postgres/") and "/wal/wal_" in p for p in new_puts)
+
+        # Make lexicographically later target B stale, while tying its latest
+        # indexed WAL timestamp with fresh target A. Latest must favor the
+        # source with the fuller recovery point, not the path-name tie-break.
+        index_b_path = state.fs_path("/pg-target-b/postgres/index.json")
+        original_index_b = index_b_path.read_bytes()
+        stale_index = json.loads(original_index_b)
+        stale_gen = stale_index["generations"][-1]
+        fresh_index = json.loads(state.fs_path("/pg-target-a/postgres/index.json").read_text(encoding="utf-8"))
+        fresh_gen = fresh_index["generations"][-1]
+        assert len(stale_gen.get("wals", [])) >= 2 and len(fresh_gen.get("wals", [])) >= 2
+        stale_gen["wals"] = stale_gen["wals"][:-1]
+        tied_timestamp = fresh_gen["wals"][-2]["created_at"]
+        fresh_gen["wals"][-1]["created_at"] = tied_timestamp
+        stale_gen["wals"][-1]["created_at"] = tied_timestamp
+        state.fs_path("/pg-target-a/postgres/index.json").write_text(json.dumps(fresh_index), encoding="utf-8")
+        index_b_path.write_text(json.dumps(stale_index), encoding="utf-8")
+        env_file.write_text(env_file.read_text(encoding="utf-8").replace(
+            "ALIST_BASE_PATHS=/pg-target-a,/pg-target-b", "ALIST_BASE_PATHS=/pg-target-b,/pg-target-a"
+        ), encoding="utf-8")
+        latest_plan = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "hsoj-pg-restore.py"), "--env-file", str(env_file),
+             "--mode", "rebuild", "--target", "latest", "--data-dir", str(dst_data),
+             "--restore-wal-dir", str(restore_wal), "--dry-run"],
+            check=True, capture_output=True, text=True,
+        )
+        assert "primary_target=/pg-target-a" in latest_plan.stdout + latest_plan.stderr
+        index_b_path.write_bytes(original_index_b)
+        env_file.write_text(env_file.read_text(encoding="utf-8").replace(
+            "ALIST_BASE_PATHS=/pg-target-b,/pg-target-a", "ALIST_BASE_PATHS=/pg-target-a,/pg-target-b"
+        ), encoding="utf-8")
 
         # Simulate primary target outage by removing /pg-target-a completely
         shutil.rmtree(state.fs_path("/pg-target-a"))
@@ -367,8 +512,46 @@ def test_postgres_multi_target_lifecycle(base_url: str, state: MockAlistState, t
                 [f"{PG_BIN}/psql", "-h", str(dst_sock), "-p", str(dst_port), "-U", user, "-d", "hsoj", "-At", "-c", "SELECT name FROM items ORDER BY id;"],
                 text=True,
             ).strip().splitlines()
-            assert rows == ["initial", "multi-target-wal"], f"Unexpected restored rows: {rows}"
+            assert rows == ["initial", "base-upload-race", "multi-target-wal"], f"Unexpected restored rows: {rows}"
             print(f"  OK PostgreSQL multi-target failover restore verified exact rows: {rows}")
+        finally:
+            subprocess.run([f"{PG_BIN}/pg_ctl", "-D", str(dst_data), "stop", "-m", "immediate"], check=False)
+
+        # Exercise the production service-control branch with fixture-only
+        # units and a PATH shim. The shim starts the real temporary PG cluster
+        # and verifies API start occurs only after promotion and ALTER RESET.
+        shutil.rmtree(dst_data, ignore_errors=True)
+        shutil.rmtree(restore_wal, ignore_errors=True)
+        service_pg_sock = pg_work / "service_sock"
+        service_pg_sock.mkdir(parents=True, exist_ok=True)
+        os.chmod(service_pg_sock, 0o700)
+        service_pg_port = free_port()
+        api_started = pg_work / "api-started.marker"
+        shim_dir = pg_work / "service-bin"
+        install_fixture_service_shims(shim_dir, dst_data, service_pg_sock, service_pg_port, user, api_started)
+        env_file.write_text(
+            f"ALIST_URL={base_url}\nALIST_TOKEN=static-test-token\nALIST_BASE_PATHS=/pg-target-a,/pg-target-b\n"
+            f"PG_DB=hsoj\nPG_HOST={service_pg_sock}\nPG_PORT={service_pg_port}\nPG_USER={user}\n",
+            encoding="utf-8",
+        )
+        fixture_pg_unit = f"hsoj-test-pg-{os.getpid()}.service"
+        fixture_api_unit = f"hsoj-test-api-{os.getpid()}.service"
+        service_env = os.environ.copy()
+        service_env["PATH"] = f"{shim_dir}:{service_env.get('PATH', '')}"
+        service_env["FIXTURE_PG_UNIT"] = fixture_pg_unit
+        service_env["FIXTURE_API_UNIT"] = fixture_api_unit
+        try:
+            service_restore = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "hsoj-pg-restore.py"), "--env-file", str(env_file),
+                 "--mode", "rebuild", "--target", "latest", "--data-dir", str(dst_data),
+                 "--restore-wal-dir", str(restore_wal), "--pg-service", fixture_pg_unit,
+                 "--api-service", fixture_api_unit, "--api-user", user, "--pg-owner", user, "--yes"],
+                check=False, capture_output=True, text=True, env=service_env,
+            )
+            err_file = Path(str(api_started) + ".error")
+            assert service_restore.returncode == 0, service_restore.stdout + service_restore.stderr + (err_file.read_text() if err_file.exists() else "")
+            assert api_started.read_text(encoding="utf-8") == "api-started-after-promotion-and-reset"
+            print("  OK service-control restore promoted PostgreSQL, reset recovery settings, then resumed API")
         finally:
             subprocess.run([f"{PG_BIN}/pg_ctl", "-D", str(dst_data), "stop", "-m", "immediate"], check=False)
     finally:
@@ -490,16 +673,19 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
 
 
 def main() -> int:
+    postgres_only = "--postgres-only" in sys.argv[1:]
     with tempfile.TemporaryDirectory(prefix="hsoj-backup-e2e-") as tmpdir:
         tmp = Path(tmpdir)
         srv, state, base_url = start_mock_alist(tmp / "alist-data")
         try:
-            test_alist_client(base_url, tmp)
+            if not postgres_only:
+                test_alist_client(base_url, tmp)
             test_postgres_multi_target_lifecycle(base_url, state, tmp)
-            test_minio_multi_target_lifecycle(base_url, state, tmp)
+            if not postgres_only:
+                test_minio_multi_target_lifecycle(base_url, state, tmp)
         finally:
             srv.shutdown()
-    print("PASS All HsOJ multi-target Alist PostgreSQL & MinIO backup/restore tests passed.")
+    print("PASS PostgreSQL backup/restore tests passed." if postgres_only else "PASS All HsOJ multi-target Alist PostgreSQL & MinIO backup/restore tests passed.")
     return 0
 
 

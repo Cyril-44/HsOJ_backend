@@ -41,7 +41,7 @@ DEFAULT_WAL_SPOOL = "/var/backups/hsoj/pg-wal-spool"
 DEFAULT_WAL_PENDING = "/var/backups/hsoj/pg-wal-pending"
 DEFAULT_LEGACY_DIR = "/var/backups/hsoj/legacy-dbs"
 DEFAULT_LOCK_FILE = "/run/lock/hsoj-pg-backup.lock"
-WAL_FILE_RE = re.compile(r"^[0-9A-F]{24}(?:\.history)?$")
+WAL_FILE_RE = re.compile(r"^(?:[0-9A-F]{24}|[0-9A-F]{8}\.history)$")
 
 
 def build_pg_cmd(binary: str, args: List[str], *, pg_run_as: str) -> List[str]:
@@ -242,12 +242,12 @@ def fetch_target_indexes(
     return loaded
 
 
-def clear_pending_dir(pending_dir: Path) -> None:
-    if not pending_dir.is_dir():
-        return
-    for p in pending_dir.iterdir():
-        if p.is_file() and (p.name.startswith("wal_") and (p.name.endswith(".tar.zst") or p.name.endswith(".meta.json"))):
-            p.unlink(missing_ok=True)
+def cleanup_acknowledged_bundle(pending_dir: Path, spool_dir: Path, meta_path: Path, meta: Dict[str, Any]) -> None:
+    for segment in meta["segments"]:
+        if isinstance(segment, str) and WAL_FILE_RE.fullmatch(segment):
+            (spool_dir / segment).unlink(missing_ok=True)
+    (pending_dir / str(meta["bundle_name"])).unlink(missing_ok=True)
+    meta_path.unlink(missing_ok=True)
 
 
 def flush_pending_wals(
@@ -256,43 +256,52 @@ def flush_pending_wals(
     all_target_paths: List[str],
     errors: Dict[str, str],
     *,
+    spool_dir: Path,
     dry_run: bool,
 ) -> None:
     if not pending_dir.is_dir():
         return
     meta_files = sorted(pending_dir.glob("wal_*.meta.json"))
+    blocked: set[Tuple[str, str]] = set()
     for meta_path in meta_files:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            meta_path.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("Cannot read pending WAL manifest %s; retaining files: %s", meta_path, exc)
+            errors[str(meta_path)] = str(exc)
             continue
         bundle_name = str(meta.get("bundle_name") or "")
-        bundle_path = pending_dir / bundle_name
+        segments = meta.get("segments")
         gen_id = str(meta.get("generation_id") or "")
+        if (Path(bundle_name).name != bundle_name or not bundle_name.startswith("wal_")
+                or not bundle_name.endswith(".tar.zst") or not isinstance(segments, list)
+                or meta_path.name != bundle_name[:-8] + ".meta.json"
+                or not segments or any(not isinstance(s, str) or not WAL_FILE_RE.fullmatch(s) for s in segments)):
+            LOG.error("Malformed pending WAL manifest %s; retaining it", meta_path)
+            errors[str(meta_path)] = "malformed pending WAL manifest"
+            if gen_id:
+                blocked.update((target, gen_id) for target in all_target_paths)
+            continue
+        bundle_path = pending_dir / bundle_name
+        if not gen_id or not meta.get("id") or not meta.get("sha256"):
+            errors[str(meta_path)] = "incomplete pending WAL manifest"
+            if gen_id:
+                blocked.update((target, gen_id) for target in all_target_paths)
+            continue
         uploaded_targets = set(meta.get("uploaded_targets") or [])
-        if not bundle_path.is_file():
-            meta_path.unlink(missing_ok=True)
-            continue
-
-        # Remove very old pending files (> 7 days) if stale
-        try:
-            created_dt = dt.datetime.fromisoformat(str(meta["created_at"]).replace("Z", "+00:00"))
-            if utc_now() - created_dt > dt.timedelta(days=7):
-                bundle_path.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
-                continue
-        except Exception:  # noqa: BLE001
-            pass
-
         missing_paths = [p for p in all_target_paths if p not in uploaded_targets]
-        if not missing_paths:
-            bundle_path.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
+        if dry_run:
+            LOG.info("[dry-run] Pending WAL bundle %s acknowledged by %d/%d targets", bundle_name, len(uploaded_targets), len(all_target_paths))
             continue
 
-        if dry_run:
-            LOG.info("[dry-run] Pending WAL bundle %s awaiting upload to: %s", bundle_name, ", ".join(missing_paths))
+        if not missing_paths:
+            cleanup_acknowledged_bundle(pending_dir, spool_dir, meta_path, meta)
+            continue
+
+        if not bundle_path.is_file() or bundle_path.resolve().parent != pending_dir.resolve():
+            LOG.error("Pending WAL bundle %s is missing; retaining manifest %s", bundle_name, meta_path)
+            errors[str(meta_path)] = "pending bundle missing"
+            blocked.update((target, gen_id) for target in all_target_paths)
             continue
 
         for target_path in missing_paths:
@@ -300,16 +309,24 @@ def flush_pending_wals(
             if pair is None:
                 continue
             client, index = pair
-            gen_entry = next((g for g in index.get("generations") or [] if g.get("id") == gen_id), None)
-            if gen_entry is None:
-                # Target does not hold this generation yet (base alignment will cover it if active)
+            queue_key = (target_path, gen_id)
+            if queue_key in blocked:
                 continue
             try:
                 remote_wal = client.remote("postgres", "generations", gen_id, "wal", bundle_name)
-                existing_wals = gen_entry.setdefault("wals", [])
-                if not any(w.get("bundle_name") == bundle_name for w in existing_wals):
-                    LOG.info("[%s] Retrying pending WAL bundle %s...", target_path, bundle_name)
-                    client.put_file(bundle_path, remote_wal)
+                candidate = json.loads(json.dumps(index))
+                candidate_gen = next((g for g in candidate.get("generations") or [] if g.get("id") == gen_id), None)
+                if candidate_gen is None:
+                    blocked.add(queue_key)
+                    continue
+                existing_wals = candidate_gen.setdefault("wals", [])
+                entry = next((w for w in existing_wals if w.get("bundle_name") == bundle_name), None)
+                segments = list(meta["segments"])
+                if entry and (entry.get("sha256") != meta["sha256"] or entry.get("segments") != segments):
+                    raise RuntimeError("published WAL metadata conflicts with pending manifest")
+                LOG.info("[%s] Retrying pending WAL bundle %s...", target_path, bundle_name)
+                client.put_file(bundle_path, remote_wal)
+                if entry is None:
                     existing_wals.append(
                         {
                             "id": meta["id"],
@@ -318,21 +335,28 @@ def flush_pending_wals(
                             "size": int(meta["size"]),
                             "sha256": meta["sha256"],
                             "created_at": meta["created_at"],
-                            "segments": list(meta["segments"]),
+                            "segments": segments,
                             "xmax": meta["xmax"],
                             "dml_total": int(meta["dml_total"]),
                         }
                     )
-                    client.put_json(index, client.remote("postgres", "index.json"))
+                # An existing entry in a locally loaded index is not an ACK. Persist index on
+                # every retry before recording this target as complete.
+                client.put_json(candidate, client.remote("postgres", "index.json"))
+                index.clear()
+                index.update(candidate)
                 uploaded_targets.add(target_path)
             except Exception as exc:  # noqa: BLE001
                 LOG.error("[%s] Failed uploading pending WAL bundle %s: %s", target_path, bundle_name, exc)
                 errors[target_path] = str(exc)
+                blocked.add((target_path, gen_id))
 
         meta["uploaded_targets"] = sorted(uploaded_targets)
         if set(all_target_paths).issubset(uploaded_targets):
-            bundle_path.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
+            # Persist the final ACK before deleting retry material. A crash during cleanup
+            # leaves a fully acknowledged manifest that the next run can clean idempotently.
+            save_local_state(meta_path, meta)
+            cleanup_acknowledged_bundle(pending_dir, spool_dir, meta_path, meta)
             LOG.info("Pending WAL bundle %s synced to all %d target(s) and cleaned up.", bundle_name, len(all_target_paths))
         else:
             save_local_state(meta_path, meta)
@@ -402,7 +426,7 @@ def main() -> int:
             return 1
 
         # First flush any pending WAL bundles from an earlier partial failure
-        flush_pending_wals(wal_pending, loaded, all_target_paths, target_errors, dry_run=args.dry_run)
+        flush_pending_wals(wal_pending, loaded, all_target_paths, target_errors, spool_dir=wal_spool, dry_run=args.dry_run)
 
         pg_info = inspect_pg_state(db=pg_db, host=pg_host, port=pg_port, user=pg_user, run_as=pg_run_as, pg_env=pg_env)
         local_state = load_local_state(state_file)
@@ -474,15 +498,24 @@ def main() -> int:
                                 "wals": [],
                             }
                         )
+                        old_names: List[str] = []
+                        pending_gens: set[str] = set()
+                        if wal_pending.is_dir():
+                            for pending_manifest in wal_pending.glob("wal_*.meta.json"):
+                                try:
+                                    pending_gens.add(str(json.loads(pending_manifest.read_text(encoding="utf-8")).get("generation_id", "")))
+                                except Exception:  # noqa: BLE001
+                                    continue
                         if keep_generations > 0 and len(gens) > keep_generations:
-                            pruned = gens[:-keep_generations]
-                            gens = gens[-keep_generations:]
-                            old_names = [g["id"] for g in pruned if g.get("id")]
-                            if old_names:
-                                LOG.info("[%s] Pruning old PostgreSQL generations: %s", t_path, ", ".join(old_names))
-                                client.remove(client.remote("postgres", "generations"), old_names)
+                            keep_ids = {str(g.get("id")) for g in gens[-keep_generations:]}
+                            keep_ids.update(pending_gens)
+                            old_names = [str(g["id"]) for g in gens if g.get("id") not in keep_ids]
+                            gens = [g for g in gens if str(g.get("id")) in keep_ids]
                         index["generations"] = gens
                         client.put_json(index, client.remote("postgres", "index.json"))
+                        if old_names:
+                            LOG.info("[%s] Pruning old PostgreSQL generations: %s", t_path, ", ".join(old_names))
+                            client.remove(client.remote("postgres", "generations"), old_names)
                         succeeded_targets.append(t_path)
                     except Exception as exc:  # noqa: BLE001
                         LOG.error("[%s] Failed uploading base generation %s: %s", t_path, gen_id, exc)
@@ -492,7 +525,6 @@ def main() -> int:
                 LOG.error("Base generation %s failed on ALL targets.", gen_id)
                 return 1
 
-            pre_wals = {p.name for p in list_spool_wals(wal_spool)}
             save_local_state(
                 state_file,
                 {
@@ -501,14 +533,10 @@ def main() -> int:
                     "last_dml_total": int(post_info["dml_total"]),
                     "last_wal_lsn": post_info["wal_lsn"],
                     "timeline_id": int(post_info["timeline_id"]),
-                    "uploaded_wals": sorted(pre_wals),
                     "targets": succeeded_targets,
                     "updated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 },
             )
-            for wp in list_spool_wals(wal_spool):
-                wp.unlink(missing_ok=True)
-            clear_pending_dir(wal_pending)
             LOG.info("Base generation %s synced to %d/%d target(s).", gen_id, len(succeeded_targets), len(clients))
             return 1 if target_errors else 0
 
@@ -517,13 +545,23 @@ def main() -> int:
         last_dml = local_state.get("last_dml_total")
         current_xmax = str(pg_info["xmax"])
         current_dml = int(pg_info["dml_total"])
-        already_uploaded = set(local_state.get("uploaded_wals") or [])
+        # Historical local uploaded_wals values may predate durable index ACKs. A segment
+        # still present in the spool must therefore be considered unconfirmed.
+        queued_segments: set[str] = set()
+        if wal_pending.is_dir():
+            for meta_path in wal_pending.glob("wal_*.meta.json"):
+                try:
+                    queued_segments.update(json.loads(meta_path.read_text(encoding="utf-8")).get("segments", []))
+                except Exception:  # noqa: BLE001
+                    LOG.error("Cannot read pending manifest %s; preserving spool", meta_path)
+        spool_candidates = [p for p in list_spool_wals(wal_spool) if p.name not in queued_segments]
 
         if (
             not args.force_wal
             and last_xmax == current_xmax
             and last_dml == current_dml
             and local_state.get("active_generation") == active_gen_id
+            and not spool_candidates
         ):
             LOG.info("No database changes since last check (xmax=%s, dml=%d); skipping upload.", current_xmax, current_dml)
             return 1 if target_errors else 0
@@ -554,14 +592,14 @@ def main() -> int:
                 run_as=pg_run_as,
                 pg_env=pg_env,
             )
-            pending = [p for p in list_spool_wals(wal_spool) if p.name not in already_uploaded]
+            pending = [p for p in list_spool_wals(wal_spool) if p.name not in queued_segments]
             if cur_archived and cur_archived != prev_archived and (wal_spool / cur_archived).is_file():
                 break
             if pending and args.force_wal and time.monotonic() + 18.0 < deadline:
                 break
             time.sleep(0.5)
 
-        pending_wals = [p for p in list_spool_wals(wal_spool) if p.name not in already_uploaded]
+        pending_wals = [p for p in list_spool_wals(wal_spool) if p.name not in queued_segments]
         if not pending_wals:
             LOG.warning("Database changed, but no new WAL segments arrived in %s within timeout; will retry next run", wal_spool)
             return 1 if target_errors else 0
@@ -578,64 +616,27 @@ def main() -> int:
         bundle_sha = sha256_file(bundle_path)
         bundle_size = bundle_path.stat().st_size
 
-        uploaded_targets: List[str] = []
-        for t_path, (client, index) in loaded.items():
-            try:
-                gen_entry = next((g for g in index.get("generations") or [] if g.get("id") == active_gen_id), None)
-                if gen_entry is None:
-                    raise RuntimeError(f"generation {active_gen_id} absent on {t_path}")
-                remote_wal = client.remote("postgres", "generations", active_gen_id, "wal", bundle_name)
-                LOG.info("[%s] Uploading WAL bundle %s (%d bytes) -> %s", t_path, bundle_name, bundle_size, remote_wal)
-                client.put_file(bundle_path, remote_wal)
-                gen_entry.setdefault("wals", []).append(
-                    {
-                        "id": stamp,
-                        "bundle_name": bundle_name,
-                        "remote_path": remote_wal,
-                        "size": bundle_size,
-                        "sha256": bundle_sha,
-                        "created_at": now_iso,
-                        "segments": [p.name for p in pending_wals],
-                        "xmax": current_xmax,
-                        "dml_total": current_dml,
-                    }
-                )
-                client.put_json(index, client.remote("postgres", "index.json"))
-                uploaded_targets.append(t_path)
-            except Exception as exc:  # noqa: BLE001
-                LOG.error("[%s] Failed uploading WAL bundle %s: %s", t_path, bundle_name, exc)
-                target_errors[t_path] = str(exc)
-
-        if not uploaded_targets:
-            # Keep local bundle in wal_pending and retain raw spool segments
-            LOG.error("WAL bundle %s failed on ALL targets; retained locally for retry.", bundle_name)
-            return 1
-
-        if set(all_target_paths).issubset(set(uploaded_targets)):
+        meta_path = wal_pending / f"wal_{stamp}_{first_seg}_{last_seg}.meta.json"
+        manifest = {
+            "id": stamp,
+            "bundle_name": bundle_name,
+            "generation_id": active_gen_id,
+            "size": bundle_size,
+            "sha256": bundle_sha,
+            "created_at": now_iso,
+            "segments": [p.name for p in pending_wals],
+            "xmax": current_xmax,
+            "dml_total": current_dml,
+            "uploaded_targets": [],
+        }
+        try:
+            save_local_state(meta_path, manifest)
+        except Exception:
             bundle_path.unlink(missing_ok=True)
-            LOG.info("Uploaded WAL bundle %s to all %d target(s).", bundle_name, len(clients))
-        else:
-            meta_path = wal_pending / f"wal_{stamp}_{first_seg}_{last_seg}.meta.json"
-            save_local_state(
-                meta_path,
-                {
-                    "id": stamp,
-                    "bundle_name": bundle_name,
-                    "generation_id": active_gen_id,
-                    "size": bundle_size,
-                    "sha256": bundle_sha,
-                    "created_at": now_iso,
-                    "segments": [p.name for p in pending_wals],
-                    "xmax": current_xmax,
-                    "dml_total": current_dml,
-                    "uploaded_targets": uploaded_targets,
-                },
-            )
-            LOG.warning("WAL bundle %s succeeded on %d/%d target(s); retained in %s for retry.", bundle_name, len(uploaded_targets), len(clients), wal_pending)
+            raise
 
-        updated_uploaded = sorted(already_uploaded.union(p.name for p in pending_wals))
-        if len(updated_uploaded) > 2000:
-            updated_uploaded = updated_uploaded[-2000:]
+        flush_pending_wals(wal_pending, loaded, all_target_paths, target_errors, spool_dir=wal_spool, dry_run=False)
+
         save_local_state(
             state_file,
             {
@@ -644,13 +645,9 @@ def main() -> int:
                 "last_dml_total": current_dml,
                 "last_wal_lsn": switched_lsn,
                 "timeline_id": int(pg_info["timeline_id"]),
-                "uploaded_wals": updated_uploaded,
-                "targets": uploaded_targets,
                 "updated_at": now_iso,
             },
         )
-        for p in pending_wals:
-            p.unlink(missing_ok=True)
         return 1 if target_errors else 0
     finally:
         lock_ctx.__exit__(None, None, None)

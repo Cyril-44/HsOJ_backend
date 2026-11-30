@@ -47,7 +47,9 @@ journalctl -u hsoj-pg-backup.service -u hsoj-minio-backup.service -f
    ```
    - 先完整下载并校验全部 `base.tar.zst` 与 WAL 包的 SHA-256，确认无误后才停库；
    - 原 `/var/lib/postgresql/18/main` 会自动改名为 `.pre-restore.<时间戳>` 保留兜底（不直接删除）；
-   - PITR 重放升主后自动清理一次性恢复参数并拉起 `hsoj-api.service`。
+   - `--target latest` 会选取索引中时间最新的恢复端点，并只使用该端点所属基备链中的 WAL。镜像仅在校验和一致时用于同一文件的故障转移。显式 `--generation` 与 `--alist-path` 仍限制候选范围；指定 bundle 或时间戳则恢复到相应点。索引无法证明历史 WAL 是否存在未记录的缺口；对历史时间点的完整性仍需单独验证。
+   - `--dry-run` 只显示计划并退出，不下载数据、不替换目录，也不执行 PITR；完整恢复会先下载并校验，再启动 PostgreSQL 重放与升主，确认目标数据目录、清理恢复参数并验证数据库后才启动 API。若恢复中断，`pg-wal-pending` 中未上传 WAL 会保留供后续备份补传。
+   - 清理通过 PostgreSQL 18 支持的独立 `ALTER SYSTEM RESET` 命令完成；四项重置后统一重载一次配置。详见 [PostgreSQL 18 ALTER SYSTEM](https://www.postgresql.org/docs/18/sql-altersystem.html) 与 [PostgreSQL 18 `psql` 命令行选项](https://www.postgresql.org/docs/18/app-psql.html)。
 3. **如需补回 MinIO 缺失文件**：
    ```bash
    sudo python3 /home/cyril/HsOJ/api/scripts/backup/hsoj-minio-restore.py --target-bucket hsoj-files --dry-run

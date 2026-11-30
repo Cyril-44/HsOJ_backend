@@ -44,6 +44,16 @@ def parse_iso_utc(raw: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
+def indexed_segment_endpoint(wals: List[Dict[str, Any]]) -> str:
+    segments = [
+        str(segment).upper()
+        for wal in wals
+        for segment in wal.get("segments") or []
+        if len(str(segment)) == 24 and all(char in "0123456789ABCDEFabcdef" for char in str(segment))
+    ]
+    return max(segments, default="")
+
+
 def select_generation_and_wals(
     index: Dict[str, Any],
     *,
@@ -80,11 +90,19 @@ def select_generation_and_wals(
             ]
             if not candidates:
                 raise RuntimeError(f"No base generation created at or before {target}")
-            selected_gen = candidates[-1]
+            selected_gen = max(candidates, key=lambda g: (parse_iso_utc(g["created_at"]), str(g.get("id", ""))))
     else:
-        selected_gen = generations[-1]
+        selected_gen = max(generations, key=lambda g: (parse_iso_utc(g["created_at"]), str(g.get("id", ""))))
 
-    all_wals: List[Dict[str, Any]] = list(selected_gen.get("wals") or [])
+    if target and target != "latest" and target_time_sql is None:
+        if not any(w.get("id") == target or w.get("bundle_name") == target for w in selected_gen.get("wals") or []):
+            target_dt = parse_iso_utc(target)
+            target_time_sql = target_dt.strftime("%Y-%m-%d %H:%M:%S+00")
+
+    all_wals: List[Dict[str, Any]] = sorted(
+        selected_gen.get("wals") or [],
+        key=lambda w: (parse_iso_utc(w["created_at"]), str(w.get("id", "")), str(w.get("bundle_name", ""))),
+    )
     if target in ("", "latest"):
         return selected_gen, all_wals, None
 
@@ -141,6 +159,36 @@ def run_user_systemctl(user_name: str, args: List[str], check: bool = True) -> s
     merged = os.environ.copy()
     merged.update(env)
     return subprocess.run(cmd, env=merged, capture_output=True, text=True, check=check)
+
+
+def psql_invocation(
+    env: Dict[str, str], pg_owner: str, database: str, sql: str
+) -> Tuple[List[str], Dict[str, str]]:
+    """Build a noninteractive restore-side psql command for the selected cluster."""
+    child_env = os.environ.copy()
+    for variable in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGSERVICE", "PGSERVICEFILE"):
+        child_env.pop(variable, None)
+    password = env_get(env, "PGPASSWORD", "")
+    if password:
+        child_env["PGPASSWORD"] = password
+
+    prefix = []
+    changing_user = pwd.getpwnam(pg_owner).pw_uid != os.geteuid()
+    if changing_user:
+        if password:
+            prefix = ["sudo", "-n", "--preserve-env=PGPASSWORD", "-u", pg_owner]
+        else:
+            prefix = ["sudo", "-n", "-u", pg_owner]
+    cmd = [*prefix, "psql", "-X", "-w", "-v", "ON_ERROR_STOP=1"]
+    host = env_get(env, "PG_HOST", "")
+    port = env_get(env, "PG_PORT", "")
+    user = env_get(env, "PG_USER", "") or pg_owner
+    if host:
+        cmd.extend(["-h", host])
+    if port:
+        cmd.extend(["-p", port])
+    cmd.extend(["-U", user, "-d", database, "-At", "-c", sql])
+    return cmd, child_env
 
 
 def configure_recovery(
@@ -268,20 +316,52 @@ def main() -> int:
     restore_wal_dir = Path(args.restore_wal_dir or env_get(env, "PG_RESTORE_WAL_DIR", DEFAULT_RESTORE_WAL_DIR))
     pg_db = env_get(env, "PG_DB", "hsoj")
 
-    # Select plan from first reachable target that satisfies --generation / --target
+    # For latest, compare every indexed endpoint. Keep each plan anchored to one
+    # generation so a restore never combines WAL from different base chains.
     selected_pair: Optional[Tuple[AlistClient, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Optional[str]]] = None
     last_sel_err: Optional[Exception] = None
+    plans: List[Tuple[dt.datetime, str, str, int, int, AlistClient, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]] = []
+    source_order = {client.base_path: position for position, (client, _) in enumerate(available)}
     for client, idx in available:
-        try:
-            gen, wals, target_time_sql = select_generation_and_wals(
-                idx,
-                generation_id=args.generation,
-                target=args.target,
-            )
-            selected_pair = (client, idx, gen, wals, target_time_sql)
+        candidate_generation_ids = (
+            [args.generation]
+            if args.generation
+            else [str(g.get("id", "")) for g in idx.get("generations") or []]
+            if args.target == "latest"
+            else [""]
+        )
+        for generation_id in candidate_generation_ids:
+            try:
+                gen, wals, target_time_sql = select_generation_and_wals(
+                    idx,
+                    generation_id=generation_id,
+                    target=args.target,
+                )
+                if args.target == "latest":
+                    endpoint = max(
+                        parse_iso_utc(gen["created_at"]),
+                        parse_iso_utc(wals[-1]["created_at"]) if wals else parse_iso_utc(gen["created_at"]),
+                    )
+                    plans.append((
+                        endpoint,
+                        str(gen.get("id", "")),
+                        indexed_segment_endpoint(wals),
+                        len(wals),
+                        -source_order.get(client.base_path, 0),
+                        client,
+                        idx,
+                        gen,
+                        wals,
+                    ))
+                elif selected_pair is None:
+                    selected_pair = (client, idx, gen, wals, target_time_sql)
+            except Exception as exc:  # noqa: BLE001
+                last_sel_err = exc
+        if args.target != "latest" and selected_pair is not None:
             break
-        except Exception as exc:  # noqa: BLE001
-            last_sel_err = exc
+    if plans:
+        _, _, _, _, _, client, idx, gen, wals = max(plans, key=lambda p: p[:5])
+        selected_pair = (client, idx, gen, wals, None)
     if selected_pair is None:
         raise RuntimeError(f"Could not locate target recovery point across targets: {last_sel_err}")
 
@@ -308,10 +388,13 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="hsoj-pg-dl-") as tmpdir:
         tmp = Path(tmpdir)
+        ordered_available = [
+            pair for pair in available if pair[0].base_path == primary_client.base_path
+        ] + [pair for pair in available if pair[0].base_path != primary_client.base_path]
         base_candidates: List[Tuple[AlistClient, str, Optional[str]]] = []
-        for client, idx in available:
+        for client, idx in ordered_available:
             alt_gen = next((g for g in idx.get("generations") or [] if g.get("id") == gen["id"]), None)
-            if alt_gen and alt_gen.get("base_sha256") == gen.get("base_sha256"):
+            if gen.get("base_sha256") and alt_gen and alt_gen.get("base_sha256") == gen.get("base_sha256"):
                 base_candidates.append((client, alt_gen["base_file"], alt_gen.get("base_sha256")))
         if not base_candidates:
             base_candidates.append((primary_client, gen["base_file"], gen.get("base_sha256")))
@@ -323,9 +406,14 @@ def main() -> int:
         for idx_num, w in enumerate(wals, 1):
             w_local = tmp / f"wal_{idx_num:04d}_{w['bundle_name']}"
             wal_candidates: List[Tuple[AlistClient, str, Optional[str]]] = []
-            for client, idx in available:
+            for client, idx in ordered_available:
                 alt_gen = next((g for g in idx.get("generations") or [] if g.get("id") == gen["id"]), None)
-                if not alt_gen:
+                if (
+                    not gen.get("base_sha256")
+                    or not w.get("sha256")
+                    or not alt_gen
+                    or alt_gen.get("base_sha256") != gen.get("base_sha256")
+                ):
                     continue
                 alt_wal = next((aw for aw in alt_gen.get("wals") or [] if aw.get("bundle_name") == w["bundle_name"]), None)
                 if alt_wal and alt_wal.get("sha256") == w.get("sha256"):
@@ -381,8 +469,10 @@ def main() -> int:
 
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
+            psql_cmd, psql_env = psql_invocation(env, args.pg_owner, "postgres", "SELECT pg_is_in_recovery();")
             res = subprocess.run(
-                ["sudo", "-n", "-u", args.pg_owner, "psql", "-d", "postgres", "-At", "-c", "SELECT pg_is_in_recovery();"],
+                psql_cmd,
+                env=psql_env,
                 capture_output=True,
                 text=True,
             )
@@ -392,20 +482,31 @@ def main() -> int:
         else:
             raise RuntimeError("PostgreSQL did not finish recovery and promote within 300s")
 
-        reset_sql = """
-        ALTER SYSTEM RESET restore_command;
-        ALTER SYSTEM RESET recovery_target_time;
-        ALTER SYSTEM RESET recovery_target_timeline;
-        ALTER SYSTEM RESET recovery_target_action;
-        SELECT pg_reload_conf();
-        """
-        subprocess.run(["sudo", "-n", "-u", args.pg_owner, "psql", "-d", "postgres", "-c", reset_sql], check=True)
+        psql_cmd, psql_env = psql_invocation(env, args.pg_owner, "postgres", "SHOW data_directory;")
+        actual_data_dir = subprocess.check_output(psql_cmd, env=psql_env, text=True).strip()
+        if Path(actual_data_dir).resolve() != data_dir.resolve():
+            raise RuntimeError(
+                f"Connected PostgreSQL data_directory is {actual_data_dir}, expected restored directory {data_dir}; "
+                "refusing to alter system settings or start the API"
+            )
+        for setting in (
+            "restore_command",
+            "recovery_target_time",
+            "recovery_target_timeline",
+            "recovery_target_action",
+        ):
+            psql_cmd, psql_env = psql_invocation(
+                env, args.pg_owner, "postgres", f"ALTER SYSTEM RESET {setting};"
+            )
+            subprocess.run(psql_cmd, env=psql_env, check=True)
+        psql_cmd, psql_env = psql_invocation(env, args.pg_owner, "postgres", "SELECT pg_reload_conf();")
+        reloaded = subprocess.check_output(psql_cmd, env=psql_env, text=True).strip().lower()
+        if reloaded not in ("t", "true"):
+            raise RuntimeError("PostgreSQL rejected the recovery-settings reload; refusing to start the API")
 
         verify_sql = "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema');"
-        tbl_count = subprocess.check_output(
-            ["sudo", "-n", "-u", args.pg_owner, "psql", "-d", pg_db, "-At", "-c", verify_sql],
-            text=True,
-        ).strip()
+        psql_cmd, psql_env = psql_invocation(env, args.pg_owner, pg_db, verify_sql)
+        tbl_count = subprocess.check_output(psql_cmd, env=psql_env, text=True).strip()
         LOG.info("Database %s recovered cleanly (%s user tables visible).", pg_db, tbl_count)
 
         shutil.rmtree(restore_wal_dir, ignore_errors=True)
