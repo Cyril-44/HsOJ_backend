@@ -28,19 +28,25 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	historyPath := "/problems/" + slug + "/acl/history/" + history.ID.String()
+	if w := doJSON(t, s, http.MethodGet, "/problems/"+slug+"/acl/history", ownerToken, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("removed legacy acl history route returned %d", w.Code)
+	}
+	historyPath := "/problems/" + slug + "/history/acl/" + history.ID.String()
 	response := doJSON(t, s, http.MethodGet, historyPath, ownerToken, "")
 	if response.Code != 200 {
-		t.Fatal("owner cannot inspect ACL history", response.Code, response.Body.String())
+		t.Fatal("owner cannot inspect unified ACL history", response.Code, response.Body.String())
 	}
-	var snapshot struct {
-		Data problem.ACLRevision `json:"data"`
+	var section struct {
+		Data struct {
+			ID   uuid.UUID           `json:"id"`
+			Data problem.ACLRevision `json:"data"`
+		} `json:"data"`
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil {
+	if err := json.Unmarshal(response.Body.Bytes(), &section); err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Data.ID != history.ID || len(snapshot.Data.Items) != 1 || snapshot.Data.Items[0].SubjectID != editor || snapshot.Data.Items[0].Permission != problem.PermissionEdit {
-		t.Fatal("incorrect ACL snapshot")
+	if section.Data.ID != history.ID || len(section.Data.Data.Items) != 1 || section.Data.Data.Items[0].SubjectID != editor || section.Data.Data.Items[0].Permission != problem.PermissionEdit {
+		t.Fatal("incorrect unified ACL snapshot", response.Body.String())
 	}
 	otherSlug := mustCreateProblem(t, s, owner, "other-acl-history", uuid.Nil, false, false)
 	for _, test := range []struct {
@@ -49,9 +55,9 @@ func TestDelegatedEditorCanUseFilesButCannotAssignPermissions(t *testing.T) {
 	}{
 		{historyPath, "", 401},
 		{historyPath, editorToken, 404},
-		{"/problems/" + otherSlug + "/acl/history/" + history.ID.String(), ownerToken, 404},
-		{"/problems/" + slug + "/acl/history/" + uuid.NewString(), ownerToken, 404},
-		{"/problems/" + slug + "/acl/history/invalid", ownerToken, 400},
+		{"/problems/" + otherSlug + "/history/acl/" + history.ID.String(), ownerToken, 404},
+		{"/problems/" + slug + "/history/acl/" + uuid.NewString(), ownerToken, 404},
+		{"/problems/" + slug + "/history/acl/invalid", ownerToken, 400},
 	} {
 		if got := doJSON(t, s, http.MethodGet, test.path, test.token, ""); got.Code != test.status {
 			t.Fatal("ACL history boundary", test.path, got.Code, got.Body.String())
