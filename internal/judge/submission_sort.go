@@ -11,13 +11,14 @@ type SubmissionSort struct {
 	Desc  bool   `json:"desc"`
 }
 
-// Sort applies only within one problem. Unknown/duplicate keys are rejected.
+// ParseSubmissionSort parses single-problem submission ordering keys.
+// Accepts up to 7 distinct keys; unknown or duplicate keys are rejected.
 func ParseSubmissionSort(raw string) ([]SubmissionSort, error) {
 	if raw == "" {
 		return nil, nil
 	}
 	parts := strings.Split(raw, ",")
-	if len(parts) > 3 {
+	if len(parts) > 7 {
 		return nil, ErrInvalidSubmission
 	}
 	out := []SubmissionSort{}
@@ -27,7 +28,9 @@ func ParseSubmissionSort(raw string) ([]SubmissionSort, error) {
 		if len(pair) != 2 || seen[pair[0]] || (pair[1] != "asc" && pair[1] != "desc") {
 			return nil, ErrInvalidSubmission
 		}
-		if pair[0] != "totalTimeMs" && pair[0] != "maxTimeMs" && pair[0] != "peakMemoryKb" {
+		switch pair[0] {
+		case "createdAt", "score", "totalTimeMs", "maxTimeMs", "peakMemoryKb", "codeBytes", "language":
+		default:
 			return nil, ErrInvalidSubmission
 		}
 		seen[pair[0]] = true
@@ -35,39 +38,93 @@ func ParseSubmissionSort(raw string) ([]SubmissionSort, error) {
 	}
 	return out, nil
 }
+
 func sortSubmissionViews(items []SubmissionView, order []SubmissionSort) {
-	value := func(item SubmissionView, key string) (int64, bool) {
+	metricHidden := func(item SubmissionView) bool {
 		r := item.CurrentRevision
-		if item.ResultVisibility == "compile_only" || r.Status != SubmissionStatusDone && r.Status != SubmissionStatusFailed || r.VerdictCode == "compile_error" || r.VerdictCode == "system_error" {
-			return 0, false
-		}
-		switch key {
-		case "totalTimeMs":
-			return r.TotalTimeMS, true
-		case "maxTimeMs":
-			return r.MaxTimeMS, true
-		default:
-			return r.PeakMemoryKB, true
-		}
+		return item.ResultVisibility == "compile_only" || (r.Status != SubmissionStatusDone && r.Status != SubmissionStatusFailed) || r.VerdictCode == "compile_error" || r.VerdictCode == "system_error"
 	}
-	slices.SortFunc(items, func(a, b SubmissionView) int {
-		for _, key := range order {
-			av, aok := value(a, key.Field)
-			bv, bok := value(b, key.Field)
+	compareKey := func(a, b SubmissionView, key SubmissionSort) int {
+		applyOrder := func(c int) int {
+			if key.Desc {
+				return -c
+			}
+			return c
+		}
+		switch key.Field {
+		case "createdAt":
+			return applyOrder(a.CreatedAt.Compare(b.CreatedAt))
+		case "score":
+			aok := a.ResultVisibility != "compile_only" && (a.CurrentRevision.Status == SubmissionStatusDone || a.CurrentRevision.Status == SubmissionStatusFailed)
+			bok := b.ResultVisibility != "compile_only" && (b.CurrentRevision.Status == SubmissionStatusDone || b.CurrentRevision.Status == SubmissionStatusFailed)
 			if aok != bok {
 				if aok {
 					return -1
 				}
 				return 1
 			}
-			if aok {
-				c := cmp.Compare(av, bv)
-				if key.Desc {
-					c = -c
+			if !aok {
+				return 0
+			}
+			return applyOrder(cmp.Compare(a.CurrentRevision.Score, b.CurrentRevision.Score))
+		case "totalTimeMs", "maxTimeMs", "peakMemoryKb":
+			aok := !metricHidden(a)
+			bok := !metricHidden(b)
+			if aok != bok {
+				if aok {
+					return -1
 				}
-				if c != 0 {
-					return c
+				return 1
+			}
+			if !aok {
+				return 0
+			}
+			var av, bv int64
+			switch key.Field {
+			case "totalTimeMs":
+				av, bv = a.CurrentRevision.TotalTimeMS, b.CurrentRevision.TotalTimeMS
+			case "maxTimeMs":
+				av, bv = a.CurrentRevision.MaxTimeMS, b.CurrentRevision.MaxTimeMS
+			default:
+				av, bv = a.CurrentRevision.PeakMemoryKB, b.CurrentRevision.PeakMemoryKB
+			}
+			return applyOrder(cmp.Compare(av, bv))
+		case "codeBytes":
+			aok := a.CodeBytes > 0
+			bok := b.CodeBytes > 0
+			if aok != bok {
+				if aok {
+					return -1
 				}
+				return 1
+			}
+			if !aok {
+				return 0
+			}
+			return applyOrder(cmp.Compare(a.CodeBytes, b.CodeBytes))
+		case "language":
+			al := strings.ToLower(strings.TrimSpace(a.Language))
+			bl := strings.ToLower(strings.TrimSpace(b.Language))
+			aok := al != "" && al != "output_only"
+			bok := bl != "" && bl != "output_only"
+			if aok != bok {
+				if aok {
+					return -1
+				}
+				return 1
+			}
+			if !aok {
+				return 0
+			}
+			return applyOrder(strings.Compare(al, bl))
+		default:
+			return 0
+		}
+	}
+	slices.SortFunc(items, func(a, b SubmissionView) int {
+		for _, key := range order {
+			if c := compareKey(a, b, key); c != 0 {
+				return c
 			}
 		}
 		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {

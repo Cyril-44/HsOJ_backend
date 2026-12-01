@@ -5,6 +5,7 @@ import (
 	"github.com/google/uuid"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTemporarySubmissionPinsOwnedFilesWithoutCreatingProblem(t *testing.T) {
@@ -106,10 +107,19 @@ func TestSubmissionMetricSortingPrecedesPagination(t *testing.T) {
 	if err != nil || last[0].ID != ids[0] || last[1].ID != queued.ID {
 		t.Fatal("missing metrics did not sort last", err)
 	}
-	for _, bad := range []string{"peakMemoryKb:asc,peakMemoryKb:desc", "source:asc", "totalTimeMs:unknown", "maxTimeMs"} {
+	for _, bad := range []string{
+		"peakMemoryKb:asc,peakMemoryKb:desc",
+		"source:asc",
+		"totalTimeMs:unknown",
+		"maxTimeMs",
+		"createdAt:asc,score:desc,totalTimeMs:asc,maxTimeMs:asc,peakMemoryKb:asc,codeBytes:asc,language:asc,score:asc",
+	} {
 		if _, err := ParseSubmissionSort(bad); err == nil {
 			t.Fatal("invalid sort accepted", bad)
 		}
+	}
+	if all7, err := ParseSubmissionSort("createdAt:asc,score:desc,totalTimeMs:asc,maxTimeMs:asc,peakMemoryKb:asc,codeBytes:desc,language:asc"); err != nil || len(all7) != 7 {
+		t.Fatalf("all 7 sort keys rejected: %v %v", all7, err)
 	}
 	hidden := []SubmissionView{{Submission: Submission{ID: uuid.New()}, ResultVisibility: "compile_only", CurrentRevision: SubmissionRevision{Status: SubmissionStatusDone, MaxTimeMS: 1}}, {Submission: Submission{ID: uuid.New()}, ResultVisibility: "compile_only", CurrentRevision: SubmissionRevision{Status: SubmissionStatusDone, MaxTimeMS: 100}}}
 	sortSubmissionViews(hidden, order)
@@ -118,6 +128,36 @@ func TestSubmissionMetricSortingPrecedesPagination(t *testing.T) {
 	sortSubmissionViews(hidden, order)
 	if hidden[0].ID != once {
 		t.Fatal("hidden results influenced sorting")
+	}
+
+	// Score sorting respects compile_only / pending visibility and does not leak hidden scores.
+	idA, idB, idC, idD := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	now := queued.CreatedAt
+	rows := []SubmissionView{
+		{Submission: Submission{ID: idA, Language: "cpp/20", CodeBytes: 120, CreatedAt: now.Add(1 * time.Second)}, ResultVisibility: "compile_only", CurrentRevision: SubmissionRevision{Status: SubmissionStatusDone, Score: 100}},
+		{Submission: Submission{ID: idB, Language: "go", CodeBytes: 80, CreatedAt: now.Add(2 * time.Second)}, CurrentRevision: SubmissionRevision{Status: SubmissionStatusDone, Score: 50}},
+		{Submission: Submission{ID: idC, Language: "cpp/14", CodeBytes: 200, CreatedAt: now.Add(3 * time.Second)}, CurrentRevision: SubmissionRevision{Status: SubmissionStatusDone, Score: 90}},
+		{Submission: Submission{ID: idD, Language: "output_only", CodeBytes: 0, CreatedAt: now.Add(4 * time.Second)}, CurrentRevision: SubmissionRevision{Status: SubmissionStatusQueued, Score: 100}},
+	}
+	scoreOrder, _ := ParseSubmissionSort("score:desc")
+	sortSubmissionViews(rows, scoreOrder)
+	if rows[0].ID != idC || rows[1].ID != idB || rows[2].ID != idD || rows[3].ID != idA {
+		t.Fatalf("score:desc order mismatch: %v %v %v %v", rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID)
+	}
+	codeOrder, _ := ParseSubmissionSort("codeBytes:asc")
+	sortSubmissionViews(rows, codeOrder)
+	if rows[0].ID != idB || rows[1].ID != idA || rows[2].ID != idC || rows[3].ID != idD {
+		t.Fatalf("codeBytes:asc order mismatch: %v %v %v %v", rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID)
+	}
+	langOrder, _ := ParseSubmissionSort("language:asc")
+	sortSubmissionViews(rows, langOrder)
+	if rows[0].ID != idC || rows[1].ID != idA || rows[2].ID != idB || rows[3].ID != idD {
+		t.Fatalf("language:asc order mismatch: %v %v %v %v", rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID)
+	}
+	timeAsc, _ := ParseSubmissionSort("createdAt:asc")
+	sortSubmissionViews(rows, timeAsc)
+	if rows[0].ID != idA || rows[1].ID != idB || rows[2].ID != idC || rows[3].ID != idD {
+		t.Fatalf("createdAt:asc order mismatch: %v %v %v %v", rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID)
 	}
 }
 

@@ -4,9 +4,9 @@
 
 `GET /submissions?problemSlug=task&page=1&pageSize=50&sort=maxTimeMs:asc,peakMemoryKb:asc`
 
-`sort` 按从左到右的优先级组合 `maxTimeMs`（最长单点耗时）、`totalTimeMs`、
-`peakMemoryKb`，每项必须指定 `asc` 或 `desc`，最多三个不重复字段。
-仅单题查询接受指标排序；默认仍为提交时间倒序。服务器先应用权限、比赛结果
+`sort` 按从左到右的优先级组合 `createdAt`、`score`、`maxTimeMs`（最长单点耗时）、
+`totalTimeMs`、`peakMemoryKb`、`codeBytes`、`language`，每项必须指定 `asc` 或 `desc`，
+最多七个不重复字段。仅单题查询接受排序；默认仍为提交时间倒序。服务器先应用权限、比赛结果
 投影和查询条件，再排序、计数和分页；最终用时间、UUID 倒序打破同值。
 未完成、CE/UKE 或比赛尚未公开的指标始终排在末尾，不能由排序推断隐藏值。
 重测以当前评测修订为准，不使用旧历史成绩。数据库列表只读取匹配的提交头和
