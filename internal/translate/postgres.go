@@ -77,23 +77,28 @@ func (t *Translator) UpdateConfig(actor uuid.UUID, config Config) error {
 	t.SetConcurrency(config.Concurrency)
 	return nil
 }
-func (t *Translator) sqlEnqueue(slug, branch, locale string, actor uuid.UUID) (Task, error) {
+func (t *Translator) sqlEnqueue(problemID uuid.UUID, slug, branch, locale string, actor uuid.UUID) (Task, error) {
 	if !t.hasConfigLocked(t.rawConfig()) {
 		return Task{}, ErrLLMNotConfigured
 	}
-	task := Task{ID: uuid.New(), ProblemSlug: strings.ToLower(strings.TrimSpace(slug)), SourceBranch: strings.TrimSpace(branch), TargetLocale: locale, Actor: actor, Status: StatusPending, CreatedAt: time.Now().UTC()}
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	task := Task{ID: uuid.New(), ProblemID: problemID, ProblemSlug: slug, SourceBranch: strings.TrimSpace(branch), TargetLocale: locale, Actor: actor, Status: StatusPending, CreatedAt: time.Now().UTC()}
 	u, err := store.BeginUnit(t.db, context.Background(), true, actor, "translation_enqueue", "translate problem")
 	if err != nil {
 		return Task{}, err
 	}
 	defer u.Tx.Rollback()
+	var verifiedID uuid.UUID
+	if err := u.Tx.QueryRow(`SELECT id FROM problem.problems WHERE id=$1 AND slug=$2 AND deleted_at IS NULL FOR SHARE`, problemID, slug).Scan(&verifiedID); err != nil {
+		return Task{}, err
+	}
 	if err := u.Save([]store.Row{store.NewRow("translate.tasks", "", task.ID.String(), taskRow{Task: task})}); err != nil {
 		return Task{}, err
 	}
 	return task, nil
 }
 func (t *Translator) sqlSnapshot() []TaskView {
-	rows, err := t.db.Query(`SELECT data FROM translate.tasks WHERE deleted_at IS NULL ORDER BY (data->'task'->>'createdAt') DESC,id DESC`)
+	rows, err := t.db.Query(`SELECT data FROM translate.tasks WHERE deleted_at IS NULL ORDER BY (data->'task'->>'createdAt')::timestamptz DESC,id DESC`)
 	if err != nil {
 		panic(err)
 	}
@@ -121,6 +126,91 @@ func (t *Translator) sqlSnapshot() []TaskView {
 		}
 	}
 	return out
+}
+
+func (t *Translator) sqlTasksForProblem(problemID, actor uuid.UUID) []TaskView {
+	rows, err := t.db.Query(`
+SELECT task.data,
+ CASE WHEN task.data->'task'->>'status'='pending' THEN (
+   SELECT count(*) FROM translate.tasks queued
+   WHERE queued.deleted_at IS NULL AND queued.data->'task'->>'status'='pending'
+     AND ((queued.data->'task'->>'createdAt')::timestamptz < (task.data->'task'->>'createdAt')::timestamptz
+       OR ((queued.data->'task'->>'createdAt')::timestamptz = (task.data->'task'->>'createdAt')::timestamptz AND queued.id<=task.id))
+ ) ELSE 0 END
+FROM translate.tasks task
+WHERE task.deleted_at IS NULL AND task.data->'task'->>'problemId'=$1 AND task.data->'task'->>'actor'=$2
+ORDER BY (task.data->'task'->>'createdAt')::timestamptz DESC,task.id DESC
+LIMIT 50`, problemID.String(), actor.String())
+	if err != nil {
+		panic(err)
+	}
+	defer rows.Close()
+	out := make([]TaskView, 0, 50)
+	for rows.Next() {
+		var raw []byte
+		var position int
+		var value taskRow
+		if err := rows.Scan(&raw, &position); err != nil {
+			panic(err)
+		}
+		if err := json.Unmarshal(raw, &value); err != nil {
+			panic(err)
+		}
+		out = append(out, TaskView{Task: value.Task, QueuePosition: position})
+	}
+	if err := rows.Err(); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func (t *Translator) sqlTaskWithPosition(id uuid.UUID) (TaskView, bool) {
+	var raw []byte
+	var position int
+	err := t.db.QueryRow(`
+SELECT task.data,
+ CASE WHEN task.data->'task'->>'status'='pending' THEN (
+   SELECT count(*) FROM translate.tasks queued
+   WHERE queued.deleted_at IS NULL AND queued.data->'task'->>'status'='pending'
+     AND ((queued.data->'task'->>'createdAt')::timestamptz < (task.data->'task'->>'createdAt')::timestamptz
+       OR ((queued.data->'task'->>'createdAt')::timestamptz = (task.data->'task'->>'createdAt')::timestamptz AND queued.id<=task.id))
+ ) ELSE 0 END
+FROM translate.tasks task WHERE task.id=$1 AND task.deleted_at IS NULL`, id.String()).Scan(&raw, &position)
+	if err == sql.ErrNoRows {
+		return TaskView{}, false
+	}
+	if err != nil {
+		panic(err)
+	}
+	var value taskRow
+	if err := json.Unmarshal(raw, &value); err != nil {
+		panic(err)
+	}
+	return TaskView{Task: value.Task, QueuePosition: position}, true
+}
+
+// CurrentProblemSlug resolves an immutable problem identity without scanning
+// translation history. Retry reuses this current slug before row-lock validation.
+func (t *Translator) CurrentProblemSlug(problemID uuid.UUID) (string, bool) {
+	if t.db == nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for _, task := range t.tasks {
+			if task.ProblemID == problemID {
+				return task.ProblemSlug, true
+			}
+		}
+		return "", false
+	}
+	var slug string
+	err := t.db.QueryRow(`SELECT slug FROM problem.problems WHERE id=$1 AND deleted_at IS NULL`, problemID).Scan(&slug)
+	if err == sql.ErrNoRows {
+		return "", false
+	}
+	if err != nil {
+		panic(err)
+	}
+	return slug, true
 }
 func (t *Translator) sqlTask(id uuid.UUID) (Task, bool) {
 	var raw []byte
@@ -175,7 +265,7 @@ func (t *Translator) runSQLNext() error {
 		return err
 	}
 	var id string
-	err = u.Tx.QueryRow(`SELECT id FROM translate.tasks WHERE deleted_at IS NULL AND (data->'task'->>'status'='pending' OR (data->'task'->>'status'='running' AND (data->>'leaseUntil')::timestamptz<now())) ORDER BY data->'task'->>'createdAt',id LIMIT 1`).Scan(&id)
+	err = u.Tx.QueryRow(`SELECT id FROM translate.tasks WHERE deleted_at IS NULL AND (data->'task'->>'status'='pending' OR (data->'task'->>'status'='running' AND (data->>'leaseUntil')::timestamptz<now())) ORDER BY (data->'task'->>'createdAt')::timestamptz,id LIMIT 1`).Scan(&id)
 	if err != nil {
 		u.Tx.Rollback()
 		if err == sql.ErrNoRows {
@@ -197,6 +287,18 @@ func (t *Translator) runSQLNext() error {
 	value.LeaseUntil = &until
 	value.LeaseToken = uuid.New()
 	value.Task.Status = StatusRunning
+	if value.Task.ProblemID == uuid.Nil {
+		value.Task.Status = StatusFailed
+		value.Task.Error = "task has no immutable problem identity and cannot be run safely; enqueue a new translation"
+		now := time.Now().UTC()
+		value.Task.FinishedAt = &now
+		value.LeaseUntil = nil
+		if err := u.Save([]store.Row{store.NewRow("translate.tasks", "", id, value)}); err != nil {
+			u.Tx.Rollback()
+			return err
+		}
+		return nil
+	}
 	if err := u.Save([]store.Row{store.NewRow("translate.tasks", "", id, value)}); err != nil {
 		u.Tx.Rollback()
 		return err

@@ -70,7 +70,10 @@ func (s *Service) cloneRecord(ctx context.Context, source FileRecord, owner uuid
 
 // CommitProblemFork binds private staging objects and the initial manifest in
 // the creator's transaction. A conflicting slug rolls back every binding.
-func (s *Service) CommitProblemFork(ctx context.Context, tx *sql.Tx, actor uuid.UUID, staging, slug, reason string, staged []FileRecord) (uuid.UUID, error) {
+func (s *Service) CommitProblemFork(ctx context.Context, tx *sql.Tx, actor, problemID uuid.UUID, staging, slug, reason string, staged []FileRecord) (uuid.UUID, error) {
+	if actor == uuid.Nil || problemID == uuid.Nil {
+		return uuid.Nil, ErrInvalid
+	}
 	files := []FileRecord{}
 	for _, file := range staged {
 		if file.OwnerID != actor || file.ProblemSlug != staging || (file.Category != ProblemFile && file.Category != TestData) {
@@ -121,7 +124,7 @@ func (s *Service) CommitProblemFork(ctx context.Context, tx *sql.Tx, actor uuid.
 		return uuid.Nil, nil
 	}
 	changes, _ := json.Marshal(ProblemFileChanges(nil, files))
-	_, err := tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_slug,revision_no,operation_id,action,actor_id,reason,file_count,changes,created_at)VALUES($1,$2,1,$3,'baseline',$4,$5,$6,$7,$8)`, id, slug, operation, actor, reason, len(files), changes, now)
+	_, err := tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_id,problem_slug,revision_no,operation_id,action,actor_id,reason,file_count,changes,created_at)VALUES($1,$2,$3,1,$4,'baseline',$5,$6,$7,$8,$9)`, id, problemID, slug, operation, actor, reason, len(files), changes, now)
 	if err != nil {
 		return uuid.Nil, err
 	}

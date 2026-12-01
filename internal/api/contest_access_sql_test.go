@@ -30,7 +30,9 @@ func TestSQLContestACLAndInvitations(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	c, err := s.teamService.CreateContest(owner, teamModel.ContestInput{TeamID: team.ID, Name: "Permission fixture", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: "fixture"}}})
+	slug := "contest-access-" + uuid.NewString()[:8]
+	contestProblemFixture(t, s, owner.String(), slug, true)
+	c, err := s.teamService.CreateContest(owner, teamModel.ContestInput{TeamID: team.ID, Name: "Permission fixture", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug}}, AuthorizedProblemIDs: contestProblemIDs(t, s, owner, slug)})
 	if err != nil {
 		t.Fatal(err)
 	}

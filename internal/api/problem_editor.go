@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/go-chi/chi/v5"
@@ -87,19 +88,29 @@ func (s *Server) problemSectionHistoryDetail(w http.ResponseWriter, r *http.Requ
 			s.writeProblemError(w, r, snapErr)
 			return
 		}
-		afterFiles, readErr := s.storageService.ProblemFilesAt(r.Context(), slug, snaps.AfterManifestID)
+		if snaps.ProblemID == uuid.Nil || data.ProblemID != snaps.ProblemID {
+			s.writeProblemError(w, r, problem.ErrNotFound)
+			return
+		}
+		readManifest := func(manifest uuid.UUID) ([]storage.FileRecord, error) {
+			if manifest == uuid.Nil {
+				return []storage.FileRecord{}, nil
+			}
+			return s.storageService.ProblemFilesAtProblem(r.Context(), snaps.ProblemID, slug, manifest)
+		}
+		afterFiles, readErr := readManifest(snaps.AfterManifestID)
 		if readErr != nil {
 			s.writeStorageError(w, r, readErr)
 			return
 		}
-		beforeFiles, readErr := s.storageService.ProblemFilesAt(r.Context(), slug, snaps.BeforeManifestID)
+		beforeFiles, readErr := readManifest(snaps.BeforeManifestID)
 		if readErr != nil {
 			s.writeStorageError(w, r, readErr)
 			return
 		}
 		var changes []storage.ProblemFileChange
 		if snaps.Action == "files_upload" && snaps.OperationID != uuid.Nil && snaps.AfterManifestID != uuid.Nil {
-			changes, readErr = s.storageService.ProblemFileOperationChanges(r.Context(), slug, snaps.OperationID, snaps.AfterManifestID)
+			changes, readErr = s.storageService.ProblemFileOperationChangesForProblem(r.Context(), snaps.ProblemID, slug, snaps.OperationID, snaps.AfterManifestID)
 			if readErr != nil {
 				s.writeStorageError(w, r, readErr)
 				return
@@ -187,6 +198,10 @@ func (s *Server) restoreProblemSection(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	if snaps.ProblemID == uuid.Nil {
+		s.writeProblemError(w, r, problem.ErrNotFound)
+		return
+	}
 	manifest := snaps.AfterManifestID
 	if source == "before" {
 		manifest = snaps.BeforeManifestID
@@ -195,17 +210,27 @@ func (s *Server) restoreProblemSection(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "file snapshot not found", nil)
 		return
 	}
-	historical, err := s.storageService.ProblemFilesAt(r.Context(), slug, manifest)
+	historical, err := s.storageService.ProblemFilesAtProblem(r.Context(), snaps.ProblemID, slug, manifest)
 	if err != nil {
 		s.writeProblemTreeError(w, r, err)
 		return
 	}
 	var blocked map[uuid.UUID][]problem.FileReference
 	ctx := storage.WithProblemWrite(r.Context(), &storage.ProblemWriteReceipt{ExpectedRevision: input.ExpectedRevision})
+	baseGuard := s.problemTreeReferenceGuard(actor.ID, slug, &blocked)
+	guard := func(tx *sql.Tx, ids []uuid.UUID) error {
+		if tx != nil {
+			var currentProblemID uuid.UUID
+			if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&currentProblemID); err != nil || currentProblemID != snaps.ProblemID {
+				return storage.ErrNotFound
+			}
+		}
+		return baseGuard(tx, ids)
+	}
 	err = s.storageService.RestoreProblemTreeFiles(
 		ctx, actor.ID, slug, uuid.New(), manifest, input.Paths,
 		historical, input.Replace, reason,
-		s.problemTreeReferenceGuard(actor.ID, slug, &blocked),
+		guard,
 	)
 	if errors.Is(err, errFileSelectionInUse) {
 		httpx.Fail(w, r, http.StatusConflict, "file_in_use", "selection contains referenced files; no files were changed", map[string]any{"files": blocked})

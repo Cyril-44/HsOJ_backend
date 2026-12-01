@@ -40,7 +40,7 @@ func (s *Server) submissionCaseTestdata(w http.ResponseWriter, r *http.Request) 
 	}
 	// This policy includes effective editors and administrators, and otherwise
 	// grants current problem viewers only when its persisted policy is enabled.
-	if !s.problemService.CanDownloadSubmissionTestdata(actor.ID, view.ProblemSlug) {
+	if !s.problemService.CanDownloadSubmissionTestdataIDTx(nil, actor.ID, view.ProblemID) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return
 	}

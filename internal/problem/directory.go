@@ -214,6 +214,49 @@ func (s *Service) databaseTestdataDownloadPermissionOn(query problemQueryRower, 
 	}
 	return allowed
 }
+
+func (s *Service) databaseTestdataDownloadPermissionByIDOn(query problemQueryRower, actor, problemID uuid.UUID) bool {
+	prefix, args := s.directoryRights(actor, directoryCandidates(ListFilter{ProblemIDs: []uuid.UUID{problemID}}, ""))
+	var allowed bool
+	err := query.QueryRow(prefix+` SELECT r.can_edit OR (COALESCE(a.testdata_downloads_enabled,false) AND r.can_view) FROM rights r LEFT JOIN problem.acl_revisions a ON a.id=r.acl_revision_id`, args...).Scan(&allowed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panic(err)
+	}
+	return allowed
+}
+
+// CanDownloadBoundFile checks edit access against the problem currently bound
+// to a testdata/problem_file row. expectedSlug ties the check to the record
+// already loaded by the caller, so a concurrent rename/rebind cannot transfer
+// its authority to a different problem that reuses the old slug.
+func (s *Service) CanDownloadBoundFile(actor, fileID uuid.UUID, expectedSlug string) bool {
+	if s.db != nil {
+		q := directoryQuery{where: []string{"p.deleted_at IS NULL"}}
+		file := q.param(fileID)
+		expected := q.param(strings.ToLower(strings.TrimSpace(expectedSlug)))
+		q.where = append(q.where, "p.slug=(SELECT f.problem_slug FROM storage.files f WHERE f.id="+file+" AND f.category IN ('testdata','problem_file') AND f.deleted_at IS NULL AND f.problem_slug="+expected+")")
+		prefix, args := s.directoryRights(actor, q)
+		var allowed bool
+		err := s.db.QueryRow(prefix+` SELECT can_edit FROM rights`, args...).Scan(&allowed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		if err != nil {
+			panic(err)
+		}
+		return allowed
+	}
+	// In-memory fixtures have no storage.files table. Their FileRecord binding
+	// is supplied by the caller and still must name a live, editable problem.
+	if expectedSlug == "" {
+		return false
+	}
+	return s.Can(actor, expectedSlug, PermissionEdit)
+}
+
 func (s *Service) ExplicitlyDenied(actor uuid.UUID, slug string) bool {
 	if actor == uuid.Nil {
 		return true

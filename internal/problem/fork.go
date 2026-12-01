@@ -12,7 +12,7 @@ import (
 )
 
 // FinishFork binds copied objects inside the new problem's transaction.
-type FinishFork func(tx *sql.Tx, targetSlug, reason string) (uuid.UUID, error)
+type FinishFork func(tx *sql.Tx, problemID uuid.UUID, targetSlug, reason string) (uuid.UUID, error)
 
 // ForkFiles stages independent private objects and rewrites snapshot UUIDs.
 type ForkFiles func(snapshot *HistoryDetail, stagingSlug, reason string) (FinishFork, error)
@@ -69,18 +69,13 @@ func (s *Service) Fork(actor uuid.UUID, slug, targetSlug string, revisionID uuid
 			if exists {
 				return ErrSlugExists
 			}
-		} else if finish != nil {
-			manifest, err = finish(nil, targetSlug, reason)
-			if err != nil {
-				return err
-			}
 		}
 		detail, err := next.createProblem(actor, input, slug)
 		if err != nil {
 			return err
 		}
-		if next.transaction != nil && finish != nil {
-			manifest, err = finish(next.transaction, targetSlug, reason)
+		if finish != nil {
+			manifest, err = finish(next.transaction, detail.ID, targetSlug, reason)
 			if err != nil {
 				return err
 			}

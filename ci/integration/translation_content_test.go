@@ -207,7 +207,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 				t.Fatal(err)
 			}
 			before := requests.Load()
-			task, err := worker.Enqueue(slug, source.Branch, "zh-CN", operator.ID)
+			task, err := worker.EnqueueForProblem(created.ID, slug, source.Branch, "zh-CN", operator.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -254,7 +254,7 @@ func TestSQLTranslationPreservesStatementDataAndRejectsIncompleteReplies(t *test
 			}
 			revisionsBefore := revisionCount()
 			responseMode.Store(mode)
-			task, err := worker.Enqueue(slug, sources[index].Branch, "zh-CN", operator.ID)
+			task, err := worker.EnqueueForProblem(before.ID, slug, sources[index].Branch, "zh-CN", operator.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

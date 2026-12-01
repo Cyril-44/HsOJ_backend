@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func TestAdminProblemTrash(t *testing.T) {
 
 	// Two problems deleted at distinct times with distinct reasons and
 	// bilingual titles (created via zh-CN + en-US locales).
-	makeDeleted := func(slug, zhTitle, enTitle, reason string, delay time.Duration) {
+	makeDeleted := func(slug, zhTitle, enTitle, reason string, delay time.Duration) string {
 		t.Helper()
 		created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
 			Slug: slug, Branches: []problem.LocalizedContent{{Branch: "zh-CN", Title: zhTitle}}, TypeCode: "traditional",
@@ -48,12 +49,14 @@ func TestAdminProblemTrash(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(delay)
-		if err := s.problemService.DeleteProblem(ownerID, slug, reason); err != nil {
+		deleted, err := s.problemService.DeleteProblemWithResult(ownerID, slug, reason)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return deleted.ArchivedSlug
 	}
-	makeDeleted("trash-old", "旧题目", "Old Problem", "题目内容过时", 15*time.Millisecond)
-	makeDeleted("trash-new", "新题目", "New Problem", "重复题目", 15*time.Millisecond)
+	oldArchivedSlug := makeDeleted("trash-old", "旧题目", "Old Problem", "题目内容过时", 15*time.Millisecond)
+	newArchivedSlug := makeDeleted("trash-new", "新题目", "New Problem", "重复题目", 15*time.Millisecond)
 
 	// Non-admins are rejected.
 	if record := doJSON(t, s, http.MethodGet, "/admin/problems/trash", ownerToken, ""); record.Code != http.StatusForbidden {
@@ -97,7 +100,7 @@ func TestAdminProblemTrash(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("trash size: %d", len(items))
 	}
-	if items[0]["slug"] != "trash-new" || items[1]["slug"] != "trash-old" {
+	if items[0]["slug"] != newArchivedSlug || items[1]["slug"] != oldArchivedSlug {
 		t.Fatalf("deletion ordering: %v %v", items[0]["slug"], items[1]["slug"])
 	}
 	if items[0]["title"] != "新题目" {
@@ -106,7 +109,8 @@ func TestAdminProblemTrash(t *testing.T) {
 	if items[0]["deletedBy"] != ownerID.String() {
 		t.Fatalf("deletedBy must be the deleting actor: %v", items[0]["deletedBy"])
 	}
-	if items[0]["reason"] != "重复题目" {
+	reason, ok := items[0]["reason"].(string)
+	if !ok || !strings.Contains(reason, "重复题目") {
 		t.Fatalf("reason: %v", items[0]["reason"])
 	}
 	if items[0]["deletedAt"] == nil || items[0]["deletedAt"] == "" {
@@ -120,10 +124,10 @@ func TestAdminProblemTrash(t *testing.T) {
 	}
 
 	// q filters on slug and title (case-insensitive).
-	if items = fetch("", "trash-old"); len(items) != 1 || items[0]["slug"] != "trash-old" {
+	if items = fetch("", oldArchivedSlug); len(items) != 1 || items[0]["slug"] != oldArchivedSlug {
 		t.Fatalf("slug filter: %v", items)
 	}
-	if items = fetch("", "new problem"); len(items) != 1 || items[0]["slug"] != "trash-new" {
+	if items = fetch("", "new problem"); len(items) != 1 || items[0]["slug"] != newArchivedSlug {
 		t.Fatalf("title filter: %v", items)
 	}
 	if items = fetch("", "no-match-xyz"); len(items) != 0 {
@@ -134,15 +138,21 @@ func TestAdminProblemTrash(t *testing.T) {
 	if items = fetch("", "trash-live"); len(items) != 0 {
 		t.Fatalf("live problem leaked into trash: %v", items)
 	}
+	if _, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "trash-old", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Replacement"}}, TypeCode: "traditional",
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	}); err != nil {
+		t.Fatalf("original slug was not released on archive: %v", err)
+	}
 
 	// Restore removes the entry from the bin.
-	if _, err := s.problemService.RestoreProblem(ownerID, "trash-new", "恢复误删"); !errors.Is(err, problem.ErrUnauthorized) {
+	if _, err := s.problemService.RestoreProblem(ownerID, newArchivedSlug, "恢复误删"); !errors.Is(err, problem.ErrUnauthorized) {
 		t.Fatalf("problem owner restore was not rejected as unauthorized: %v", err)
 	}
-	if _, err := s.problemService.RestoreProblem(adminID, "trash-new", "恢复误删"); err != nil {
+	if _, err := s.problemService.RestoreProblem(adminID, newArchivedSlug, "恢复误删"); err != nil {
 		t.Fatal(err)
 	}
-	if items = fetch("", ""); len(items) != 1 || items[0]["slug"] != "trash-old" {
+	if items = fetch("", ""); len(items) != 1 || items[0]["slug"] != oldArchivedSlug {
 		t.Fatalf("restored problem still listed: %v", items)
 	}
 }

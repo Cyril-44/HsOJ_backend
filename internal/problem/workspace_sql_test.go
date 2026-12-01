@@ -284,9 +284,11 @@ func TestSQLWorkspaceUsesOnePublishedSnapshot(t *testing.T) {
 	if _, err := first.PatchEditor(owner.ID, privateSlug, EditorPatch{ExpectedRevisions: beforeDeletion.SectionVersions, ProblemUpdate: ProblemUpdate{Branches: &pendingTitle, Reason: "pending draft"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.DeleteProblem(owner.ID, privateSlug, "archive draft"); err != nil {
+	deletedResult, err := first.DeleteProblemWithResult(owner.ID, privateSlug, "archive draft")
+	if err != nil {
 		t.Fatal(err)
 	}
+	privateSlug = deletedResult.ArchivedSlug
 	deleted, count, err := first.AdminProblemTrashPage(bootstrap.ID, "en-US", privateSlug, 1, 1)
 	if err != nil || count != 1 || len(deleted) != 1 || deleted[0].Title != pendingTitle[0].Title {
 		t.Fatal("SQL recycle bin lost draft title or pagination", err)

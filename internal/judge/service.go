@@ -37,7 +37,8 @@ type ProblemStore interface {
 	Problem(actor uuid.UUID, slug string) (problem.ProblemDetail, error)
 	PublishedInputs(actor uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
 	Can(actor uuid.UUID, slug string, permission problem.Permission) bool
-	CanDownloadSubmissionTestdataTx(tx *sql.Tx, actor uuid.UUID, slug string) bool
+	CanID(actor, problemID uuid.UUID, permission problem.Permission) bool
+	CanDownloadSubmissionTestdataIDTx(tx *sql.Tx, actor, problemID uuid.UUID) bool
 }
 
 type IdentityStore interface {
@@ -789,7 +790,7 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 	if stored.ContestID != uuid.Nil {
 		return false
 	}
-	return stored.Sharing.IsPublic && s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView)
+	return stored.Sharing.IsPublic && s.problems.CanID(actor, stored.ProblemID, problem.PermissionView)
 }
 
 // ProblemStats counts judged submissions per problem: submissionCount is
@@ -968,7 +969,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 			return SubmissionView{}, ErrSubmissionForbidden
 		}
 	}
-	if stored.ContestID == uuid.Nil && !s.canManageProblem(actor, stored.ProblemSlug) && actor != stored.UserID && !s.identities.IsAdmin(actor) {
+	if stored.ContestID == uuid.Nil && !s.canManageProblemID(actor, stored.ProblemID) && actor != stored.UserID && !s.identities.IsAdmin(actor) {
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionForbidden
 	}
@@ -979,6 +980,9 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		testdata = stored.temporary.Testdata
 	} else {
 		detail, testdata, err = s.rejudgeInputs(actor, stored.ProblemSlug)
+		if err == nil && detail.ID != stored.ProblemID {
+			err = ErrSubmissionNotFound
+		}
 	}
 	if err != nil {
 		s.mu.Unlock()
@@ -1263,7 +1267,7 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 	}
 	canReadOutput := true
 	if !stored.Temporary && stored.ContestID == uuid.Nil {
-		canReadOutput = s.problems.CanDownloadSubmissionTestdataTx(s.tx, actor, stored.ProblemSlug)
+		canReadOutput = s.problems.CanDownloadSubmissionTestdataIDTx(s.tx, actor, stored.ProblemID)
 	}
 	currentRevisionID := view.CurrentRevision.ID
 	// Views and queued SSE notifications must not share mutable progress rows.
@@ -1316,10 +1320,10 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 	if actor == stored.UserID || s.identities.IsAdmin(actor) {
 		return true
 	}
-	if !s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView) {
+	if !s.problems.CanID(actor, stored.ProblemID, problem.PermissionView) {
 		return false
 	}
-	return stored.Sharing.IsPublic || s.canManageProblem(actor, stored.ProblemSlug)
+	return stored.Sharing.IsPublic || s.canManageProblemID(actor, stored.ProblemID)
 }
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
@@ -1327,11 +1331,15 @@ func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
 		manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
 		return manage || actor == stored.UserID
 	}
-	return actor == stored.UserID || s.identities.IsAdmin(actor) || stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && s.problems.Can(actor, stored.ProblemSlug, problem.PermissionView)
+	return actor == stored.UserID || s.identities.IsAdmin(actor) || stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && s.problems.CanID(actor, stored.ProblemID, problem.PermissionView)
 }
 
 func (s *Service) canManageProblem(actor uuid.UUID, slug string) bool {
 	return s.problems.Can(actor, slug, problem.PermissionEdit)
+}
+
+func (s *Service) canManageProblemID(actor, problemID uuid.UUID) bool {
+	return problemID != uuid.Nil && s.problems.CanID(actor, problemID, problem.PermissionEdit)
 }
 
 func (stored *StoredSubmission) currentRevision() SubmissionRevision {

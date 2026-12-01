@@ -43,6 +43,7 @@ type HistoryDetail struct {
 // Data contains UUID references to immutable file manifests, never file bytes.
 type SectionRevision struct {
 	ID               uuid.UUID       `json:"id"`
+	ProblemID        uuid.UUID       `json:"-"`
 	Section          string          `json:"section"`
 	Version          int             `json:"version"`
 	SourceRevisionID uuid.UUID       `json:"sourceRevisionId"`
@@ -254,7 +255,7 @@ func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id
 		}
 		if section == "acl" {
 			var problemID uuid.UUID
-			if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1`, slug).Scan(&problemID); err != nil {
+			if err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&problemID); err != nil {
 				return SectionRevision{}, err
 			}
 			a, err := readACL(tx, problemID, id)
@@ -268,12 +269,12 @@ func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id
 			if e != nil {
 				return SectionRevision{}, e
 			}
-			r := SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}
+			r := SectionRevision{ID: a.ID, ProblemID: problemID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}
 			return r, tx.Commit()
 		}
 		var r SectionRevision
 		var raw []byte
-		err = tx.QueryRow(`SELECT h.id,h.section,h.revision_no,COALESCE(h.source_revision_id,'`+zeroID+`'),COALESCE(h.created_by,'`+zeroID+`'),h.reason,h.created_at,h.data FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND h.section=$2 AND h.id=$3`, slug, section, id).Scan(&r.ID, &r.Section, &r.Version, &r.SourceRevisionID, &r.CreatedBy, &r.Reason, &r.CreatedAt, &raw)
+		err = tx.QueryRow(`SELECT p.id,h.id,h.section,h.revision_no,COALESCE(h.source_revision_id,'`+zeroID+`'),COALESCE(h.created_by,'`+zeroID+`'),h.reason,h.created_at,h.data FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND p.deleted_at IS NULL AND h.section=$2 AND h.id=$3`, slug, section, id).Scan(&r.ProblemID, &r.ID, &r.Section, &r.Version, &r.SourceRevisionID, &r.CreatedBy, &r.Reason, &r.CreatedAt, &raw)
 		r.Data = json.RawMessage(raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return SectionRevision{}, ErrNotFound
@@ -296,13 +297,14 @@ func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id
 				if e != nil {
 					return SectionRevision{}, e
 				}
-				return SectionRevision{ID: a.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}, nil
+				return SectionRevision{ID: a.ID, ProblemID: p.ID, Section: "acl", Version: a.RevisionNo, CreatedBy: a.ChangedBy, Reason: a.Reason, CreatedAt: a.CreatedAt, Data: raw}, nil
 			}
 		}
 		return SectionRevision{}, ErrNotFound
 	}
 	for _, r := range p.sectionHistory {
 		if r.ID == id && r.Section == section {
+			r.ProblemID = p.ID
 			return r, nil
 		}
 	}
@@ -312,6 +314,7 @@ func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id
 // TestdataManifestSnapshots holds the immutable before/after file manifest IDs
 // and originating file operation metadata for one testdata section revision.
 type TestdataManifestSnapshots struct {
+	ProblemID        uuid.UUID
 	AfterManifestID  uuid.UUID
 	BeforeManifestID uuid.UUID
 	OperationID      uuid.UUID
@@ -357,6 +360,7 @@ func (s *Service) TestdataSectionManifests(actor uuid.UUID, slug string, id uuid
 			return TestdataManifestSnapshots{}, err
 		}
 		out := TestdataManifestSnapshots{
+			ProblemID:       problemID,
 			AfterManifestID: parseTestdataManifestID(raw),
 		}
 		var sourceManifest uuid.UUID
@@ -427,6 +431,7 @@ func (s *Service) TestdataSectionManifests(actor uuid.UUID, slug string, id uuid
 		}
 	}
 	out := TestdataManifestSnapshots{
+		ProblemID:       p.ID,
 		AfterManifestID: parseTestdataManifestID(target.Data),
 	}
 	if target.SourceRevisionID != uuid.Nil {

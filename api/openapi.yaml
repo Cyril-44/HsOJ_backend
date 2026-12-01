@@ -3749,7 +3749,8 @@ paths:
           defaultEnabled: true
           legacyOperation: problem_read
     delete:
-      summary: Retract a problem by creating a retracted revision
+      summary: Archive a problem by creating a retracted revision
+      description: The problem is archived under an archivedSlug. Administrators restore it through that archived slug. The original slug is released for reuse when archived.
       security:
       - bearerAuth: []
         recaptchaToken: []
@@ -3764,8 +3765,63 @@ paths:
               $ref: '#/components/schemas/PrivilegedReason'
       responses:
         '200':
-          description: Problem retracted
+          description: Problem archived; archivedSlug is the slug required for administrator restore
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, archivedSlug]
+                properties:
+                  deleted: {type: boolean, enum: [true]}
+                  archivedSlug: {type: string}
+        '409': {description: Active translation tasks must finish before archiving}
       operationId: delete_problems_by_slug
+      x-hsoj-family: problems
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: problem_write
+          defaultEnabled: true
+          legacyOperation: problem_edit
+  /problems/{slug}/slug:
+    patch:
+      summary: Change a problem slug
+      description: |
+        Requires problem edit permission and a current expectedProblemId. The
+        caller must set confirmLinkLoss to true. Changing the slug makes links
+        using the previous slug stale; they are not redirected or aliased, and
+        the old slug may later resolve to another problem. An active translation
+        task prevents the change.
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProblemSlugChangeRequest'
+      responses:
+        '200':
+          description: Slug changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, previousSlug, slug]
+                properties:
+                  id: {type: string, format: uuid}
+                  previousSlug: {type: string}
+                  slug: {type: string}
+        '400': {description: Invalid input or link-loss confirmation missing}
+        '401': {description: Authentication required}
+        '403': {description: Problem edit permission required}
+        '404': {description: Problem not found}
+        '409': {description: Slug occupied, problem identity changed, or active translations remain}
+      operationId: update_problems_by_slug_slug
       x-hsoj-family: problems
       x-hsoj-operation:
         captcha:
@@ -4083,7 +4139,7 @@ paths:
     post:
       summary: Queue an LLM translation into an auto-named AI branch (AI-中译英-YYYYMMDD)
       description: |
-        Any logged-in user may queue; the operating user becomes the author
+        Requires current problem edit permission. The operating user becomes the author
         of the revision the translation produces. Requires the provider to
         be configured under /admin/llm (503 otherwise). targetLocale must be
         zh-CN or en-US (the language to translate INTO). sourceBranch names
@@ -4137,6 +4193,10 @@ paths:
   /problems/translation-tasks/{taskId}:
     get:
       summary: Poll one translation task
+      description: |
+        Only the task requester or a platform administrator may poll. A
+        requester must still have edit permission on the current problem.
+        Tasks without immutable problem identity are not exposed here.
       security: [{bearerAuth: []}]
       parameters:
         - {name: taskId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -4155,6 +4215,43 @@ paths:
           action: read
           defaultEnabled: false
           legacyOperation: translation_read
+  /problems/{slug}/translation-tasks:
+    get:
+      summary: List your recent translation tasks for an editable problem
+      description: |
+        Requires current problem edit permission. Returns at most the newest
+        50 tasks created by the requesting user for this immutable problem ID;
+        completed tasks are included. Other users' task status is private.
+        Pending queue positions follow the global worker FIFO order.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: slug, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Up to 50 requester-owned tasks
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 50
+                        items: {$ref: '#/components/schemas/TranslationTask'}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        "404": {description: Problem is unavailable or caller lacks edit permission}
+      operationId: get_problems_by_slug_translation_tasks
+      x-hsoj-family: problems
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: read
+          defaultEnabled: false
+          legacyOperation: problem_translation_tasks_read
   /admin/translate/concurrency:
     get:
       summary: Read translation worker-pool size
@@ -6549,138 +6646,6 @@ paths:
           action: problem_write
           defaultEnabled: true
           legacyOperation: problem_grants
-  /problems/{slug}/acl/history:
-    get:
-      summary: Page immutable authorization operations
-      security:
-      - bearerAuth: []
-        recaptchaToken: []
-      - bearerAuth: []
-      parameters:
-      - name: slug
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: page
-        in: query
-        schema:
-          type: integer
-          minimum: 1
-          default: 1
-      - name: pageSize
-        in: query
-        schema:
-          type: integer
-          minimum: 1
-          maximum: 100
-          default: 20
-      responses:
-        '200':
-          description: Committed result
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemACLHistoryEnvelope'
-        '401':
-          description: Login required
-        '404':
-          description: Missing or permission denied
-      operationId: get_problems_by_slug_acl_history
-      x-hsoj-family: problems
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: read
-          defaultEnabled: true
-          legacyOperation: problem_read
-  /problems/{slug}/acl/history/{revisionId}:
-    get:
-      summary: Inspect one authorization snapshot
-      description: Returns an immutable ACL snapshot belonging to this problem. Only the author and effective platform administrators may inspect it; other users and revisions belonging to another problem receive 404.
-      security:
-      - bearerAuth: []
-        recaptchaToken: []
-      - bearerAuth: []
-      parameters:
-      - name: slug
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: revisionId
-        in: path
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '200':
-          description: Committed result
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemACLEnvelope'
-        '401':
-          description: Login required
-        '400':
-          description: Malformed revision UUID
-        '404':
-          description: Missing or permission denied
-      operationId: get_problems_by_slug_acl_history_by_revisionId
-      x-hsoj-family: problems
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: read
-          defaultEnabled: true
-          legacyOperation: problem_read
-  /problems/{slug}/acl/history/{revisionId}/restore:
-    post:
-      summary: Append a new ACL version copied from history; applies immediately
-      security:
-      - bearerAuth: []
-        recaptchaToken: []
-      - bearerAuth: []
-      parameters:
-      - name: slug
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: revisionId
-        in: path
-        required: true
-        schema:
-          type: string
-          format: uuid
-      responses:
-        '200':
-          description: Committed result
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ProblemACLEnvelope'
-        '401':
-          description: Login required
-        '404':
-          description: Missing or permission denied
-        '409':
-          description: revision_conflict; preserve local input and retry after resolving the conflict
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ProblemACLRestoreRequest'
-      operationId: create_problems_by_slug_acl_history_by_revisionId_restore
-      x-hsoj-family: problems
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: problem_write
-          defaultEnabled: true
-          legacyOperation: problem_grants
   /pastes:
     "get":
       "summary": "List one server page of public or owned Pastebins"
@@ -7667,31 +7632,6 @@ paths:
           action: read
           defaultEnabled: true
           legacyOperation: problem_read
-  /problems/{slug}/history/testdata/{revisionId}/files:
-    parameters:
-    - name: slug
-      in: path
-      required: true
-      schema:
-        type: string
-    - name: revisionId
-      in: path
-      required: true
-      schema:
-        type: string
-    get:
-      summary: GET /problems/{slug}/history/testdata/{revisionId}/files
-      responses:
-        '200':
-          description: Successful response
-      operationId: get_problems_by_slug_history_testdata_by_revisionId_files
-      x-hsoj-family: problems
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: search
-          defaultEnabled: true
-          legacyOperation: resource_list
   /problems/{slug}/history/{section}:
     parameters:
     - name: slug
@@ -7931,31 +7871,6 @@ paths:
           version: 3
           action: auth
           defaultEnabled: true
-  /problems/{slug}/history/testdata/{revisionId}/files/restore:
-    parameters:
-    - name: slug
-      in: path
-      required: true
-      schema:
-        type: string
-    - name: revisionId
-      in: path
-      required: true
-      schema:
-        type: string
-    post:
-      summary: Restore testcase files from a testdata revision
-      responses:
-        '200':
-          description: Successful response
-      operationId: create_problems_by_slug_history_testdata_by_revisionId_files_restore
-      x-hsoj-family: problems
-      x-hsoj-operation:
-        captcha:
-          version: 3
-          action: problem_write
-          defaultEnabled: true
-          legacyOperation: problem_files
   /problems/{slug}/history/{section}/{revisionId}/restore:
     parameters:
     - name: slug
@@ -8190,6 +8105,14 @@ components:
       properties:
         expectedRevision: {type: integer, minimum: 1}
         reason: {type: string, minLength: 1, maxLength: 2048}
+        paths:
+          type: array
+          items: {type: string}
+        source:
+          type: string
+          enum: [before, after]
+        replace:
+          type: boolean
     Preferences:
       type: object
       properties:
@@ -9714,9 +9637,10 @@ components:
             summaries omit it.
     TranslationTask:
       type: object
-      required: [id, problemSlug, targetLocale, actor, status, createdAt]
+      required: [id, problemId, problemSlug, targetLocale, actor, status, createdAt]
       properties:
         id: {type: string, format: uuid}
+        problemId: {type: string, format: uuid, description: Immutable problem identity used to prevent slug reuse from redirecting queued work.}
         problemSlug: {type: string}
         sourceBranch: {type: string, description: The branch the translation was requested from (the one the user had open).}
         targetLocale: {type: string, enum: [zh-CN, en-US]}
@@ -10610,6 +10534,15 @@ components:
       required: [reason]
       additionalProperties: false
       properties:
+        reason: {type: string, minLength: 1, maxLength: 2048}
+    ProblemSlugChangeRequest:
+      type: object
+      required: [slug, expectedProblemId, confirmLinkLoss, reason]
+      additionalProperties: false
+      properties:
+        slug: {type: string, minLength: 1, maxLength: 128}
+        expectedProblemId: {type: string, format: uuid}
+        confirmLinkLoss: {type: boolean, enum: [true]}
         reason: {type: string, minLength: 1, maxLength: 2048}
     ProblemPublishRequest:
       type: object
@@ -12176,6 +12109,11 @@ components:
           minItems: 1
           items:
             $ref: '#/components/schemas/LocalizedContent'
+        defaultBranch:
+          description: Makes this existing branch the first branch in the statement. If branches is also supplied, it is applied first. The value must be an exact valid branch name present in the resulting branch list.
+          type: string
+          minLength: 1
+          maxLength: 64
         reason:
           type: string
           maxLength: 2048
@@ -12267,19 +12205,6 @@ components:
       required:
       - expectedRevision
       - reason
-    ProblemACLRestoreRequest:
-      type: object
-      properties:
-        expectedRevision:
-          type: integer
-          minimum: 0
-        reason:
-          type: string
-          minLength: 1
-          maxLength: 2048
-      required:
-      - expectedRevision
-      - reason
     ProblemACLSettingsRequest:
       type: object
       properties:
@@ -12324,33 +12249,6 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/ProblemACLRevision'
-        meta:
-          $ref: '#/components/schemas/RequestMeta'
-        error:
-          nullable: true
-    ProblemACLHistory:
-      type: object
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ProblemACLRevision'
-        total:
-          type: integer
-        page:
-          type: integer
-        pageSize:
-          type: integer
-      required:
-      - items
-      - total
-      - page
-      - pageSize
-    ProblemACLHistoryEnvelope:
-      type: object
-      properties:
-        data:
-          $ref: '#/components/schemas/ProblemACLHistory'
         meta:
           $ref: '#/components/schemas/RequestMeta'
         error:

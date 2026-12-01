@@ -303,6 +303,48 @@ func TestSubmissionMaterializationHistoryAndCodePermissions(t *testing.T) {
 	}
 }
 
+func TestSubmissionAuthorizationUsesPinnedProblemIDAfterSlugReuse(t *testing.T) {
+	service, problems, identities, ownerID, _, _, _ := newJudgeFixture(t)
+	viewer, _, err := identities.Register("slug-reuse-viewer@example.com", "password1234", "Viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original, err := problems.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "slug-reuse-original", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Original"}}, TypeCode: "traditional",
+		Languages: problem.DefaultProblemLanguages(), TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.RenameProblem(ownerID, original.Slug, problem.RenameProblemInput{
+		Slug: "slug-reuse-renamed", ExpectedProblemID: original.ID, ConfirmLinkLoss: true, Reason: "exercise stable submission authorization",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := problems.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: "slug-reuse-original", Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Replacement"}}, TypeCode: "traditional",
+		Languages: problem.DefaultProblemLanguages(), Grants: []problem.GrantInput{{Subject: problem.SubjectUser, SubjectID: viewer.ID, Permission: problem.PermissionView, Effect: problem.EffectAllow}},
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stored := &StoredSubmission{Submission: Submission{
+		ID: uuid.New(), UserID: ownerID, ProblemID: original.ID, ProblemSlug: "slug-reuse-original",
+		Sharing: SubmissionSharing{IsPublic: true},
+	}}
+	if problems.Can(viewer.ID, stored.ProblemSlug, problem.PermissionView) != true {
+		t.Fatal("fixture must grant viewer access to replacement slug")
+	}
+	if service.canViewSubmission(viewer.ID, stored) {
+		t.Fatal("replacement problem permissions must not authorize an original submission")
+	}
+	if _, err := service.viewLocked(viewer.ID, stored); !errors.Is(err, ErrSubmissionForbidden) {
+		t.Fatalf("viewLocked() error = %v, want ErrSubmissionForbidden", err)
+	}
+}
+
 func TestOpenSourceSubmissionVisibility(t *testing.T) {
 	service, _, identities, ownerID, _, _, _ := newJudgeFixture(t)
 	submitter, _, err := identities.Register("open-submitter@example.com", "password1234", "Submitter")

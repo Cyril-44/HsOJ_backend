@@ -135,6 +135,48 @@ func TestSnapshotQueuePositions(t *testing.T) {
 	}
 }
 
+func TestTasksForProblemIsActorScopedAndUsesGlobalQueuePositions(t *testing.T) {
+	tr, gate := newTranslatorWithGate(t)
+	defer close(gate.release)
+	problemID, actor, other := uuid.New(), uuid.New(), uuid.New()
+	first, err := tr.EnqueueForProblem(problemID, "stable-slug", "", "en-US", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-gate.started
+	second, err := tr.EnqueueForProblem(problemID, "stable-slug", "", "en-US", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, err := tr.EnqueueForProblem(problemID, "stable-slug", "", "en-US", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProblem, err := tr.EnqueueForProblem(uuid.New(), "stable-slug", "", "en-US", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &Task{ID: uuid.New(), ProblemSlug: "stable-slug", Actor: actor, Status: StatusDone, CreatedAt: time.Now().UTC()}
+	tr.mu.Lock()
+	tr.tasks[legacy.ID] = legacy
+	tr.mu.Unlock()
+
+	items := tr.TasksForProblem(problemID, actor)
+	if len(items) != 2 {
+		t.Fatalf("actor task count=%d, want 2", len(items))
+	}
+	got := map[uuid.UUID]TaskView{}
+	for _, item := range items {
+		got[item.ID] = item
+	}
+	if got[first.ID].ProblemID != problemID || got[second.ID].ProblemID != problemID || got[third.ID].ID != uuid.Nil || got[otherProblem.ID].ID != uuid.Nil || got[legacy.ID].ID != uuid.Nil {
+		t.Fatalf("problem/actor filtering failed: %+v", items)
+	}
+	if got[first.ID].QueuePosition != 0 || got[second.ID].QueuePosition != 1 {
+		t.Fatalf("queue position must match global FIFO: first=%d second=%d", got[first.ID].QueuePosition, got[second.ID].QueuePosition)
+	}
+}
+
 func TestConcurrentWorkersBoundedByThree(t *testing.T) {
 	var running, maxRunning atomic.Int32
 	var mu sync.Mutex

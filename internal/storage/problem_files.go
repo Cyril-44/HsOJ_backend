@@ -67,8 +67,8 @@ func validProblemPath(value string) bool {
 	return value != "" && len(value) <= 4096 && !strings.HasPrefix(value, "/") && !strings.ContainsAny(value, "\\\x00\r\n") && path.Clean(value) == value && value != "." && value != ".." && !strings.HasPrefix(value, "../")
 }
 
-func snapshotFiles(ctx context.Context, db fileQuery, slug string, revision int64) ([]FileRecord, error) {
-	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE (($2::bigint=-1 AND r.id=(SELECT head.file_manifest_id FROM problem.problems p JOIN problem.revisions head ON head.id=p.current_revision_id WHERE p.slug=$1)) OR ($2::bigint<>-1 AND r.revision_no=$2 AND EXISTS(SELECT 1 FROM problem.revisions pr JOIN problem.problems p ON p.id=pr.problem_id WHERE p.slug=$1 AND pr.file_manifest_id=r.id))) ORDER BY e.path`, slug, revision)
+func snapshotFiles(ctx context.Context, db fileQuery, problemID uuid.UUID, revision int64) ([]FileRecord, error) {
+	rows, err := db.QueryContext(ctx, `SELECT f.id::text,f.category,COALESCE(f.owner_id,'00000000-0000-0000-0000-000000000000'),f.problem_slug,e.path,f.object_key,f.content_type,COALESCE(f.checksum_sha256,''),f.size_bytes,false,f.created_at FROM storage.problem_file_entries e JOIN storage.problem_file_revisions r ON r.id=e.revision_id JOIN storage.files f ON f.id=e.file_id WHERE r.problem_id=$1 AND (($2::bigint=-1 AND r.id=(SELECT head.file_manifest_id FROM problem.problems p JOIN problem.revisions head ON head.id=p.current_revision_id WHERE p.id=$1)) OR ($2::bigint<>-1 AND r.revision_no=$2 AND EXISTS(SELECT 1 FROM problem.revisions pr WHERE pr.problem_id=$1 AND pr.file_manifest_id=r.id))) ORDER BY e.path`, problemID, revision)
 	if err != nil {
 		return nil, err
 	}
@@ -83,16 +83,32 @@ func snapshotFiles(ctx context.Context, db fileQuery, slug string, revision int6
 	}
 	return out, rows.Err()
 }
-func currentRevision(ctx context.Context, db fileQuery, slug string) (int64, error) {
+func currentRevision(ctx context.Context, db fileQuery, problemID uuid.UUID) (int64, error) {
 	var n int64
-	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT f.revision_no FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.slug=$1),0)`, slug).Scan(&n)
+	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT f.revision_no FROM problem.problems p JOIN problem.revisions r ON r.id=p.current_revision_id JOIN storage.problem_file_revisions f ON f.id=r.file_manifest_id WHERE p.id=$1),0)`, problemID).Scan(&n)
 	return n, err
 }
 func (s *Service) currentProblemFiles(ctx context.Context, slug string) ([]FileRecord, error) {
 	if s.db != nil {
+		var problemID uuid.UUID
+		if err := s.db.QueryRowContext(ctx, `SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&problemID); err != nil {
+			return nil, err
+		}
+		return s.ProblemFilesForProblem(ctx, problemID, slug)
+	}
+	return s.ProblemFilesForProblem(ctx, uuid.Nil, slug)
+}
+
+// ProblemFilesForProblem reads the current whole-problem file snapshot by
+// stable identity. slug is used only by in-memory fixtures.
+func (s *Service) ProblemFilesForProblem(ctx context.Context, problemID uuid.UUID, slug string) ([]FileRecord, error) {
+	if slug == "" || s.db != nil && problemID == uuid.Nil {
+		return nil, ErrInvalid
+	}
+	if s.db != nil {
 		// Select the head in the same statement as its entries, so concurrent
 		// commits cannot mix the file list of two revisions.
-		return snapshotFiles(ctx, s.db, slug, -1)
+		return snapshotFiles(ctx, s.db, problemID, -1)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -180,6 +196,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	var tx *sql.Tx
 	var before []FileRecord
 	var number int64
+	var problemID uuid.UUID
 	var err error
 	if s.db != nil {
 		tx, err = s.db.BeginTx(ctx, nil)
@@ -187,10 +204,15 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 			return err
 		}
 		defer tx.Rollback()
+		// Resolve and lock the stable problem identity before any history read or
+		// write. Slug changes share this row lock, so a concurrent rename cannot
+		// redirect this operation to another problem that reuses the old slug.
+		err = tx.QueryRowContext(ctx, `SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&problemID)
+		if err != nil {
+			return err
+		}
 		if s.problemRevisionHook != nil {
 			var version int
-			var problemID uuid.UUID
-			err = tx.QueryRowContext(ctx, `SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR UPDATE`, slug).Scan(&problemID)
 			if err == nil {
 				err = tx.QueryRowContext(ctx, `SELECT COALESCE(max(revision_no),0) FROM problem.section_revisions WHERE problem_id=$1 AND section='testdata'`, problemID).Scan(&version)
 			}
@@ -208,17 +230,17 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 				return err
 			}
 		}
-		number, err = currentRevision(ctx, tx, slug)
+		number, err = currentRevision(ctx, tx, problemID)
 		if err != nil {
 			return err
 		}
-		before, err = snapshotFiles(ctx, tx, slug, number)
+		before, err = snapshotFiles(ctx, tx, problemID, number)
 		if err != nil {
 			return err
 		}
 		var priorActor uuid.UUID
 		var priorAction string
-		err = tx.QueryRowContext(ctx, `SELECT actor_id,action FROM storage.problem_file_revisions WHERE problem_slug=$1 AND operation_id=$2 LIMIT 1`, slug, operation).Scan(&priorActor, &priorAction)
+		err = tx.QueryRowContext(ctx, `SELECT actor_id,action FROM storage.problem_file_revisions WHERE problem_id=$1 AND operation_id=$2 LIMIT 1`, problemID, operation).Scan(&priorActor, &priorAction)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -230,7 +252,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 			for _, f := range staged {
 				incoming[f.Path] = true
 			}
-			rows, queryErr := tx.QueryContext(ctx, `SELECT changes FROM storage.problem_file_revisions WHERE problem_slug=$1 AND operation_id=$2`, slug, operation)
+			rows, queryErr := tx.QueryContext(ctx, `SELECT changes FROM storage.problem_file_revisions WHERE problem_id=$1 AND operation_id=$2`, problemID, operation)
 			if queryErr != nil {
 				return queryErr
 			}
@@ -323,7 +345,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	sequence := number + 1
 	if tx != nil {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(f.revision_no),0)+1 FROM storage.problem_file_revisions f WHERE f.problem_slug=$1 OR EXISTS(SELECT 1 FROM problem.revisions r JOIN problem.problems p ON p.id=r.problem_id WHERE p.slug=$1 AND r.file_manifest_id=f.id)`, slug).Scan(&sequence); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(f.revision_no),0)+1 FROM storage.problem_file_revisions f WHERE f.problem_id=$1`, problemID).Scan(&sequence); err != nil {
 			return err
 		}
 	}
@@ -367,7 +389,7 @@ func (s *Service) changeProblemFiles(ctx context.Context, actor uuid.UUID, slug 
 		return err
 	}
 	revisionID := uuid.New()
-	_, err = tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_slug,revision_no,operation_id,action,actor_id,reason,restored_from,file_count,changes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, revisionID, slug, entry.Revision, operation, action, actor, reason, source, len(files), raw, entry.CreatedAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO storage.problem_file_revisions(id,problem_id,problem_slug,revision_no,operation_id,action,actor_id,reason,restored_from,file_count,changes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, revisionID, problemID, slug, entry.Revision, operation, action, actor, reason, source, len(files), raw, entry.CreatedAt)
 	if err != nil {
 		return err
 	}

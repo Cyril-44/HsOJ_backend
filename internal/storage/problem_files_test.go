@@ -263,3 +263,83 @@ func TestLiveWholeProblemFileConcurrentSnapshots(t *testing.T) {
 		t.Fatal("cross-instance rebase lost file additions")
 	}
 }
+
+func TestLiveProblemFileHistoryIdentitySurvivesSlugReuse(t *testing.T) {
+	dsn := os.Getenv("LIVE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	db, err := store.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.DB.Close()
+	owner := uuid.New()
+	if _, err := db.DB.Exec(`INSERT INTO auth.users(id,email,password_hash)VALUES($1,$2,'fixture')`, owner, owner.String()+"@file-identity.example"); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := s3Fixture(t)
+	open := func() *Service {
+		s, err := New(endpoint, "fixture", "fixture", "file-identity", false, db.DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	slug, renamed := "reuse-"+uuid.NewString(), "renamed-"+uuid.NewString()
+	p := wireProblemWorkspace(t, s, db.DB, owner, slug)
+	oldOperation := uuid.New()
+	oldFile, err := s.PrepareProblemFile(context.Background(), owner, slug, "old.txt", "old", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitProblemFiles(context.Background(), owner, slug, oldOperation, "upload", "old owner", []FileRecord{*oldFile}, nil); err != nil {
+		t.Fatal(err)
+	}
+	oldHistory, err := p.History(owner, slug, "files", 1, 10)
+	if err != nil || len(oldHistory.Items) != 1 {
+		t.Fatalf("load old history: %+v %v", oldHistory, err)
+	}
+	var oldProblemID uuid.UUID
+	if err := db.DB.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1`, slug).Scan(&oldProblemID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`UPDATE problem.problems SET slug=$2 WHERE id=$1`, oldProblemID, renamed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`UPDATE storage.files SET problem_slug=$2 WHERE problem_slug=$1 AND category='problem_file'`, slug, renamed); err != nil {
+		t.Fatal(err)
+	}
+	newProblem, err := p.CreateProblem(owner, problem.ProblemInput{Slug: slug, TypeCode: "traditional", Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Reused"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newOperation := oldOperation // The operation UUID is scoped to problem identity.
+	newFile, err := s.PrepareProblemFile(context.Background(), owner, slug, "new.txt", "new", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitProblemFiles(context.Background(), owner, slug, newOperation, "upload", "new owner", []FileRecord{*newFile}, nil); err != nil {
+		t.Fatalf("reused slug should not collide with old operation/revision: %v", err)
+	}
+	var newManifest uuid.UUID
+	if err := db.DB.QueryRow(`SELECT file_manifest_id FROM problem.revisions WHERE problem_id=$1 AND revision_no=2`, newProblem.ID).Scan(&newManifest); err != nil {
+		t.Fatal(err)
+	}
+	oldAtRenamed, err := s.ProblemFilesAt(context.Background(), renamed, oldHistory.Items[0].FileManifestID)
+	if err != nil || len(oldAtRenamed) != 1 || oldAtRenamed[0].ID != oldFile.ID {
+		t.Fatalf("renamed owner history was not preserved: %+v %v", oldAtRenamed, err)
+	}
+	wrongOwner, err := s.ProblemFilesAt(context.Background(), slug, oldHistory.Items[0].FileManifestID)
+	if err != nil || len(wrongOwner) != 0 {
+		t.Fatalf("reused slug exposed old owner's manifest: %+v %v", wrongOwner, err)
+	}
+	if _, err := s.ProblemFileOperationChanges(context.Background(), slug, oldOperation, oldHistory.Items[0].FileManifestID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reused slug found old owner's operation: %v", err)
+	}
+	newAtSlug, err := s.ProblemFilesAt(context.Background(), slug, newManifest)
+	if err != nil || len(newAtSlug) != 1 || newAtSlug[0].ID != newFile.ID {
+		t.Fatalf("new owner history was not isolated: %+v %v", newAtSlug, err)
+	}
+}

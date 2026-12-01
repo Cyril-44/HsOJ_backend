@@ -160,9 +160,11 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if _, err := restoreStatement(p1, owner.ID, slug, created.CurrentRevision.ID, "restore"); err != nil {
 		t.Fatal(err)
 	}
-	if err := p2.DeleteProblem(owner.ID, slug, "hide"); err != nil {
+	deletedProblem, err := p2.DeleteProblemWithResult(owner.ID, slug, "hide")
+	if err != nil {
 		t.Fatal(err)
 	}
+	slug = deletedProblem.ArchivedSlug
 	// Registration promotes the first account to bootstrap admin. Downgrade it
 	// here so the restore denial below exercises the ordinary owner role.
 	if err := accounts.SetRole(owner.ID, "user"); err != nil {
@@ -302,7 +304,8 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 		t.Fatalf("discussion changes lost: %+v %v", current, err)
 	}
 	now := time.Now().UTC()
-	contest, err := first.CreateContest(owner.ID, teamModel.ContestInput{TeamID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug}}})
+	contestProblemIDs := map[string]uuid.UUID{slug: detail.ID}
+	contest, err := first.CreateContest(owner.ID, teamModel.ContestInput{TeamID: team.ID, Name: "SQL contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug}}, AuthorizedProblemIDs: contestProblemIDs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +344,7 @@ func TestSQLBusinessHistoryAndVisibilityAcrossInstances(t *testing.T) {
 	if !ok {
 		t.Fatal("updated contest missing")
 	}
-	if _, err := second.RestoreContestConfig(context.Background(), owner.ID, contest.ID, originalConfigID, currentContest.ConfigRevision, "restore SQL contest rules"); err != nil {
+	if _, err := second.RestoreContestConfig(context.Background(), owner.ID, contest.ID, originalConfigID, currentContest.ConfigRevision, "restore SQL contest rules", contestProblemIDs); err != nil {
 		t.Fatal(err)
 	}
 	restored, _ := second.Contest(contest.ID)

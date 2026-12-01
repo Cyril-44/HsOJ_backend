@@ -15,14 +15,20 @@ type listProblemKey struct {
 	actor uuid.UUID
 	slug  string
 }
+type listProblemPermissionKey struct {
+	actor      uuid.UUID
+	problemID  uuid.UUID
+	permission problem.Permission
+}
 type listProblemResult struct {
 	detail problem.ProblemDetail
 	err    error
 }
 type listProblemStore struct {
 	ProblemStore
-	details     map[listProblemKey]listProblemResult
-	permissions map[string]bool
+	details         map[listProblemKey]listProblemResult
+	permissions     map[string]bool
+	permissionsByID map[listProblemPermissionKey]bool
 }
 
 type listContestAccessKey struct {
@@ -67,6 +73,26 @@ func (p *listProblemStore) Can(actor uuid.UUID, slug string, permission problem.
 	return value
 }
 
+func (p *listProblemStore) CanID(actor, problemID uuid.UUID, permission problem.Permission) bool {
+	key := listProblemPermissionKey{actor: actor, problemID: problemID, permission: permission}
+	if value, ok := p.permissionsByID[key]; ok {
+		return value
+	}
+	value := p.ProblemStore.CanID(actor, problemID, permission)
+	p.permissionsByID[key] = value
+	return value
+}
+
+func (p *listProblemStore) CanDownloadSubmissionTestdataIDTx(tx *sql.Tx, actor, problemID uuid.UUID) bool {
+	key := listProblemPermissionKey{actor: actor, problemID: problemID, permission: "testdata-download"}
+	if value, ok := p.permissionsByID[key]; ok {
+		return value
+	}
+	value := p.ProblemStore.CanDownloadSubmissionTestdataIDTx(tx, actor, problemID)
+	p.permissionsByID[key] = value
+	return value
+}
+
 // Read only filtered submission headers and their current metrics. Histories,
 // sources, case files and score snapshots are not needed to select a list page.
 func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]SubmissionView, int, error) {
@@ -76,7 +102,7 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	args := []any{}
 	where := []string{"s.deleted_at IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}}
+	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}, permissionsByID: map[listProblemPermissionKey]bool{}}
 	next := NewService(store, s.identities)
 	next.contestVisibility = s.contestVisibility
 	if policy, ok := s.contestVisibility.(contestResultPolicy); ok {

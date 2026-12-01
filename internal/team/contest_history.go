@@ -10,10 +10,46 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"hsoj/internal/store"
 )
 
 var ErrContestConfigConflict = errors.New("contest configuration revision changed")
+
+// verifyAuthorizedContestProblems holds problem-row share locks through commit,
+// binding each newly linked slug to the problem authorized by the API preflight.
+func verifyAuthorizedContestProblems(tx *sql.Tx, targets, existing []ContestProblem, expected map[string]uuid.UUID) error {
+	linked := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		linked[strings.ToLower(strings.TrimSpace(item.ProblemSlug))] = true
+	}
+	for _, item := range targets {
+		slug := strings.ToLower(strings.TrimSpace(item.ProblemSlug))
+		if linked[slug] {
+			continue
+		}
+		id, ok := expected[slug]
+		if !ok || id == uuid.Nil {
+			return ErrContestConfigConflict
+		}
+		var actual uuid.UUID
+		err := tx.QueryRow(`SELECT id FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL FOR SHARE NOWAIT`, slug).Scan(&actual)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrContestConfigConflict
+		}
+		if err != nil {
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "55P03" {
+				return ErrContestConfigConflict
+			}
+			return err
+		}
+		if actual != id {
+			return ErrContestConfigConflict
+		}
+	}
+	return nil
+}
 
 // ContestConfig is the independently versioned, user-editable contest
 // configuration. Ownership, ACL, participants and lifecycle state are kept
@@ -197,7 +233,7 @@ func requireContestEditorTx(ctx context.Context, tx *sql.Tx, actor, contestID uu
 
 // RestoreContestConfig appends a new revision, applying only the historical
 // configuration tuple to the latest contest row.
-func (s *Service) RestoreContestConfig(ctx context.Context, actor, contestID, revisionID uuid.UUID, expected int, reason string) (ContestConfigRevision, error) {
+func (s *Service) RestoreContestConfig(ctx context.Context, actor, contestID, revisionID uuid.UUID, expected int, reason string, authorizedProblemIDs map[string]uuid.UUID) (ContestConfigRevision, error) {
 	if strings.TrimSpace(reason) == "" || len(reason) > 2048 {
 		return ContestConfigRevision{}, ErrInvalidInput
 	}
@@ -237,6 +273,9 @@ func (s *Service) RestoreContestConfig(ctx context.Context, actor, contestID, re
 	}
 	var config ContestConfig
 	if err = json.Unmarshal(targetRaw, &config); err != nil {
+		return ContestConfigRevision{}, err
+	}
+	if err = verifyAuthorizedContestProblems(u.Tx, config.Problems, current.Problems, authorizedProblemIDs); err != nil {
 		return ContestConfigRevision{}, err
 	}
 	if contestConfigsEqual(contestConfig(current), config) {

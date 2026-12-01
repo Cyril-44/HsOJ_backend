@@ -109,8 +109,8 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 			return nil, err
 		}
 		snapshot.Testdata.Groups[0].Cases[0].Input.FileID = uuid.MustParse(cloned.ID)
-		return func(tx *sql.Tx, slug, reason string) (uuid.UUID, error) {
-			return files.CommitProblemFork(ctx, tx, owner.ID, target, slug, reason, []storage.FileRecord{cloned})
+		return func(tx *sql.Tx, problemID uuid.UUID, slug, reason string) (uuid.UUID, error) {
+			return files.CommitProblemFork(ctx, tx, owner.ID, problemID, target, slug, reason, []storage.FileRecord{cloned})
 		}, nil
 	})
 	if err != nil {
@@ -137,8 +137,8 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 			return nil, err
 		}
 		stagedID, staging = cloned.ID, stage
-		return func(tx *sql.Tx, target, reason string) (uuid.UUID, error) {
-			if _, err := files.CommitProblemFork(ctx, tx, owner.ID, stage, target, reason, []storage.FileRecord{cloned}); err != nil {
+		return func(tx *sql.Tx, problemID uuid.UUID, target, reason string) (uuid.UUID, error) {
+			if _, err := files.CommitProblemFork(ctx, tx, owner.ID, problemID, stage, target, reason, []storage.FileRecord{cloned}); err != nil {
 				return uuid.Nil, err
 			}
 			return uuid.Nil, problem.ErrInvalidInput
@@ -165,8 +165,8 @@ func TestSQLRenameAndForkKeepImmutableVersionsAndReferences(t *testing.T) {
 					return nil, err
 				}
 				snapshot.Testdata.Groups[0].Cases[0].Input.FileID = uuid.MustParse(cloned.ID)
-				return func(tx *sql.Tx, target, reason string) (uuid.UUID, error) {
-					return files.CommitProblemFork(ctx, tx, owner.ID, stage, target, reason, []storage.FileRecord{cloned})
+				return func(tx *sql.Tx, problemID uuid.UUID, target, reason string) (uuid.UUID, error) {
+					return files.CommitProblemFork(ctx, tx, owner.ID, problemID, stage, target, reason, []storage.FileRecord{cloned})
 				}, nil
 			})
 			outcomes <- err

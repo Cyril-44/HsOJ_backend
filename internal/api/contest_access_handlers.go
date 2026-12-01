@@ -161,7 +161,22 @@ func (s *Server) contestHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		httpx.Write(w, r, 200, value)
 		return
 	}
-	value, err := s.teamService.RestoreContestConfig(r.Context(), u.ID, id, revision, input.ExpectedRevision, input.Reason)
+	target, err := s.teamService.ContestConfigHistoryDetail(r.Context(), u.ID, id, revision)
+	if err != nil {
+		s.writeTeamError(w, r, err)
+		return
+	}
+	current, ok := s.teamService.Contest(id)
+	if !ok || target.Config == nil {
+		s.writeTeamError(w, r, teamModel.ErrContestNotFound)
+		return
+	}
+	problemIDs, err := s.validateContestProblems(u.ID, target.Config.Problems, current.Problems)
+	if err != nil {
+		s.writeTeamError(w, r, err)
+		return
+	}
+	value, err := s.teamService.RestoreContestConfig(r.Context(), u.ID, id, revision, input.ExpectedRevision, input.Reason, problemIDs)
 	if err != nil {
 		s.writeTeamError(w, r, err)
 		return

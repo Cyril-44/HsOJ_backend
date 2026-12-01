@@ -95,7 +95,7 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	contest, err := s.teamService.CreateContest(adminID, teamModel.ContestInput{Name: "Moderator active contest fixture", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: contestSlug, Points: 100}}})
+	contest, err := s.teamService.CreateContest(adminID, teamModel.ContestInput{Name: "Moderator active contest fixture", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: contestSlug, Points: 100}}, AuthorizedProblemIDs: contestProblemIDs(t, s, adminID, contestSlug)})
 	if err != nil {
 		t.Fatal(err)
 	}

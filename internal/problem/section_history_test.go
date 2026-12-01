@@ -106,3 +106,77 @@ func TestIndependentSectionVersionsHistoryAndRestore(t *testing.T) {
 		t.Fatalf("non-manager accessed ACL history: %v", err)
 	}
 }
+
+func TestEditorDefaultBranchOrderHistoryAndPublication(t *testing.T) {
+	s, _, owner, reader, slug := workspaceFixture(t)
+	if _, err := s.BatchGrants(owner, slug, BatchGrantInput{ExpectedRevision: 0, Subjects: []GrantSubject{{Kind: SubjectSitewide}}, Permissions: []Permission{PermissionView}, Effect: "allow", Reason: "view published statement"}); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := s.Editor(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches := []LocalizedContent{
+		{Branch: "en", Language: "en-US", Title: "English", Statement: "English text"},
+		{Branch: "zh", Language: "zh-CN", Title: "中文", Statement: "Chinese text"},
+		{Branch: "fr", Title: "Français", Statement: "French text"},
+	}
+	defaultBranch := "zh"
+	saved, err := s.PatchEditor(owner, slug, EditorPatch{
+		ExpectedRevisions: initial.SectionVersions,
+		ProblemUpdate:     ProblemUpdate{Branches: &branches, Reason: "set default statement"},
+		DefaultBranch:     &defaultBranch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft, err := s.Editor(owner, slug)
+	if err != nil || len(draft.CurrentRevision.Branches) != 3 || draft.CurrentRevision.Branches[0].Branch != "zh" || draft.CurrentRevision.Branches[1].Branch != "en" || draft.CurrentRevision.Branches[2].Branch != "fr" {
+		t.Fatalf("default branch order = %+v, err=%v", draft.CurrentRevision.Branches, err)
+	}
+	if saved.SectionVersions.Statement != initial.SectionVersions.Statement+1 {
+		t.Fatalf("statement version did not advance: %+v", saved.SectionVersions)
+	}
+	public, err := s.ReaderProblem(reader, slug)
+	if err != nil || public.CurrentRevision.Branches[0].Branch != "Default" {
+		t.Fatalf("draft reorder leaked to published view: %+v err=%v", public, err)
+	}
+	noop, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevisions: draft.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "keep default"}, DefaultBranch: &defaultBranch})
+	if err != nil || noop.Version != draft.Version || noop.SectionVersions.Statement != draft.SectionVersions.Statement {
+		t.Fatalf("same default branch added history: %+v err=%v", noop, err)
+	}
+	if _, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevisions: initial.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "stale default"}, DefaultBranch: &defaultBranch}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale default branch update error=%v", err)
+	}
+	missing := "missing"
+	if _, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevisions: draft.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "unknown default"}, DefaultBranch: &missing}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unknown default branch error=%v", err)
+	}
+	if _, err := s.PublishEditor(owner, slug, saved.SectionVersions, "publish default statement"); err != nil {
+		t.Fatal(err)
+	}
+	public, err = s.ReaderProblem(reader, slug)
+	if err != nil || public.CurrentRevision.Branches[0].Branch != "zh" {
+		t.Fatalf("published default branch order = %+v err=%v", public.CurrentRevision.Branches, err)
+	}
+	history, err := s.SectionHistory(owner, slug, "statement", 1, 20)
+	if err != nil || history.Total != 2 {
+		t.Fatalf("statement history total=%d err=%v", history.Total, err)
+	}
+	var originalID uuid.UUID
+	for _, item := range history.Items {
+		if item.Version == initial.SectionVersions.Statement {
+			originalID = item.ID
+		}
+	}
+	if originalID == uuid.Nil {
+		t.Fatal("initial statement history is missing")
+	}
+	if _, err := s.RestoreSection(owner, slug, "statement", originalID, saved.SectionVersions.Statement, "restore branch order"); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := s.Editor(owner, slug)
+	if err != nil || len(restored.CurrentRevision.Branches) != 1 || restored.CurrentRevision.Branches[0].Branch != "Default" {
+		t.Fatalf("statement restore lost original order: %+v err=%v", restored.CurrentRevision.Branches, err)
+	}
+}

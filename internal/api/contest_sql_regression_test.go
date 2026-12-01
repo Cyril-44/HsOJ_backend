@@ -31,7 +31,7 @@ func TestSQLTeamContestSubmissionDoesNotBlockAPI(t *testing.T) {
 	slug := "captcha-" + uuid.NewString()[:8]
 	contestProblemFixture(t, s, owner.String(), slug, false)
 	now := time.Now().UTC()
-	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{TeamID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{TeamID: team.ID, Name: "SQL team contest", StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour), Format: teamModel.FormatCSP, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}, AuthorizedProblemIDs: contestProblemIDs(t, s, owner, slug)})
 	if err != nil {
 		t.Fatal(err)
 	}

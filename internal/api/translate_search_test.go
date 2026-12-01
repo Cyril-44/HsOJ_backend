@@ -169,11 +169,27 @@ func TestTranslationQueueEndToEnd(t *testing.T) {
 	}
 	var task struct {
 		Data struct {
-			ID string `json:"id"`
+			ID        string `json:"id"`
+			ProblemID string `json:"problemId"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(queued.Body.Bytes(), &task); err != nil {
 		t.Fatal(err)
+	}
+	if task.Data.ProblemID != created.ID.String() {
+		t.Fatalf("task did not retain immutable problem identity: %+v", task.Data)
+	}
+	listed := doJSON(t, s, http.MethodGet, "/problems/tr-task/translation-tasks", userToken, "")
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), task.Data.ID) {
+		t.Fatalf("requester cannot list own problem task: %d %s", listed.Code, listed.Body.String())
+	}
+	ownerList := doJSON(t, s, http.MethodGet, "/problems/tr-task/translation-tasks", ownerToken, "")
+	if ownerList.Code != http.StatusOK || strings.Contains(ownerList.Body.String(), task.Data.ID) {
+		t.Fatalf("another editor can see private task status: %d %s", ownerList.Code, ownerList.Body.String())
+	}
+	ownerPoll := doJSON(t, s, http.MethodGet, "/problems/translation-tasks/"+task.Data.ID, ownerToken, "")
+	if ownerPoll.Code != http.StatusNotFound {
+		t.Fatalf("another editor can poll private task: %d %s", ownerPoll.Code, ownerPoll.Body.String())
 	}
 
 	// Wait for the worker to finish (bounded).

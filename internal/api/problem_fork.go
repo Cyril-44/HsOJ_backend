@@ -131,7 +131,7 @@ func (s *Server) copyProblemSnapshot(ctx context.Context, actor uuid.UUID, sourc
 	for _, file := range copies {
 		staged = append(staged, file)
 	}
-	return func(tx *sql.Tx, slug, reason string) (uuid.UUID, error) {
-		return s.storageService.CommitProblemFork(requestCtx, tx, actor, target, slug, reason, staged)
+	return func(tx *sql.Tx, problemID uuid.UUID, slug, reason string) (uuid.UUID, error) {
+		return s.storageService.CommitProblemFork(requestCtx, tx, actor, problemID, target, slug, reason, staged)
 	}, nil
 }

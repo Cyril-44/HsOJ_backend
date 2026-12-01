@@ -195,15 +195,21 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 	if _, err = s.problemService.CreateProblem(ownerID, problem.ProblemInput{Slug: slug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "SQL trash problem"}}, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.problemService.DeleteProblem(ownerID, slug, "problem delete reason"); err != nil {
-		t.Fatal(err)
+	deletedProblem, deleteErr := s.problemService.DeleteProblemWithResult(ownerID, slug, "problem delete reason")
+	if deleteErr != nil {
+		t.Fatal(deleteErr)
 	}
+	originalSlug := slug
+	slug = deletedProblem.ArchivedSlug
 	problems := listing("problems", "SQL trash problem", 1, 1)
 	if problems.Total != 1 || problems.Items[0]["id"] != slug || problems.Items[0]["deletedBy"] != ownerID.String() {
 		t.Fatalf("problem trash listing: %+v", problems)
 	}
 	if _, err = s.problemService.RestoreProblem(ownerID, slug, "owner bypass"); err == nil {
 		t.Fatal("problem owner restored deleted record")
+	}
+	if _, err = s.problemService.CreateProblem(ownerID, problem.ProblemInput{Slug: originalSlug, Branches: []problem.LocalizedContent{{Branch: "en-US", Title: "Replacement under released slug"}}, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144}); err != nil {
+		t.Fatalf("original slug was not released on archive: %v", err)
 	}
 	path := "/admin/trash/problems/" + slug + "/restore"
 	req(http.MethodPost, path, viewerToken, map[string]string{"reason": "ordinary user bypass"}, 403)
@@ -212,7 +218,7 @@ func TestSQLUnifiedTrashLifecycle(t *testing.T) {
 		t.Fatalf("problem not restored: %v", err)
 	}
 
-	contest, err := s.teamService.CreateContest(adminID, teamModel.ContestInput{Name: "SQL trash contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}})
+	contest, err := s.teamService.CreateContest(adminID, teamModel.ContestInput{Name: "SQL trash contest", StartsAt: time.Now().Add(-time.Hour), EndsAt: time.Now().Add(time.Hour), Format: teamModel.FormatFullyOpen, Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}}, AuthorizedProblemIDs: contestProblemIDs(t, s, adminID, slug)})
 	if err != nil {
 		t.Fatal(err)
 	}

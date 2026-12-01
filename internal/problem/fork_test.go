@@ -78,11 +78,11 @@ func TestForkRejectsInvalidOrExistingSlugBeforeCopying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Fork(owner, other.Slug, slug, other.CurrentRevision.ID, copyFiles); err != ErrSlugExists {
-		t.Fatal("retracted slug reused", err)
+	if _, err := s.Fork(owner, other.Slug, slug, other.CurrentRevision.ID, copyFiles); err != nil {
+		t.Fatal("soft deleted slug should be reusable", err)
 	}
-	if calls != 0 {
-		t.Fatal("invalid/existing target copied files")
+	if calls != 1 {
+		t.Fatal("released slug fork should copy files once")
 	}
 }
 

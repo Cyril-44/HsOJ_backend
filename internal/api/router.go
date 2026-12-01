@@ -291,19 +291,30 @@ func newServer(cfg config.Config) (server *Server, err error) {
 			content := job.Content
 			content.Branch = aiBranchName(job.SourceLanguage, job.TargetLanguage, job.CreatedDay)
 			content.Language = job.TargetLanguage
-			_, err := problemService.ApplyTranslatedBranch(job.Actor, job.ProblemSlug, content,
+			_, err := problemService.ApplyTranslatedBranchForProblem(job.Actor, job.ProblemID, job.ProblemSlug, content,
 				fmt.Sprintf("AI translated from %s to %s (task %s)", job.SourceBranch, job.TargetLanguage, job.TaskID))
 			return err
 		},
 		func(ctx context.Context, task *translate.Task) (translate.Job, error) {
-			detail, err := problemService.Problem(task.Actor, task.ProblemSlug)
-			if err == nil && !problemService.Can(task.Actor, task.ProblemSlug, problem.PermissionEdit) {
+			if task.ProblemID == uuid.Nil {
+				return translate.Job{}, fmt.Errorf("task has no immutable problem identity and cannot run safely")
+			}
+			currentSlug := task.ProblemSlug
+			if businessDB != nil {
+				if err := businessDB.QueryRowContext(ctx, `SELECT slug FROM problem.problems WHERE id=$1 AND deleted_at IS NULL`, task.ProblemID).Scan(&currentSlug); err != nil {
+					return translate.Job{}, fmt.Errorf("problem not found")
+				}
+			}
+			detail, err := problemService.Problem(task.Actor, currentSlug)
+			if err == nil && (detail.ID != task.ProblemID || !problemService.CanID(task.Actor, task.ProblemID, problem.PermissionEdit)) {
 				err = problem.ErrNotFound
 			}
 			if err != nil {
 				return translate.Job{}, fmt.Errorf("problem not found")
 			}
-			return newTranslationJob(detail, task)
+			resolvedTask := *task
+			resolvedTask.ProblemSlug = currentSlug
+			return newTranslationJob(detail, &resolvedTask)
 		},
 	)
 
@@ -435,6 +446,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/catalog/languages", s.languages)
 			r.Get("/problems/translation-tasks/{taskId}", s.translateTaskStatus)
 			r.Get("/problems/{slug}", s.problem)
+			r.Get("/problems/{slug}/translation-tasks", s.problemTranslationTasks)
 			r.Get("/problems/{slug}/editor", s.problemEditor)
 			r.Get("/problems/{slug}/editor/testdata", s.problemEditorTestdata)
 			r.Get("/problems/{slug}/history/{section}", s.problemSectionHistory)
@@ -442,10 +454,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/problems/{slug}/attachments", s.problemStatementAttachments)
 			r.Get("/problems/{slug}/attachments/{fileId}", s.problemStatementAttachmentDownload)
 			r.Get("/problems/{slug}/editor/attachments/{fileId}", s.editorStatementAttachmentDownload)
-			r.Get("/problems/{slug}/history/testdata/{revisionId}/files", s.problemHistoryFiles)
 			r.Get("/problems/{slug}/acl", s.problemACL)
-			r.Get("/problems/{slug}/acl/history", s.problemACLHistory)
-			r.Get("/problems/{slug}/acl/history/{revisionId}", s.problemACLHistoryDetail)
 			r.Get("/problems/{slug}/files", s.problemFileList)
 			r.Get("/problems/{slug}/testdata/files/{fileId}/preview", s.testdataFilePreview)
 			r.Post("/problems/{slug}/ide/run", s.ideRun)
@@ -455,7 +464,6 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(s.requireEditorVersion, s.withIdempotency)
 				r.Post("/problems/{slug}/files/operations", s.problemFileOperations)
-				r.Post("/problems/{slug}/history/testdata/{revisionId}/files/restore", s.problemHistoryRestoreFiles)
 				r.Patch("/problems/{slug}/files/{fileId}", s.problemFileMove)
 				r.Delete("/problems/{slug}/files/{fileId}", s.problemFileDelete)
 				r.Post("/problems/{slug}/files/delete-batch", s.problemFileDeleteBatch)
@@ -467,6 +475,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/problems", s.createProblem)
 				r.Post("/problems/{slug}/fork", s.forkProblem)
 				r.Patch("/problems/{slug}/editor", s.patchProblemEditor)
+				r.With(s.requireReason).Patch("/problems/{slug}/slug", s.renameProblem)
 				r.Post("/problems/{slug}/publish", s.publishProblemEditor)
 				r.Post("/problems/{slug}/history/{section}/{revisionId}/restore", s.restoreProblemSection)
 				r.Post("/problems/{slug}/attachments", s.problemStatementAttachments)
@@ -476,7 +485,6 @@ func (s *Server) Router() http.Handler {
 					r.Post("/problems/{slug}/restore", s.restoreProblem)
 					r.Post("/problems/{slug}/acl", s.batchProblemGrants)
 					r.Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
-					r.Post("/problems/{slug}/acl/history/{revisionId}/restore", s.restoreProblemACL)
 				})
 			})
 			r.Get("/problem-sets", s.problemSets)
@@ -1480,11 +1488,12 @@ func (s *Server) deleteProblem(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid problem retraction request", nil)
 		return
 	}
-	if err := s.problemService.DeleteProblem(u.ID, chi.URLParam(r, "slug"), input.Reason); err != nil {
+	result, err := s.problemService.DeleteProblemWithResult(u.ID, chi.URLParam(r, "slug"), input.Reason)
+	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"deleted": true, "archivedSlug": result.ArchivedSlug})
 }
 func (s *Server) restoreProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
@@ -1531,6 +1540,10 @@ func (s *Server) testdataFilePreview(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "testdata file not found", nil)
 		return
 	}
+	if !s.problemService.CanDownloadBoundFile(u.ID, fileID, slug) {
+		httpx.Fail(w, r, http.StatusNotFound, "not_found", "testdata file not found", nil)
+		return
+	}
 	preview := struct {
 		FileID      string  `json:"fileId"`
 		Size        int64   `json:"size"`
@@ -1560,6 +1573,12 @@ func (s *Server) writeProblemError(w http.ResponseWriter, r *http.Request, err e
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", draftInvalid.Message, nil)
 	case errors.Is(err, problem.ErrRevisionConflict):
 		httpx.Fail(w, r, http.StatusConflict, "revision_conflict", "problem revision changed; preserve local edits and reload before retrying", nil)
+	case errors.Is(err, problem.ErrProblemIdentityChanged):
+		httpx.Fail(w, r, http.StatusConflict, "problem_identity_changed", "problem identity changed; reload the problem before retrying", nil)
+	case errors.Is(err, problem.ErrLinkLossNotConfirmed):
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "explicit confirmation that previous links may stop resolving is required", nil)
+	case errors.Is(err, problem.ErrActiveTranslations):
+		httpx.Fail(w, r, http.StatusConflict, "active_translations", "problem has active translation tasks; wait for them to finish before changing or archiving it", nil)
 	case errors.Is(err, problem.ErrInvalidCurrentRevision):
 		httpx.Fail(w, r, http.StatusInternalServerError, "invalid_problem_revision_state", "problem current revision is invalid", nil)
 	case errors.Is(err, problem.ErrInvalidInput):
@@ -2188,7 +2207,7 @@ func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "translation_rejected", "no non-AI branch with a title to translate from", nil)
 		return
 	}
-	task, err := s.translator.Enqueue(slug, sourceBranch, targetLocale, u.ID)
+	task, err := s.translator.EnqueueForProblem(detail.ID, slug, sourceBranch, targetLocale, u.ID)
 	if err != nil {
 		httpx.Fail(w, r, http.StatusServiceUnavailable, "translation_rejected", err.Error(), nil)
 		return
@@ -2197,17 +2216,38 @@ func (s *Server) translateProblem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) translateTaskStatus(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "taskId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid task id", map[string]any{"field": "taskId", "reason": "format"})
 		return
 	}
 	task, ok := s.translator.TaskWithPosition(id)
-	if !ok {
+	if !ok || task.ProblemID == uuid.Nil || (task.Actor != u.ID && !s.auth.IsAdmin(u.ID)) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "translation task not found", nil)
 		return
 	}
+	if !s.auth.IsAdmin(u.ID) {
+		if !s.problemService.CanID(u.ID, task.ProblemID, problem.PermissionEdit) {
+			httpx.Fail(w, r, http.StatusNotFound, "not_found", "translation task not found", nil)
+			return
+		}
+	}
 	httpx.Write(w, r, http.StatusOK, task)
+}
+
+// problemTranslationTasks exposes a bounded, actor-private task list for one
+// currently editable problem. Completed tasks are retained in the newest 50.
+func (s *Server) problemTranslationTasks(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.auth.ContextUser(r.Context())
+	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
+	detail, err := s.problemService.Problem(u.ID, slug)
+	if err != nil || !s.problemService.CanID(u.ID, detail.ID, problem.PermissionEdit) {
+		s.writeProblemError(w, r, problem.ErrNotFound)
+		return
+	}
+	items := s.translator.TasksForProblem(detail.ID, u.ID)
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
 }
 
 // adminTranslateTasks serves GET /admin/translate/tasks: the live
@@ -2357,7 +2397,7 @@ func newTranslationJob(detail problem.ProblemDetail, task *translate.Task) (tran
 	}
 	day := time.Now().Format("20060102")
 	job := translate.Job{
-		TaskID: task.ID, ProblemSlug: task.ProblemSlug, Actor: task.Actor,
+		TaskID: task.ID, ProblemID: detail.ID, ProblemSlug: task.ProblemSlug, Actor: task.Actor,
 		SourceBranch: source.Branch, SourceLanguage: sourceLanguage,
 		TargetLanguage: task.TargetLocale,
 		CreatedDay:     day,

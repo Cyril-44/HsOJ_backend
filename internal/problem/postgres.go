@@ -210,9 +210,17 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	}
 	tx := s.transaction
 	owns := tx == nil
+	var unit *store.Unit
 	var err error
 	if owns {
-		tx, err = s.db.BeginTx(context.Background(), opts)
+		if write && (action == "RenameProblem" || action == "DeleteProblem") {
+			unit, err = store.BeginUnit(s.db, context.Background(), true, actor, action, reason)
+			if err == nil {
+				tx = unit.Tx
+			}
+		} else {
+			tx, err = s.db.BeginTx(context.Background(), opts)
+		}
 		if err != nil {
 			return err
 		}
@@ -612,7 +620,7 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			}
 			p.aclRevisionID = a.ID
 		}
-		if _, err := tx.Exec(`UPDATE problem.problems SET current_revision_id=$2,published_revision_id=$3,acl_revision_id=$4,updated_at=$5,deleted_at=$6 WHERE id=$1`, p.ID, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt); err != nil {
+		if _, err := tx.Exec(`UPDATE problem.problems SET slug=$2,current_revision_id=$3,published_revision_id=$4,acl_revision_id=$5,updated_at=$6,deleted_at=$7 WHERE id=$1`, p.ID, p.Slug, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt); err != nil {
 			return err
 		}
 	}

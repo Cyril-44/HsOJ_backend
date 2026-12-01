@@ -12,6 +12,10 @@ ACL 主体为个人、真实域或域的指定角色集合。根域代表所有�
 
 ## 整题快照
 
+题目 slug 通过 `PATCH /problems/{slug}/slug` 修改。请求必须带当前题目 ID、明确的链接失效确认和原因；占用、题目身份变化及活动翻译任务返回 409。旧 slug 不建立跳转或别名，旧链接会失效，且旧 slug 日后可能指向另一道题。归档响应包含系统生成的 `archivedSlug`，管理员按该 slug 恢复，原 slug 归档时立即释放。
+
+这是后端部署变更。部署前先让旧版活动翻译任务排空；停止 API 后，以数据库 owner 身份各应用一次 `db/migrations/problem-file-history-identity.sql` 和 `db/migrations/translation-problem-tasks.sql`，再更新 API 二进制。
+
 ```mermaid
 flowchart LR
   Web[Vue 编辑会话\n2 秒防抖与单一队列] --> Patch[PATCH editor\n版本检查与变化模块]
@@ -40,7 +44,7 @@ flowchart LR
 
 `GET /problems/{slug}/editor` 不加载历史、测试点正文或提交统计。测试点通过 `/editor/testdata` 按需读取。PATCH 使用 `expectedRevisions` 按被修改模块检查版本，只返回确认版本，不回填表单。文件写入的 `If-Match` 使用测试数据模块版本，成功返回 `X-HsOJ-Revision`。发布先等待上传和保存完成，再提交指定草稿版本。冲突返回 409，保留本地输入。
 
-模块历史通过 `GET /problems/{slug}/history/{section}` 分页读取，详情及恢复按模块版本 ID 定位。测试数据文件历史和选择性恢复位于 `/history/testdata/{revisionId}/files`。整题历史 `/history` 仍提供复合修订视图，同一批次操作 UUID 合并展示。ACL 也可通过模块历史读取；现有 `/acl/history` 接口保留，ACL 变更立即生效，恢复追加新授权版本。
+模块历史通过 `GET /problems/{slug}/history/{section}` 分页读取，详情及恢复按模块版本 ID 定位。整题历史 `/history` 仍提供复合修订视图，同一批次操作 UUID 合并展示。ACL 也统一通过模块历史（`section=acl`）读取与恢复，ACL 变更立即生效，恢复追加新授权版本。
 
 ## 账户与域
 

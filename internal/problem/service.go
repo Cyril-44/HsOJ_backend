@@ -1173,27 +1173,11 @@ func (s *Service) updateProblemLocked(actor uuid.UUID, p *storedProblem, update 
 }
 
 func (s *Service) DeleteProblem(actor uuid.UUID, slug, reason string) error {
-	if s.db != nil {
-		var dbResult0 error
-		databaseError := s.runDatabase(slug, actor, true, "DeleteProblem", reason, func(rows *Service) error {
-			dbResult0 = rows.DeleteProblem(actor, slug, reason)
-			return dbResult0
-		})
-		if databaseError != nil {
-			return databaseError
-		}
-		return dbResult0
-	}
+	_, err := s.DeleteProblemWithResult(actor, slug, reason)
+	return err
+}
 
-	if !validRevisionReason(reason) {
-		return ErrInvalidInput
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.problemBySlugLocked(slug)
-	if p == nil || !s.canLocked(actor, p, PermissionManage) {
-		return ErrNotFound
-	}
+func (s *Service) deleteProblemLocked(actor uuid.UUID, p *storedProblem, reason string) error {
 	now := time.Now().UTC()
 	current, ok := p.currentRevision()
 	if !ok {
@@ -1425,6 +1409,38 @@ func (s *Service) Can(actor uuid.UUID, slug string, permission Permission) bool 
 	return p != nil && s.canLocked(actor, p, permission)
 }
 
+// CanID evaluates current permission against an immutable problem identity,
+// avoiding authorization through a slug that may have been recycled.
+func (s *Service) CanID(actor, problemID uuid.UUID, permission Permission) bool {
+	if s.db != nil {
+		return s.CanIDOn(s.db, actor, problemID, permission)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problems[problemID]
+	return p != nil && s.canLocked(actor, p, permission)
+}
+
+// CanIDOn evaluates problem permission in the supplied database snapshot.
+func (s *Service) CanIDOn(query problemQueryRower, actor, problemID uuid.UUID, permission Permission) bool {
+	prefix, args := s.directoryRights(actor, directoryCandidates(ListFilter{ProblemIDs: []uuid.UUID{problemID}}, ""))
+	field := "can_view"
+	if permission == PermissionEdit {
+		field = "can_edit"
+	} else if permission == PermissionManage {
+		field = "owner"
+	}
+	var allowed bool
+	err := query.QueryRow(prefix+` SELECT `+field+` FROM rights`, args...).Scan(&allowed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		panic(err)
+	}
+	return allowed
+}
+
 func (s *Service) CanManage(actor uuid.UUID, slug string) bool {
 	if s.db != nil {
 		var dbResult0 bool
@@ -1635,11 +1651,23 @@ func problemMatchesSearch(p *storedProblem, f ListFilter) bool {
 
 // ApplyTranslatedBranch appends a translation draft using the same editor authority.
 func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content LocalizedContent, reason string) (ProblemDetail, error) {
+	return s.ApplyTranslatedBranchForProblem(actor, uuid.Nil, slug, content, reason)
+}
+
+// ApplyTranslatedBranchForProblem binds a queued translation to the immutable
+// problem identity. In database mode the existing write transaction locks the
+// current problem row and checks the identity before appending the revision.
+func (s *Service) ApplyTranslatedBranchForProblem(actor, expectedProblemID uuid.UUID, slug string, content LocalizedContent, reason string) (ProblemDetail, error) {
 	if s.db != nil {
 		var dbResult0 ProblemDetail
 		var dbResult1 error
 		databaseError := s.runDatabase(slug, actor, true, "ApplyTranslatedBranch", reason, func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ApplyTranslatedBranch(actor, slug, content, reason)
+			p := rows.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
+			if p == nil || (expectedProblemID != uuid.Nil && p.ID != expectedProblemID) {
+				dbResult1 = ErrNotFound
+				return dbResult1
+			}
+			dbResult0, dbResult1 = rows.ApplyTranslatedBranchForProblem(actor, expectedProblemID, slug, content, reason)
 			return dbResult1
 		})
 		if databaseError != nil {
@@ -1660,7 +1688,7 @@ func (s *Service) ApplyTranslatedBranch(actor uuid.UUID, slug string, content Lo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.problemBySlugLocked(strings.ToLower(strings.TrimSpace(slug)))
-	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
+	if p == nil || p.DeletedAt != nil || (expectedProblemID != uuid.Nil && p.ID != expectedProblemID) || !s.canLocked(actor, p, PermissionEdit) {
 		return ProblemDetail{}, ErrNotFound
 	}
 	current, ok := p.currentRevision()
@@ -1735,6 +1763,24 @@ func (s *Service) CanDownloadSubmissionTestdataTx(tx *sql.Tx, actor uuid.UUID, s
 		return s.databaseTestdataDownloadPermissionOn(tx, actor, slug)
 	}
 	return s.CanDownloadSubmissionTestdata(actor, slug)
+}
+
+// CanDownloadSubmissionTestdataIDTx evaluates the submission testcase policy
+// against the problem identity pinned to the submission.
+func (s *Service) CanDownloadSubmissionTestdataIDTx(tx *sql.Tx, actor, problemID uuid.UUID) bool {
+	if problemID == uuid.Nil {
+		return false
+	}
+	if s.db != nil {
+		if tx != nil {
+			return s.databaseTestdataDownloadPermissionByIDOn(tx, actor, problemID)
+		}
+		return s.databaseTestdataDownloadPermissionByIDOn(s.db, actor, problemID)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problems[problemID]
+	return p != nil && p.DeletedAt == nil && (s.canLocked(actor, p, PermissionEdit) || p.testdataDownloadsEnabled && s.canLocked(actor, p, PermissionView))
 }
 
 // validTypeLocked parses the raw TypeConfig into the typed JudgeConfig and

@@ -19,11 +19,12 @@ func contestRuleDefault(format string, value *int, competitive int) int {
 }
 
 // A contest manager cannot turn an unrelated private slug into an access grant.
-func (s *Server) validateContestProblems(actor uuid.UUID, targets []teamModel.ContestProblem, existing []teamModel.ContestProblem) error {
+func (s *Server) validateContestProblems(actor uuid.UUID, targets []teamModel.ContestProblem, existing []teamModel.ContestProblem) (map[string]uuid.UUID, error) {
 	linked := map[string]bool{}
 	for _, item := range existing {
-		linked[item.ProblemSlug] = true
+		linked[strings.ToLower(strings.TrimSpace(item.ProblemSlug))] = true
 	}
+	ids := map[string]uuid.UUID{}
 	for _, item := range targets {
 		slug := strings.ToLower(strings.TrimSpace(item.ProblemSlug))
 		if linked[slug] {
@@ -31,19 +32,20 @@ func (s *Server) validateContestProblems(actor uuid.UUID, targets []teamModel.Co
 		}
 		detail, err := s.problemService.Problem(actor, slug)
 		if err != nil {
-			return teamModel.ErrForbidden
+			return nil, teamModel.ErrForbidden
 		}
+		ids[slug] = detail.ID
 		if s.problemService.Can(actor, slug, problem.PermissionManage) {
 			continue
 		}
 		_, ok := problem.PublishedDetail(detail)
 		if !ok {
-			return teamModel.ErrInvalidInput
+			return nil, teamModel.ErrInvalidInput
 		}
 		public := detail.AccessSummary != nil && detail.AccessSummary.Sitewide
 		if !public {
-			return teamModel.ErrForbidden
+			return nil, teamModel.ErrForbidden
 		}
 	}
-	return nil
+	return ids, nil
 }

@@ -70,6 +70,7 @@ const (
 // same-language refinement.
 type Task struct {
 	ID           uuid.UUID  `json:"id"`
+	ProblemID    uuid.UUID  `json:"problemId"`
 	ProblemSlug  string     `json:"problemSlug"`
 	SourceBranch string     `json:"sourceBranch,omitempty"`
 	TargetLocale string     `json:"targetLocale"`
@@ -92,6 +93,7 @@ type TaskView struct {
 // authored by the requesting user.
 type Job struct {
 	TaskID         uuid.UUID
+	ProblemID      uuid.UUID
 	ProblemSlug    string
 	Actor          uuid.UUID
 	SourceBranch   string
@@ -263,14 +265,19 @@ func (t *Translator) hasConfig() bool {
 // the same day overwrites in place — no conflicts, and re-translation is
 // always allowed.
 func (t *Translator) Enqueue(slug, sourceBranch, targetLocale string, actor uuid.UUID) (Task, error) {
+	return t.EnqueueForProblem(uuid.Nil, slug, sourceBranch, targetLocale, actor)
+}
+
+// EnqueueForProblem binds the request to a known immutable problem identity.
+func (t *Translator) EnqueueForProblem(problemID uuid.UUID, slug, sourceBranch, targetLocale string, actor uuid.UUID) (Task, error) {
 	if t.db != nil {
-		return t.sqlEnqueue(slug, sourceBranch, targetLocale, actor)
+		return t.sqlEnqueue(problemID, slug, sourceBranch, targetLocale, actor)
 	}
 	if !t.hasConfig() {
 		return Task{}, ErrLLMNotConfigured
 	}
 	task := &Task{
-		ID: uuid.New(), ProblemSlug: strings.ToLower(strings.TrimSpace(slug)),
+		ID: uuid.New(), ProblemID: problemID, ProblemSlug: strings.ToLower(strings.TrimSpace(slug)),
 		SourceBranch: strings.TrimSpace(sourceBranch),
 		TargetLocale: targetLocale, Actor: actor,
 		Status: StatusPending, CreatedAt: time.Now().UTC(),
@@ -341,12 +348,33 @@ func (t *Translator) Snapshot() []TaskView {
 
 // TaskWithPosition returns one task plus its pending-queue position.
 func (t *Translator) TaskWithPosition(id uuid.UUID) (TaskView, bool) {
+	if t.db != nil {
+		return t.sqlTaskWithPosition(id)
+	}
 	for _, view := range t.Snapshot() {
 		if view.ID == id {
 			return view, true
 		}
 	}
 	return TaskView{}, false
+}
+
+// TasksForProblem returns at most 50 tasks owned by actor for the immutable
+// problem identity. It does not read unrelated task history.
+func (t *Translator) TasksForProblem(problemID, actor uuid.UUID) []TaskView {
+	if t.db != nil {
+		return t.sqlTasksForProblem(problemID, actor)
+	}
+	items := make([]TaskView, 0, 50)
+	for _, view := range t.Snapshot() {
+		if view.ProblemID == problemID && view.Actor == actor {
+			items = append(items, view)
+			if len(items) == 50 {
+				break
+			}
+		}
+	}
+	return items
 }
 
 // Task returns one task record.
@@ -405,7 +433,12 @@ func (t *Translator) setStatus(id uuid.UUID, mutate func(*Task)) {
 
 func (t *Translator) runTask(id uuid.UUID) {
 	t.mu.Lock()
-	task, ok := t.tasks[id]
+	stored, ok := t.tasks[id]
+	var task *Task
+	if ok {
+		snapshot := *stored
+		task = &snapshot
+	}
 	config := t.config
 	t.mu.Unlock()
 	if !ok {
@@ -535,7 +568,14 @@ func (t *Translator) Retry(id uuid.UUID, actor uuid.UUID) (TaskView, error) {
 		if !ok {
 			return TaskView{}, ErrTaskNotFound
 		}
-		task, err := t.sqlEnqueue(old.ProblemSlug, old.SourceBranch, old.TargetLocale, actor)
+		if old.ProblemID == uuid.Nil {
+			return TaskView{}, errors.New("task has no immutable problem identity and cannot be retried safely; enqueue a new translation")
+		}
+		slug, ok := t.CurrentProblemSlug(old.ProblemID)
+		if !ok {
+			return TaskView{}, errors.New("problem no longer exists")
+		}
+		task, err := t.sqlEnqueue(old.ProblemID, slug, old.SourceBranch, old.TargetLocale, actor)
 		if err != nil {
 			return TaskView{}, err
 		}
@@ -550,7 +590,7 @@ func (t *Translator) Retry(id uuid.UUID, actor uuid.UUID) (TaskView, error) {
 	}
 	clone := *old
 	t.mu.Unlock()
-	task, err := t.Enqueue(clone.ProblemSlug, clone.SourceBranch, clone.TargetLocale, actor)
+	task, err := t.EnqueueForProblem(clone.ProblemID, clone.ProblemSlug, clone.SourceBranch, clone.TargetLocale, actor)
 	if err != nil {
 		return TaskView{}, err
 	}

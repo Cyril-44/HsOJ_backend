@@ -56,7 +56,7 @@ func (s *Server) submissionCasePreviews(w http.ResponseWriter, r *http.Request) 
 	if view.ContestID != uuid.Nil {
 		canReadTests = view.CaseFilesAvailable
 	} else if !view.Temporary {
-		canReadTests = s.problemService.CanDownloadSubmissionTestdata(actor.ID, view.ProblemSlug)
+		canReadTests = s.problemService.CanDownloadSubmissionTestdataIDTx(nil, actor.ID, view.ProblemID)
 	}
 	values := make([]caseFilePreview, len(files))
 	var group sync.WaitGroup

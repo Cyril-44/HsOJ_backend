@@ -46,12 +46,6 @@ func (s *Server) authorizeFileAccess(next http.Handler) http.Handler {
 			s.writeStorageError(w, r, err)
 			return
 		}
-		if record.Category == storage.TestData {
-			if _, err := s.problemService.Problem(actor.ID, record.ProblemSlug); err != nil {
-				s.writeStorageError(w, r, storage.ErrForbidden)
-				return
-			}
-		}
 		w.Header().Set("Cache-Control", "private, no-store")
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), downloadRecordKey{}, record)))
 	})
@@ -130,7 +124,18 @@ func (s *Server) problemFileList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": s.storageService.ProblemFiles(slug)})
+	actor, _ := s.auth.ContextUser(r.Context())
+	snapshot, err := s.problemService.Editor(actor.ID, slug)
+	if err != nil {
+		s.writeStorageError(w, r, storage.ErrForbidden)
+		return
+	}
+	files, err := s.storageService.ProblemFilesForProblem(r.Context(), snapshot.ID, slug)
+	if err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": files})
 }
 
 const (

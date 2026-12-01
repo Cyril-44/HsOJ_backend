@@ -600,7 +600,8 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		}
 		teamID = parsed
 	}
-	if err := s.validateContestProblems(u.ID, input.Problems, nil); err != nil {
+	problemIDs, err := s.validateContestProblems(u.ID, input.Problems, nil)
+	if err != nil {
 		s.writeTeamError(w, r, err)
 		return
 	}
@@ -612,7 +613,7 @@ func (s *Server) createContest(w http.ResponseWriter, r *http.Request) {
 		PenaltyMinutes: contestRuleDefault(input.Format, input.PenaltyMinutes, 20),
 		PenaltyMode:    input.PenaltyMode, Description: input.Description,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem,
-		Problems:                 input.Problems,
+		Problems:                 input.Problems, AuthorizedProblemIDs: problemIDs,
 	})
 	if err != nil {
 		s.writeTeamError(w, r, err)
@@ -694,6 +695,7 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "expectedRevision is required", nil)
 		return
 	}
+	var authorizedProblemIDs map[string]uuid.UUID
 	if input.Problems != nil {
 		current, ok := s.teamService.Contest(contestID)
 		access, err := s.teamService.ContestAccess(u.ID, contestID, time.Now().UTC())
@@ -701,10 +703,12 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 			s.writeTeamError(w, r, teamModel.ErrForbidden)
 			return
 		}
-		if err := s.validateContestProblems(u.ID, *input.Problems, current.Problems); err != nil {
+		problemIDs, err := s.validateContestProblems(u.ID, *input.Problems, current.Problems)
+		if err != nil {
 			s.writeTeamError(w, r, err)
 			return
 		}
+		authorizedProblemIDs = problemIDs
 	}
 	updated, err := s.teamService.UpdateContest(u.ID, contestID, teamModel.ContestUpdate{
 		ExpectedRevision: input.ExpectedRevision,
@@ -712,7 +716,7 @@ func (s *Server) updateContest(w http.ResponseWriter, r *http.Request) {
 		FreezeMinutes: input.FreezeMinutes, PenaltyMinutes: input.PenaltyMinutes,
 		MaxSubmissionsPerProblem: input.MaxSubmissionsPerProblem, Reason: input.Reason,
 		Description: input.Description, Format: input.Format,
-		PenaltyMode: input.PenaltyMode, Problems: input.Problems,
+		PenaltyMode: input.PenaltyMode, Problems: input.Problems, AuthorizedProblemIDs: authorizedProblemIDs,
 	})
 	if err != nil {
 		s.writeTeamError(w, r, err)

@@ -169,6 +169,9 @@ type ContestInput struct {
 	Description              string
 	MaxSubmissionsPerProblem int
 	Problems                 []ContestProblem
+	// AuthorizedProblemIDs binds API-authorized new problem slugs to stable IDs.
+	// This is server-only input and is checked in the write transaction.
+	AuthorizedProblemIDs map[string]uuid.UUID
 	// Now overrides time.Now for the creation timestamp in tests.
 	Now    time.Time
 	Grants []ContestGrant
@@ -207,6 +210,15 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 		var dbResult0 Contest
 		var dbResult1 error
 		databaseError := s.runDatabase("", actor, true, "CreateContest", "", func(rows *Service) error {
+			if rows.db != nil {
+				identities, ok := rows.identities.(transactionIdentities)
+				if !ok {
+					return ErrContestConfigConflict
+				}
+				if err := verifyAuthorizedContestProblems(identities.tx, input.Problems, nil, input.AuthorizedProblemIDs); err != nil {
+					return err
+				}
+			}
 			dbResult0, dbResult1 = rows.CreateContest(actor, input)
 			if dbResult1 == nil {
 				dbResult0.ConfigRevision = 1
@@ -431,7 +443,9 @@ type ContestUpdate struct {
 	Format                   *ContestFormat
 	PenaltyMode              *string
 	Problems                 *[]ContestProblem
-	Reason                   string
+	// AuthorizedProblemIDs binds newly associated slugs to the IDs authorized by the API.
+	AuthorizedProblemIDs map[string]uuid.UUID
+	Reason               string
 }
 
 func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate) (Contest, error) {
@@ -448,6 +462,28 @@ func (s *Service) UpdateContest(actor, contestID uuid.UUID, update ContestUpdate
 			}
 			if update.ExpectedRevision != 0 && current.ConfigRevision != update.ExpectedRevision {
 				return ErrContestConfigConflict
+			}
+			if update.Problems != nil {
+				identities, ok := rows.identities.(transactionIdentities)
+				if !ok {
+					return ErrContestConfigConflict
+				}
+				var lockedRaw []byte
+				if err := identities.tx.QueryRow(`SELECT data FROM contest.contests WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, contestID.String()).Scan(&lockedRaw); err != nil {
+					return err
+				}
+				var locked Contest
+				if err := json.Unmarshal(lockedRaw, &locked); err != nil {
+					return err
+				}
+				if locked.ConfigRevision != current.ConfigRevision {
+					return ErrContestConfigConflict
+				}
+				current = &locked
+				rows.contests[contestID] = current
+				if err := verifyAuthorizedContestProblems(identities.tx, *update.Problems, current.Problems, update.AuthorizedProblemIDs); err != nil {
+					return err
+				}
 			}
 			before := contestConfig(*current)
 			dbResult0, dbResult1 = rows.UpdateContest(actor, contestID, update)

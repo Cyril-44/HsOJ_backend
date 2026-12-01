@@ -222,18 +222,22 @@ CREATE OR REPLACE TRIGGER immutable_file_objects BEFORE DELETE ON storage.files
 -- A problem's file space is versioned as a whole. Every request commits one
 -- immutable snapshot; chunks of one upload share an operation_id in the log.
 CREATE TABLE IF NOT EXISTS storage.problem_file_revisions (
- id uuid PRIMARY KEY, problem_slug text NOT NULL,
+ id uuid PRIMARY KEY, problem_id uuid NOT NULL, problem_slug text NOT NULL,
  revision_no bigint NOT NULL CHECK(revision_no > 0), operation_id uuid NOT NULL,
  action text NOT NULL CHECK(action IN ('upload','import','extract','move','delete','restore','baseline','mkdir','rename','copy')),
  actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  reason text NOT NULL DEFAULT '', restored_from uuid,
  file_count integer NOT NULL CHECK(file_count >= 0), changes jsonb NOT NULL CHECK(jsonb_typeof(changes)='array'),
- created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(problem_slug,revision_no)
+ created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE storage.problem_file_revisions DROP CONSTRAINT IF EXISTS problem_file_revisions_problem_slug_revision_no_key;
+ALTER TABLE storage.problem_file_revisions DROP CONSTRAINT IF EXISTS problem_file_revisions_problem_id_revision_no_key;
+ALTER TABLE storage.problem_file_revisions ADD CONSTRAINT problem_file_revisions_problem_id_revision_no_key UNIQUE(problem_id,revision_no);
 ALTER TABLE storage.problem_file_revisions DROP CONSTRAINT IF EXISTS problem_file_revisions_action_check;
 ALTER TABLE storage.problem_file_revisions ADD CONSTRAINT problem_file_revisions_action_check
  CHECK(action IN ('upload','import','extract','move','delete','restore','baseline','mkdir','rename','copy'));
-CREATE INDEX IF NOT EXISTS problem_file_operation ON storage.problem_file_revisions(problem_slug,operation_id,revision_no DESC);
+DROP INDEX IF EXISTS storage.problem_file_operation;
+CREATE INDEX problem_file_operation ON storage.problem_file_revisions(problem_id,operation_id,revision_no DESC);
 CREATE TABLE IF NOT EXISTS storage.problem_file_entries (
  revision_id uuid NOT NULL REFERENCES storage.problem_file_revisions(id) ON DELETE RESTRICT,
  file_id uuid NOT NULL REFERENCES storage.files(id) ON DELETE RESTRICT, path text NOT NULL,
@@ -296,6 +300,9 @@ CREATE TABLE problem.problems (
  current_revision_id uuid, published_revision_id uuid, acl_revision_id uuid,
  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, deleted_at timestamptz
 );
+ALTER TABLE storage.problem_file_revisions DROP CONSTRAINT IF EXISTS problem_file_revisions_problem_id_fkey;
+ALTER TABLE storage.problem_file_revisions ADD CONSTRAINT problem_file_revisions_problem_id_fkey
+ FOREIGN KEY(problem_id) REFERENCES problem.problems(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;
 CREATE TABLE problem.content_versions (
  id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id),
  data jsonb NOT NULL CHECK(jsonb_typeof(data)='object'), summary jsonb NOT NULL, UNIQUE(problem_id,id)
@@ -377,6 +384,9 @@ CREATE INDEX problem_acl_team ON problem.acl_entries(team_id,revision_id);
 CREATE INDEX problem_acl_history ON problem.acl_revisions(problem_id,revision_no DESC);
 CREATE INDEX team_member_user ON team.members(id,parent_id) WHERE deleted_at IS NULL;
 CREATE INDEX judge_submission_problem ON judge.submissions((data->'submission'->>'problemId'),id) WHERE deleted_at IS NULL;
+CREATE INDEX translate_tasks_problem_actor ON translate.tasks((data->'task'->>'problemId'),(data->'task'->>'actor')) WHERE deleted_at IS NULL;
+CREATE INDEX translate_tasks_active_problem_status ON translate.tasks((data->'task'->>'problemId'),(data->'task'->>'status'),id) WHERE deleted_at IS NULL AND data->'task'->>'status' IN ('pending','running');
+CREATE INDEX translate_tasks_active_legacy_slug ON translate.tasks((lower(data->'task'->>'problemSlug')),(data->'task'->>'status')) WHERE deleted_at IS NULL AND data->'task'->>'problemId' IS NULL AND data->'task'->>'status' IN ('pending','running');
 
 -- Problem sets keep immutable metadata snapshots and ordered immutable entries.
 CREATE TABLE problem.sets (

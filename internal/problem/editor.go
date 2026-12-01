@@ -30,8 +30,9 @@ type EditorTestdata struct {
 type EditorPatch struct {
 	ExpectedRevisions SectionVersions `json:"expectedRevisions"`
 	ProblemUpdate
-	Metadata *ProblemMetaUpdate `json:"metadata,omitempty"`
-	Testdata *EditorTestdata    `json:"testdata,omitempty"`
+	DefaultBranch *string            `json:"defaultBranch,omitempty"`
+	Metadata      *ProblemMetaUpdate `json:"metadata,omitempty"`
+	Testdata      *EditorTestdata    `json:"testdata,omitempty"`
 }
 
 type SectionVersions struct {
@@ -150,7 +151,7 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
 		return EditorAcknowledgement{}, ErrNotFound
 	}
-	touchesStatement := input.Branches != nil
+	touchesStatement := input.Branches != nil || input.DefaultBranch != nil
 	touchesConfig := input.TypeCode != nil || input.TypeConfig != nil || input.TimeLimitMS != nil || input.MemoryLimitKB != nil || input.Metadata != nil
 	touchesTestdata := input.Testdata != nil
 	versions := p.sectionVersions()
@@ -172,6 +173,36 @@ func (s *Service) PatchEditor(actor uuid.UUID, slug string, input EditorPatch) (
 	if input.Branches != nil || input.TypeCode != nil || input.TypeConfig != nil || input.TimeLimitMS != nil || input.MemoryLimitKB != nil {
 		if _, err := staged.UpdateProblem(actor, slug, input.ProblemUpdate); err != nil {
 			return EditorAcknowledgement{}, err
+		}
+	}
+	if input.DefaultBranch != nil {
+		// Branch replacement, when present, is applied above first. The target is
+		// an exact branch name from the resulting draft statement.
+		if !validBranch(*input.DefaultBranch) || strings.TrimSpace(*input.DefaultBranch) != *input.DefaultBranch {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		branches := work.Current().Branches
+		idx := -1
+		for i := range branches {
+			if branches[i].Branch == *input.DefaultBranch {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return EditorAcknowledgement{}, ErrInvalidInput
+		}
+		if idx != 0 {
+			ordered := cloneBranches(branches)
+			chosen := ordered[idx]
+			copy(ordered[1:idx+1], ordered[:idx])
+			ordered[0] = chosen
+			for revisionIndex := range work.revisions {
+				if work.revisions[revisionIndex].ID == work.CurrentRevisionID {
+					work.revisions[revisionIndex].Branches = ordered
+					break
+				}
+			}
 		}
 	}
 	dataChanged := false
