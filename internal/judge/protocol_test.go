@@ -377,3 +377,29 @@ func TestResultFromDeployedWorkerApplies(t *testing.T) {
 		t.Fatalf("status/memory aliasing broken: %+v", records[0])
 	}
 }
+
+func TestRunOnlyJobValidation(t *testing.T) {
+	job := baseJob()
+	job.Tests[0].Answer = ""
+	job.RunOnly = true
+	job.Config.Checker = nil
+	if err := job.Validate(); err != nil {
+		t.Fatalf("valid run-only job rejected: %v", err)
+	}
+
+	invalid := job
+	invalid.ProblemType = "interactive"
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("run-only interactive job was accepted")
+	}
+	invalid = job
+	invalid.Tests = append(invalid.Tests, Test{CaseID: uuid.NewString()})
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("multi-test run-only job was accepted")
+	}
+	invalid = job
+	invalid.Tests[0].Answer = answerID
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("run-only job with an answer was accepted")
+	}
+}

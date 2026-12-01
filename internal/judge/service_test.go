@@ -580,3 +580,53 @@ func TestSubmissionRecordsCodeBytes(t *testing.T) {
 		t.Fatalf("expected withheld source with codeBytes=%d, got source=%v codeBytes=%d", len(code), view.Source, view.CodeBytes)
 	}
 }
+
+func TestRunSampleExpectedOutputAndExecutionOnly(t *testing.T) {
+	service, _, _, ownerID, _, _, objects := newJudgeFixture(t)
+	for _, test := range []struct {
+		name     string
+		answer   *string
+		runOnly  bool
+		wantSize int64
+	}{
+		{name: "omitted", runOnly: true},
+		{name: "empty", answer: stringPointer(""), wantSize: 0},
+		{name: "nonempty", answer: stringPointer("expected\n"), wantSize: int64(len("expected\n"))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var jobs []Job
+			_, _, err := service.RunSample(context.Background(), SampleRunRequest{
+				Actor: ownerID, ProblemSlug: "judge-task", Language: "python/3",
+				Source: "print(1)", SampleInput: "input", ExpectedOutput: test.answer,
+			}, capturePublisher(&jobs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(jobs) != 1 || jobs[0].RunOnly != test.runOnly {
+				t.Fatalf("jobs=%+v", jobs)
+			}
+			job := jobs[0]
+			if job.ProblemType != "traditional" || len(job.Tests) != 1 {
+				t.Fatalf("unexpected job: %+v", job)
+			}
+			if test.answer == nil {
+				if job.Tests[0].Answer != "" || job.Config.Checker != nil {
+					t.Fatalf("execution-only job includes answer/checker: %+v", job)
+				}
+				return
+			}
+			if job.Tests[0].Answer == "" {
+				t.Fatal("expected answer reference")
+			}
+			object, ok := objects.Record(job.Tests[0].Answer)
+			if !ok || object.OwnerID != ownerID || object.Bytes != test.wantSize {
+				t.Fatalf("answer object = %+v, exists=%v", object, ok)
+			}
+			if job.Config.Checker == nil {
+				t.Fatal("answer-backed IDE run must use checker")
+			}
+		})
+	}
+}
+
+func stringPointer(value string) *string { return &value }

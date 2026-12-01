@@ -1353,6 +1353,11 @@ func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 		s.writeProblemError(w, r, err)
 		return
 	}
+	if r.URL.Query().Get("published") == "true" {
+		if published, ok := problem.PublishedDetail(detail); ok {
+			detail = published
+		}
+	}
 	if detail.CurrentRevision.TypeCode == "output_only" {
 		if data, err := s.problemService.LatestPublishedTestData(u.ID, detail.Slug); err == nil {
 			detail.SubmissionFiles, _ = problem.OutputFiles(data)
@@ -1930,9 +1935,9 @@ func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
 }
 
 // ideRun serves POST /problems/{slug}/ide/run: the online IDE compile-and-
-// run.  Body {language, source, input, expect?}; returns stdout/stderr plus
-// the input echoed back wrapped in TopCoder brace notation when it parses
-// as a flat list (unparseable inputs are returned verbatim).
+// run.  Body {language, source, input, expectedOutput?}; returns stdout/stderr plus
+// stdout formatted in TopCoder brace notation when it parses as a flat list
+// (unparseable output is returned verbatim).
 func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
 	if s.teamService.HasActiveContestProblem(u.ID, chi.URLParam(r, "slug"), time.Now().UTC()) {
@@ -1940,9 +1945,10 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Language string `json:"language"`
-		Source   string `json:"source"`
-		Input    string `json:"input"`
+		Language       string  `json:"language"`
+		Source         string  `json:"source"`
+		Input          string  `json:"input"`
+		ExpectedOutput *string `json:"expectedOutput"`
 	}
 	if decode(r, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "language, source and input are required", map[string]any{"fields": []string{"language", "source", "input"}, "reason": "format"})
@@ -1957,7 +1963,7 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID, runID, err := s.judgeService.RunSample(r.Context(), judge.SampleRunRequest{
 		Actor: u.ID, ProblemSlug: chi.URLParam(r, "slug"), Language: input.Language,
-		Source: input.Source, SampleInput: input.Input,
+		Source: input.Source, SampleInput: input.Input, ExpectedOutput: input.ExpectedOutput,
 	}, publisher)
 	if err != nil {
 		s.writeJudgeError(w, r, err)

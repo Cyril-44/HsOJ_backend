@@ -3716,15 +3716,17 @@ paths:
       schema:
         type: string
     get:
-      description: 'Editors receive their current draft. Other readers receive the last
-
-        published revision and its metadata, with only published history.
-
-        A problem that has never been published is visible to editors only.
-
-        '
+      description: 'Editors receive their current draft by default. With published=true, callers receive the published snapshot when one exists. Other readers receive the last published revision and its metadata, with only published history. A problem that has never been published is visible to editors only.'
       security:
       - bearerAuth: []
+      parameters:
+      - name: published
+        in: query
+        required: false
+        description: When true, return the published snapshot when one exists; otherwise editors receive their draft as usual.
+        schema:
+          type: boolean
+          default: false
       responses:
         '200':
           description: Problem detail and immutable revision history
@@ -4034,10 +4036,13 @@ paths:
     post:
       summary: Online IDE — compile and run one sample input synchronously
       description: |
-        Login required. Body {language, source, input}. The run is judged
-        like a single-test submission (per-problem language allow-list and
-        limits apply). The handler waits until the result arrives or the request
-        is cancelled, without a fixed evaluation timeout.
+        Login required. The run uses the per-problem language allow-list and
+        limits. For traditional problems, omitted or null expectedOutput runs
+        without a checker; an accepted verdict indicates successful execution and is not
+        a correctness judgment. A provided string, including an empty string, is
+        checked against that expected output. Interactive and communication
+        behavior is unchanged. The handler waits until the result arrives or
+        the request is cancelled, without a fixed evaluation timeout.
         `stdout` is echoed in TopCoder brace notation ({1,2,3}) when it
         parses as a flat token list; otherwise verbatim. stderr and
         compile errors are returned as-is.
@@ -4056,6 +4061,7 @@ paths:
                 language: {type: string}
                 source: {type: string, maxLength: 1048576}
                 input: {type: string}
+                expectedOutput: {type: string, nullable: true, description: Omit or null for execution-only traditional runs; an explicit empty string is a zero-byte expected answer. Only supported for traditional problems.}
       responses:
         "200":
           description: Sample run outcome (verdict/stdout/stderr/compileError)

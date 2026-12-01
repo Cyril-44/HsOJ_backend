@@ -1704,7 +1704,7 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 	if (job.ProblemType == "interactive" || job.ProblemType == "communication") && config.ScoreMax > 0 {
 		job.Config.Judge = &JudgeOptions{ScoreMax: config.ScoreMax}
 	}
-	if job.ProblemType == "traditional" || job.ProblemType == "output_only" || job.ProblemType == "interactive" && config.Checker != nil {
+	if (job.ProblemType == "traditional" && !job.RunOnly) || job.ProblemType == "output_only" || job.ProblemType == "interactive" && config.Checker != nil {
 		checker := &CheckerConfig{Kind: "default"}
 		if config.Checker != nil && config.Checker.Kind != "" {
 			checker.Kind = config.Checker.Kind
@@ -1880,11 +1880,12 @@ func assetPresent(asset problem.Asset) bool {
 // SampleRunRequest is one online-IDE run: user source plus the sample
 // inputs of one problem (the caller materializes them).
 type SampleRunRequest struct {
-	Actor       uuid.UUID
-	ProblemSlug string
-	Language    string
-	Source      string
-	SampleInput string
+	Actor          uuid.UUID
+	ProblemSlug    string
+	Language       string
+	Source         string
+	SampleInput    string
+	ExpectedOutput *string
 }
 
 // RunSample builds a single-test job for the online IDE and publishes it.
@@ -1918,6 +1919,9 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	if _, allowed := problem.FindProblemLanguage(detail.Languages, language); !allowed {
 		return "", "", ErrUnsupportedLanguage
 	}
+	if req.ExpectedOutput != nil && detail.CurrentRevision.TypeCode != "traditional" {
+		return "", "", ErrInvalidSubmission
+	}
 	objects, storage, err := s.objectPipeline()
 	if err != nil {
 		return "", "", err
@@ -1937,6 +1941,9 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 		},
 	}
 	job.Tests = []Test{{CaseID: caseID}}
+	if job.ProblemType == "traditional" && req.ExpectedOutput == nil {
+		job.RunOnly = true
+	}
 	_, sampleOptions := resolveLanguageOptions(detail.Languages, language)
 	// The worker language table is keyed by bare slug ("cpp"); the user-facing
 	// reference ("cpp/11") must be wired down before Validate.
@@ -1957,6 +1964,13 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 		return "", "", err
 	}
 	job.Tests[0].Input = inputID
+	if job.ProblemType == "traditional" && req.ExpectedOutput != nil {
+		answerID, err := m.text(ctx, *req.ExpectedOutput, "answer", "text/plain; charset=utf-8")
+		if err != nil {
+			return "", "", err
+		}
+		job.Tests[0].Answer = answerID
+	}
 	if detail.CurrentRevision.TypeConfig != nil {
 		judgeConfig, err := problem.ParseJudgeConfig(detail.CurrentRevision.TypeConfig)
 		if err == nil {

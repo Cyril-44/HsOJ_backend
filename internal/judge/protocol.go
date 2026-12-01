@@ -199,6 +199,7 @@ type Job struct {
 	SubmissionID string `json:"submission_id"`
 	RunID        string `json:"run_id"`
 	Attempt      int    `json:"attempt"`
+	RunOnly      bool   `json:"run_only,omitempty"`
 	ProblemID    string `json:"problem_id"`
 	ProblemType  string `json:"problem_type"` // traditional|interactive|communication|output_only
 	Language     string `json:"language"`     // go | cpp | c | python | java | pascal
@@ -303,6 +304,11 @@ func (j Job) Validate() error {
 	}
 	if j.Attempt < 1 {
 		return errors.New("attempt must be positive")
+	}
+	if j.RunOnly {
+		if j.ProblemType != "traditional" || len(j.Tests) != 1 || j.Tests[0].Answer != "" {
+			return errors.New("run_only is only valid for one traditional test without an answer")
+		}
 	}
 	if !ProblemTypes[j.ProblemType] {
 		return fmt.Errorf("problem_type %q is not one of traditional/interactive/communication/output_only", j.ProblemType)

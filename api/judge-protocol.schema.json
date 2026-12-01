@@ -385,6 +385,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "run_only": {
+          "type": "boolean",
+          "description": "Execution-only traditional job; valid only with exactly one test and no answer reference."
+        },
         "problem_id": {
           "$ref": "#/definitions/safe_id"
         },
