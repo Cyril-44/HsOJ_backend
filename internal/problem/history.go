@@ -309,6 +309,158 @@ func (s *Service) SectionHistoryDetail(actor uuid.UUID, slug, section string, id
 	return SectionRevision{}, ErrNotFound
 }
 
+// TestdataManifestSnapshots holds the immutable before/after file manifest IDs
+// and originating file operation metadata for one testdata section revision.
+type TestdataManifestSnapshots struct {
+	AfterManifestID  uuid.UUID
+	BeforeManifestID uuid.UUID
+	OperationID      uuid.UUID
+	Action           string
+}
+
+func parseTestdataManifestID(raw json.RawMessage) uuid.UUID {
+	if len(raw) == 0 {
+		return uuid.Nil
+	}
+	var payload struct {
+		FileManifestID uuid.UUID `json:"fileManifestId"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return uuid.Nil
+	}
+	return payload.FileManifestID
+}
+
+// TestdataSectionManifests resolves the before/after immutable file manifests
+// associated with one testdata section revision.
+func (s *Service) TestdataSectionManifests(actor uuid.UUID, slug string, id uuid.UUID) (TestdataManifestSnapshots, error) {
+	if id == uuid.Nil {
+		return TestdataManifestSnapshots{}, ErrInvalidInput
+	}
+	if s.db != nil {
+		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return TestdataManifestSnapshots{}, err
+		}
+		defer tx.Rollback()
+		if !s.CanInTransaction(tx, actor, slug, PermissionEdit) {
+			return TestdataManifestSnapshots{}, ErrNotFound
+		}
+		var problemID, sourceID uuid.UUID
+		var version int
+		var raw []byte
+		err = tx.QueryRow(`SELECT p.id,h.revision_no,COALESCE(h.source_revision_id,'`+zeroID+`'),h.data FROM problem.section_revisions h JOIN problem.problems p ON p.id=h.problem_id WHERE p.slug=$1 AND p.deleted_at IS NULL AND h.section='testdata' AND h.id=$2`, slug, id).Scan(&problemID, &version, &sourceID, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TestdataManifestSnapshots{}, ErrNotFound
+		}
+		if err != nil {
+			return TestdataManifestSnapshots{}, err
+		}
+		out := TestdataManifestSnapshots{
+			AfterManifestID: parseTestdataManifestID(raw),
+		}
+		var sourceManifest uuid.UUID
+		if sourceID != uuid.Nil {
+			err = tx.QueryRow(`SELECT COALESCE(file_manifest_id,'`+zeroID+`'),COALESCE(operation_id,'`+zeroID+`'),action FROM problem.revisions WHERE problem_id=$1 AND id=$2`, problemID, sourceID).Scan(&sourceManifest, &out.OperationID, &out.Action)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return TestdataManifestSnapshots{}, err
+			}
+			if out.AfterManifestID == uuid.Nil {
+				out.AfterManifestID = sourceManifest
+			}
+		}
+		if strings.HasPrefix(out.Action, "files_") && out.OperationID != uuid.Nil {
+			err = tx.QueryRow(`SELECT COALESCE((SELECT file_manifest_id FROM problem.revisions WHERE problem_id=$1 AND revision_no<(SELECT min(revision_no) FROM problem.revisions WHERE problem_id=$1 AND operation_id=$2) ORDER BY revision_no DESC LIMIT 1),'`+zeroID+`')`, problemID, out.OperationID).Scan(&out.BeforeManifestID)
+			if err != nil {
+				return TestdataManifestSnapshots{}, err
+			}
+		} else {
+			var priorRaw []byte
+			err = tx.QueryRow(`SELECT data FROM problem.section_revisions WHERE problem_id=$1 AND section='testdata' AND revision_no<$2 ORDER BY revision_no DESC LIMIT 1`, problemID, version).Scan(&priorRaw)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return TestdataManifestSnapshots{}, err
+			}
+			if err == nil {
+				out.BeforeManifestID = parseTestdataManifestID(priorRaw)
+			}
+		}
+		return out, tx.Commit()
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.problemBySlugLocked(slug)
+	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionEdit) {
+		return TestdataManifestSnapshots{}, ErrNotFound
+	}
+	var target *SectionRevision
+	var prior *SectionRevision
+	for i := range p.sectionHistory {
+		item := p.sectionHistory[i]
+		if item.Section != "testdata" {
+			continue
+		}
+		if item.ID == id {
+			copyItem := item
+			target = &copyItem
+			continue
+		}
+		if target == nil || item.Version < target.Version {
+			if prior == nil || item.Version > prior.Version {
+				copyItem := item
+				prior = &copyItem
+			}
+		}
+	}
+	if target == nil {
+		return TestdataManifestSnapshots{}, ErrNotFound
+	}
+	// Ensure prior actually has version < target.Version even if sectionHistory wasn't strictly sorted.
+	prior = nil
+	for i := range p.sectionHistory {
+		item := p.sectionHistory[i]
+		if item.Section == "testdata" && item.Version < target.Version {
+			if prior == nil || item.Version > prior.Version {
+				copyItem := item
+				prior = &copyItem
+			}
+		}
+	}
+	out := TestdataManifestSnapshots{
+		AfterManifestID: parseTestdataManifestID(target.Data),
+	}
+	if target.SourceRevisionID != uuid.Nil {
+		for _, rev := range p.revisions {
+			if rev.ID == target.SourceRevisionID {
+				out.Action = rev.Action
+				out.OperationID = rev.OperationID
+				if out.AfterManifestID == uuid.Nil {
+					out.AfterManifestID = rev.FileManifestID
+				}
+				break
+			}
+		}
+	}
+	if strings.HasPrefix(out.Action, "files_") && out.OperationID != uuid.Nil {
+		first := -1
+		for _, rev := range p.revisions {
+			if rev.OperationID == out.OperationID && (first < 0 || rev.RevisionNo < first) {
+				first = rev.RevisionNo
+			}
+		}
+		bestNo := 0
+		for _, rev := range p.revisions {
+			if rev.RevisionNo < first && rev.RevisionNo > bestNo {
+				bestNo = rev.RevisionNo
+				out.BeforeManifestID = rev.FileManifestID
+			}
+		}
+	} else if prior != nil {
+		out.BeforeManifestID = parseTestdataManifestID(prior.Data)
+	}
+	return out, nil
+}
+
 func (s *Service) RestoreSection(actor uuid.UUID, slug, section string, id uuid.UUID, expected int, reason string) (EditorAcknowledgement, error) {
 	if !validDraftSection(section) || expected < 0 || !validRevisionReason(reason) {
 		return EditorAcknowledgement{}, ErrInvalidInput
