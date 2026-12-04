@@ -9,16 +9,18 @@ import (
 
 type fakeIdentities struct {
 	users  map[uuid.UUID]string
+	roles  map[uuid.UUID]string
 	admins map[uuid.UUID]bool
 }
 
 func newFakeIdentities() *fakeIdentities {
-	return &fakeIdentities{users: map[uuid.UUID]string{}, admins: map[uuid.UUID]bool{}}
+	return &fakeIdentities{users: map[uuid.UUID]string{}, roles: map[uuid.UUID]string{}, admins: map[uuid.UUID]bool{}}
 }
 
 func (f *fakeIdentities) add(name string) uuid.UUID {
 	id := uuid.New()
 	f.users[id] = name
+	f.roles[id] = "user"
 	return id
 }
 
@@ -28,6 +30,66 @@ func (f *fakeIdentities) IsActiveUser(id uuid.UUID) bool {
 	return ok
 }
 func (f *fakeIdentities) DisplayName(id uuid.UUID) string { return f.users[id] }
+func (f *fakeIdentities) Role(id uuid.UUID) string        { return f.roles[id] }
+
+func TestCatalogViewSiteGrants(t *testing.T) {
+	service, identities, team, owner, _, _, ordinary := newTeamFixture(t)
+	platformAdmin := identities.add("platform")
+	identities.admins[platformAdmin] = true
+	identities.roles[platformAdmin] = "admin"
+	moderator := identities.add("moderator")
+	identities.roles[moderator] = "moderator"
+
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Allow: []string{"problem.view_all"}}, {UserID: moderator, Allow: []string{"contest.view_all"}}}, "grant catalog reads"); err != nil {
+		t.Fatal(err)
+	}
+	if !service.CanViewCatalog(ordinary, PermProblemViewAll) || service.CanViewCatalog(ordinary, PermContestViewAll) {
+		t.Fatal("problem grant must enable only the problem catalog")
+	}
+	if !service.CanViewCatalog(moderator, PermContestViewAll) {
+		t.Fatal("moderator contest grant must enable the contest catalog")
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Deny: []string{"problem.view_all"}}}, "deny catalog read"); err != nil {
+		t.Fatal(err)
+	}
+	if service.CanViewCatalog(ordinary, PermProblemViewAll) {
+		t.Fatal("site deny must override an earlier site allow")
+	}
+	if !service.CanViewCatalog(platformAdmin, PermProblemViewAll) {
+		t.Fatal("active platform administrator should have implicit catalog access")
+	}
+	service.siteOverrides[platformAdmin] = Override{Deny: PermProblemViewAll}
+	if !service.CanViewCatalog(platformAdmin, PermProblemViewAll) {
+		t.Fatal("catalog visibility must preserve the administrator baseline")
+	}
+	for _, update := range []BatchPermissionUpdate{
+		{UserID: ordinary, Allow: []string{"problem.view_all"}},
+		{UserID: ordinary, Deny: []string{"contest.view_all"}},
+		{UserID: ordinary, Clear: []string{"problem.view_all"}},
+	} {
+		if _, err := service.BatchUpdatePermissions(owner, team.ID, "team", []BatchPermissionUpdate{update}, "reject catalog team grant"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("team-scoped catalog permission must fail: %v", err)
+		}
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: platformAdmin, Allow: []string{"problem.view_all"}}}, "reject platform admin target"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("platform admin must not receive catalog grant: %v", err)
+	}
+	if decision := service.Authorize(ordinary, team.ID, PermProblemViewAll); decision.Allowed || decision.Reason != "site_catalog_only" {
+		t.Fatalf("catalog grant must not authorize team scope: %+v", decision)
+	}
+	service.globalOverrides[ordinary] = Override{Allow: PermProblemViewAll | PermContestViewAll}
+	teamExplicit, teamEffective, err := service.PermissionSettingsForUsers(t.Context(), team.ID, []uuid.UUID{ordinary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, permissions := range [][]string{teamExplicit[ordinary].AllowPermissions, teamExplicit[ordinary].DenyPermissions, teamEffective[ordinary]} {
+		for _, code := range permissions {
+			if code == "problem.view_all" || code == "contest.view_all" {
+				t.Fatalf("site catalog permission must not be exposed as team permission: %v", permissions)
+			}
+		}
+	}
+}
 
 func newTeamFixture(t *testing.T) (*Service, *fakeIdentities, Team, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID) {
 	t.Helper()

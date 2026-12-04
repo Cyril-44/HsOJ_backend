@@ -121,7 +121,7 @@ func TestSQLWorkspaceDirectoryScale(t *testing.T) {
 	if os.Getenv("UNIFIED_MODEL_BENCH") == "1" && (durations[28] > 100*time.Millisecond || editorTimes[28] > 100*time.Millisecond) {
 		t.Fatal("same-host P95 target exceeded")
 	}
-	query, args, err := service.directoryVisible(reader.ID, filter, "")
+	query, args, err := service.directoryVisible(reader.ID, filter, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

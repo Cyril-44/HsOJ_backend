@@ -1300,7 +1300,7 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	// Offset pagination: one page per request (the catalog is growing into
 	// the thousands; the client no longer pulls the whole list).
 	page, pageSize := parsePageParams(r, 50, 100)
-	pageItems, total, err := s.problemService.ListProblemPage(u.ID, filter, page, pageSize)
+	pageItems, total, err := s.problemService.ListProblemPageCatalog(u.ID, filter, page, pageSize)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1356,7 +1356,7 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	detail, err := s.problemService.ReaderProblem(u.ID, chi.URLParam(r, "slug"))
+	detail, err := s.problemService.CatalogReaderProblem(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	teamModel "hsoj/internal/team"
 )
 
 func (s *Service) databaseBanks() ([]Bank, error) {
@@ -124,7 +125,15 @@ func directoryCandidates(f ListFilter, slug string) directoryQuery {
 // One SQL authority for directories, details, editor bootstrap and explicit
 // denial checks. Matching membership is evaluated in this statement's snapshot.
 func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []any) {
+	return s.directoryRightsCatalog(actor, q, false)
+}
+
+func (s *Service) directoryRightsCatalog(actor uuid.UUID, q directoryQuery, catalog bool) (string, []any) {
 	who := q.param(actor)
+	catalogColumn := ""
+	if catalog {
+		catalogColumn = "," + teamModel.CatalogViewSQL("(SELECT id FROM viewer)", teamModel.PermProblemViewAll) + " catalog_view"
+	}
 	prefix := `WITH viewer AS (SELECT ` + who + `::uuid id,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active) active,EXISTS(SELECT 1 FROM auth.users WHERE id=` + who + ` AND is_active AND role='admin') admin),
 	 viewer_roles AS MATERIALIZED(SELECT m.parent_id team_id,m.data#>>'{}' role FROM team.members m JOIN team.teams t ON t.id=m.parent_id AND t.deleted_at IS NULL CROSS JOIN viewer v WHERE m.id=v.id::text AND m.deleted_at IS NULL AND v.active AND NOT EXISTS(SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)),
  candidates AS NOT MATERIALIZED (SELECT p.* FROM problem.problems p WHERE ` + strings.Join(q.where, " AND ") + `),
@@ -135,6 +144,7 @@ func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []
  (v.active AND NOT(v.admin OR p.owner_id=v.id) AND COALESCE(g.view_deny,false)) explicitly_denied,
  COALESCE(g.shared,false) shared,
  COALESCE(g.site_allow,false) AND NOT COALESCE(g.site_deny,false) sitewide,COALESCE(g.site_deny,false) site_denied
+	` + catalogColumn + `
  FROM candidates p CROSS JOIN viewer v
  LEFT JOIN LATERAL(SELECT
  bool_or(a.effect='allow') view_allow,bool_or(a.effect='allow' AND a.permission='edit') edit_allow,
@@ -147,18 +157,26 @@ func (s *Service) directoryRights(actor uuid.UUID, q directoryQuery) (string, []
 	 (a.user_id=v.id OR a.sitewide OR m.team_id IS NOT NULL AND(cardinality(a.team_roles)=0 OR m.role=ANY(a.team_roles))))g ON true)`
 	return prefix, q.args
 }
-func (s *Service) directoryVisible(actor uuid.UUID, f ListFilter, slug string) (string, []any, error) {
+func (s *Service) directoryVisible(actor uuid.UUID, f ListFilter, slug string, catalog bool) (string, []any, error) {
 	q := directoryCandidates(f, slug)
-	prefix, args := s.directoryRights(actor, q)
+	prefix, args := s.directoryRightsCatalog(actor, q, catalog)
 	q.args = args
-	prefix += `, selected AS NOT MATERIALIZED(SELECT p.*,CASE WHEN p.can_edit THEN p.current_revision_id ELSE p.published_revision_id END revision_id FROM rights p WHERE p.can_view), visible AS NOT MATERIALIZED(SELECT p.* FROM selected p`
+	canView := "p.can_view"
+	if catalog {
+		canView = "(p.can_view OR p.catalog_view)"
+	}
+	prefix += `, selected AS NOT MATERIALIZED(SELECT p.*,CASE WHEN p.can_edit THEN p.current_revision_id ELSE p.published_revision_id END revision_id FROM rights p WHERE ` + canView + `), visible AS NOT MATERIALIZED(SELECT p.* FROM selected p`
 	if f.Q != "" || f.Difficulty != 0 || len(f.Tags) > 0 {
 		prefix += ` JOIN problem.revisions r ON r.id=p.revision_id JOIN problem.content_versions c ON c.id=r.content_id`
 	}
 	prefix += ` WHERE p.revision_id IS NOT NULL`
 	if slug == "" {
 		scope := q.param(f.Scope)
-		prefix += ` AND (` + scope + `='all' OR ` + scope + `='owned' AND p.owner_id=` + q.param(actor) + ` OR ` + scope + `='shared' AND p.shared AND p.owner_id<>` + q.param(actor) + ` OR ` + scope + `='public' AND p.sitewide OR ` + scope + `='' AND (p.admin OR p.sitewide))`
+		defaultScope := `(p.admin OR p.sitewide)`
+		if catalog {
+			defaultScope = `(p.admin OR p.sitewide OR p.catalog_view)`
+		}
+		prefix += ` AND (` + scope + `='all' OR ` + scope + `='owned' AND p.owner_id=` + q.param(actor) + ` OR ` + scope + `='shared' AND p.shared AND p.owner_id<>` + q.param(actor) + ` OR ` + scope + `='public' AND p.sitewide OR ` + scope + `='' AND ` + defaultScope + `)`
 	}
 	if f.Q != "" {
 		v := q.param(strings.ToLower(strings.TrimSpace(f.Q)))
@@ -291,12 +309,16 @@ func summaryDocument(d contentDocument) contentDocument {
 	return d
 }
 func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
+	return s.databaseProblemPageWithCatalog(actor, f, page, pageSize, false)
+}
+
+func (s *Service) databaseProblemPageWithCatalog(actor uuid.UUID, f ListFilter, page, pageSize int, catalog bool) ([]ProblemSummary, int, error) {
 	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, 0, err
 	}
 	defer tx.Rollback()
-	items, total, err := s.databaseProblemPageTx(context.Background(), tx, actor, f, page, pageSize)
+	items, total, err := s.databaseProblemPageTxCatalog(context.Background(), tx, actor, f, page, pageSize, catalog)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -307,7 +329,11 @@ func (s *Service) databaseProblemPage(actor uuid.UUID, f ListFilter, page, pageS
 }
 
 func (s *Service) databaseProblemPageTx(ctx context.Context, tx *sql.Tx, actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
-	prefix, args, err := s.directoryVisible(actor, f, "")
+	return s.databaseProblemPageTxCatalog(ctx, tx, actor, f, page, pageSize, false)
+}
+
+func (s *Service) databaseProblemPageTxCatalog(ctx context.Context, tx *sql.Tx, actor uuid.UUID, f ListFilter, page, pageSize int, catalog bool) ([]ProblemSummary, int, error) {
+	prefix, args, err := s.directoryVisible(actor, f, "", catalog)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -408,6 +434,19 @@ func (s *Service) ListProblemPage(actor uuid.UUID, f ListFilter, page, pageSize 
 		return s.databaseProblemPage(actor, f, page, pageSize)
 	}
 	all := s.ListProblems(actor, f)
+	total := len(all)
+	start := min((page-1)*pageSize, total)
+	return all[start:min(start+pageSize, total)], total, nil
+}
+
+// ListProblemPageCatalog is the paged directory counterpart for actors with
+// the site catalog-view permission. SQL visibility and permission facts are
+// evaluated in the same repeatable-read snapshot.
+func (s *Service) ListProblemPageCatalog(actor uuid.UUID, f ListFilter, page, pageSize int) ([]ProblemSummary, int, error) {
+	if s.db != nil {
+		return s.databaseProblemPageWithCatalog(actor, f, page, pageSize, true)
+	}
+	all := s.listProblems(actor, true, f)
 	total := len(all)
 	start := min((page-1)*pageSize, total)
 	return all[start:min(start+pageSize, total)], total, nil

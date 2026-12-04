@@ -2635,7 +2635,7 @@ paths:
   /contests:
     get:
       summary: List contests visible to the caller
-      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. Supports q/sort/order/limit/cursor and an optional teamId filter.
+      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. An active caller with contest.view_all can browse the full global catalog. Supports q/sort/order/limit/cursor and an optional teamId filter.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/DirectoryPage'}
@@ -2702,7 +2702,7 @@ paths:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Contest detail behind the current contest ACL
-      description: Includes current per-viewer permissions. Linked problem metadata stays hidden before the contest ends until scoped statement access is available; after the end it is included for visible viewers, while statement access remains governed by the contest problem endpoint.
+      description: Includes current per-viewer permissions. contest.view_all grants catalog visibility only and does not bypass contest resource ACLs. Observers whose only access is contest.view_all see the contest overview only; linked problems remain hidden at all times. Other visible viewers receive linked problem metadata only when their scoped statement access allows it, and statement access remains governed by the contest problem endpoint.
       security: [{bearerAuth: []}]
       responses:
         "200":
@@ -3493,8 +3493,8 @@ paths:
     get:
       summary: List visible problems with domain/owner filters
       description: SQL applies ACL, scope, author, recipient domain, bank, search, metadata filters, sorting and pagination
-        before returning one page. Default scope is public for users and all for administrators. Non-administrator
-        all still enforces access. Domain filters match domain ACL recipients, not ownership.
+        before returning one page. Default scope is public for users and all for administrators and callers with problem.view_all. Non-administrator
+        all includes problems visible through contained ACL access and published catalog visibility; draft reads still require editor rights. Domain filters match domain ACL recipients, not ownership.
       security:
       - bearerAuth: []
       parameters:
@@ -3716,7 +3716,7 @@ paths:
       schema:
         type: string
     get:
-      description: 'Editors receive their current draft by default. With published=true, callers receive the published snapshot when one exists. Other readers receive the last published revision and its metadata, with only published history. A problem that has never been published is visible to editors only.'
+      description: 'Editors receive their current draft by default. With published=true, callers receive the published snapshot when one exists. Other readers receive the last published revision and its metadata, with only published history. problem.view_all grants access to published statement details, but adds no draft or view-history access. A problem that has never been published is visible to editors only.'
       security:
       - bearerAuth: []
       parameters:
@@ -10679,10 +10679,12 @@ components:
         error: {nullable: true}
     PermissionCode:
       type: string
-      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. Problem viewing, editing and ACL management use resource ACL decisions.
+      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. The problem.view_all and contest.view_all codes are site-wide read-only catalog grants assignable by platform administrators to active ordinary users and moderators. Problem editing and ACL management use resource ACL decisions.
       enum:
         [problem.create,
+         problem.view_all,
          contest.create,
+         contest.view_all,
          discussion.view, discussion.create, discussion.reply, discussion.moderate,
          blog.view, blog.create, blog.comment, blog.moderate,
          submission.create, team.join, domain.manage,

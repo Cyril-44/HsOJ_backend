@@ -12,9 +12,13 @@ import (
 type workspaceIdentities struct {
 	admin       uuid.UUID
 	memberships map[uuid.UUID]map[uuid.UUID]teamModel.Role
+	catalog     map[uuid.UUID]bool
 }
 
 func (i *workspaceIdentities) IsAdmin(id uuid.UUID) bool { return id == i.admin }
+func (i *workspaceIdentities) CanViewCatalog(id uuid.UUID, permission teamModel.Permission) bool {
+	return permission == teamModel.PermProblemViewAll && i.catalog[id]
+}
 func (i *workspaceIdentities) TeamIDsForUser(id uuid.UUID) []uuid.UUID {
 	out := []uuid.UUID{}
 	for group := range i.memberships[id] {
@@ -28,7 +32,7 @@ func (i *workspaceIdentities) TeamRolesForUser(id uuid.UUID) map[uuid.UUID]teamM
 func workspaceFixture(t *testing.T) (*Service, *workspaceIdentities, uuid.UUID, uuid.UUID, string) {
 	t.Helper()
 	owner, reader := uuid.New(), uuid.New()
-	identities := &workspaceIdentities{uuid.New(), map[uuid.UUID]map[uuid.UUID]teamModel.Role{}}
+	identities := &workspaceIdentities{uuid.New(), map[uuid.UUID]map[uuid.UUID]teamModel.Role{}, nil}
 	s := NewService(identities)
 	p, err := s.CreateProblem(owner, ProblemInput{Slug: "workspace", TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Original", Statement: "old"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
 	if err != nil {
@@ -113,6 +117,54 @@ func TestWorkspaceAtomicPublicationAndRestore(t *testing.T) {
 	}
 	if _, err := s.LatestPublishedTestData(reader, slug); !errors.Is(err, ErrNotFound) {
 		t.Fatal("empty restored dataset fell back to an older published dataset")
+	}
+}
+
+func TestCatalogProblemReadIsPublishedOnlyAndRevocable(t *testing.T) {
+	owner, viewer := uuid.New(), uuid.New()
+	identities := &workspaceIdentities{admin: uuid.New(), memberships: map[uuid.UUID]map[uuid.UUID]teamModel.Role{}, catalog: map[uuid.UUID]bool{viewer: true}}
+	s := NewService(identities)
+	private, err := s.CreateProblem(owner, ProblemInput{Slug: "catalog-private", TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Private Published"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishStatement(s, owner, private.Slug, private.CurrentRevisionID, "publish private problem"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grantProblem(s, owner, private.Slug, GrantInput{Subject: SubjectUser, SubjectID: viewer, Permission: PermissionView, Effect: EffectDeny, Reason: "explicit denial"}); err != nil {
+		t.Fatal(err)
+	}
+	draft, err := s.CreateProblem(owner, ProblemInput{Slug: "catalog-draft", TypeCode: "traditional", Branches: []LocalizedContent{{Branch: "Default", Title: "Draft Only"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, total, err := s.ListProblemPageCatalog(viewer, ListFilter{}, 1, 20)
+	if err != nil || total != 1 || len(items) != 1 || items[0].Slug != private.Slug {
+		t.Fatalf("catalog page=%+v total=%d err=%v", items, total, err)
+	}
+	items, total, err = s.ListProblemPageCatalog(viewer, ListFilter{Scope: "public"}, 1, 20)
+	if err != nil || total != 0 || len(items) != 0 {
+		t.Fatalf("explicit public scope was broadened: %+v total=%d err=%v", items, total, err)
+	}
+	if _, err := s.CatalogReaderProblem(viewer, private.Slug); err != nil {
+		t.Fatalf("catalog view did not override explicit problem denial: %v", err)
+	}
+	if _, err := s.CatalogReaderProblem(viewer, draft.Slug); err != ErrNotFound {
+		t.Fatalf("catalog view exposed unpublished problem: %v", err)
+	}
+	if s.Can(viewer, private.Slug, PermissionView) {
+		t.Fatal("catalog permission leaked into the ordinary problem ACL")
+	}
+	if _, err := s.ReaderProblem(viewer, private.Slug); err != ErrNotFound {
+		t.Fatalf("ordinary reader bypassed explicit problem denial: %v", err)
+	}
+	identities.catalog[viewer] = false
+	if _, err := s.CatalogReaderProblem(viewer, private.Slug); err != ErrNotFound {
+		t.Fatalf("revoked catalog permission remained effective: %v", err)
+	}
+	items, total, err = s.ListProblemPageCatalog(viewer, ListFilter{}, 1, 20)
+	if err != nil || total != 0 || len(items) != 0 {
+		t.Fatalf("revoked catalog page=%+v total=%d err=%v", items, total, err)
 	}
 }
 func TestWorkspaceACLPrecedenceAndDynamicRoles(t *testing.T) {

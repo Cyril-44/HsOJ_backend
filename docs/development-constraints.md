@@ -346,6 +346,16 @@ change.
     existing overrides remain recorded and become effective again if the
     account later resumes the moderator role.
 
+    `problem.view_all` and `contest.view_all` are independent, read-only
+    site grants. Platform administrators may assign or clear them for active
+    ordinary users and moderators through the existing site permission batch
+    operation; team-scoped allow, deny, and clear requests reject both codes.
+    They are not administrator capabilities and never grant edit, submission,
+    ACL-management, or team-management authority. Catalog reads use the
+    active-account gate, site-over-global override precedence, and deny
+    semantics; current platform administrators retain the existing implicit
+    site permission baseline.
+
     Platform account role updates accept only `user` or `moderator`; they cannot
     assign `admin`. Existing administrators may be demoted. Role changes remain
     administrator-only. `admin.users.manage` permits a moderator to list only

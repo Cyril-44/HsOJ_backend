@@ -130,7 +130,7 @@ func (s *Server) serveStatementAttachment(w http.ResponseWriter, r *http.Request
 func (s *Server) problemStatementAttachmentDownload(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	slug := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "slug")))
-	detail, err := s.problemService.ReaderProblem(actor.ID, slug)
+	detail, err := s.problemService.CatalogReaderProblem(actor.ID, slug)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return

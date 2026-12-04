@@ -700,8 +700,16 @@ type ListFilter struct {
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
+	return s.listProblems(actor, false, filter...)
+}
+
+func (s *Service) listProblems(actor uuid.UUID, catalog bool, filter ...ListFilter) []ProblemSummary {
 	if s.db != nil {
-		items, err := s.databaseProblemDirectory(actor, filter...)
+		var f ListFilter
+		if len(filter) != 0 {
+			f = filter[0]
+		}
+		items, _, err := s.databaseProblemPageWithCatalog(actor, f, 1, 0, catalog)
 		if err != nil {
 			panic(err)
 		}
@@ -711,6 +719,10 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 	var f ListFilter
 	if len(filter) != 0 {
 		f = filter[0]
+	}
+	catalogAllowed := catalog && s.canViewCatalog(actor)
+	if f.Scope == "" && catalogAllowed {
+		f.Scope = "all"
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -747,7 +759,7 @@ func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemS
 		if !problemMatchesSearch(p, f) {
 			continue
 		}
-		visible := s.canReadLocked(actor, p)
+		visible := s.canReadLocked(actor, p) || catalogAllowed
 		if visible {
 			summary := s.summaryLocked(p)
 			if !s.canLocked(actor, p, PermissionEdit) {
@@ -974,26 +986,46 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 // wrap assets never leave the service for readers).  Internal pipelines
 // (judge, grants) keep using Problem for the full configuration.
 func (s *Service) ReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	return s.readerProblem(actor, slug, false)
+}
+
+func (s *Service) readerProblem(actor uuid.UUID, slug string, allowCatalog bool) (ProblemDetail, error) {
 	if s.db != nil {
-		var dbResult0 ProblemDetail
-		var dbResult1 error
-		databaseError := s.runDatabase(slug, actor, false, "ReaderProblem", "", func(rows *Service) error {
-			dbResult0, dbResult1 = rows.ReaderProblem(actor, slug)
-			return dbResult1
-		})
-		if databaseError != nil {
-			return dbResult0, databaseError
+		var result ProblemDetail
+		action := "ReaderProblem"
+		if allowCatalog {
+			action = "CatalogReaderProblem"
 		}
-		return dbResult0, dbResult1
+		err := s.runDatabase(slug, actor, false, action, "", func(rows *Service) error {
+			var innerErr error
+			result, innerErr = rows.readerProblem(actor, slug, allowCatalog)
+			return innerErr
+		})
+		return result, err
 	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || !s.canReadLocked(actor, p) {
+	if p == nil || p.DeletedAt != nil || s.readerRevisionLocked(actor, p) == nil ||
+		(!s.canReadLocked(actor, p) && !(allowCatalog && s.canViewCatalog(actor))) {
 		return ProblemDetail{}, ErrNotFound
 	}
 	return s.readerDetailLocked(actor, p), nil
+}
+
+// CatalogReaderProblem is the published-only reader path for an actor with
+// the site catalog-view entitlement. It never grants access to draft content;
+// all other problem operations continue to use the ordinary ACL checks.
+func (s *Service) CatalogReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
+	return s.readerProblem(actor, slug, true)
+}
+
+func (s *Service) canViewCatalog(actor uuid.UUID) bool {
+	viewer, ok := s.identities.(interface {
+		CanViewCatalog(uuid.UUID, teamModel.Permission) bool
+	})
+	return ok && viewer.CanViewCatalog(actor, teamModel.PermProblemViewAll)
 }
 
 // SystemReaderProblem is the contest read path: the caller has already made

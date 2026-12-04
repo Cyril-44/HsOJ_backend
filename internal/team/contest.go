@@ -717,6 +717,7 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, teamFilt
 		}
 	}
 	needle := strings.ToLower(query.Q)
+	catalogView := s.CanViewCatalog(actor, PermContestViewAll)
 	s.mu.RLock()
 	items := make([]ContestListItem, 0, 8)
 	for _, c := range s.contests {
@@ -748,14 +749,22 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, teamFilt
 				continue
 			}
 		}
-		if !s.contestDecisionLocked(c, actor).View {
+		baselineView := s.contestDecisionLocked(c, actor).View
+		if !baselineView && !catalogView {
+			continue
+		}
+		if (query.ProblemSlug != "" || query.ParticipantID != uuid.Nil) && !baselineView {
 			continue
 		}
 
 		if needle != "" && !strings.Contains(strings.ToLower(c.Name), needle) {
 			continue
 		}
-		items = append(items, ContestListItem{Contest: *c, Sitewide: s.contestSitewideLocked(c.ID)})
+		item := *c
+		if !baselineView {
+			item.Problems = []ContestProblem{}
+		}
+		items = append(items, ContestListItem{Contest: item, Sitewide: s.contestSitewideLocked(c.ID)})
 	}
 	s.mu.RUnlock()
 	sort.Slice(items, func(i, j int) bool {

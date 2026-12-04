@@ -346,6 +346,9 @@ type problemIdentities struct {
 }
 
 func (i problemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
+func (i problemIdentities) CanViewCatalog(id uuid.UUID, permission teamModel.Permission) bool {
+	return i.teams.CanViewCatalog(id, permission)
+}
 func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
 	teams := i.teams.TeamsForUser(userID)
 	out := make([]uuid.UUID, 0, len(teams))

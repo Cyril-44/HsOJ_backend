@@ -172,6 +172,9 @@ func (s *Service) permissionSettingsForUsers(ctx context.Context, db permissionQ
 		var mask Permission
 		if active && !banned {
 			for _, p := range permissionCodes {
+				if scope != uuid.Nil && p&catalogViewPermissionMask != 0 {
+					continue
+				}
 				decision := resolveDefaultFacts(defaultOverride, Role(role.String), role.Valid, func() bool { return admin }, p)
 				if decision.Reason == "no_matching_rule" && scope == uuid.Nil && personalDefaultPermission(p) {
 					decision = allow("personal_default")
@@ -195,6 +198,9 @@ func (s *Service) permissionSettingsInMemory(scope uuid.UUID, users []uuid.UUID)
 	for _, id := range users {
 		mask := Permission(0)
 		for _, p := range permissionCodes {
+			if scope != uuid.Nil && p&catalogViewPermissionMask != 0 {
+				continue
+			}
 			if s.authorizeWithoutScopeOverride(id, scope, p).Allowed {
 				mask |= p
 			}

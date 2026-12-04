@@ -630,21 +630,26 @@ func (s *Server) getContest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contest, ok := s.teamService.Contest(contestID)
-	if !ok {
+	if !ok || contest.DeletedAt != nil {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
-	if !s.teamService.CanViewContest(u.ID, contest) {
+	baselineView := s.teamService.CanViewContest(u.ID, contest)
+	catalogOnly := !baselineView && s.teamService.CanViewCatalog(u.ID, teamModel.PermContestViewAll)
+	if !baselineView && !catalogOnly {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
 	now := time.Now().UTC()
-	access, err := s.teamService.ContestAccess(u.ID, contestID, now)
-	if err != nil {
-		s.writeTeamError(w, r, err)
-		return
+	var access teamModel.ContestAccess
+	if baselineView {
+		access, err = s.teamService.ContestAccess(u.ID, contestID, now)
+		if err != nil {
+			s.writeTeamError(w, r, err)
+			return
+		}
 	}
-	if !access.ReadProblems && now.Before(contest.EndsAt) {
+	if catalogOnly || !access.ReadProblems && now.Before(contest.EndsAt) {
 		contest.Problems = []teamModel.ContestProblem{}
 	}
 	serialized, err := json.Marshal(contest)
