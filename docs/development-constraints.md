@@ -347,9 +347,12 @@ change.
     account later resumes the moderator role.
 
     `problem.view_all` and `contest.view_all` are independent, read-only
-    site grants. Platform administrators may assign or clear them for active
-    ordinary users and moderators through the existing site permission batch
+    site grants. Platform administrators may assign or clear them only for
+    active platform moderators through the existing site permission batch
     operation; team-scoped allow, deny, and clear requests reject both codes.
+    A grant becomes ineffective immediately if its moderator target is
+    demoted or deactivated. Keep the stored override so it can become
+    effective again if the active account returns to the moderator role.
     They are not administrator capabilities and never grant edit, submission,
     ACL-management, or team-management authority. Catalog reads use the
     active-account gate, site-over-global override precedence, and deny

@@ -1326,15 +1326,9 @@ func (s *Service) BatchUpdatePermissions(actor, domainID uuid.UUID, scope string
 		if teamScope && (allowBits|denyBits|clearBits)&(adminPermissionMask|catalogViewPermissionMask) != 0 {
 			return nil, ErrInvalidInput
 		}
-		if global && (allowBits|denyBits|clearBits)&(PermProblemViewAll|PermContestViewAll) != 0 {
-			role, ok := s.identities.(interface{ Role(uuid.UUID) string })
-			if !ok || (role.Role(update.UserID) != "user" && role.Role(update.UserID) != "moderator") {
-				return nil, ErrInvalidInput
-			}
-		}
-		if global && (allowBits|denyBits|clearBits)&adminPermissionMask != 0 {
-			// Administrative capabilities are explicit site overrides for active
-			// moderators only. They cannot be smuggled through a mixed batch.
+		if global && (allowBits|denyBits|clearBits)&(adminPermissionMask|catalogViewPermissionMask) != 0 {
+			// Site-only capability and catalog grants target active moderators.
+			// They cannot be smuggled through a mixed batch.
 			role, ok := s.identities.(interface{ Role(uuid.UUID) string })
 			if !s.identities.IsActiveUser(update.UserID) || !ok || role.Role(update.UserID) != "moderator" {
 				return nil, ErrInvalidInput

@@ -22,6 +22,10 @@ func (s *Service) CanViewCatalog(actor uuid.UUID, permission Permission) bool {
 		if s.identities.IsAdmin(actor) {
 			return true
 		}
+		role, ok := s.identities.(interface{ Role(uuid.UUID) string })
+		if !ok || role.Role(actor) != "moderator" {
+			return false
+		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		override := effectiveSiteOverride(s.siteOverrides[actor], s.globalOverrides[actor])
@@ -53,6 +57,8 @@ func CatalogViewSQL(actorSQL string, permission Permission) string {
    AND (
      catalog_user.role='admin'
      OR (
+       catalog_user.role='moderator'
+       AND
        (COALESCE((catalog_site.data->>'Deny')::bigint,0) & ` + bitSQL + ` = 0)
        AND (
          (COALESCE((catalog_site.data->>'Allow')::bigint,0) & ` + bitSQL + ` <> 0)

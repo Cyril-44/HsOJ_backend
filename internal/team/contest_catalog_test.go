@@ -10,6 +10,7 @@ func TestContestCatalogGrantIsReadOnlyAndRevocable(t *testing.T) {
 	f := newContestFixture(t, FormatFullyOpen, now.Add(-time.Hour), now.Add(time.Hour), nil)
 	identities := f.service.identities.(*fakeIdentities)
 	observer := identities.add("catalog observer")
+	identities.roles[observer] = "moderator"
 	admin := identities.add("platform admin")
 	identities.admins[admin] = true
 	identities.roles[admin] = "admin"

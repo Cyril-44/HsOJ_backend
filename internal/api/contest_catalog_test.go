@@ -21,6 +21,9 @@ func TestContestCatalogObserverCannotReadContestCapabilities(t *testing.T) {
 	}
 	owner, ownerToken := fixUser(t, s, "contest-catalog-owner@hsoj.local")
 	observer, observerToken := fixUser(t, s, "contest-catalog-observer@hsoj.local")
+	if err := s.auth.SetRole(observer, "moderator"); err != nil {
+		t.Fatal(err)
+	}
 	contestProblemFixture(t, s, owner.String(), "contest-catalog-private-problem", false)
 	now := time.Now().UTC()
 	payload := `{"name":"Private Cup","startsAt":"` + now.Add(-time.Hour).Format(time.RFC3339) + `","endsAt":"` + now.Add(time.Hour).Format(time.RFC3339) + `","format":"fully_open","problems":[{"label":"A","problemSlug":"contest-catalog-private-problem","points":100}]}`

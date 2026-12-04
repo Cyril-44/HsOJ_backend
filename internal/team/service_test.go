@@ -40,20 +40,40 @@ func TestCatalogViewSiteGrants(t *testing.T) {
 	moderator := identities.add("moderator")
 	identities.roles[moderator] = "moderator"
 
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Allow: []string{"problem.view_all"}}, {UserID: moderator, Allow: []string{"contest.view_all"}}}, "grant catalog reads"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Allow: []string{"problem.view_all"}}}, "reject ordinary catalog grant"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ordinary user must not receive a catalog grant: %v", err)
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.view_all", "contest.view_all"}}}, "grant catalog reads"); err != nil {
 		t.Fatal(err)
 	}
-	if !service.CanViewCatalog(ordinary, PermProblemViewAll) || service.CanViewCatalog(ordinary, PermContestViewAll) {
-		t.Fatal("problem grant must enable only the problem catalog")
+	if service.CanViewCatalog(ordinary, PermProblemViewAll) || service.CanViewCatalog(ordinary, PermContestViewAll) {
+		t.Fatal("ordinary user must not receive catalog access")
 	}
-	if !service.CanViewCatalog(moderator, PermContestViewAll) {
-		t.Fatal("moderator contest grant must enable the contest catalog")
+	if !service.CanViewCatalog(moderator, PermProblemViewAll) || !service.CanViewCatalog(moderator, PermContestViewAll) {
+		t.Fatal("moderator grants must enable both catalogs")
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Deny: []string{"problem.view_all"}}}, "deny catalog read"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Deny: []string{"problem.view_all"}}}, "deny catalog read"); err != nil {
 		t.Fatal(err)
 	}
-	if service.CanViewCatalog(ordinary, PermProblemViewAll) {
+	if service.CanViewCatalog(moderator, PermProblemViewAll) {
 		t.Fatal("site deny must override an earlier site allow")
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Clear: []string{"problem.view_all"}}}, "clear catalog deny"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.view_all"}}}, "restore catalog read"); err != nil {
+		t.Fatal(err)
+	}
+	identities.roles[moderator] = "user"
+	if service.CanViewCatalog(moderator, PermProblemViewAll) || service.CanViewCatalog(moderator, PermContestViewAll) {
+		t.Fatal("demoting a moderator must immediately disable stored catalog grants")
+	}
+	if service.globalOverrides[moderator].Allow&(PermProblemViewAll|PermContestViewAll) != PermProblemViewAll|PermContestViewAll {
+		t.Fatal("demotion must preserve explicit catalog override data")
+	}
+	identities.roles[moderator] = "moderator"
+	if !service.CanViewCatalog(moderator, PermProblemViewAll) || !service.CanViewCatalog(moderator, PermContestViewAll) {
+		t.Fatal("restoring moderator role must reactivate stored catalog grants")
 	}
 	if !service.CanViewCatalog(platformAdmin, PermProblemViewAll) {
 		t.Fatal("active platform administrator should have implicit catalog access")
@@ -63,9 +83,9 @@ func TestCatalogViewSiteGrants(t *testing.T) {
 		t.Fatal("catalog visibility must preserve the administrator baseline")
 	}
 	for _, update := range []BatchPermissionUpdate{
-		{UserID: ordinary, Allow: []string{"problem.view_all"}},
-		{UserID: ordinary, Deny: []string{"contest.view_all"}},
-		{UserID: ordinary, Clear: []string{"problem.view_all"}},
+		{UserID: moderator, Allow: []string{"problem.view_all"}},
+		{UserID: moderator, Deny: []string{"contest.view_all"}},
+		{UserID: moderator, Clear: []string{"problem.view_all"}},
 	} {
 		if _, err := service.BatchUpdatePermissions(owner, team.ID, "team", []BatchPermissionUpdate{update}, "reject catalog team grant"); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("team-scoped catalog permission must fail: %v", err)

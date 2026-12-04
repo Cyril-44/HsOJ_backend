@@ -2635,7 +2635,7 @@ paths:
   /contests:
     get:
       summary: List contests visible to the caller
-      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. An active caller with contest.view_all can browse the full global catalog. Supports q/sort/order/limit/cursor and an optional teamId filter.
+      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. An active platform moderator with contest.view_all can browse the full global catalog. Supports q/sort/order/limit/cursor and an optional teamId filter.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/DirectoryPage'}
@@ -3493,7 +3493,7 @@ paths:
     get:
       summary: List visible problems with domain/owner filters
       description: SQL applies ACL, scope, author, recipient domain, bank, search, metadata filters, sorting and pagination
-        before returning one page. Default scope is public for users and all for administrators and callers with problem.view_all. Non-administrator
+        before returning one page. Default scope is public for users and all for administrators and active platform moderators with problem.view_all. Non-administrator
         all includes problems visible through contained ACL access and published catalog visibility; draft reads still require editor rights. Domain filters match domain ACL recipients, not ownership.
       security:
       - bearerAuth: []
@@ -10679,7 +10679,7 @@ components:
         error: {nullable: true}
     PermissionCode:
       type: string
-      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. The problem.view_all and contest.view_all codes are site-wide read-only catalog grants assignable by platform administrators to active ordinary users and moderators. Problem editing and ACL management use resource ACL decisions.
+      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. The problem.view_all and contest.view_all codes are site-wide read-only catalog grants assignable by platform administrators only to active platform moderators. Problem editing and ACL management use resource ACL decisions.
       enum:
         [problem.create,
          problem.view_all,
