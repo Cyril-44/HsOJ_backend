@@ -3136,7 +3136,8 @@ paths:
           in: path
           required: true
           schema: {type: string, format: uuid}
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events, including multipart receiving bytes.}
       requestBody:
         required: true
         content:
@@ -3187,10 +3188,12 @@ paths:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
       summary: Queue a source archive for contest batch judging
-      description: Upload one ZIP in multipart field `file` (at most 32 MiB). Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      description: Upload one ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (at most 32 MiB). Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events (multipart receiving or outbound download).}
       requestBody:
         required: true
         content:
@@ -3200,6 +3203,14 @@ paths:
               required: [file]
               properties:
                 file: {type: string, format: binary, description: ZIP archive up to 32 MiB.}
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                url: {type: string, format: uri, description: HTTPS URL to a contest ZIP archive on an allowed import host (max 32 MiB).}
+                name: {type: string, maxLength: 200}
+                fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
         "202": {description: Batch queued, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
         "400": {description: Invalid archive, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -3374,6 +3385,8 @@ paths:
     post:
       summary: Submit solution for a running virtual contest
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events, including multipart receiving bytes.}
       responses:
         "202": {description: Accepted virtual submission, content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}}
         "400": {description: Invalid submission, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -4829,6 +4842,8 @@ paths:
         do not send Idempotency-Key.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
+      parameters:
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events, including multipart receiving bytes.}
       requestBody:
         required: true
         content:
@@ -4837,7 +4852,7 @@ paths:
               type: object
               required: [category, file]
               properties:
-                category: {type: string, enum: [testdata, assets]}
+                category: {type: string, enum: [testdata, assets, userdata]}
                 problemSlug: {type: string}
                 name: {type: string, maxLength: 200}
                 contentType: {type: string}
@@ -4881,6 +4896,7 @@ paths:
       x-hsoj-recaptcha: {version: v3_score, action: file_write, minScore: 0.50}
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events (outbound download, save, commit).}
       requestBody:
         required: true
         content:
@@ -4890,7 +4906,7 @@ paths:
               required: [category, url]
               additionalProperties: false
               properties:
-                category: {type: string, enum: [assets, testdata]}
+                category: {type: string, enum: [assets, testdata, userdata]}
                 problemSlug: {type: string, description:}
                 url:
                   type: string
@@ -5088,7 +5104,9 @@ paths:
     post:
       summary: Submit code or answer files and create immutable submission revision 1
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events on multipart answer uploads.}
       requestBody:
         required: true
         content:
@@ -5131,6 +5149,8 @@ paths:
         open for 24 hours.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: submission, operation: temporary_files, minScore: 0.50}
+      parameters:
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events (multipart receiving or outbound download).}
       requestBody:
         required: true
         content:
@@ -5141,6 +5161,23 @@ paths:
               properties:
                 files: {type: array, maxItems: 1064, items: {type: string, format: binary}}
                 urls: {type: string, description: 'JSON array of {url, name?}; at most 32 links. May be combined with files.'}
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                url: {type: string, format: uri, description: Single HTTPS URL to import (mutually exclusive with urls).}
+                name: {type: string, maxLength: 200}
+                urls:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    required: [url]
+                    additionalProperties: false
+                    properties:
+                      url: {type: string, format: uri}
+                      name: {type: string, maxLength: 200}
       responses:
         "201":
           description: Privately staged files

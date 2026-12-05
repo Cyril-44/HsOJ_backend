@@ -48,14 +48,12 @@ func (s *Server) uploadTemporaryFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	fail := func() {
 		httpx.Fail(w, r, 400, "invalid_input", "use plain filenames; each file <=64 MiB, total <=128 MiB, at most 1064 files", nil)
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, judge.MaxTemporaryBytes+(2<<20))
-	reader, err := r.MultipartReader()
-	if err != nil {
-		fail()
-		return
 	}
 	type upload struct{ name, content string }
 	uploads := []upload{}
@@ -98,69 +96,127 @@ func (s *Server) uploadTemporaryFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
-	seenURLs := false
-	for {
-		part, err := reader.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			fail()
-			return
-		}
-		_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
-		if err != nil {
-			fail()
-			return
-		}
-		if params["name"] == "urls" && params["filename"] == "" {
-			if seenURLs {
-				fail()
-				return
+	importLinks := func(links []struct {
+		URL  string `json:"url"`
+		Name string `json:"name,omitempty"`
+	}) bool {
+		for index, link := range links {
+			fetched, err := s.fetchImportObserved(r.Context(), link.URL, link.Name, s.importDownloadObserver(r, actor.ID, uploadID, progress, index+1, len(links)))
+			if err != nil {
+				var imp *importError
+				if errors.As(err, &imp) {
+					httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+				} else {
+					httpx.Fail(w, r, 502, "import_failed", "file import failed", nil)
+				}
+				return false
 			}
-			seenURLs = true
-			raw, err := io.ReadAll(io.LimitReader(part, (64<<10)+1))
-			if err != nil || len(raw) > 64<<10 {
+			if !expand(fetched.Name, fetched.Content) {
 				fail()
-				return
+				return false
 			}
-			var urls []struct {
+		}
+		return true
+	}
+
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if kind == "application/json" {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		var input struct {
+			URL  string `json:"url"`
+			Name string `json:"name,omitempty"`
+			URLs []struct {
 				URL  string `json:"url"`
 				Name string `json:"name,omitempty"`
+			} `json:"urls"`
+		}
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+			fail()
+			return
+		}
+		hasSingle := strings.TrimSpace(input.URL) != ""
+		hasMany := len(input.URLs) > 0
+		if (hasSingle && hasMany) || (!hasSingle && !hasMany) || len(input.URLs) > 32 {
+			fail()
+			return
+		}
+		links := input.URLs
+		if hasSingle {
+			links = []struct {
+				URL  string `json:"url"`
+				Name string `json:"name,omitempty"`
+			}{{URL: input.URL, Name: input.Name}}
+		}
+		if !importLinks(links) {
+			return
+		}
+	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, judge.MaxTemporaryBytes+(2<<20))
+		var progressBody *receivingBody
+		if progress {
+			progressBody = s.trackUploadReceiving(r, actor.ID, uploadID)
+		}
+		reader, err := r.MultipartReader()
+		if err != nil {
+			fail()
+			return
+		}
+		seenURLs := false
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				if progressBody != nil {
+					progressBody.finish()
+				}
+				break
 			}
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if decoder.Decode(&urls) != nil || decoder.Decode(new(any)) != io.EOF || len(urls) > 32 {
+			if err != nil {
 				fail()
 				return
 			}
-			for _, link := range urls {
-				fetched, err := s.fetchImport(r.Context(), link.URL, link.Name)
-				if err != nil {
-					var imp *importError
-					if errors.As(err, &imp) {
-						httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
-					} else {
-						httpx.Fail(w, r, 502, "import_failed", "file import failed", nil)
-					}
-					return
-				}
-				if !expand(fetched.Name, fetched.Content) {
+			_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+			if err != nil {
+				fail()
+				return
+			}
+			if params["name"] == "urls" && params["filename"] == "" {
+				if seenURLs {
 					fail()
 					return
 				}
+				seenURLs = true
+				raw, err := io.ReadAll(io.LimitReader(part, (64<<10)+1))
+				if err != nil || len(raw) > 64<<10 {
+					fail()
+					return
+				}
+				var urls []struct {
+					URL  string `json:"url"`
+					Name string `json:"name,omitempty"`
+				}
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&urls) != nil || decoder.Decode(new(any)) != io.EOF || len(urls) > 32 {
+					fail()
+					return
+				}
+				if !importLinks(urls) {
+					return
+				}
+				continue
 			}
-			continue
-		}
-		if params["name"] != "files" || !problem.ValidSubmissionFileName(params["filename"]) {
-			fail()
-			return
-		}
-		// ZIP compression is bounded separately from its expanded content.
-		raw, err := io.ReadAll(io.LimitReader(part, judge.MaxTemporaryBytes+1))
-		if err != nil || int64(len(raw)) > judge.MaxTemporaryBytes || !expand(params["filename"], string(raw)) {
-			fail()
-			return
+			if params["name"] != "files" || !problem.ValidSubmissionFileName(params["filename"]) {
+				fail()
+				return
+			}
+			// ZIP compression is bounded separately from its expanded content.
+			raw, err := io.ReadAll(io.LimitReader(part, judge.MaxTemporaryBytes+1))
+			if err != nil || int64(len(raw)) > judge.MaxTemporaryBytes || !expand(params["filename"], string(raw)) {
+				fail()
+				return
+			}
 		}
 	}
 	if len(uploads) == 0 {
@@ -168,12 +224,15 @@ func (s *Server) uploadTemporaryFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	files := make([]temporaryUploadedFile, 0, len(uploads))
-	for _, item := range uploads {
+	var saved int64
+	for index, item := range uploads {
+		s.publishUploadPhase(r, actor.ID, uploadID, progress, "saving", index+1, len(uploads), saved, total)
 		record, err := s.storageService.PutNamed(r.Context(), storage.UserData, actor.ID, "", item.name, item.content, "application/octet-stream")
 		if err != nil {
 			s.writeStorageError(w, r, err)
 			return
 		}
+		saved += int64(len(item.content))
 		// UTF-8 replacement can expand binary bytes; truncate the resulting text too.
 		preview := strings.ToValidUTF8(item.content[:min(len(item.content), 1024)], "�")
 		if len(preview) > 1024 {
@@ -185,6 +244,7 @@ func (s *Server) uploadTemporaryFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		files = append(files, temporaryUploadedFile{Name: item.name, FileID: record.ID, Size: int64(len(item.content)), Preview: preview, Truncated: len(item.content) > 1024})
 	}
+	s.publishUploadPhase(r, actor.ID, uploadID, progress, "committing", len(uploads), len(uploads), total, total)
 	httpx.Write(w, r, 201, map[string]any{"items": files})
 }
 

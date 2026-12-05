@@ -27,11 +27,19 @@ type submissionRequest struct {
 
 // One multipart request covers all files and one CAPTCHA verification.
 func decodeSubmission(w http.ResponseWriter, r *http.Request, input *submissionRequest) error {
+	return (&Server{}).decodeSubmissionWithProgress(w, r, uuid.Nil, uuid.Nil, false, input)
+}
+
+func (s *Server) decodeSubmissionWithProgress(w http.ResponseWriter, r *http.Request, actorID, uploadID uuid.UUID, progress bool, input *submissionRequest) error {
 	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if kind != "multipart/form-data" {
 		return decode(r, input)
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, judge.MaxAnswerTotalBytes+(1<<20))
+	var progressBody *receivingBody
+	if progress && s != nil {
+		progressBody = s.trackUploadReceiving(r, actorID, uploadID)
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		return err
@@ -42,6 +50,9 @@ func decodeSubmission(w http.ResponseWriter, r *http.Request, input *submissionR
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
+			if progressBody != nil {
+				progressBody.finish()
+			}
 			break
 		}
 		if err != nil {

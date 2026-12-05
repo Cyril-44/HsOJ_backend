@@ -484,7 +484,15 @@ func (s *Server) problemFileDelete(w http.ResponseWriter, r *http.Request) {
 // user-driven.
 func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBytes)
+	var progressBody *receivingBody
+	if progress {
+		progressBody = s.trackUploadReceiving(r, actor.ID, uploadID)
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		httpx.Fail(w, r, 400, "invalid_input", "expected multipart/form-data with a file part", nil)
@@ -504,6 +512,9 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 		// would defeat the filename-extension and magic-byte sniffing below.
 		part, err := reader.NextRawPart()
 		if err == io.EOF {
+			if progressBody != nil {
+				progressBody.finish()
+			}
 			break
 		}
 		if err != nil {
@@ -529,7 +540,7 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if fileSeen || (category != storage.Assets && category != storage.TestData) {
+		if fileSeen || !isSupportedPersonalFileCategory(category) {
 			httpx.Fail(w, r, 400, "invalid_input", "category must precede exactly one file part", nil)
 			return
 		}
@@ -559,8 +570,8 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !fileSeen || (category != storage.TestData && category != storage.Assets) {
-		httpx.Fail(w, r, 400, "invalid_input", "category must be testdata or assets; a file part is required", nil)
+	if !fileSeen || !isSupportedPersonalFileCategory(category) {
+		httpx.Fail(w, r, 400, "invalid_input", "category must be testdata, assets, or userdata; a file part is required", nil)
 		return
 	}
 	if int64(len(content)) > importMaxBytes {
@@ -586,11 +597,14 @@ func (s *Server) uploadFileMultipart(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	record, err := s.storageService.Put(r.Context(), category, actor.ID, problemSlug, string(content), contentType)
+	size := int64(len(content))
+	s.publishUploadPhase(r, actor.ID, uploadID, progress, "saving", 1, 1, size, size)
+	record, err := s.putPersonalFile(r.Context(), category, actor.ID, problemSlug, nameHint, string(content), contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}
+	s.publishUploadPhase(r, actor.ID, uploadID, progress, "committing", 1, 1, size, size)
 	httpx.Write(w, r, http.StatusCreated, record)
 }
 

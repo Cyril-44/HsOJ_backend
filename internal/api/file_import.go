@@ -15,6 +15,8 @@ import (
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	"hsoj/internal/storage"
+
+	"github.com/google/uuid"
 )
 
 // External imports are authorized by a PostgreSQL-backed, versioned domain
@@ -318,8 +320,26 @@ func SanitizeRelPath(raw string) (string, error) {
 // POST /files would have: same categories, permissions, captcha rules,
 // registry record and MinIO bucket.  Auth/profile errors from the download
 // are surfaced verbatim to the frontend (see docs/error-codes.md).
+func isSupportedPersonalFileCategory(category storage.Category) bool {
+	return category == storage.Assets || category == storage.TestData || category == storage.UserData
+}
+
+func (s *Server) putPersonalFile(ctx context.Context, category storage.Category, ownerID uuid.UUID, problemSlug, name, content, contentType string) (*storage.FileRecord, error) {
+	if category == storage.UserData && strings.TrimSpace(name) != "" {
+		return s.storageService.PutNamed(ctx, category, ownerID, "", strings.TrimSpace(name), content, contentType)
+	}
+	if category == storage.UserData {
+		problemSlug = ""
+	}
+	return s.storageService.Put(ctx, category, ownerID, problemSlug, content, contentType)
+}
+
 func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	var input struct {
 		Category    storage.Category `json:"category"`
 		ProblemSlug string           `json:"problemSlug"`
@@ -327,16 +347,15 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 		Name        string           `json:"name"`
 		ContentType string           `json:"contentType"`
 	}
-	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" ||
-		(input.Category != storage.Assets && input.Category != storage.TestData) {
-		httpx.Fail(w, r, 400, "invalid_input", "category must be assets or testdata; url is required", nil)
+	if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" || !isSupportedPersonalFileCategory(input.Category) {
+		httpx.Fail(w, r, 400, "invalid_input", "category must be assets, testdata, or userdata; url is required", nil)
 		return
 	}
 	if input.Category == storage.TestData && (input.ProblemSlug == "" || !s.problemService.Can(actor.ID, input.ProblemSlug, problem.PermissionEdit)) {
 		s.writeStorageError(w, r, storage.ErrForbidden)
 		return
 	}
-	fetched, err := s.fetchImport(r.Context(), input.URL, input.Name)
+	fetched, err := s.fetchImportObserved(r.Context(), input.URL, input.Name, s.importDownloadObserver(r, actor.ID, uploadID, progress, 1, 1))
 	if err != nil {
 		var imp *importError
 		if errors.As(err, &imp) {
@@ -350,10 +369,16 @@ func (s *Server) importFile(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = fetched.ContentType
 	}
-	record, err := s.storageService.Put(r.Context(), input.Category, actor.ID, input.ProblemSlug, fetched.Content, contentType)
+	s.publishUploadPhase(r, actor.ID, uploadID, progress, "saving", 1, 1, fetched.Bytes, fetched.Bytes)
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		name = fetched.Name
+	}
+	record, err := s.putPersonalFile(r.Context(), input.Category, actor.ID, input.ProblemSlug, name, fetched.Content, contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}
+	s.publishUploadPhase(r, actor.ID, uploadID, progress, "committing", 1, 1, fetched.Bytes, fetched.Bytes)
 	httpx.Write(w, r, http.StatusCreated, record)
 }

@@ -228,16 +228,21 @@ func (s *Server) contestSubmissions(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) contestSubmit(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	contestID, err := uuid.Parse(chi.URLParam(r, "contestId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest id", nil)
 		return
 	}
 	var input submissionRequest
-	if decodeSubmission(w, r, &input) != nil {
+	if s.decodeSubmissionWithProgress(w, r, u.ID, uploadID, progress, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
 		return
 	}
+	s.publishUploadPhase(r, u.ID, uploadID, progress, "saving", 1, 1, -1, 0)
 	if input.TeamID != nil && *input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource || input.Public != nil && *input.Public {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest submissions must be private personal submissions", nil)
 		return

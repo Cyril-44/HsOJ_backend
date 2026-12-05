@@ -1883,11 +1883,16 @@ func writeEvent(w http.ResponseWriter, flusher http.Flusher, name string, data a
 
 func (s *Server) createSubmission(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
+	uploadID, progress := uploadProgressID(w, r)
+	if r.URL.Query().Has("uploadId") && !progress {
+		return
+	}
 	var input submissionRequest
-	if decodeSubmission(w, r, &input) != nil {
+	if s.decodeSubmissionWithProgress(w, r, u.ID, uploadID, progress, &input) != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission payload", map[string]any{"reason": "format"})
 		return
 	}
+	s.publishUploadPhase(r, u.ID, uploadID, progress, "saving", 1, 1, -1, 0)
 	teamID := uuid.Nil
 	if input.TeamID != nil {
 		if *input.TeamID == uuid.Nil {

@@ -138,6 +138,33 @@ func (s *Server) publishUploadProgress(ctx context.Context, actorID, uploadID uu
 	}
 }
 
+func (s *Server) importDownloadObserver(r *http.Request, actorID, uploadID uuid.UUID, progress bool, fileIndex, fileCount int) func(int64, int64) {
+	if !progress {
+		return nil
+	}
+	return func(bytes, total int64) {
+		p := uploadProgress{Phase: "downloading", FileIndex: fileIndex, FileCount: fileCount, Bytes: progressInt(bytes)}
+		if total > 0 {
+			p.TotalBytes = progressInt(total)
+		}
+		s.publishUploadProgress(r.Context(), actorID, uploadID, p)
+	}
+}
+
+func (s *Server) publishUploadPhase(r *http.Request, actorID, uploadID uuid.UUID, progress bool, phase string, fileIndex, fileCount int, bytes, totalBytes int64) {
+	if !progress {
+		return
+	}
+	p := uploadProgress{Phase: phase, FileIndex: fileIndex, FileCount: fileCount}
+	if bytes >= 0 {
+		p.Bytes = progressInt(bytes)
+	}
+	if totalBytes > 0 {
+		p.TotalBytes = progressInt(totalBytes)
+	}
+	s.publishUploadProgress(r.Context(), actorID, uploadID, p)
+}
+
 func (s *Server) uploadEvents(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.auth.ContextUser(r.Context())
 	if !ok {

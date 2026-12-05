@@ -69,10 +69,19 @@ func TestUploadMultipartAssetsAndTestdata(t *testing.T) {
 		t.Fatalf("testdata without captcha: %d — %s", w.Code, w.Body.String())
 	}
 
-	// Unknown category or missing file part → invalid_input.
+	// Personal userdata uploads preserve filename and are private to the owner.
 	w = multipartUpload(t, s, token, "file_write", "userdata", "", "x.txt", "text/plain", "x")
+	if w.Code != 201 {
+		t.Fatalf("userdata category accepted: %d — %s", w.Code, w.Body.String())
+	}
+	if u := importEnvelope(t, w); u["name"] != "x.txt" || u["category"] != "userdata" {
+		t.Fatalf("userdata record: %v", u)
+	}
+
+	// Unknown category or missing file part → invalid_input.
+	w = multipartUpload(t, s, token, "file_write", "unknown", "", "x.txt", "text/plain", "x")
 	if w.Code != 400 {
-		t.Fatalf("userdata category rejected: %d", w.Code)
+		t.Fatalf("unknown category rejected: %d", w.Code)
 	}
 }
 
