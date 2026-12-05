@@ -60,7 +60,7 @@ func (s *Service) appendRejudge(stored *StoredSubmission, revision SubmissionRev
 // RejudgeProblem queues every submission (including contests and teams) in one
 // transaction. Jobs become dispatchable only after all revisions have committed.
 func (s *Service) RejudgeProblem(ctx context.Context, actor uuid.UUID, slug, reason string) (int, error) {
-	if !s.identities.IsAdmin(actor) {
+	if s.problems == nil || !s.problems.Can(actor, slug, problem.PermissionManage) {
 		return 0, ErrSubmissionForbidden
 	}
 	if !validRevisionReason(reason) {
@@ -102,6 +102,12 @@ func (s *Service) RejudgeProblem(ctx context.Context, actor uuid.UUID, slug, rea
 	items := []*StoredSubmission{}
 	for _, stored := range s.items {
 		if stored.ProblemID == detail.ID {
+			if stored.ContestID != uuid.Nil && !s.identities.IsAdmin(actor) {
+				manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
+				if !manage {
+					continue
+				}
+			}
 			items = append(items, stored)
 		}
 	}

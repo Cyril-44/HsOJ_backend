@@ -32,7 +32,7 @@ func (s *Service) matchesScope(actor uuid.UUID, p *storedProblem, f ListFilter) 
 	scope := f.Scope
 	if scope == "" {
 		scope = "public"
-		if s.identities != nil && s.identities.IsAdmin(actor) {
+		if s.identities != nil && s.identities.IsAdmin(actor) || s.canManageAllProblems(actor) {
 			scope = "all"
 		}
 	}
@@ -106,7 +106,7 @@ func grantApplies(g Grant, actor uuid.UUID, roles map[uuid.UUID]teamModel.Role, 
 }
 
 func (s *Service) explicitDenialLocked(actor uuid.UUID, p *storedProblem, permission Permission) bool {
-	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) {
+	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) || s.canManageAllProblems(actor) {
 		return false
 	}
 	roles, now := s.membershipRoles(actor), time.Now()

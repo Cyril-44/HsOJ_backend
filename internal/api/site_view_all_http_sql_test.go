@@ -14,7 +14,7 @@ import (
 	teamModel "hsoj/internal/team"
 )
 
-func TestModeratorSiteViewAllPermissionsHTTP(t *testing.T) {
+func TestModeratorSiteManageAllPermissionsHTTP(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("isolated PostgreSQL required")
@@ -89,10 +89,10 @@ func TestModeratorSiteViewAllPermissionsHTTP(t *testing.T) {
 	if err := s.auth.SetRole(moderatorID, "moderator"); err != nil {
 		t.Fatal(err)
 	}
-	// The existing endpoint is POST; keep its method and response wiring covered.
-	change([]string{"problem.view_all"}, nil, http.StatusOK)
-	meHas("problem.view_all", true)
-	meHas("contest.view_all", false)
+	// Resource-specific site grants are management rights, not view-only grants.
+	change([]string{"problem.manage_all"}, nil, http.StatusOK)
+	meHas("problem.manage_all", true)
+	meHas("contest.manage_all", false)
 	problemList := request(http.MethodGet, "/problems?q="+url.QueryEscape(slug)+"&page=1&pageSize=20", moderatorToken, nil, http.StatusOK)
 	if !strings.Contains(problemList, slug) {
 		t.Fatalf("problem catalog omitted granted private problem %q: %s", slug, problemList)
@@ -109,31 +109,31 @@ func TestModeratorSiteViewAllPermissionsHTTP(t *testing.T) {
 	if err := json.Unmarshal([]byte(problemOverview), &problemResponse); err != nil {
 		t.Fatal(err)
 	}
-	if problemResponse.Data.Permissions.Edit || problemResponse.Data.Permissions.AssignPermissions {
-		t.Fatalf("problem.view_all granted edit or ACL management: %s", problemOverview)
+	if !problemResponse.Data.Permissions.Edit || !problemResponse.Data.Permissions.AssignPermissions {
+		t.Fatalf("problem.manage_all did not grant full problem management: %s", problemOverview)
 	}
 	contestList := request(http.MethodGet, "/contests?q="+url.QueryEscape(contest.Name)+"&page=1&pageSize=20", moderatorToken, nil, http.StatusOK)
 	if strings.Contains(contestList, contest.ID.String()) {
-		t.Fatalf("problem.view_all exposed private contest %s: %s", contest.ID, contestList)
+		t.Fatalf("problem.manage_all exposed private contest %s: %s", contest.ID, contestList)
 	}
 	request(http.MethodGet, "/contests/"+contest.ID.String(), moderatorToken, nil, http.StatusNotFound)
 
-	change([]string{"contest.view_all"}, nil, http.StatusOK)
-	meHas("problem.view_all", true)
-	meHas("contest.view_all", true)
+	change([]string{"contest.manage_all"}, nil, http.StatusOK)
+	meHas("problem.manage_all", true)
+	meHas("contest.manage_all", true)
 	contestList = request(http.MethodGet, "/contests?q="+url.QueryEscape(contest.Name)+"&page=1&pageSize=20", moderatorToken, nil, http.StatusOK)
 	if !strings.Contains(contestList, contest.ID.String()) {
 		t.Fatalf("contest catalog omitted granted private contest %s: %s", contest.ID, contestList)
 	}
 	request(http.MethodGet, "/contests/"+contest.ID.String(), moderatorToken, nil, http.StatusOK)
 
-	// Grants remain recorded across role changes, but are effective only while
-	// the account remains an active Moderator.
+	// Grants remain visible as stored overrides across role changes, but are
+	// effective only while the account remains an active Moderator.
 	if err := s.auth.SetRole(moderatorID, "user"); err != nil {
 		t.Fatal(err)
 	}
-	meHas("problem.view_all", true)
-	meHas("contest.view_all", true)
+	meHas("problem.manage_all", true)
+	meHas("contest.manage_all", true)
 	request(http.MethodGet, "/problems/"+slug+"?published=true", moderatorToken, nil, http.StatusNotFound)
 	request(http.MethodGet, "/contests/"+contest.ID.String(), moderatorToken, nil, http.StatusNotFound)
 	if err := s.auth.SetRole(moderatorID, "moderator"); err != nil {
@@ -144,12 +144,12 @@ func TestModeratorSiteViewAllPermissionsHTTP(t *testing.T) {
 
 	// Clearing the problem grant leaves contest catalog access intact, while the
 	// contest grant does not become an ordinary problem grant or submit privilege.
-	change(nil, []string{"problem.view_all"}, http.StatusOK)
-	meHas("problem.view_all", false)
-	meHas("contest.view_all", true)
+	change(nil, []string{"problem.manage_all"}, http.StatusOK)
+	meHas("problem.manage_all", false)
+	meHas("contest.manage_all", true)
 	problemList = request(http.MethodGet, "/problems?q="+url.QueryEscape(slug)+"&page=1&pageSize=20", moderatorToken, nil, http.StatusOK)
 	if strings.Contains(problemList, slug) {
-		t.Fatalf("contest.view_all exposed private problem %q: %s", slug, problemList)
+		t.Fatalf("contest.manage_all exposed private problem %q: %s", slug, problemList)
 	}
 	request(http.MethodGet, "/problems/"+slug+"?published=true", moderatorToken, nil, http.StatusNotFound)
 	overview := request(http.MethodGet, "/contests/"+contest.ID.String(), moderatorToken, nil, http.StatusOK)
@@ -169,12 +169,12 @@ func TestModeratorSiteViewAllPermissionsHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	permissions := contestResponse.Data.Permissions
-	if len(contestResponse.Data.Problems) != 0 || permissions.AssignPermissions || permissions.Manage || permissions.ReadProblems || permissions.Submit || permissions.Scoreboard {
-		t.Fatalf("contest.view_all exposed contest problem access or privileges: %s", overview)
+	if len(contestResponse.Data.Problems) == 0 || !permissions.AssignPermissions || !permissions.Manage || !permissions.ReadProblems || !permissions.Submit || !permissions.Scoreboard {
+		t.Fatalf("contest.manage_all did not provide full contest management projection: %s", overview)
 	}
-	request(http.MethodGet, "/contests/"+contest.ID.String()+"/problems/A", moderatorToken, nil, http.StatusNotFound)
+	request(http.MethodGet, "/contests/"+contest.ID.String()+"/problems/A", moderatorToken, nil, http.StatusOK)
 
-	change(nil, []string{"contest.view_all"}, http.StatusOK)
-	meHas("contest.view_all", false)
+	change(nil, []string{"contest.manage_all"}, http.StatusOK)
+	meHas("contest.manage_all", false)
 	request(http.MethodGet, "/contests/"+contest.ID.String(), moderatorToken, nil, http.StatusNotFound)
 }

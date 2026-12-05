@@ -335,8 +335,8 @@ func (i teamIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
 	return i.teams.IsMember(teamID, userID)
 }
 
-// problemIdentities resolves problem-grant identities: admins from the auth
-// directory, team subjects from the team membership.
+// problemIdentities resolves problem ACL identities and site-wide problem
+// managers from the account and team services.
 type problemIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
@@ -346,8 +346,8 @@ type problemIdentities struct {
 }
 
 func (i problemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
-func (i problemIdentities) CanViewCatalog(id uuid.UUID, permission teamModel.Permission) bool {
-	return i.teams.CanViewCatalog(id, permission)
+func (i problemIdentities) CanManageSiteResource(id uuid.UUID, permission teamModel.Permission) bool {
+	return i.teams.CanManageSiteResource(id, permission)
 }
 func (i problemIdentities) TeamIDsForUser(userID uuid.UUID) []uuid.UUID {
 	teams := i.teams.TeamsForUser(userID)

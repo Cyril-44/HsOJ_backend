@@ -12,7 +12,7 @@ import (
 // Membership and invitations are evaluated in this read, never expanded into grants.
 func contestAccessSQL(actorSQL string) string {
 	return `WITH authorized AS (
- SELECT c.*, u.role='admin' OR c.data->>'createdBy'=u.id::text AS owner_access,
+ SELECT c.*, c.data->>'createdBy'=u.id::text OR ` + SiteResourceManagerSQL(actorSQL, PermContestManageAll) + ` AS owner_access,
  COALESCE(acl.view_allow,false) OR COALESCE(acl.edit_allow,false) AND NOT COALESCE(acl.edit_deny,false) OR EXISTS(
  SELECT 1 FROM contest.invitations i JOIN contest.invitation_revisions r ON r.id=i.current_revision_id JOIN contest.invitation_acceptances a ON a.invitation_id=i.id WHERE i.contest_id=c.id AND a.user_id=u.id AND NOT r.disabled AND (r.expires_at IS NULL OR r.expires_at>now())) AS view_allow,
  COALESCE(acl.view_deny,false) AS view_deny
@@ -32,7 +32,7 @@ func contestAccessSQL(actorSQL string) string {
  SELECT authorized.*,
    owner_access OR view_allow AND NOT view_deny AS baseline_view
  FROM authorized
- WHERE owner_access OR view_allow AND NOT view_deny OR ` + CatalogViewSQL(actorSQL, PermContestViewAll) + `
+ WHERE owner_access OR view_allow AND NOT view_deny
 )
 `
 }
@@ -111,9 +111,6 @@ func (s *Service) listContestsDatabase(actor uuid.UUID, q ContestListQuery, scop
 		}
 		if err = json.Unmarshal(b, &c); err != nil {
 			return out, err
-		}
-		if !baselineView {
-			c.Problems = []ContestProblem{}
 		}
 		out.Items = append(out.Items, c)
 	}

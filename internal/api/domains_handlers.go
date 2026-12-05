@@ -634,22 +634,17 @@ func (s *Server) getContest(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
-	baselineView := s.teamService.CanViewContest(u.ID, contest)
-	catalogOnly := !baselineView && s.teamService.CanViewCatalog(u.ID, teamModel.PermContestViewAll)
-	if !baselineView && !catalogOnly {
+	if !s.teamService.CanViewContest(u.ID, contest) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest not found", nil)
 		return
 	}
 	now := time.Now().UTC()
-	var access teamModel.ContestAccess
-	if baselineView {
-		access, err = s.teamService.ContestAccess(u.ID, contestID, now)
-		if err != nil {
-			s.writeTeamError(w, r, err)
-			return
-		}
+	access, err := s.teamService.ContestAccess(u.ID, contestID, now)
+	if err != nil {
+		s.writeTeamError(w, r, err)
+		return
 	}
-	if catalogOnly || !access.ReadProblems && now.Before(contest.EndsAt) {
+	if !access.ReadProblems && now.Before(contest.EndsAt) {
 		contest.Problems = []teamModel.ContestProblem{}
 	}
 	serialized, err := json.Marshal(contest)
@@ -668,6 +663,12 @@ func (s *Server) getContest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response["permissions"] = permissions
+	batchTest, err := json.Marshal(access.BatchTest)
+	if err != nil {
+		s.writeTeamError(w, r, err)
+		return
+	}
+	response["batchTest"] = batchTest
 	httpx.Write(w, r, http.StatusOK, response)
 }
 

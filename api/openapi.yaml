@@ -1800,6 +1800,8 @@ paths:
           legacyOperation: favorite_read
   /auth/me:
     get:
+      summary: Read current account and effective permission overrides
+      description: siteAllowPermissions and siteDenyPermissions include explicit resource manager overrides such as problem.manage_all and contest.manage_all. These remain separate from adminPermissions moderator capabilities.
       security: [{bearerAuth: []}]
       responses:
         "200":
@@ -2635,7 +2637,7 @@ paths:
   /contests:
     get:
       summary: List contests visible to the caller
-      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. An active platform moderator with contest.view_all can browse the full global catalog. Supports q/sort/order/limit/cursor and an optional teamId filter.
+      description: Global-visibility contests plus domain contests where the caller is a member, participant or creator. Active platform moderators with contest.manage_all receive site-wide contest access. Supports q/sort/order/limit/cursor and an optional teamId filter.
       security: [{bearerAuth: []}]
       parameters:
         - {$ref: '#/components/parameters/DirectoryPage'}
@@ -2702,7 +2704,7 @@ paths:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Contest detail behind the current contest ACL
-      description: Includes current per-viewer permissions. contest.view_all grants catalog visibility only and does not bypass contest resource ACLs. Observers whose only access is contest.view_all see the contest overview only; linked problems remain hidden at all times. Other visible viewers receive linked problem metadata only when their scoped statement access allows it, and statement access remains governed by the contest problem endpoint.
+      description: Includes current per-viewer permissions and the current batchTest capability. Site contest managers receive full contest access. Other visible viewers receive linked problem metadata only when their scoped statement access allows it, and statement access remains governed by the contest problem endpoint.
       security: [{bearerAuth: []}]
       responses:
         "200":
@@ -3168,6 +3170,66 @@ paths:
           action: contest_submission
           defaultEnabled: true
           legacyOperation: contest_submit
+  /contests/{contestId}/batches:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: List the caller's contest source batches
+      description: Returns batches owned by the authenticated caller after rechecking current contest access.
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Contest batches, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchListEnvelope'}}}}
+        "403": {description: Current batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_batches
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
+    post:
+      summary: Queue a source archive for contest batch judging
+      description: Upload one ZIP in multipart field `file` (at most 32 MiB). Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary, description: ZIP archive up to 32 MiB.}
+      responses:
+        "202": {description: Batch queued, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        "400": {description: Invalid archive, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Contest batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "429": {description: Judge capacity is limited, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Contest configuration or linked problem permissions changed before queueing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: create_contests_by_contestId_batches
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: contest_submission, defaultEnabled: true, legacyOperation: contest_manage}
+  /contests/{contestId}/batches/{batchId}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Read the caller's contest source batch
+      description: Polls only the authenticated caller's batch and rechecks current contest access. `after` is a log cursor.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        "403": {description: Current batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Batch or contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_batches_by_batchId
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
   /contests/{contestId}/scoreboard:
     get:
       summary: Contest scoreboard with format-aware ranking and ACM freeze handling
@@ -3493,7 +3555,7 @@ paths:
     get:
       summary: List visible problems with domain/owner filters
       description: SQL applies ACL, scope, author, recipient domain, bank, search, metadata filters, sorting and pagination
-        before returning one page. Default scope is public for users and all for administrators and active platform moderators with problem.view_all. Non-administrator
+        before returning one page. Default scope is public for users and all for administrators and active platform moderators with problem.manage_all. Non-administrator
         all includes problems visible through contained ACL access and published catalog visibility; draft reads still require editor rights. Domain filters match domain ACL recipients, not ownership.
       security:
       - bearerAuth: []
@@ -3716,7 +3778,7 @@ paths:
       schema:
         type: string
     get:
-      description: 'Editors receive their current draft by default. With published=true, callers receive the published snapshot when one exists. Other readers receive the last published revision and its metadata, with only published history. problem.view_all grants access to published statement details, but adds no draft or view-history access. A problem that has never been published is visible to editors only.'
+      description: 'Editors and active platform moderators with problem.manage_all receive the current draft by default and full problem access. With published=true, callers receive the published snapshot when one exists. Other readers receive the last published revision and its metadata, with only published history. A problem that has never been published is visible to editors and problem managers only.'
       security:
       - bearerAuth: []
       parameters:
@@ -7768,9 +7830,33 @@ paths:
         type: string
     post:
       summary: POST /admin/problems/{slug}/rejudge
+      description: Requires platform admin or problem.manage_all plus current manage permission for the target problem. Rejudge results retain normal submission and contest visibility rules.
+      security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 2048}
       responses:
-        '200':
-          description: Successful response
+        '202':
+          description: Rejudge jobs queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: {type: object, properties: {queued: {type: integer, minimum: 0}}}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {nullable: true}
+        '400': {description: Invalid reason or unavailable problem, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Site problem manager or problem manage permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '404': {description: Problem not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: create_admin_problems_by_slug_rejudge
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -10679,12 +10765,12 @@ components:
         error: {nullable: true}
     PermissionCode:
       type: string
-      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. The problem.view_all and contest.view_all codes are site-wide read-only catalog grants assignable by platform administrators only to active platform moderators. Problem editing and ACL management use resource ACL decisions.
+      description: Domain permission catalogue plus platform-moderator capability codes. The admin.* codes are accepted only by /admin/users/permissions for active platform-moderator targets, never by team-scoped permission operations. problem.manage_all and contest.manage_all are site-wide resource-management grants assignable by platform administrators only to active platform moderators; each also grants the corresponding resource's view and management operations, subject to resource-level explicit denials where applicable.
       enum:
         [problem.create,
-         problem.view_all,
+         problem.manage_all,
          contest.create,
-         contest.view_all,
+         contest.manage_all,
          discussion.view, discussion.create, discussion.reply, discussion.moderate,
          blog.view, blog.create, blog.comment, blog.moderate,
          submission.create, team.join, domain.manage,
@@ -10784,7 +10870,7 @@ components:
               kind: {type: string, enum: [user, team, sitewide]}
               id: {type: string, format: uuid, description: Required for user/team; omit for sitewide.}
         teamRoles: {type: array, uniqueItems: true, items: {type: string, enum: [member, admin, super_admin, owner]}}
-        permissions: {type: array, maxItems: 2, uniqueItems: true, items: {type: string, enum: [view, edit]}}
+        permissions: {type: array, maxItems: 3, uniqueItems: true, items: {type: string, enum: [view, edit, batch_test], description: batch_test permits source batch judging only.}}
         effect: {type: string, enum: [allow, deny]}
         revokeIds: {type: array, maxItems: 200, items: {type: string, format: uuid}}
         expiresAt: {type: string, format: date-time, nullable: true}
@@ -11592,7 +11678,7 @@ components:
         reason: {type: string, minLength: 1, maxLength: 2048}
     ContestAccess:
       type: object
-      required: [manage, assignPermissions, sitewide, readProblems, submit, scoreboard, registered]
+      required: [manage, assignPermissions, sitewide, readProblems, submit, scoreboard, registered, batchTest]
       properties:
         manage: {type: boolean, description: Effective edit permission.}
         assignPermissions: {type: boolean, description: Only the immutable author and active platform administrators.}
@@ -11601,6 +11687,7 @@ components:
         submit: {type: boolean}
         scoreboard: {type: boolean}
         registered: {type: boolean}
+        batchTest: {type: boolean, description: Current permission to submit source batches for contest judging.}
     ContestProblem:
       type: object
       required: [label, problemSlug]
@@ -11631,6 +11718,7 @@ components:
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
         description: {type: string, description: Markdown contest introduction.}
         permissions: {$ref: '#/components/schemas/ContestAccess'}
+        batchTest: {type: boolean, description: Whether the caller may submit contest source batches.}
         penaltyMinutes: {type: integer}
         maxSubmissionsPerProblem: {type: integer}
         problems:
@@ -11644,6 +11732,52 @@ components:
       required: [data, meta]
       properties:
         data: {$ref: '#/components/schemas/ContestRules'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestBatchLog:
+      type: object
+      required: [cursor, contestant, label, verdict, score, maxScore, finishedAt]
+      properties:
+        cursor: {type: integer, format: int64, minimum: 1}
+        contestant: {type: string}
+        label: {type: string}
+        verdict: {type: string}
+        score: {type: number}
+        maxScore: {type: number}
+        finishedAt: {type: string, format: date-time, nullable: true}
+    ContestBatchView:
+      type: object
+      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, remainingProblems, status, logs, nextCursor, hasMore]
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        createdAt: {type: string, format: date-time}
+        totalContestants: {type: integer, minimum: 0}
+        remainingContestants: {type: integer, minimum: 0}
+        totalSolutions: {type: integer, minimum: 0}
+        remainingSolutions: {type: integer, minimum: 0}
+        totalProblems: {type: integer, minimum: 0}
+        remainingProblems: {type: integer, minimum: 0}
+        status: {type: string, enum: [queued, running, done]}
+        logs: {type: array, items: {$ref: '#/components/schemas/ContestBatchLog'}}
+        nextCursor: {type: integer, format: int64, minimum: 0}
+        hasMore: {type: boolean}
+    ContestBatchEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/ContestBatchView'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    ContestBatchListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/ContestBatchView'}}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     ContestListEnvelope:

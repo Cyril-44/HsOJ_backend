@@ -131,15 +131,15 @@ type requestFacts struct {
 	actor            uuid.UUID
 	admin            bool
 	active           bool
-	problemCatalog   bool
+	problemManager   bool
 	roles            map[uuid.UUID]teamModel.Role
 	adminPermissions []string
 }
 
 func (f requestFacts) IsActiveUser(id uuid.UUID) bool { return id == f.actor && f.active }
 func (f requestFacts) IsAdmin(id uuid.UUID) bool      { return id == f.actor && f.admin }
-func (f requestFacts) CanViewCatalog(id uuid.UUID, permission teamModel.Permission) bool {
-	return id == f.actor && permission == teamModel.PermProblemViewAll && f.problemCatalog
+func (f requestFacts) CanManageSiteResource(id uuid.UUID, permission teamModel.Permission) bool {
+	return id == f.actor && permission == teamModel.PermProblemManageAll && f.problemManager
 }
 func (f requestFacts) TeamIDsForUser(id uuid.UUID) []uuid.UUID {
 	out := []uuid.UUID{}
@@ -162,20 +162,13 @@ func (f requestFacts) AdminPermissions(ctx context.Context, id uuid.UUID) ([]str
 	}
 	return append([]string(nil), f.adminPermissions...), nil
 }
-func factsIn(tx *sql.Tx, actor uuid.UUID, includeProblemCatalog bool) (requestFacts, error) {
+func factsIn(tx *sql.Tx, actor uuid.UUID) (requestFacts, error) {
 	f := requestFacts{actor: actor, roles: map[uuid.UUID]teamModel.Role{}}
 	if actor == uuid.Nil {
 		return f, nil
 	}
-	query := `SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active),COALESCE((SELECT role='admin' AND is_active FROM auth.users WHERE id=$1),false)`
-	if includeProblemCatalog {
-		query += `,` + teamModel.CatalogViewSQL("$1", teamModel.PermProblemViewAll)
-	}
-	if includeProblemCatalog {
-		if err := tx.QueryRow(query, actor).Scan(&f.active, &f.admin, &f.problemCatalog); err != nil {
-			return f, err
-		}
-	} else if err := tx.QueryRow(query, actor).Scan(&f.active, &f.admin); err != nil {
+	query := `SELECT EXISTS(SELECT 1 FROM auth.users WHERE id=$1 AND is_active),COALESCE((SELECT role='admin' AND is_active FROM auth.users WHERE id=$1),false),` + teamModel.SiteResourceManagerSQL("$1", teamModel.PermProblemManageAll)
+	if err := tx.QueryRow(query, actor).Scan(&f.active, &f.admin, &f.problemManager); err != nil {
 		return f, err
 	}
 	rows, err := tx.Query(`SELECT m.parent_id,m.data#>>'{}' FROM team.members m JOIN team.teams t ON t.id=m.parent_id AND t.deleted_at IS NULL CROSS JOIN auth.users u WHERE m.id=$1 AND m.deleted_at IS NULL AND u.id=$2 AND u.is_active AND NOT EXISTS (SELECT 1 FROM team.blacklists b WHERE b.parent_id=m.parent_id AND b.id=m.id AND b.deleted_at IS NULL)`, actor.String(), actor)
@@ -235,7 +228,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		}
 		defer tx.Rollback()
 	}
-	facts, err := factsIn(tx, actor, action == "CatalogReaderProblem")
+	facts, err := factsIn(tx, actor)
 	if err != nil {
 		return err
 	}

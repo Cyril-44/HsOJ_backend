@@ -442,7 +442,7 @@ CREATE TABLE IF NOT EXISTS contest.acl_revisions (
 CREATE TABLE IF NOT EXISTS contest.acl_entries (
  revision_id uuid NOT NULL REFERENCES contest.acl_revisions(id), id uuid NOT NULL,
  user_id uuid REFERENCES auth.users(id), team_id text REFERENCES team.teams(id), sitewide boolean NOT NULL DEFAULT false,
- team_roles text[] NOT NULL DEFAULT '{}', permission text NOT NULL CHECK(permission IN ('view','edit')),
+ team_roles text[] NOT NULL DEFAULT '{}', permission text NOT NULL CONSTRAINT acl_entries_permission_check CHECK(permission IN ('view','edit','batch_test')),
  effect text NOT NULL CHECK(effect IN ('allow','deny')), expires_at timestamptz,
  created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL,
  PRIMARY KEY(revision_id,id), CHECK(((user_id IS NOT NULL)::int + (team_id IS NOT NULL)::int + sitewide::int) = 1),
@@ -452,6 +452,39 @@ CREATE TABLE IF NOT EXISTS contest.acl_entries (
 CREATE INDEX IF NOT EXISTS contest_acl_history ON contest.acl_revisions(contest_id,revision_no DESC);
 CREATE INDEX IF NOT EXISTS contest_acl_users ON contest.acl_entries(user_id,revision_id);
 CREATE INDEX IF NOT EXISTS contest_acl_teams ON contest.acl_entries(team_id,revision_id);
+CREATE SEQUENCE IF NOT EXISTS judge.contest_batch_log_cursor;
+CREATE TABLE IF NOT EXISTS judge.contest_batches (
+ id uuid PRIMARY KEY,
+ contest_id text NOT NULL REFERENCES contest.contests(id) ON DELETE RESTRICT,
+ owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ created_at timestamptz NOT NULL,
+ status text NOT NULL CHECK(status IN ('queued','running','done')),
+ total_solutions integer NOT NULL CHECK(total_solutions > 0),
+ total_contestants integer NOT NULL CHECK(total_contestants > 0),
+ total_problems integer NOT NULL CHECK(total_problems > 0)
+);
+CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS contest_batches_active ON judge.contest_batches(created_at) WHERE status IN ('queued','running');
+CREATE TABLE IF NOT EXISTS judge.contest_batch_entries (
+ id uuid PRIMARY KEY,
+ batch_id uuid NOT NULL REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
+ contestant text NOT NULL,
+ label text NOT NULL,
+ job_id uuid NOT NULL UNIQUE,
+ revision_id uuid NOT NULL,
+ testdata_revision_id uuid NOT NULL,
+ expected_case_ids jsonb NOT NULL CHECK(jsonb_typeof(expected_case_ids)='array'),
+ score_snapshot jsonb NOT NULL CHECK(jsonb_typeof(score_snapshot)='object'),
+ status text NOT NULL CHECK(status IN ('queued','running','done','failed')),
+ verdict text NOT NULL DEFAULT 'queued',
+ score double precision NOT NULL DEFAULT 0 CHECK(score >= 0),
+ max_score double precision NOT NULL CHECK(max_score >= 0),
+ finished_at timestamptz,
+ cursor bigint UNIQUE
+);
+CREATE INDEX IF NOT EXISTS contest_batch_entries_batch_cursor ON judge.contest_batch_entries(batch_id,cursor) WHERE cursor IS NOT NULL;
+CREATE INDEX IF NOT EXISTS contest_batch_entries_pending ON judge.contest_batch_entries(batch_id,status);
+
 CREATE TABLE IF NOT EXISTS contest.invitations (
  id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES contest.contests(id), current_revision_id uuid NOT NULL,
  created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL

@@ -14,7 +14,11 @@ func TestProblemRejudgeRouteAndScoringHistory(t *testing.T) {
 	s := fixServer(t)
 	owner, ownerToken := fixUser(t, s, "rejudge-owner@example.com")
 	admin, adminToken := fixUser(t, s, "rejudge-admin@example.com")
+	moderator, moderatorToken := fixUser(t, s, "rejudge-moderator@example.com")
 	if err := s.auth.SetRole(admin, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.auth.SetRole(moderator, "moderator"); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := s.problemService.CreateProblem(owner, problem.ProblemInput{Slug: "rejudge-task", TypeCode: "traditional", Grants: []problem.GrantInput{{Subject: problem.SubjectSitewide, Permission: problem.PermissionView, Effect: problem.EffectAllow}}, Branches: []problem.LocalizedContent{{Branch: "Default", Title: "Scores"}}, TimeLimitMS: 1000, MemoryLimitKB: 262144})
@@ -50,6 +54,18 @@ func TestProblemRejudgeRouteAndScoringHistory(t *testing.T) {
 	current, err := s.judgeService.View(owner, view.ID)
 	if response.Code != http.StatusAccepted || err != nil || len(current.Revisions) != 2 {
 		t.Fatal("batch retry created duplicate revisions")
+	}
+	response = doJSON(t, s, http.MethodPost, "/admin/users/permissions", adminToken, `{"reason":"grant problem management","updates":[{"userId":"`+moderator.String()+`","allow":["problem.manage_all"]}]}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("grant problem manager: %d %s", response.Code, response.Body.String())
+	}
+	response = doJSON(t, s, http.MethodGet, "/admin/logs", moderatorToken, "")
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("problem manager gained platform admin access: %d %s", response.Code, response.Body.String())
+	}
+	response = doKey(t, s, http.MethodPost, path, moderatorToken, "batch-rejudge-moderator", `{"reason":"rejudge all"}`)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("problem manager batch rejudge: %d %s", response.Code, response.Body.String())
 	}
 	history, err := s.problemService.History(owner, detail.Slug, "", 1, 100)
 	if err != nil {

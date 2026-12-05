@@ -51,17 +51,24 @@ type ContestACLChange struct {
 	Reason           string                `json:"reason"`
 }
 
-type contestDecision struct{ View, Edit, Assign, Denied bool }
+type contestDecision struct {
+	View, Edit, Assign, Denied bool
+	BatchTest, BatchTestDenied bool
+}
 
 func (s *Service) contestDecisionLocked(c *Contest, actor uuid.UUID) contestDecision {
+	return s.contestDecisionAtLocked(c, actor, time.Now().UTC())
+}
+
+func (s *Service) contestDecisionAtLocked(c *Contest, actor uuid.UUID, now time.Time) contestDecision {
 	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) || c.DeletedAt != nil {
 		return contestDecision{}
 	}
-	if c.CreatedBy == actor || s.identities.IsAdmin(actor) {
-		return contestDecision{View: true, Edit: true, Assign: true}
+	if c.CreatedBy == actor || s.identities.IsAdmin(actor) || s.contestSiteManagerLocked(actor) {
+		return contestDecision{View: true, Edit: true, Assign: true, BatchTest: true}
 	}
 	view, edit, denyView, denyEdit := false, false, false, false
-	now := time.Now().UTC()
+	batchTest, denyBatchTest := false, false
 	for _, g := range s.contestACLItems(c.ID) {
 		if g.ExpiresAt != nil && !g.ExpiresAt.After(now) {
 			continue
@@ -94,8 +101,37 @@ func (s *Service) contestDecisionLocked(c *Contest, actor uuid.UUID) contestDeci
 				edit = true
 			}
 		}
+		if g.Permission == "batch_test" {
+			if g.Effect == "deny" {
+				denyBatchTest = true
+			} else {
+				batchTest = true
+			}
+		}
 	}
-	return contestDecision{View: !denyView && (view || edit && !denyEdit || s.contestInvitees[c.ID][actor]), Edit: !denyView && !denyEdit && edit, Denied: denyView}
+	return contestDecision{
+		View: !denyView && (view || edit && !denyEdit || s.contestInvitees[c.ID][actor]),
+		Edit: !denyView && !denyEdit && edit, Denied: denyView,
+		BatchTest: batchTest && !denyBatchTest, BatchTestDenied: denyBatchTest,
+	}
+}
+
+// contestSiteManagerLocked mirrors the site resource grant while the service
+// lock is already held by contestDecisionLocked. The site-wide grant only
+// confers management of contests; it never grants unrelated platform rights.
+func (s *Service) contestSiteManagerLocked(actor uuid.UUID) bool {
+	if actor == uuid.Nil || !s.identities.IsActiveUser(actor) {
+		return false
+	}
+	if s.identities.IsAdmin(actor) {
+		return true
+	}
+	roles, ok := s.identities.(interface{ Role(uuid.UUID) string })
+	if !ok || roles.Role(actor) != "moderator" {
+		return false
+	}
+	override := effectiveSiteOverride(s.siteOverrides[actor], s.globalOverrides[actor])
+	return override.Allow&PermContestManageAll != 0 && override.Deny&PermContestManageAll == 0
 }
 func (s *Service) contestACLItems(id uuid.UUID) []ContestGrant {
 	history := s.contestACLs[id]
@@ -186,7 +222,7 @@ func (s *Service) BatchContestGrants(actor, id uuid.UUID, input ContestACLChange
 			return ContestACLRevision{}, ErrInvalidInput
 		}
 	} else {
-		if len(input.Subjects) == 0 || len(input.Subjects) > 100 || len(input.Permissions) == 0 || len(input.Permissions) > 2 || (input.Effect != "allow" && input.Effect != "deny") || (input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now().UTC())) {
+		if len(input.Subjects) == 0 || len(input.Subjects) > 100 || len(input.Permissions) == 0 || len(input.Permissions) > 3 || (input.Effect != "allow" && input.Effect != "deny") || (input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now().UTC())) {
 			return ContestACLRevision{}, ErrInvalidInput
 		}
 		roles := append([]Role{}, input.TeamRoles...)
@@ -208,7 +244,7 @@ func (s *Service) BatchContestGrants(actor, id uuid.UUID, input ContestACLChange
 			subjects[sub] = true
 		}
 		for _, p := range input.Permissions {
-			if p != "view" && p != "edit" || permissions[p] {
+			if p != "view" && p != "edit" && p != "batch_test" || permissions[p] {
 				return ContestACLRevision{}, ErrInvalidInput
 			}
 			permissions[p] = true

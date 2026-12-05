@@ -346,18 +346,21 @@ change.
     existing overrides remain recorded and become effective again if the
     account later resumes the moderator role.
 
-    `problem.view_all` and `contest.view_all` are independent, read-only
-    site grants. Platform administrators may assign or clear them only for
-    active platform moderators through the existing site permission batch
-    operation; team-scoped allow, deny, and clear requests reject both codes.
-    A grant becomes ineffective immediately if its moderator target is
-    demoted or deactivated. Keep the stored override so it can become
-    effective again if the active account returns to the moderator role.
-    They are not administrator capabilities and never grant edit, submission,
-    ACL-management, or team-management authority. Catalog reads use the
-    active-account gate, site-over-global override precedence, and deny
-    semantics; current platform administrators retain the existing implicit
-    site permission baseline.
+    `problem.manage_all` and `contest.manage_all` are independent,
+    resource-specific site manager grants. Platform administrators may assign
+    or clear them only for active platform moderators through the existing
+    site permission batch operation; team-scoped allow, deny, and clear
+    requests reject both codes. They reuse the persisted bits formerly used by
+    `problem.view_all` and `contest.view_all`, intentionally upgrading existing
+    moderator grants without a data migration. A grant becomes ineffective
+    immediately if its moderator target is demoted or deactivated. Keep the
+    stored override so it can become effective again if the active account
+    returns to the moderator role. Each grant authorizes management across its
+    matching resource family only; it grants no authority over the other
+    resource family, platform settings, unrelated admin capabilities, or team
+    management. Resource checks use the active-account gate, site-over-global
+    override precedence, and deny semantics; current platform administrators
+    retain implicit management access.
 
     Platform account role updates accept only `user` or `moderator`; they cannot
     assign `admin`. Existing administrators may be demoted. Role changes remain

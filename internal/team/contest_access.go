@@ -16,6 +16,7 @@ type ContestAccess struct {
 	Submit            bool `json:"submit"`
 	Scoreboard        bool `json:"scoreboard"`
 	Registered        bool `json:"registered"`
+	BatchTest         bool `json:"batchTest"`
 	View              bool `json:"-"`
 }
 
@@ -35,10 +36,36 @@ func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAcce
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	decision := s.contestDecisionLocked(&c, actor)
+	decision := s.contestDecisionAtLocked(&c, actor, now)
 	_, registered := s.participants[id][actor]
-	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, View: decision.View, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
+	ordinaryBatchTest := c.Format == FormatFullyOpen && !now.Before(c.StartsAt) || decision.BatchTest && !now.Before(c.EndsAt)
+	batchTest := decision.View && !decision.BatchTestDenied && (decision.Edit || ordinaryBatchTest)
+	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, BatchTest: batchTest, View: decision.View, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
 
+}
+
+// ContestBatchTarget is the authorization gate for listing and creating a
+// batch test. Call it again inside the durable job creation transaction so a
+// revocation or contest update between upload and enqueue takes effect.
+func (s *Service) ContestBatchTarget(actor, id uuid.UUID, now time.Time) (Contest, error) {
+	if s.db != nil {
+		var target Contest
+		err := s.runDatabase(id.String(), actor, false, "ContestBatchTarget", "", func(rows *Service) error {
+			var err error
+			target, err = rows.ContestBatchTarget(actor, id, now)
+			return err
+		})
+		return target, err
+	}
+	c, ok := s.Contest(id)
+	if !ok || c.DeletedAt != nil || !s.identities.IsActiveUser(actor) {
+		return Contest{}, ErrContestNotFound
+	}
+	access, err := s.ContestAccess(actor, id, now)
+	if err != nil || !access.BatchTest {
+		return Contest{}, ErrForbidden
+	}
+	return c, nil
 }
 
 // ContestSubmissionAccess is consumed by every judge-result read path.

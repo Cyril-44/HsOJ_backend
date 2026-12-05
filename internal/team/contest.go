@@ -272,7 +272,7 @@ func (s *Service) CreateContest(actor uuid.UUID, input ContestInput) (Contest, e
 	items = append(items, input.Grants...)
 	for i := range items {
 		g := &items[i]
-		if g.Permission != "view" && g.Permission != "edit" || g.Effect != "allow" && g.Effect != "deny" || g.SubjectKind != "user" && g.SubjectKind != "team" && g.SubjectKind != "sitewide" {
+		if g.Permission != "view" && g.Permission != "edit" && g.Permission != "batch_test" || g.Effect != "allow" && g.Effect != "deny" || g.SubjectKind != "user" && g.SubjectKind != "team" && g.SubjectKind != "sitewide" {
 			return Contest{}, ErrInvalidInput
 		}
 		if g.SubjectKind == "user" && (g.SubjectID == uuid.Nil || len(g.TeamRoles) > 0 || !s.identities.IsActiveUser(g.SubjectID)) || g.SubjectKind == "team" && g.SubjectID == uuid.Nil || g.SubjectKind == "sitewide" && g.SubjectID != uuid.Nil || g.ExpiresAt != nil && !g.ExpiresAt.After(time.Now().UTC()) {
@@ -717,7 +717,6 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, teamFilt
 		}
 	}
 	needle := strings.ToLower(query.Q)
-	catalogView := s.CanViewCatalog(actor, PermContestViewAll)
 	s.mu.RLock()
 	items := make([]ContestListItem, 0, 8)
 	for _, c := range s.contests {
@@ -750,10 +749,7 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, teamFilt
 			}
 		}
 		baselineView := s.contestDecisionLocked(c, actor).View
-		if !baselineView && !catalogView {
-			continue
-		}
-		if (query.ProblemSlug != "" || query.ParticipantID != uuid.Nil) && !baselineView {
+		if !baselineView {
 			continue
 		}
 
@@ -761,9 +757,6 @@ func (s *Service) ListContests(actor uuid.UUID, query ContestListQuery, teamFilt
 			continue
 		}
 		item := *c
-		if !baselineView {
-			item.Problems = []ContestProblem{}
-		}
 		items = append(items, ContestListItem{Contest: item, Sitewide: s.contestSitewideLocked(c.ID)})
 	}
 	s.mu.RUnlock()

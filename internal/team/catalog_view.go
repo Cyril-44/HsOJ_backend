@@ -7,12 +7,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// CanViewCatalog checks a top-level catalog grant for the current account.
-// Catalog visibility is site-scoped; team membership and team overrides do not
-// participate. Database failures fail closed because this read is used only
-// to decide whether to broaden a catalog listing.
-func (s *Service) CanViewCatalog(actor uuid.UUID, permission Permission) bool {
-	if permission != PermProblemViewAll && permission != PermContestViewAll {
+// CanManageSiteResource checks a site-scoped resource manager grant for the
+// current account. Team membership and team overrides do not participate.
+// Database failures fail closed.
+func (s *Service) CanManageSiteResource(actor uuid.UUID, permission Permission) bool {
+	if permission != PermProblemManageAll && permission != PermContestManageAll {
 		return false
 	}
 	if s.db == nil {
@@ -32,18 +31,18 @@ func (s *Service) CanViewCatalog(actor uuid.UUID, permission Permission) bool {
 		return override.Allow&permission != 0 && override.Deny&permission == 0
 	}
 	var allowed bool
-	if err := s.db.QueryRowContext(context.Background(), `SELECT `+CatalogViewSQL("$1", permission), actor).Scan(&allowed); err != nil {
+	if err := s.db.QueryRowContext(context.Background(), `SELECT `+SiteResourceManagerSQL("$1", permission), actor).Scan(&allowed); err != nil {
 		return false
 	}
 	return allowed
 }
 
-// CatalogViewSQL returns a boolean expression for a caller's bound UUID
+// SiteResourceManagerSQL returns a boolean expression for a caller's bound UUID
 // expression (for example "$1" or "u.id"). It uses indexed account and
-// per-user override lookups, so callers can project catalog visibility
+// per-user override lookups, so callers can project resource management access
 // without scanning permission rows for each catalog result.
-func CatalogViewSQL(actorSQL string, permission Permission) string {
-	if permission != PermProblemViewAll && permission != PermContestViewAll || actorSQL == "" {
+func SiteResourceManagerSQL(actorSQL string, permission Permission) string {
+	if permission != PermProblemManageAll && permission != PermContestManageAll || actorSQL == "" {
 		return "FALSE"
 	}
 	bit := int64(permission)

@@ -12,7 +12,7 @@ import (
 	teamModel "hsoj/internal/team"
 )
 
-func TestContestCatalogObserverCannotReadContestCapabilities(t *testing.T) {
+func TestSiteContestManagerGetsFullContestAccessButDeletedContestStaysHidden(t *testing.T) {
 	s := New(config.Config{AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "a", JWTRefreshSecret: "r"})
 	closeFixture(t, s)
 	admin, _, err := s.auth.Register("contest-catalog-admin@hsoj.local", "password1234", "Admin")
@@ -45,33 +45,33 @@ func TestContestCatalogObserverCannotReadContestCapabilities(t *testing.T) {
 		t.Fatalf("private contest detail allowed without grant: %d %s", detail.Code, detail.Body.String())
 	}
 
-	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Allow: []string{"contest.view_all"}}}, "grant contest catalog"); err != nil {
+	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Allow: []string{"contest.manage_all"}}}, "grant contest management"); err != nil {
 		t.Fatal(err)
 	}
 	list := doJSON(t, s, http.MethodGet, "/contests", observerToken, "")
-	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), result.Data.ID.String()) || strings.Contains(list.Body.String(), "contest-catalog-private-problem") {
-		t.Fatalf("catalog listing did not safely expose contest metadata: %d %s", list.Code, list.Body.String())
+	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), result.Data.ID.String()) {
+		t.Fatalf("site contest manager could not list contest: %d %s", list.Code, list.Body.String())
 	}
 	detail := doJSON(t, s, http.MethodGet, base, observerToken, "")
-	if detail.Code != http.StatusOK || strings.Contains(detail.Body.String(), "contest-catalog-private-problem") || !strings.Contains(detail.Body.String(), `"problems":[]`) {
-		t.Fatalf("catalog overview exposed linked problems: %d %s", detail.Code, detail.Body.String())
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "contest-catalog-private-problem") {
+		t.Fatalf("site contest manager could not read linked contest problems: %d %s", detail.Code, detail.Body.String())
 	}
-	for _, permission := range []string{`"manage":true`, `"readProblems":true`, `"submit":true`, `"scoreboard":true`} {
-		if strings.Contains(detail.Body.String(), permission) {
-			t.Fatalf("catalog overview exposed %s: %s", permission, detail.Body.String())
+	for _, permission := range []string{`"manage":true`, `"readProblems":true`, `"batchTest":true`} {
+		if !strings.Contains(detail.Body.String(), permission) {
+			t.Fatalf("site contest manager missing %s: %s", permission, detail.Body.String())
 		}
 	}
 	if problem := doJSON(t, s, http.MethodGet, "/problems/contest-catalog-private-problem", observerToken, ""); problem.Code != http.StatusNotFound {
 		t.Fatalf("catalog grant exposed private problem: %d %s", problem.Code, problem.Body.String())
 	}
-	if linked := doJSON(t, s, http.MethodGet, base+"/problems/A", observerToken, ""); linked.Code != http.StatusNotFound || !strings.Contains(linked.Body.String(), "contest not found") {
-		t.Fatalf("catalog grant exposed contest problem or route was not handled: %d %s", linked.Code, linked.Body.String())
+	if linked := doJSON(t, s, http.MethodGet, base+"/problems/A", observerToken, ""); linked.Code != http.StatusOK {
+		t.Fatalf("site contest manager could not read contest problem: %d %s", linked.Code, linked.Body.String())
 	}
-	if submit := doJSON(t, s, http.MethodPost, base+"/submit", observerToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`); submit.Code != http.StatusNotFound || !strings.Contains(submit.Body.String(), "team resource not found") {
-		t.Fatalf("catalog grant enabled submission or route was not handled: %d %s", submit.Code, submit.Body.String())
+	if submit := doJSON(t, s, http.MethodPost, base+"/submit", observerToken, `{"problemLabel":"A","language":"python/3","source":"print(2)"}`); submit.Code == http.StatusNotFound || strings.Contains(submit.Body.String(), "team resource not found") {
+		t.Fatalf("site contest manager could not reach contest submission route: %d %s", submit.Code, submit.Body.String())
 	}
 
-	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Clear: []string{"contest.view_all"}}}, "revoke contest catalog"); err != nil {
+	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Clear: []string{"contest.manage_all"}}}, "revoke contest management"); err != nil {
 		t.Fatal(err)
 	}
 	if list := doJSON(t, s, http.MethodGet, "/contests", observerToken, ""); list.Code != http.StatusOK || strings.Contains(list.Body.String(), result.Data.ID.String()) {
@@ -80,7 +80,7 @@ func TestContestCatalogObserverCannotReadContestCapabilities(t *testing.T) {
 	if detail := doJSON(t, s, http.MethodGet, base, observerToken, ""); detail.Code != http.StatusNotFound {
 		t.Fatalf("revoked contest detail remained visible: %d %s", detail.Code, detail.Body.String())
 	}
-	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Allow: []string{"contest.view_all"}}}, "restore contest catalog for deletion check"); err != nil {
+	if _, err = s.teamService.BatchUpdatePermissions(admin.ID, uuid.Nil, "site", []teamModel.BatchPermissionUpdate{{UserID: observer, Allow: []string{"contest.manage_all"}}}, "restore contest manager for deletion check"); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.teamService.DeleteContest(owner, result.Data.ID, "remove private contest fixture"); err != nil {

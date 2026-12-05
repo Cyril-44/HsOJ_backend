@@ -700,16 +700,16 @@ type ListFilter struct {
 }
 
 func (s *Service) ListProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
-	return s.listProblems(actor, false, filter...)
+	return s.listProblems(actor, filter...)
 }
 
-func (s *Service) listProblems(actor uuid.UUID, catalog bool, filter ...ListFilter) []ProblemSummary {
+func (s *Service) listProblems(actor uuid.UUID, filter ...ListFilter) []ProblemSummary {
 	if s.db != nil {
 		var f ListFilter
 		if len(filter) != 0 {
 			f = filter[0]
 		}
-		items, _, err := s.databaseProblemPageWithCatalog(actor, f, 1, 0, catalog)
+		items, _, err := s.databaseProblemPage(actor, f, 1, 0)
 		if err != nil {
 			panic(err)
 		}
@@ -720,8 +720,7 @@ func (s *Service) listProblems(actor uuid.UUID, catalog bool, filter ...ListFilt
 	if len(filter) != 0 {
 		f = filter[0]
 	}
-	catalogAllowed := catalog && s.canViewCatalog(actor)
-	if f.Scope == "" && catalogAllowed {
+	if f.Scope == "" && s.canManageAllProblems(actor) {
 		f.Scope = "all"
 	}
 	s.mu.RLock()
@@ -759,8 +758,7 @@ func (s *Service) listProblems(actor uuid.UUID, catalog bool, filter ...ListFilt
 		if !problemMatchesSearch(p, f) {
 			continue
 		}
-		visible := s.canReadLocked(actor, p) || catalogAllowed
-		if visible {
+		if s.canReadLocked(actor, p) {
 			summary := s.summaryLocked(p)
 			if !s.canLocked(actor, p, PermissionEdit) {
 				summary.CurrentRevision.TypeConfig = projectedTypeConfig(summary.CurrentRevision.TypeConfig)
@@ -770,6 +768,13 @@ func (s *Service) listProblems(actor uuid.UUID, catalog bool, filter ...ListFilt
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out
+}
+
+func (s *Service) canManageAllProblems(actor uuid.UUID) bool {
+	manager, ok := s.identities.(interface {
+		CanManageSiteResource(uuid.UUID, teamModel.Permission) bool
+	})
+	return ok && manager.CanManageSiteResource(actor, teamModel.PermProblemManageAll)
 }
 
 func (s *Service) CreateProblem(actor uuid.UUID, input ProblemInput) (ProblemDetail, error) {
@@ -986,19 +991,15 @@ func (s *Service) Problem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 // wrap assets never leave the service for readers).  Internal pipelines
 // (judge, grants) keep using Problem for the full configuration.
 func (s *Service) ReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
-	return s.readerProblem(actor, slug, false)
+	return s.readerProblem(actor, slug)
 }
 
-func (s *Service) readerProblem(actor uuid.UUID, slug string, allowCatalog bool) (ProblemDetail, error) {
+func (s *Service) readerProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
 	if s.db != nil {
 		var result ProblemDetail
-		action := "ReaderProblem"
-		if allowCatalog {
-			action = "CatalogReaderProblem"
-		}
-		err := s.runDatabase(slug, actor, false, action, "", func(rows *Service) error {
+		err := s.runDatabase(slug, actor, false, "ReaderProblem", "", func(rows *Service) error {
 			var innerErr error
-			result, innerErr = rows.readerProblem(actor, slug, allowCatalog)
+			result, innerErr = rows.readerProblem(actor, slug)
 			return innerErr
 		})
 		return result, err
@@ -1007,25 +1008,10 @@ func (s *Service) readerProblem(actor uuid.UUID, slug string, allowCatalog bool)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.problemBySlugLocked(slug)
-	if p == nil || p.DeletedAt != nil || s.readerRevisionLocked(actor, p) == nil ||
-		(!s.canReadLocked(actor, p) && !(allowCatalog && s.canViewCatalog(actor))) {
+	if p == nil || p.DeletedAt != nil || s.readerRevisionLocked(actor, p) == nil || !s.canReadLocked(actor, p) {
 		return ProblemDetail{}, ErrNotFound
 	}
 	return s.readerDetailLocked(actor, p), nil
-}
-
-// CatalogReaderProblem is the published-only reader path for an actor with
-// the site catalog-view entitlement. It never grants access to draft content;
-// all other problem operations continue to use the ordinary ACL checks.
-func (s *Service) CatalogReaderProblem(actor uuid.UUID, slug string) (ProblemDetail, error) {
-	return s.readerProblem(actor, slug, true)
-}
-
-func (s *Service) canViewCatalog(actor uuid.UUID) bool {
-	viewer, ok := s.identities.(interface {
-		CanViewCatalog(uuid.UUID, teamModel.Permission) bool
-	})
-	return ok && viewer.CanViewCatalog(actor, teamModel.PermProblemViewAll)
 }
 
 // SystemReaderProblem is the contest read path: the caller has already made
@@ -1061,7 +1047,7 @@ func (s *Service) readerDetailLocked(actor uuid.UUID, p *storedProblem) ProblemD
 	if !s.canLocked(actor, p, PermissionManage) {
 		detail.Grants = []Grant{}
 	}
-	if s.identities == nil || !s.identities.IsAdmin(actor) {
+	if s.identities == nil || !s.identities.IsAdmin(actor) && !s.canManageAllProblems(actor) {
 		detail.AccessSummary = nil
 	}
 	if s.canLocked(actor, p, PermissionEdit) {
@@ -1758,7 +1744,7 @@ func (s *Service) canLocked(actor uuid.UUID, p *storedProblem, permission Permis
 	if identities, ok := s.identities.(interface{ IsActiveUser(uuid.UUID) bool }); ok && !identities.IsActiveUser(actor) {
 		return false
 	}
-	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) {
+	if actor == p.OwnerID || s.identities != nil && s.identities.IsAdmin(actor) || s.canManageAllProblems(actor) {
 		return true
 	}
 	if permission == PermissionManage || s.explicitDenialLocked(actor, p, permission) {

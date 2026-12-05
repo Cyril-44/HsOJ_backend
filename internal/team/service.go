@@ -94,18 +94,19 @@ const (
 	PermAdminRecaptchaManage    Permission = 1 << 22
 	PermAdminTranslateManage    Permission = 1 << 23
 	PermAdminProblemBanksManage Permission = 1 << 24
-	// Read-only catalog visibility grants are site-scoped and are not admin
-	// capabilities or team-role permissions.
-	PermProblemViewAll Permission = 1 << 25
-	PermContestViewAll Permission = 1 << 26
+	// Resource-specific site manager grants use the former catalog-view bits
+	// so existing moderator grants intentionally upgrade without a data migration.
+	// They remain site-scoped and never become team-role permissions.
+	PermProblemManageAll Permission = 1 << 25
+	PermContestManageAll Permission = 1 << 26
 )
 
 var permissionCodes = map[string]Permission{
-	"problem.create":   PermProblemCreate,
-	"problem.view_all": PermProblemViewAll,
-	"contest.create":   PermContestCreate,
-	"contest.view_all": PermContestViewAll,
-	"discussion.view":  PermDiscussionView, "discussion.create": PermDiscussionCreate,
+	"problem.create":     PermProblemCreate,
+	"problem.manage_all": PermProblemManageAll,
+	"contest.create":     PermContestCreate,
+	"contest.manage_all": PermContestManageAll,
+	"discussion.view":    PermDiscussionView, "discussion.create": PermDiscussionCreate,
 	"discussion.reply": PermDiscussionReply, "discussion.moderate": PermDiscussionModerate,
 	"blog.view": PermBlogView, "blog.create": PermBlogCreate,
 	"blog.comment": PermBlogComment, "blog.moderate": PermBlogModerate,
@@ -121,7 +122,7 @@ var permissionCodes = map[string]Permission{
 }
 
 const adminPermissionMask Permission = PermAdminLogsView | PermAdminSubmissionsView | PermAdminTrashManage | PermAdminUsersManage | PermAdminRecaptchaManage | PermAdminTranslateManage | PermAdminProblemBanksManage
-const catalogViewPermissionMask Permission = PermProblemViewAll | PermContestViewAll
+const siteResourceManagerPermissionMask Permission = PermProblemManageAll | PermContestManageAll
 
 // AdminPermissionCodes is the stable ordered list exposed to clients.
 var AdminPermissionCodes = []string{"admin.logs.view", "admin.submissions.view", "admin.trash.manage", "admin.users.manage", "admin.recaptcha.manage", "admin.translate.manage", "admin.problem_banks.manage"}
@@ -1054,8 +1055,8 @@ func (s *Service) SetJoinType(domainID uuid.UUID, joinType JoinType) error {
 // hard gates -> domain override -> global override
 // -> domain role -> global baseline -> fail closed.
 func (s *Service) Authorize(actor, domainID uuid.UUID, permission Permission) Decision {
-	if domainID != uuid.Nil && (permission == PermProblemViewAll || permission == PermContestViewAll) {
-		return deny("site_catalog_only")
+	if domainID != uuid.Nil && (permission == PermProblemManageAll || permission == PermContestManageAll) {
+		return deny("site_resource_manager_only")
 	}
 	if s.db != nil {
 		var dbResult0 Decision
@@ -1323,11 +1324,11 @@ func (s *Service) BatchUpdatePermissions(actor, domainID uuid.UUID, scope string
 		if err != nil {
 			return nil, err
 		}
-		if teamScope && (allowBits|denyBits|clearBits)&(adminPermissionMask|catalogViewPermissionMask) != 0 {
+		if teamScope && (allowBits|denyBits|clearBits)&(adminPermissionMask|siteResourceManagerPermissionMask) != 0 {
 			return nil, ErrInvalidInput
 		}
-		if global && (allowBits|denyBits|clearBits)&(adminPermissionMask|catalogViewPermissionMask) != 0 {
-			// Site-only capability and catalog grants target active moderators.
+		if global && (allowBits|denyBits|clearBits)&(adminPermissionMask|siteResourceManagerPermissionMask) != 0 {
+			// Site-only capabilities and resource manager grants target active moderators.
 			// They cannot be smuggled through a mixed batch.
 			role, ok := s.identities.(interface{ Role(uuid.UUID) string })
 			if !s.identities.IsActiveUser(update.UserID) || !ok || role.Role(update.UserID) != "moderator" {

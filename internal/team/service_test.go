@@ -32,80 +32,92 @@ func (f *fakeIdentities) IsActiveUser(id uuid.UUID) bool {
 func (f *fakeIdentities) DisplayName(id uuid.UUID) string { return f.users[id] }
 func (f *fakeIdentities) Role(id uuid.UUID) string        { return f.roles[id] }
 
-func TestCatalogViewSiteGrants(t *testing.T) {
+func TestSiteResourceManagerGrants(t *testing.T) {
 	service, identities, team, owner, _, _, ordinary := newTeamFixture(t)
 	platformAdmin := identities.add("platform")
 	identities.admins[platformAdmin] = true
 	identities.roles[platformAdmin] = "admin"
 	moderator := identities.add("moderator")
 	identities.roles[moderator] = "moderator"
+	if _, ok := ParsePermission("problem.view_all"); ok {
+		t.Fatal("legacy problem view code must not remain a runtime permission")
+	}
+	if _, ok := ParsePermission("contest.view_all"); ok {
+		t.Fatal("legacy contest view code must not remain a runtime permission")
+	}
 
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Allow: []string{"problem.view_all"}}}, "reject ordinary catalog grant"); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("ordinary user must not receive a catalog grant: %v", err)
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: ordinary, Allow: []string{"problem.manage_all"}}}, "reject ordinary resource manager grant"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ordinary user must not receive a resource manager grant: %v", err)
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.view_all", "contest.view_all"}}}, "grant catalog reads"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.manage_all"}}}, "grant problem manager"); err != nil {
 		t.Fatal(err)
 	}
-	if service.CanViewCatalog(ordinary, PermProblemViewAll) || service.CanViewCatalog(ordinary, PermContestViewAll) {
-		t.Fatal("ordinary user must not receive catalog access")
+	if service.CanManageSiteResource(ordinary, PermProblemManageAll) || service.CanManageSiteResource(ordinary, PermContestManageAll) {
+		t.Fatal("ordinary user must not receive resource management access")
 	}
-	if !service.CanViewCatalog(moderator, PermProblemViewAll) || !service.CanViewCatalog(moderator, PermContestViewAll) {
-		t.Fatal("moderator grants must enable both catalogs")
+	if !service.CanManageSiteResource(moderator, PermProblemManageAll) || service.CanManageSiteResource(moderator, PermContestManageAll) {
+		t.Fatal("problem manager grant must not imply contest management")
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Deny: []string{"problem.view_all"}}}, "deny catalog read"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"contest.manage_all"}}}, "grant contest manager"); err != nil {
 		t.Fatal(err)
 	}
-	if service.CanViewCatalog(moderator, PermProblemViewAll) {
+	if !service.CanManageSiteResource(moderator, PermProblemManageAll) || !service.CanManageSiteResource(moderator, PermContestManageAll) {
+		t.Fatal("independent moderator grants must enable both resource managers")
+	}
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Deny: []string{"problem.manage_all"}}}, "deny resource manager grant"); err != nil {
+		t.Fatal(err)
+	}
+	if service.CanManageSiteResource(moderator, PermProblemManageAll) {
 		t.Fatal("site deny must override an earlier site allow")
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Clear: []string{"problem.view_all"}}}, "clear catalog deny"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Clear: []string{"problem.manage_all"}}}, "clear resource manager deny"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.view_all"}}}, "restore catalog read"); err != nil {
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: moderator, Allow: []string{"problem.manage_all"}}}, "restore resource manager grant"); err != nil {
 		t.Fatal(err)
 	}
 	identities.roles[moderator] = "user"
-	if service.CanViewCatalog(moderator, PermProblemViewAll) || service.CanViewCatalog(moderator, PermContestViewAll) {
-		t.Fatal("demoting a moderator must immediately disable stored catalog grants")
+	if service.CanManageSiteResource(moderator, PermProblemManageAll) || service.CanManageSiteResource(moderator, PermContestManageAll) {
+		t.Fatal("demoting a moderator must immediately disable stored resource manager grants")
 	}
-	if service.globalOverrides[moderator].Allow&(PermProblemViewAll|PermContestViewAll) != PermProblemViewAll|PermContestViewAll {
-		t.Fatal("demotion must preserve explicit catalog override data")
+	if service.globalOverrides[moderator].Allow&(PermProblemManageAll|PermContestManageAll) != PermProblemManageAll|PermContestManageAll {
+		t.Fatal("demotion must preserve explicit resource manager override data")
 	}
 	identities.roles[moderator] = "moderator"
-	if !service.CanViewCatalog(moderator, PermProblemViewAll) || !service.CanViewCatalog(moderator, PermContestViewAll) {
-		t.Fatal("restoring moderator role must reactivate stored catalog grants")
+	if !service.CanManageSiteResource(moderator, PermProblemManageAll) || !service.CanManageSiteResource(moderator, PermContestManageAll) {
+		t.Fatal("restoring moderator role must reactivate stored resource manager grants")
 	}
-	if !service.CanViewCatalog(platformAdmin, PermProblemViewAll) {
-		t.Fatal("active platform administrator should have implicit catalog access")
+	if !service.CanManageSiteResource(platformAdmin, PermProblemManageAll) {
+		t.Fatal("active platform administrator should have implicit resource management access")
 	}
-	service.siteOverrides[platformAdmin] = Override{Deny: PermProblemViewAll}
-	if !service.CanViewCatalog(platformAdmin, PermProblemViewAll) {
-		t.Fatal("catalog visibility must preserve the administrator baseline")
+	service.siteOverrides[platformAdmin] = Override{Deny: PermProblemManageAll}
+	if !service.CanManageSiteResource(platformAdmin, PermProblemManageAll) {
+		t.Fatal("resource manager baseline must preserve the administrator baseline")
 	}
 	for _, update := range []BatchPermissionUpdate{
-		{UserID: moderator, Allow: []string{"problem.view_all"}},
-		{UserID: moderator, Deny: []string{"contest.view_all"}},
-		{UserID: moderator, Clear: []string{"problem.view_all"}},
+		{UserID: moderator, Allow: []string{"problem.manage_all"}},
+		{UserID: moderator, Deny: []string{"contest.manage_all"}},
+		{UserID: moderator, Clear: []string{"problem.manage_all"}},
 	} {
-		if _, err := service.BatchUpdatePermissions(owner, team.ID, "team", []BatchPermissionUpdate{update}, "reject catalog team grant"); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("team-scoped catalog permission must fail: %v", err)
+		if _, err := service.BatchUpdatePermissions(owner, team.ID, "team", []BatchPermissionUpdate{update}, "reject team resource manager grant"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("team-scoped resource manager permission must fail: %v", err)
 		}
 	}
-	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: platformAdmin, Allow: []string{"problem.view_all"}}}, "reject platform admin target"); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("platform admin must not receive catalog grant: %v", err)
+	if _, err := service.BatchUpdatePermissions(platformAdmin, team.ID, "site", []BatchPermissionUpdate{{UserID: platformAdmin, Allow: []string{"problem.manage_all"}}}, "reject platform admin target"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("platform admin must not receive resource manager grant: %v", err)
 	}
-	if decision := service.Authorize(ordinary, team.ID, PermProblemViewAll); decision.Allowed || decision.Reason != "site_catalog_only" {
-		t.Fatalf("catalog grant must not authorize team scope: %+v", decision)
+	if decision := service.Authorize(ordinary, team.ID, PermProblemManageAll); decision.Allowed || decision.Reason != "site_resource_manager_only" {
+		t.Fatalf("resource manager grant must not authorize team scope: %+v", decision)
 	}
-	service.globalOverrides[ordinary] = Override{Allow: PermProblemViewAll | PermContestViewAll}
+	service.globalOverrides[ordinary] = Override{Allow: PermProblemManageAll | PermContestManageAll}
 	teamExplicit, teamEffective, err := service.PermissionSettingsForUsers(t.Context(), team.ID, []uuid.UUID{ordinary})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, permissions := range [][]string{teamExplicit[ordinary].AllowPermissions, teamExplicit[ordinary].DenyPermissions, teamEffective[ordinary]} {
 		for _, code := range permissions {
-			if code == "problem.view_all" || code == "contest.view_all" {
-				t.Fatalf("site catalog permission must not be exposed as team permission: %v", permissions)
+			if code == "problem.manage_all" || code == "contest.manage_all" {
+				t.Fatalf("site resource manager permission must not be exposed as team permission: %v", permissions)
 			}
 		}
 	}

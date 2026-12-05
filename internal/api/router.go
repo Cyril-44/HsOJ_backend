@@ -548,6 +548,8 @@ func (s *Server) Router() http.Handler {
 			// Contests.
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
+			r.Get("/contests/{contestId}/batches", s.contestBatches)
+			r.Get("/contests/{contestId}/batches/{batchId}", s.contestBatch)
 			r.Get("/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests/{contestId}/acl", s.contestACL)
 			r.Get("/contests/{contestId}/history/{section}", s.contestHistory)
@@ -562,6 +564,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
+			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.withIdempotencyLimit(contestBatchMultipartLimit)).Post("/contests/{contestId}/batches", s.createContestBatch)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Post("/contests", s.createContest)
@@ -665,10 +668,10 @@ func (s *Server) Router() http.Handler {
 						r.Patch("/admin/site-pages/home", s.updateHomepage)
 						r.Patch("/admin/auth/settings", s.updateLoginSettings)
 						r.Patch("/admin/blogs/{slug}/settings", s.updatePostSettings)
-						r.Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
 					})
 				})
 			})
+			r.With(s.requireSiteResourceManager(teamModel.PermProblemManageAll), s.withIdempotency, s.requireReason).Post("/admin/problems/{slug}/rejudge", s.rejudgeProblem)
 
 			// Scoped platform capabilities. The middleware re-reads role and the
 			// effective site override rows on every request.
@@ -1300,7 +1303,7 @@ func (s *Server) problems(w http.ResponseWriter, r *http.Request) {
 	// Offset pagination: one page per request (the catalog is growing into
 	// the thousands; the client no longer pulls the whole list).
 	page, pageSize := parsePageParams(r, 50, 100)
-	pageItems, total, err := s.problemService.ListProblemPageCatalog(u.ID, filter, page, pageSize)
+	pageItems, total, err := s.problemService.ListProblemPage(u.ID, filter, page, pageSize)
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1356,7 +1359,7 @@ func (s *Server) createProblem(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) problem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
-	detail, err := s.problemService.CatalogReaderProblem(u.ID, chi.URLParam(r, "slug"))
+	detail, err := s.problemService.ReaderProblem(u.ID, chi.URLParam(r, "slug"))
 	if err != nil {
 		s.writeProblemError(w, r, err)
 		return
@@ -1938,6 +1941,10 @@ func (s *Server) rejudgeSubmission(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
 	u, _ := s.auth.ContextUser(r.Context())
+	if !s.problemService.Can(u.ID, chi.URLParam(r, "slug"), problem.PermissionManage) {
+		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "problem management permission required", nil)
+		return
+	}
 	var input struct {
 		Reason string `json:"reason"`
 	}
@@ -1951,6 +1958,19 @@ func (s *Server) rejudgeProblem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Write(w, r, http.StatusAccepted, map[string]int{"queued": count})
+}
+
+func (s *Server) requireSiteResourceManager(permission teamModel.Permission) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			actor, ok := s.auth.ContextUser(r.Context())
+			if !ok || !s.teamService.CanManageSiteResource(actor.ID, permission) {
+				httpx.Fail(w, r, http.StatusForbidden, "forbidden", "site resource management permission required", nil)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // ideRun serves POST /problems/{slug}/ide/run: the online IDE compile-and-

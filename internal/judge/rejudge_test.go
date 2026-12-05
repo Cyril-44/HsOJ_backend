@@ -54,10 +54,10 @@ func TestRejudgeUsesLatestPublishedScoresAndRetainsHistory(t *testing.T) {
 	}
 }
 
-func TestProblemRejudgeAdministratorOnlyAndAtomicPreparation(t *testing.T) {
+func TestProblemRejudgeUsesProblemManagementAndAtomicPreparation(t *testing.T) {
 	s, owner, view, _ := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "sum")})
-	if _, err := s.RejudgeProblem(context.Background(), owner, view.ProblemSlug, "rejudge all"); !errors.Is(err, ErrSubmissionForbidden) {
-		t.Fatalf("problem owner queued admin operation: %v", err)
+	if count, err := s.RejudgeProblem(context.Background(), owner, view.ProblemSlug, "rejudge all"); err != nil || count != 1 {
+		t.Fatalf("problem owner could not rejudge managed problem: count=%d err=%v", count, err)
 	}
 	identities := s.identities.(*testIdentities)
 	if err := identities.SetRole(owner, "admin"); err != nil {
@@ -74,10 +74,8 @@ func TestProblemRejudgeAdministratorOnlyAndAtomicPreparation(t *testing.T) {
 	if _, err := s.RejudgeProblem(ctx, owner, view.ProblemSlug, "cancelled"); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	for _, id := range []uuid.UUID{view.ID, second.ID} {
-		if len(s.items[id].revisions) != 1 {
-			t.Fatal("failed batch left a partial revision")
-		}
+	if len(s.items[view.ID].revisions) != 2 || len(s.items[second.ID].revisions) != 1 {
+		t.Fatal("failed batch left a partial revision")
 	}
 	if len(s.pendingJobs) != before {
 		t.Fatal("failed batch queued a job")
@@ -92,7 +90,7 @@ func TestProblemRejudgeAdministratorOnlyAndAtomicPreparation(t *testing.T) {
 		t.Fatalf("batch count=%d err=%v", count, err)
 	}
 	for _, id := range []uuid.UUID{view.ID, second.ID} {
-		if current := s.items[id].currentRevision(); current.RevisionNo != 2 || current.RequestedBy != owner || current.Reason != "administrator batch" {
+		if current := s.items[id].currentRevision(); current.RevisionNo != len(s.items[id].revisions) || current.RequestedBy != owner || current.Reason != "administrator batch" {
 			t.Fatal("batch missing revision audit metadata")
 		}
 	}
@@ -103,6 +101,17 @@ func TestProblemRejudgeAdministratorOnlyAndAtomicPreparation(t *testing.T) {
 		}
 	default:
 		t.Fatal("batch did not notify live viewers")
+	}
+}
+
+func TestProblemManagerBulkRejudgeSkipsUnmanagedContestSubmissions(t *testing.T) {
+	s, owner, view, _ := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "sum")})
+	contestID := uuid.New()
+	s.items[view.ID].ContestID = contestID
+	s.SetContestVisibilitySource(&contestPolicyFixture{manager: uuid.New()})
+	count, err := s.RejudgeProblem(context.Background(), owner, view.ProblemSlug, "problem manager rejudge")
+	if err != nil || count != 0 || len(s.items[view.ID].revisions) != 1 || len(s.pendingJobs) != 0 {
+		t.Fatalf("bulk problem rejudge crossed contest ownership: count=%d err=%v", count, err)
 	}
 }
 
