@@ -547,12 +547,17 @@ func (s *Server) Router() http.Handler {
 			})
 
 			// Contests.
+			r.Get("/virtual-participations", s.listVirtualParticipations)
 			r.Get("/contests", s.listContests)
 			r.Get("/contests/{contestId}", s.getContest)
 			r.Get("/contests/{contestId}/batches", s.contestBatches)
 			r.Get("/contests/{contestId}/batches/{batchId}", s.contestBatch)
 			r.Get("/contests/{contestId}/scoreboard", s.contestScoreboard)
 			r.Get("/contests/{contestId}/statistics", s.contestStatistics)
+			r.Get("/contests/{contestId}/virtual/{virtualId}", s.getContestVirtual)
+			r.Get("/contests/{contestId}/virtual/{virtualId}/scoreboard", s.contestVirtualScoreboard)
+			r.Get("/contests/{contestId}/virtual/{virtualId}/submissions", s.contestVirtualSubmissions)
+			r.Get("/contests/{contestId}/virtual/{virtualId}/problems/{problemLabel}", s.contestVirtualProblem)
 			r.Get("/contests/{contestId}/acl", s.contestACL)
 			r.Get("/contests/{contestId}/history/{section}", s.contestHistory)
 			r.Get("/contests/{contestId}/history/{section}/{revisionId}", s.contestHistoryDetail)
@@ -567,9 +572,12 @@ func (s *Server) Router() http.Handler {
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
 			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.withIdempotencyLimit(contestBatchMultipartLimit)).Post("/contests/{contestId}/batches", s.createContestBatch)
+			r.With(withMultipartUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/virtual/{virtualId}/submit", s.contestVirtualSubmit)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
 				r.Post("/contests", s.createContest)
+				r.Post("/contests/{contestId}/virtual", s.createContestVirtual)
+				r.Patch("/contests/{contestId}/virtual/{virtualId}", s.updateContestVirtual)
 				r.Post("/contests/{contestId}/acl", s.contestACLChange)
 				r.Post("/contests/{contestId}/history/{section}/{revisionId}/restore", s.contestHistoryRestore)
 				r.Post("/contests/{contestId}/invitations", s.contestInvitationWrite)
@@ -1636,7 +1644,7 @@ func (s *Server) submissions(w http.ResponseWriter, r *http.Request) {
 	if query.Scope == "all" {
 		w.Header().Set("Cache-Control", "private, no-store")
 	}
-	for name, target := range map[string]*uuid.UUID{"contestId": &query.ContestID, "teamId": &query.TeamID} {
+	for name, target := range map[string]*uuid.UUID{"contestId": &query.ContestID, "virtualId": &query.VirtualParticipationID, "teamId": &query.TeamID} {
 		raw := r.URL.Query().Get(name)
 		if raw == "" {
 			continue

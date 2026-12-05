@@ -482,6 +482,7 @@ func (s *Service) ContestLanguageStats(contestID uuid.UUID) ([]ProblemLanguageSt
  JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  WHERE s.deleted_at IS NULL
    AND COALESCE(s.data->'submission'->>'contestId','')=$1
+   AND COALESCE(s.data->'submission'->>'virtualParticipationId','')=''
    AND r.data->'revision'->>'status' IN ('done','failed')
  GROUP BY 1`,
 			contestID.String(),
@@ -517,7 +518,7 @@ func (s *Service) ContestLanguageStats(contestID uuid.UUID) ([]ProblemLanguageSt
 	}
 	langMap := map[string]*langAccum{}
 	for _, stored := range s.items {
-		if stored.Temporary || stored.ContestID != contestID {
+		if stored.Temporary || stored.ContestID != contestID || stored.VirtualParticipationID != uuid.Nil {
 			continue
 		}
 		rev := stored.currentRevision()

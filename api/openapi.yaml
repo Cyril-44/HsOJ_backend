@@ -3295,6 +3295,122 @@ paths:
           action: read
           defaultEnabled: true
           legacyOperation: contest_read
+  /virtual-participations:
+    get:
+      summary: List caller's virtual contest participations
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [active, all]}}
+        - {name: contestId, in: query, required: false, schema: {type: string, format: uuid}}
+      responses:
+        "200": {description: Virtual participations list, content: {application/json: {schema: {$ref: '#/components/schemas/VirtualParticipationListEnvelope'}}}}
+        "400": {description: Invalid query, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_virtual_participations
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: true, legacyOperation: contest_read}
+  /contests/{contestId}/virtual:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Create or schedule a virtual contest participation
+      security: [{bearerAuth: []}]
+      responses:
+        "201": {description: Created virtual participation, content: {application/json: {schema: {$ref: '#/components/schemas/VirtualParticipationEnvelope'}}}}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Contest not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Contest not ended or virtual already active, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: create_contests_by_contestId_virtual
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: submit, defaultEnabled: true, legacyOperation: contest_register}
+  /contests/{contestId}/virtual/{virtualId}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: virtualId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Get virtual contest session and contest configuration
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Virtual participation detail, content: {application/json: {schema: {$ref: '#/components/schemas/VirtualParticipationDetailEnvelope'}}}}
+        "403": {description: Access denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Virtual participation not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_virtual_by_virtualId
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: true, legacyOperation: contest_read}
+    patch:
+      summary: Reschedule an upcoming virtual participation or cancel an active one
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Updated virtual participation, content: {application/json: {schema: {$ref: '#/components/schemas/VirtualParticipationEnvelope'}}}}
+        "400": {description: Invalid input, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "409": {description: Virtual already started or ended, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: update_contests_by_contestId_virtual_by_virtualId
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: submit, defaultEnabled: true, legacyOperation: contest_register}
+  /contests/{contestId}/virtual/{virtualId}/problems/{problemLabel}:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: virtualId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: problemLabel, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Read one contest problem inside an active virtual participation
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Virtual contest problem detail, content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}}
+        "403": {description: Virtual contest not running, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Problem or virtual participation not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_virtual_by_virtualId_problems_by_problemLabel
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: true, legacyOperation: contest_read}
+  /contests/{contestId}/virtual/{virtualId}/submit:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: virtualId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      summary: Submit solution for a running virtual contest
+      security: [{bearerAuth: []}]
+      responses:
+        "202": {description: Accepted virtual submission, content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}}
+        "400": {description: Invalid submission, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Virtual contest not running or limit reached, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: create_contests_by_contestId_virtual_by_virtualId_submit
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: submit, defaultEnabled: true, legacyOperation: contest_submit}
+  /contests/{contestId}/virtual/{virtualId}/submissions:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: virtualId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: List virtual participation submissions
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Submissions page, content: {application/json: {schema: {$ref: '#/components/schemas/SubmissionListEnvelope'}}}}
+        "403": {description: Access denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_virtual_by_virtualId_submissions
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: true, legacyOperation: contest_read}
+  /contests/{contestId}/virtual/{virtualId}/scoreboard:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: virtualId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      summary: Get time-warped real-time scoreboard for a virtual participation
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Virtual contest scoreboard, content: {application/json: {schema: {$ref: '#/components/schemas/ScoreboardEnvelope'}}}}
+        "403": {description: Scoreboard hidden or access denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Virtual participation not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_virtual_by_virtualId_scoreboard
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: true, legacyOperation: contest_read}
   /problems/catalog/banks:
     get:
       security: [{bearerAuth: []}]
@@ -10500,6 +10616,8 @@ components:
         id: {type: string, format: uuid}
         userId: {type: string, format: uuid}
         teamId: {type: string, format: uuid, nullable: true}
+        contestId: {type: string, format: uuid}
+        virtualParticipationId: {type: string, format: uuid}
         problemId: {type: string, format: uuid}
         problemSlug: {type: string}
         problemTitle: {type: string, description: Primary-branch title captured at submission time}
@@ -11095,6 +11213,8 @@ components:
         rank: {type: integer}
         userId: {type: string, format: uuid}
         displayName: {type: string}
+        isVirtual: {type: boolean}
+        virtualParticipationId: {type: string, format: uuid}
         totalScore: {type: number}
         solvedCount: {type: integer}
         penaltyMinutes: {type: integer}
@@ -11109,6 +11229,7 @@ components:
         format: {$ref: '#/components/schemas/ContestFormat'}
         generatedAt: {type: string, format: date-time}
         freeze: {$ref: '#/components/schemas/ScoreboardFreeze'}
+        virtual: {$ref: '#/components/schemas/VirtualScoreboardMeta'}
         entries:
           type: array
           items: {$ref: '#/components/schemas/ScoreboardEntry'}
@@ -12582,3 +12703,58 @@ components:
           $ref: '#/components/schemas/RequestMeta'
         error:
           nullable: true
+    VirtualParticipation:
+      type: object
+      required: [id, contestId, userId, startsAt, endsAt, createdAt, status, contestName, contestFormat, contestDurationSeconds]
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        userId: {type: string, format: uuid}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        createdAt: {type: string, format: date-time}
+        canceledAt: {type: string, format: date-time}
+        status: {type: string, enum: [upcoming, running, ended, canceled]}
+        contestName: {type: string}
+        contestFormat: {$ref: '#/components/schemas/ContestFormat'}
+        contestDurationSeconds: {type: integer, format: int64}
+    VirtualScoreboardMeta:
+      type: object
+      required: [id, startsAt, endsAt, elapsedSeconds, totalSeconds, status]
+      properties:
+        id: {type: string, format: uuid}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        elapsedSeconds: {type: integer, format: int64}
+        totalSeconds: {type: integer, format: int64}
+        status: {type: string, enum: [upcoming, running, ended, canceled]}
+    VirtualParticipationEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data: {$ref: '#/components/schemas/VirtualParticipation'}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    VirtualParticipationListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/VirtualParticipation'}}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    VirtualParticipationDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [virtual, contest]
+          properties:
+            virtual: {$ref: '#/components/schemas/VirtualParticipation'}
+            contest: {type: object}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}

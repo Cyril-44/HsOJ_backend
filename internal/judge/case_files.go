@@ -41,7 +41,7 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 	}
 	caseFilesAvailable := false
 	if stored.ContestID != uuid.Nil {
-		_, _, _, allowed, _ := s.contestAccess(actor, stored.ContestID)
+		_, _, _, allowed, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		if !allowed {
 			return CaseFileContext{}, ErrSubmissionForbidden
 		}
@@ -162,7 +162,7 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 	stored := &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{{ID: revision}}}
 	storedCaseFilesAvailable := false
 	if submission.ContestID != uuid.Nil {
-		_, _, _, allowed, _ := s.contestAccess(actor, submission.ContestID)
+		_, _, _, allowed, _ := s.submissionContestAccess(actor, submission.ContestID, submission.VirtualParticipationID)
 		if !allowed {
 			return CaseFileContext{}, ErrSubmissionForbidden
 		}

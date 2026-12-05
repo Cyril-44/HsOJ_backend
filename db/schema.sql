@@ -521,6 +521,19 @@ CREATE TABLE IF NOT EXISTS contest.invitation_attempts (
 CREATE INDEX IF NOT EXISTS contest_invitation_rate ON contest.invitation_attempts(invitation_id,user_id,occurred_at DESC);
 CREATE OR REPLACE TRIGGER immutable_invitation_attempts BEFORE UPDATE OR DELETE ON contest.invitation_attempts FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
 
+CREATE TABLE IF NOT EXISTS contest.virtual_participations (
+ id uuid PRIMARY KEY,
+ contest_id text NOT NULL REFERENCES contest.contests(id) ON DELETE RESTRICT,
+ user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ starts_at timestamptz NOT NULL,
+ ends_at timestamptz NOT NULL,
+ created_at timestamptz NOT NULL,
+ canceled_at timestamptz,
+ CHECK (ends_at > starts_at)
+);
+CREATE INDEX IF NOT EXISTS contest_virtual_user_active ON contest.virtual_participations(user_id,ends_at DESC) WHERE canceled_at IS NULL;
+CREATE INDEX IF NOT EXISTS contest_virtual_contest_user ON contest.virtual_participations(contest_id,user_id,created_at DESC);
+
 -- Social modules: immutable Markdown documents, team invitations and direct chat.
 CREATE SCHEMA IF NOT EXISTS community;
 CREATE TABLE IF NOT EXISTS community.favorites (

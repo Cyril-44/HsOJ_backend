@@ -245,6 +245,7 @@ type Service struct {
 	pendingTeamProfile   []TeamProfileRevision
 	contestInvitees      map[uuid.UUID]map[uuid.UUID]bool
 	contestRoleFacts     map[uuid.UUID]map[uuid.UUID]Role
+	virtuals             map[uuid.UUID]*VirtualParticipation
 
 	submissions SubmissionSource
 }
@@ -267,6 +268,7 @@ func NewService(identities IdentitySource) *Service {
 		contestACLs:      map[uuid.UUID][]ContestACLRevision{},
 		contestInvitees:  map[uuid.UUID]map[uuid.UUID]bool{},
 		contestRoleFacts: map[uuid.UUID]map[uuid.UUID]Role{},
+		virtuals:         map[uuid.UUID]*VirtualParticipation{},
 	}
 	return s
 }

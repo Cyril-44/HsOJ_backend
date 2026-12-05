@@ -43,6 +43,16 @@ func (s contestProblemStore) ContestInputs(actor, contestID uuid.UUID, slug stri
 	return s.system.SystemPublishedInputs(slug)
 }
 
+func (s contestProblemStore) VirtualContestInputs(actor, contestID, virtualID uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error) {
+	if err := s.teams.CheckVirtualSubmission(actor, contestID, virtualID, slug, time.Now().UTC()); err != nil {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, err
+	}
+	if s.system.ExplicitlyDenied(actor, slug) {
+		return problem.ProblemDetail{}, problem.TestDataRevision{}, teamModel.ErrForbidden
+	}
+	return s.system.SystemPublishedInputs(slug)
+}
+
 // contestSubmissionSource adapts the judge feed to the scoreboard source.
 type contestSubmissionSource struct {
 	judge *judge.Service
@@ -65,6 +75,24 @@ func (s contestSubmissionSource) ContestSubmissions(contestID uuid.UUID) []teamM
 			panic(err)
 		}
 	}
+	return convertContestSubmissions(items)
+}
+
+func (s contestSubmissionSource) VirtualContestSubmissions(contestID, virtualID uuid.UUID) []teamModel.ContestSubmission {
+	var items []judge.ContestSubmission
+	if s.tx == nil {
+		items = s.judge.VirtualContestSubmissions(contestID, virtualID)
+	} else {
+		var err error
+		items, err = s.judge.VirtualContestSubmissionsInTransaction(s.tx, contestID, virtualID)
+		if err != nil {
+			panic(err)
+		}
+	}
+	return convertContestSubmissions(items)
+}
+
+func convertContestSubmissions(items []judge.ContestSubmission) []teamModel.ContestSubmission {
 	out := make([]teamModel.ContestSubmission, 0, len(items))
 	for _, item := range items {
 		out = append(out, teamModel.ContestSubmission{
@@ -113,8 +141,16 @@ func (s *Server) writeTeamError(w http.ResponseWriter, r *http.Request, err erro
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid team request", nil)
 	case errors.Is(err, teamModel.ErrConflictingMasks):
 		httpx.Fail(w, r, http.StatusBadRequest, "conflicting_masks", "allow, deny and clear permissions must be disjoint", nil)
-	case errors.Is(err, teamModel.ErrNotFound), errors.Is(err, teamModel.ErrContestNotFound):
+	case errors.Is(err, teamModel.ErrNotFound), errors.Is(err, teamModel.ErrContestNotFound), errors.Is(err, teamModel.ErrVirtualNotFound):
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "team resource not found", nil)
+	case errors.Is(err, teamModel.ErrContestNotEnded):
+		httpx.Fail(w, r, http.StatusConflict, "contest_not_ended", "virtual participation requires an ended contest", nil)
+	case errors.Is(err, teamModel.ErrVirtualAlreadyActive):
+		httpx.Fail(w, r, http.StatusConflict, "virtual_already_active", "virtual participation already active for this contest", nil)
+	case errors.Is(err, teamModel.ErrVirtualNotUpcoming):
+		httpx.Fail(w, r, http.StatusConflict, "virtual_already_started", "virtual participation has already started", nil)
+	case errors.Is(err, teamModel.ErrVirtualEnded):
+		httpx.Fail(w, r, http.StatusConflict, "virtual_ended", "virtual participation has already ended", nil)
 	case errors.Is(err, teamModel.ErrBlacklisted):
 		httpx.Fail(w, r, http.StatusForbidden, "team_blacklisted", "user is permanently blacklisted in this team", nil)
 	case errors.Is(err, teamModel.ErrJoinClosed):

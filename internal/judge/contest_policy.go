@@ -35,8 +35,16 @@ type ContestInputStore interface {
 	ContestInputs(actor, contestID uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
 }
 
+type VirtualContestInputStore interface {
+	VirtualContestInputs(actor, contestID, virtualID uuid.UUID, slug string) (problem.ProblemDetail, problem.TestDataRevision, error)
+}
+
 type contestResultPolicy interface {
 	ContestSubmissionAccess(actor, contestID uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool)
+}
+
+type virtualContestResultPolicy interface {
+	VirtualContestSubmissionAccess(actor, contestID, virtualID uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool)
 }
 
 func (s *Service) contestAccess(actor, contestID uuid.UUID) (manage, results, shared, caseFiles, caseDetails bool) {
@@ -48,11 +56,22 @@ func (s *Service) contestAccess(actor, contestID uuid.UUID) (manage, results, sh
 	return admin, admin, false, admin, admin
 }
 
+func (s *Service) submissionContestAccess(actor, contestID, virtualID uuid.UUID) (manage, results, shared, caseFiles, caseDetails bool) {
+	if virtualID != uuid.Nil {
+		if policy, ok := s.contestVisibility.(virtualContestResultPolicy); ok {
+			return policy.VirtualContestSubmissionAccess(actor, contestID, virtualID, time.Now().UTC())
+		}
+		admin := s.identities != nil && s.identities.IsAdmin(actor)
+		return admin, admin, false, admin, admin
+	}
+	return s.contestAccess(actor, contestID)
+}
+
 func (s *Service) projectContestView(actor uuid.UUID, view *SubmissionView) {
 	if view.ContestID == uuid.Nil {
 		return
 	}
-	manage, results, _, caseFiles, caseDetails := s.contestAccess(actor, view.ContestID)
+	manage, results, _, caseFiles, caseDetails := s.submissionContestAccess(actor, view.ContestID, view.VirtualParticipationID)
 	view.CanRejudge = manage
 	view.CaseFilesAvailable = caseFiles
 	view.ResultVisibility = "full"

@@ -34,6 +34,7 @@ type listProblemStore struct {
 type listContestAccessKey struct {
 	actor   uuid.UUID
 	contest uuid.UUID
+	virtual uuid.UUID
 }
 
 // listContestPolicy holds contest authorization facts only for the detached
@@ -41,7 +42,8 @@ type listContestAccessKey struct {
 type listContestPolicy struct {
 	ContestVisibilitySource
 	contestResultPolicy
-	decisions map[listContestAccessKey][5]bool
+	virtualPolicy virtualContestResultPolicy
+	decisions     map[listContestAccessKey][5]bool
 }
 
 func (p *listContestPolicy) ContestSubmissionAccess(actor, contest uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool) {
@@ -50,6 +52,18 @@ func (p *listContestPolicy) ContestSubmissionAccess(actor, contest uuid.UUID, no
 		return decision[0], decision[1], decision[2], decision[3], decision[4]
 	}
 	manage, results, shared, caseFiles, caseDetails = p.contestResultPolicy.ContestSubmissionAccess(actor, contest, now)
+	p.decisions[key] = [5]bool{manage, results, shared, caseFiles, caseDetails}
+	return
+}
+
+func (p *listContestPolicy) VirtualContestSubmissionAccess(actor, contest, virtual uuid.UUID, now time.Time) (manage, results, shared, caseFiles, caseDetails bool) {
+	key := listContestAccessKey{actor: actor, contest: contest, virtual: virtual}
+	if decision, ok := p.decisions[key]; ok {
+		return decision[0], decision[1], decision[2], decision[3], decision[4]
+	}
+	if p.virtualPolicy != nil {
+		manage, results, shared, caseFiles, caseDetails = p.virtualPolicy.VirtualContestSubmissionAccess(actor, contest, virtual, now)
+	}
 	p.decisions[key] = [5]bool{manage, results, shared, caseFiles, caseDetails}
 	return
 }
@@ -106,11 +120,12 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	next := NewService(store, s.identities)
 	next.contestVisibility = s.contestVisibility
 	if policy, ok := s.contestVisibility.(contestResultPolicy); ok {
-		next.contestVisibility = &listContestPolicy{ContestVisibilitySource: s.contestVisibility, contestResultPolicy: policy, decisions: map[listContestAccessKey][5]bool{}}
+		vPolicy, _ := s.contestVisibility.(virtualContestResultPolicy)
+		next.contestVisibility = &listContestPolicy{ContestVisibilitySource: s.contestVisibility, contestResultPolicy: policy, virtualPolicy: vPolicy, decisions: map[listContestAccessKey][5]bool{}}
 	}
 	manageContest, sharedContest := false, false
 	if query.ContestID != uuid.Nil {
-		manageContest, _, sharedContest, _, _ = next.contestAccess(actor, query.ContestID)
+		manageContest, _, sharedContest, _, _ = next.submissionContestAccess(actor, query.ContestID, query.VirtualParticipationID)
 	}
 	if query.Scope == "mine" && (query.ContestID == uuid.Nil || !manageContest && !sharedContest) {
 		where = append(where, "s.data->'submission'->>'userId'="+param(actor.String()))
@@ -143,6 +158,11 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	}
 	if query.ContestID != uuid.Nil {
 		where = append(where, "s.data->'submission'->>'contestId'="+param(query.ContestID.String()))
+	}
+	if query.VirtualParticipationID != uuid.Nil {
+		where = append(where, "s.data->'submission'->>'virtualParticipationId'="+param(query.VirtualParticipationID.String()))
+	} else if query.ContestID != uuid.Nil {
+		where = append(where, "COALESCE(s.data->'submission'->>'virtualParticipationId','')=''")
 	}
 	if query.TeamID != uuid.Nil && query.Scope != "team" {
 		where = append(where, "s.data->'submission'->>'teamId'="+param(query.TeamID.String()))
@@ -205,21 +225,37 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 
 // The scoreboard needs current metrics only, never source or testcase artifacts.
 func (s *Service) contestSubmissionsDatabase(id uuid.UUID) ([]ContestSubmission, error) {
-	return contestSubmissionsQuery(s.db, id)
+	return contestSubmissionsQuery(s.db, id, uuid.Nil)
+}
+
+func (s *Service) virtualContestSubmissionsDatabase(contestID, virtualID uuid.UUID) ([]ContestSubmission, error) {
+	return contestSubmissionsQuery(s.db, contestID, virtualID)
 }
 
 // ContestSubmissionsInTransaction keeps scoreboard reads on their caller's connection.
 func (s *Service) ContestSubmissionsInTransaction(tx *sql.Tx, id uuid.UUID) ([]ContestSubmission, error) {
-	return contestSubmissionsQuery(tx, id)
+	return contestSubmissionsQuery(tx, id, uuid.Nil)
 }
+
+// VirtualContestSubmissionsInTransaction keeps virtual scoreboard reads on their caller's connection.
+func (s *Service) VirtualContestSubmissionsInTransaction(tx *sql.Tx, contestID, virtualID uuid.UUID) ([]ContestSubmission, error) {
+	return contestSubmissionsQuery(tx, contestID, virtualID)
+}
+
 func contestSubmissionsQuery(query interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, id uuid.UUID) ([]ContestSubmission, error) {
+}, id, virtualID uuid.UUID) ([]ContestSubmission, error) {
+	args := []any{id.String()}
+	virtualClause := " AND COALESCE(s.data->'submission'->>'virtualParticipationId','')=''"
+	if virtualID != uuid.Nil {
+		args = append(args, virtualID.String())
+		virtualClause = " AND s.data->'submission'->>'virtualParticipationId'=$2"
+	}
 	rows, err := query.Query(`SELECT s.id, s.data->'submission'->>'userId', COALESCE(p.slug,s.data->'submission'->>'problemSlug'), s.data->'submission'->>'createdAt',
  r.data->'revision'->>'status', r.data->'revision'->>'verdict', COALESCE((r.data->'revision'->>'score')::float8,0), COALESCE((r.data->'revision'->>'totalTimeMs')::bigint,0), r.data->'revision'->>'finishedAt'
  FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid
- WHERE s.deleted_at IS NULL AND s.data->'submission'->>'contestId'=$1 ORDER BY s.data->'submission'->>'createdAt',s.id`, id.String())
+ WHERE s.deleted_at IS NULL AND s.data->'submission'->>'contestId'=$1`+virtualClause+` ORDER BY s.data->'submission'->>'createdAt',s.id`, args...)
 	if err != nil {
 		return nil, err
 	}

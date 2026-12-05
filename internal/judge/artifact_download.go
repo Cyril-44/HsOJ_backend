@@ -40,7 +40,7 @@ func (s *Service) ArtifactDownloadDecision(actor, fileID uuid.UUID) (recognized,
 		}
 		return true, true, false, nil
 	}
-	manage, _, _, _, _ := s.contestAccess(actor, view.ContestID)
+	manage, _, _, _, _ := s.submissionContestAccess(actor, view.ContestID, view.VirtualParticipationID)
 	if manage {
 		return true, true, true, nil
 	}

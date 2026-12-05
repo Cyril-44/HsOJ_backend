@@ -143,6 +143,12 @@ type SubmissionSource interface {
 	ContestSubmissions(contestID uuid.UUID) []ContestSubmission
 }
 
+// VirtualSubmissionSource optionally feeds submissions scoped to a single
+// virtual participation session.
+type VirtualSubmissionSource interface {
+	VirtualContestSubmissions(contestID, virtualID uuid.UUID) []ContestSubmission
+}
+
 type ContestSubmission struct {
 	ID          uuid.UUID  `json:"id"`
 	UserID      uuid.UUID  `json:"userId"`
@@ -1045,24 +1051,27 @@ type ScoreboardProblemEntry struct {
 }
 
 type ScoreboardEntry struct {
-	RuntimeMS      int64                    `json:"runtimeMs"`
-	Rank           int                      `json:"rank"`
-	UserID         uuid.UUID                `json:"userId"`
-	DisplayName    string                   `json:"displayName,omitempty"`
-	TotalScore     float64                  `json:"totalScore"`
-	SolvedCount    int                      `json:"solvedCount"`
-	PenaltyMinutes int                      `json:"penaltyMinutes"`
-	Problems       []ScoreboardProblemEntry `json:"problems"`
+	RuntimeMS              int64                    `json:"runtimeMs"`
+	Rank                   int                      `json:"rank"`
+	UserID                 uuid.UUID                `json:"userId"`
+	DisplayName            string                   `json:"displayName,omitempty"`
+	IsVirtual              bool                     `json:"isVirtual,omitempty"`
+	VirtualParticipationID *uuid.UUID               `json:"virtualParticipationId,omitempty"`
+	TotalScore             float64                  `json:"totalScore"`
+	SolvedCount            int                      `json:"solvedCount"`
+	PenaltyMinutes         int                      `json:"penaltyMinutes"`
+	Problems               []ScoreboardProblemEntry `json:"problems"`
 
 	lastImprovedAt time.Time `json:"-"`
 }
 
 type Scoreboard struct {
-	ContestID   uuid.UUID         `json:"contestId"`
-	Format      ContestFormat     `json:"format"`
-	GeneratedAt time.Time         `json:"generatedAt"`
-	Freeze      FreezeInfo        `json:"freeze"`
-	Entries     []ScoreboardEntry `json:"entries"`
+	ContestID   uuid.UUID             `json:"contestId"`
+	Format      ContestFormat         `json:"format"`
+	GeneratedAt time.Time             `json:"generatedAt"`
+	Freeze      FreezeInfo            `json:"freeze"`
+	Virtual     *VirtualScoreboardMeta `json:"virtual,omitempty"`
+	Entries     []ScoreboardEntry     `json:"entries"`
 }
 
 // Scoreboard derives the format-aware ranking from the judge submission

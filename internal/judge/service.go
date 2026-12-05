@@ -69,9 +69,10 @@ type SubmissionInput struct {
 	DefaultOpen       bool
 	OpenSource        *bool
 	Public            *bool
-	Reason            string
-	IdempotencyKey    string
-	ContestID         uuid.UUID
+	Reason                 string
+	IdempotencyKey         string
+	ContestID              uuid.UUID
+	VirtualParticipationID uuid.UUID
 }
 
 type SubmissionRevision struct {
@@ -135,10 +136,11 @@ type CaseRecord struct {
 type Submission struct {
 	Sharing           SubmissionSharing `json:"sharing"`
 	Temporary         bool              `json:"temporary,omitempty"`
-	ID                uuid.UUID         `json:"id"`
-	UserID            uuid.UUID         `json:"userId"`
-	TeamID            uuid.UUID         `json:"teamId,omitzero"`
-	ContestID         uuid.UUID         `json:"contestId,omitempty"`
+	ID                     uuid.UUID         `json:"id"`
+	UserID                 uuid.UUID         `json:"userId"`
+	TeamID                 uuid.UUID         `json:"teamId,omitzero"`
+	ContestID              uuid.UUID         `json:"contestId,omitempty"`
+	VirtualParticipationID uuid.UUID         `json:"virtualParticipationId,omitempty"`
 	ProblemID         uuid.UUID         `json:"problemId"`
 	ProblemSlug       string            `json:"problemSlug"`
 	ProblemTitle      string            `json:"problemTitle,omitempty"`
@@ -246,6 +248,9 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	if s.problems == nil || s.identities == nil {
 		return SubmissionView{}, ErrJudgeUnavailable
 	}
+	if input.VirtualParticipationID != uuid.Nil && input.ContestID == uuid.Nil {
+		return SubmissionView{}, ErrInvalidSubmission
+	}
 	if input.ContestID != uuid.Nil && (input.TeamID != uuid.Nil || input.OpenSource != nil && *input.OpenSource || input.Public != nil && *input.Public) {
 		return SubmissionView{}, ErrInvalidSubmission
 	}
@@ -270,6 +275,15 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 		copyInput := *input.Temporary
 		input.Temporary = &copyInput
 		detail, contestTests, temporary, input.SourceText, err = s.temporaryInputs(ctx, input.Actor, input.Temporary, input.Language)
+		if err != nil {
+			return SubmissionView{}, err
+		}
+	} else if input.VirtualParticipationID != uuid.Nil {
+		store, ok := s.problems.(VirtualContestInputStore)
+		if !ok {
+			return SubmissionView{}, ErrSubmissionForbidden
+		}
+		detail, contestTests, err = store.VirtualContestInputs(input.Actor, input.ContestID, input.VirtualParticipationID, input.ProblemSlug)
 		if err != nil {
 			return SubmissionView{}, err
 		}
@@ -380,7 +394,7 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	stored := &StoredSubmission{
 		Submission: Submission{
 			Sharing:   sharing,
-			Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, ProblemID: detail.ID,
+			Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, VirtualParticipationID: input.VirtualParticipationID, ProblemID: detail.ID,
 			ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language,
 			CurrentRevisionID: revision.ID,
 			CreatedAt:         now, UpdatedAt: now,
@@ -448,9 +462,10 @@ type SubmissionQuery struct {
 	Sort        []SubmissionSort
 	Subject     string // all | personal | team (only with scope=team)
 	Scope       string // "" | mine | public
-	ProblemSlug string
-	ContestID   uuid.UUID
-	TeamID      uuid.UUID
+	ProblemSlug            string
+	ContestID              uuid.UUID
+	VirtualParticipationID uuid.UUID
+	TeamID                 uuid.UUID
 	Limit       int
 	Cursor      string
 	// Q is a substring search over the problem slug and the submission id
@@ -731,7 +746,7 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 		if query.ContestID == uuid.Nil {
 			return false
 		}
-		manage, _, shared, _, _ := s.contestAccess(actor, query.ContestID)
+		manage, _, shared, _, _ := s.submissionContestAccess(actor, query.ContestID, query.VirtualParticipationID)
 		if !manage && !shared {
 			return false
 		}
@@ -763,6 +778,13 @@ func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, 
 		}
 	}
 	if query.ContestID != uuid.Nil && stored.ContestID != query.ContestID {
+		return false
+	}
+	if query.VirtualParticipationID != uuid.Nil {
+		if stored.VirtualParticipationID != query.VirtualParticipationID {
+			return false
+		}
+	} else if query.ContestID != uuid.Nil && stored.VirtualParticipationID != uuid.Nil {
 		return false
 	}
 	// Outside scope=team, teamId means "team-subject submissions"; the
@@ -893,7 +915,39 @@ func (s *Service) ContestSubmissions(contestID uuid.UUID) []ContestSubmission {
 	defer s.mu.RUnlock()
 	items := make([]ContestSubmission, 0)
 	for _, stored := range s.items {
-		if stored.ContestID != contestID {
+		if stored.ContestID != contestID || stored.VirtualParticipationID != uuid.Nil {
+			continue
+		}
+		current := stored.currentRevision()
+		items = append(items, ContestSubmission{
+			ID: stored.ID, UserID: stored.UserID, ProblemSlug: stored.ProblemSlug,
+			CreatedAt: stored.CreatedAt, Status: current.Status, Verdict: current.Verdict,
+			Score: current.Score, TotalTimeMS: current.TotalTimeMS,
+			VerdictCode: VerdictCode(current.Verdict), FinishedAt: current.FinishedAt,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.Before(items[j].CreatedAt) })
+	return items
+}
+
+// VirtualContestSubmissions returns every submission belonging to one virtual participation session.
+func (s *Service) VirtualContestSubmissions(contestID, virtualID uuid.UUID) []ContestSubmission {
+	if contestID == uuid.Nil || virtualID == uuid.Nil {
+		return []ContestSubmission{}
+	}
+	if s.db != nil {
+		items, err := s.virtualContestSubmissionsDatabase(contestID, virtualID)
+		if err != nil {
+			panic(err)
+		}
+		return items
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]ContestSubmission, 0)
+	for _, stored := range s.items {
+		if stored.ContestID != contestID || stored.VirtualParticipationID != virtualID {
 			continue
 		}
 		current := stored.currentRevision()
@@ -963,7 +1017,7 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		return SubmissionView{}, ErrSubmissionNotFound
 	}
 	if stored.ContestID != uuid.Nil {
-		manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
+		manage, _, _, _, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		if !manage {
 			s.mu.Unlock()
 			return SubmissionView{}, ErrSubmissionForbidden
@@ -1314,7 +1368,7 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 		return actor == stored.UserID || s.identities.IsAdmin(actor)
 	}
 	if stored.ContestID != uuid.Nil {
-		manage, _, shared, _, activeEntitlement := s.contestAccess(actor, stored.ContestID)
+		manage, _, shared, _, activeEntitlement := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		return manage || shared || actor == stored.UserID && activeEntitlement
 	}
 	if actor == stored.UserID || s.identities.IsAdmin(actor) {
@@ -1328,7 +1382,7 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
 	if stored.ContestID != uuid.Nil {
-		manage, _, _, _, _ := s.contestAccess(actor, stored.ContestID)
+		manage, _, _, _, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		return manage || actor == stored.UserID
 	}
 	return actor == stored.UserID || s.identities.IsAdmin(actor) || stored.Sharing.IsPublic && stored.Sharing.IsOpenSource && s.problems.CanID(actor, stored.ProblemID, problem.PermissionView)
@@ -2015,6 +2069,8 @@ func submissionFingerprint(input SubmissionInput, isOpen bool) string {
 	_, _ = sum.Write([]byte(input.TeamID.String()))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.ContestID.String()))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(input.VirtualParticipationID.String()))
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(input.ProblemSlug))
 	if input.Temporary != nil {

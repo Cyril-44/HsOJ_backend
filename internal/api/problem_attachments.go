@@ -175,18 +175,32 @@ func (s *Server) contestStatementAttachmentAccess(w http.ResponseWriter, r *http
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "contest problem not found", nil)
 		return uuid.Nil, "", nil, false
 	}
-	access, err := s.teamService.ContestAccess(actor.ID, contestID, time.Now().UTC())
-	if err != nil {
-		s.writeTeamError(w, r, err)
-		return uuid.Nil, "", nil, false
-	}
-	if !access.ReadProblems {
-		if !contest.Running(time.Now().UTC()) {
-			s.writeTeamError(w, r, teamModel.ErrContestNotRunning)
-		} else {
-			s.writeTeamError(w, r, teamModel.ErrNotRegistered)
+	if rawVirtual := strings.TrimSpace(r.URL.Query().Get("virtualId")); rawVirtual != "" {
+		virtualID, vErr := uuid.Parse(rawVirtual)
+		if vErr != nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid virtual id", nil)
+			return uuid.Nil, "", nil, false
 		}
-		return uuid.Nil, "", nil, false
+		vTarget, _, _, vErr := s.teamService.CheckVirtualProblemRead(actor.ID, contestID, virtualID, chi.URLParam(r, "problemLabel"), time.Now().UTC())
+		if vErr != nil {
+			s.writeTeamError(w, r, vErr)
+			return uuid.Nil, "", nil, false
+		}
+		target = vTarget
+	} else {
+		access, err := s.teamService.ContestAccess(actor.ID, contestID, time.Now().UTC())
+		if err != nil {
+			s.writeTeamError(w, r, err)
+			return uuid.Nil, "", nil, false
+		}
+		if !access.ReadProblems {
+			if !contest.Running(time.Now().UTC()) {
+				s.writeTeamError(w, r, teamModel.ErrContestNotRunning)
+			} else {
+				s.writeTeamError(w, r, teamModel.ErrNotRegistered)
+			}
+			return uuid.Nil, "", nil, false
+		}
 	}
 	if s.problemService.ExplicitlyDenied(actor.ID, target.ProblemSlug) {
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "problem not found", nil)
