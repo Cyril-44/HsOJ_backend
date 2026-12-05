@@ -3271,6 +3271,30 @@ paths:
         "404": {description: Contest not found in this domain, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_contests_by_contestId_scoreboard
       x-hsoj-family: contests
+  /contests/{contestId}/statistics:
+    parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: batchId, in: query, required: false, schema: {type: string, format: uuid}}
+    get:
+      summary: Contest or contest-batch score and prefix/suffix sum statistics
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Contest statistics payload
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ContestStatisticsEnvelope'}
+        "400": {description: Invalid IDs, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Scoreboard hidden or batch-test access denied, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Contest or batch run not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_contests_by_contestId_statistics
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: read
+          defaultEnabled: true
+          legacyOperation: contest_read
   /problems/catalog/banks:
     get:
       security: [{bearerAuth: []}]
@@ -3845,6 +3869,37 @@ paths:
           action: problem_write
           defaultEnabled: true
           legacyOperation: problem_edit
+  /problems/{slug}/statistics:
+    parameters:
+    - name: slug
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      summary: Per-problem score bucket, language, verdict, and runtime statistics
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Problem statistics payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProblemStatisticsEnvelope'
+        '404':
+          description: Problem not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      operationId: get_problems_by_slug_statistics
+      x-hsoj-family: problems
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: read
+          defaultEnabled: true
+          legacyOperation: problem_read
   /problems/{slug}/slug:
     patch:
       summary: Change a problem slug
@@ -12471,6 +12526,58 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/ProblemHistoryFiles'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ProblemStatistics:
+      type: object
+      required: [problemId, problemSlug, generatedAt, summary, scoreBuckets, exactScores, verdicts, languages, acceptedRuntime, acceptedMemory]
+      properties:
+        problemId: {type: string, format: uuid}
+        problemSlug: {type: string}
+        generatedAt: {type: string, format: date-time}
+        summary: {type: object}
+        scoreBuckets: {type: array, items: {type: object}}
+        exactScores: {type: array, items: {type: object}}
+        verdicts: {type: array, items: {type: object}}
+        languages: {type: array, items: {type: object}}
+        acceptedRuntime: {type: object}
+        acceptedMemory: {type: object}
+    ProblemStatisticsEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/ProblemStatistics'
+        meta:
+          $ref: '#/components/schemas/RequestMeta'
+        error:
+          nullable: true
+    ContestStatistics:
+      type: object
+      required: [contestId, contestName, format, source, generatedAt, summary, problems, contestants, totalPrefixSuffix, totalBuckets, languages]
+      properties:
+        contestId: {type: string, format: uuid}
+        contestName: {type: string}
+        format: {type: string}
+        source: {type: string, enum: [official, batch]}
+        batchId: {type: string, format: uuid}
+        batchStatus: {type: string}
+        generatedAt: {type: string, format: date-time}
+        freeze: {type: object}
+        summary: {type: object}
+        problems: {type: array, items: {type: object}}
+        contestants: {type: array, items: {type: object}}
+        totalPrefixSuffix: {type: array, items: {type: object}}
+        totalBuckets: {type: array, items: {type: object}}
+        languages: {type: array, items: {type: object}}
+    ContestStatisticsEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          $ref: '#/components/schemas/ContestStatistics'
         meta:
           $ref: '#/components/schemas/RequestMeta'
         error:

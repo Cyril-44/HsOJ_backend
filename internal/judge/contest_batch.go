@@ -63,6 +63,16 @@ type ContestBatchView struct {
 	HasMore              bool              `json:"hasMore"`
 }
 
+type ContestBatchEntryResult struct {
+	Contestant string     `json:"contestant"`
+	Label      string     `json:"label"`
+	Status     string     `json:"status"`
+	Verdict    string     `json:"verdict"`
+	Score      float64    `json:"score"`
+	MaxScore   float64    `json:"maxScore"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
 type contestBatchEntry struct {
 	ID                 uuid.UUID
 	BatchID            uuid.UUID
@@ -386,6 +396,43 @@ func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, co
 		v.NextCursor = after
 	}
 	return v, nil
+}
+
+// ContestBatchEntriesAll reads the full per-contestant matrix for a single
+// owned contest batch run inside a repeatable-read snapshot.
+func (s *Service) ContestBatchEntriesAll(ctx context.Context, actor, contestID, batchID uuid.UUID) (ContestBatchView, []ContestBatchEntryResult, error) {
+	if s.db == nil || actor == uuid.Nil || contestID == uuid.Nil || batchID == uuid.Nil {
+		return ContestBatchView{}, nil, ErrInvalidSubmission
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return ContestBatchView{}, nil, err
+	}
+	defer tx.Rollback()
+	view, err := loadContestBatchView(ctx, tx, actor, contestID, batchID, 0)
+	if err != nil {
+		return ContestBatchView{}, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT contestant,label,status,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 ORDER BY lower(contestant),contestant,label`, batchID)
+	if err != nil {
+		return ContestBatchView{}, nil, err
+	}
+	defer rows.Close()
+	out := []ContestBatchEntryResult{}
+	for rows.Next() {
+		var entry ContestBatchEntryResult
+		if err := rows.Scan(&entry.Contestant, &entry.Label, &entry.Status, &entry.Verdict, &entry.Score, &entry.MaxScore, &entry.FinishedAt); err != nil {
+			return ContestBatchView{}, nil, err
+		}
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return ContestBatchView{}, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ContestBatchView{}, nil, err
+	}
+	return view, out, nil
 }
 
 func storeSQLContestBatchResult(tx *sql.Tx, queued queuedJob, result JobResult) error {
