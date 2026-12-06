@@ -132,17 +132,6 @@ func batchScoreSnapshot(snapshot *scoreSnapshot) *contestBatchScoreSnapshot {
 	return result
 }
 
-func (snapshot *contestBatchScoreSnapshot) scoringSnapshot() *scoreSnapshot {
-	if snapshot == nil {
-		return nil
-	}
-	result := &scoreSnapshot{TotalMax: snapshot.TotalMax, Cases: make(map[string]scoreCaseMeta, len(snapshot.Cases)), Groups: snapshot.Groups}
-	for id, meta := range snapshot.Cases {
-		result.Cases[id] = scoreCaseMeta{GroupName: meta.GroupName, GroupOrdinal: meta.GroupOrdinal, MaxScore: meta.MaxScore}
-	}
-	return result
-}
-
 // CreateContestBatch builds all jobs before taking the short database write lock.
 // revalidate checks contest authorization and the current label/problem mapping
 // immediately before the durable batch and standard outbox rows are committed.
@@ -527,66 +516,6 @@ func (s *Service) ContestBatchEntriesAll(ctx context.Context, actor, contestID, 
 		return ContestBatchView{}, nil, err
 	}
 	return view, out, nil
-}
-
-func storeSQLContestBatchResult(tx *sql.Tx, queued queuedJob, result JobResult) error {
-	var lockedBatch uuid.UUID
-	if err := tx.QueryRow(`SELECT id FROM judge.contest_batches WHERE id=$1 FOR UPDATE`, queued.BatchID).Scan(&lockedBatch); err != nil {
-		return err
-	}
-	var entry contestBatchEntry
-	var rawCases, rawScore []byte
-	err := tx.QueryRow(`SELECT id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status FROM judge.contest_batch_entries WHERE id=$1 AND batch_id=$2 AND job_id=$3 FOR UPDATE`, queued.BatchEntryID, queued.BatchID, result.JobID).Scan(&entry.ID, &entry.BatchID, &entry.Contestant, &entry.Label, &entry.JobID, &entry.RevisionID, &entry.TestdataRevisionID, &rawCases, &rawScore, &entry.Status)
-	if err == sql.ErrNoRows {
-		return ErrInvalidSubmission
-	}
-	if err != nil {
-		return err
-	}
-	if entry.Status == "done" || entry.Status == "failed" {
-		return nil
-	}
-	if err := json.Unmarshal(rawCases, &entry.ExpectedCaseIDs); err != nil {
-		return err
-	}
-	if queued.Job.JobID != result.JobID || queued.Job.RunID != result.RunID || queued.Job.Attempt != result.Attempt || !validJobResult(result, entry.ExpectedCaseIDs) {
-		return ErrInvalidSubmission
-	}
-	if err := json.Unmarshal(rawScore, &entry.ScoreSnapshot); err != nil {
-		return err
-	}
-	snapshot := entry.ScoreSnapshot.scoringSnapshot()
-	caseScores, caseVerdicts, partialCases := map[string]float64{}, map[string]string{}, map[string]bool{}
-	for _, item := range result.CaseResults {
-		meta, ok := snapshot.Cases[item.CaseID]
-		if !ok {
-			return ErrInvalidSubmission
-		}
-		caseScores[item.CaseID] = meta.MaxScore * item.Score / 100
-		caseVerdicts[item.CaseID] = VerdictCode(item.Verdict)
-		if VerdictCode(item.Verdict) == "accepted" && item.Score < 100 {
-			partialCases[item.CaseID] = true
-		}
-	}
-	subtasks := aggregateSubtasks(snapshot, caseScores, caseVerdicts, partialCases)
-	score := 0.0
-	for _, subtask := range subtasks {
-		score += subtask.Score
-	}
-	finished := time.Now().UTC()
-	if result.FinishedAt != nil {
-		finished = result.FinishedAt.UTC()
-	}
-	verdict := VerdictCode(result.Verdict)
-	status := "done"
-	if verdict == "system_error" {
-		status = "failed"
-	}
-	if _, err := tx.Exec(`UPDATE judge.contest_batch_entries SET status=$2,verdict=$3,score=$4,finished_at=$5,cursor=nextval('judge.contest_batch_log_cursor') WHERE id=$1`, entry.ID, status, verdict, score, finished); err != nil {
-		return err
-	}
-	_, err = tx.Exec(`UPDATE judge.contest_batches SET status=CASE WHEN EXISTS(SELECT 1 FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('queued','running')) THEN 'running' ELSE 'done' END WHERE id=$1`, entry.BatchID)
-	return err
 }
 
 // syncBatchSubmissionResult projects the already aggregated canonical result

@@ -35,11 +35,10 @@ type requestRow struct {
 	Record idempotencyRecord
 }
 type queuedJob struct {
-	Job          Job        `json:"job"`
-	PublishedAt  *time.Time `json:"publishedAt,omitempty"`
-	Sample       bool       `json:"sample,omitempty"`
-	BatchID      string     `json:"batchId,omitempty"`
-	BatchEntryID string     `json:"batchEntryId,omitempty"`
+	Job         Job        `json:"job"`
+	PublishedAt *time.Time `json:"publishedAt,omitempty"`
+	Sample      bool       `json:"sample,omitempty"`
+	BatchID     string     `json:"batchId,omitempty"`
 }
 
 func (s *Service) UseDatabase(db *sql.DB) error {
@@ -332,15 +331,11 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		if _, err = tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
 			return 0, err
 		}
-		if entry.BatchID != "" {
+		if entry.BatchID != "" && !entry.Sample {
 			if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batches SET status='running' WHERE id=$1 AND status='queued'`, entry.BatchID); err != nil {
 				return 0, err
 			}
-			if entry.BatchEntryID != "" {
-				if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batch_entries SET status='running' WHERE id=$1 AND batch_id=$2 AND status='queued'`, entry.BatchEntryID, entry.BatchID); err != nil {
-					return 0, err
-				}
-			} else if entry.Job.SubmissionID != "" {
+			if entry.Job.SubmissionID != "" {
 				if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batch_entries SET status='running' WHERE submission_id=$1 AND batch_id=$2 AND status='queued'`, entry.Job.SubmissionID, entry.BatchID); err != nil {
 					return 0, err
 				}
@@ -373,11 +368,10 @@ func (s *Service) storeSQLSampleResult(result JobResult) error {
 	if !queued.Sample {
 		return nil
 	}
-	if queued.BatchID != "" || queued.BatchEntryID != "" {
-		if err := storeSQLContestBatchResult(u.Tx, queued, result); err != nil {
-			return err
-		}
-		return u.Tx.Commit()
+	// Batch results are accepted only through the canonical submission result
+	// path. A sample outbox row carrying a batch identity is a retired format.
+	if queued.BatchID != "" {
+		return nil
 	}
 	if queued.Job.RunID != result.RunID || !validJobResult(result, testCaseIDs(queued.Job.Tests)) {
 		return ErrInvalidSubmission
