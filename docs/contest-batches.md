@@ -6,9 +6,10 @@ separate from official contest participation: each accepted source is persisted
 as a canonical judge submission linked to its batch, without a contest
 participant or leaderboard entry. The ZIP's first path segment is an arbitrary
 display name, not a user account. These child submissions use the normal
-revision, judge-job and outbox transaction, but remain private to the batch
-owner and platform administrators; they do not appear in ordinary contest or
-submission listings.
+revision, judge-job and outbox transaction. The batch owner sees progress and
+logs, but cannot view the child submissions; child submission views are
+restricted to platform administrators. They do not appear in ordinary contest
+or submission listings.
 
 Batch results use the standard judge submission result flow. Legacy batch
 history is restored offline and is not accepted through a runtime sample-job
