@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -120,18 +122,49 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 	size := int64(len(archive))
 	s.publishUploadPhase(r, actor.ID, uploadID, progress, "saving", 1, 1, size, size)
 	labelToProblem := make(map[string]string, len(contest.Problems))
-	labels := make([]string, 0, len(contest.Problems))
+	problems := make(map[string]problem.ProblemDetail, len(contest.Problems))
+	testdata := make(map[string]problem.TestDataRevision, len(contest.Problems))
+	specs := make([]contestarchive.ProblemSpec, 0, len(contest.Problems))
 	for _, item := range contest.Problems {
 		labelToProblem[item.Label] = item.ProblemSlug
-		labels = append(labels, item.Label)
+		var aliases []string
+		if access.Manage || !s.problemService.ExplicitlyDenied(actor.ID, item.ProblemSlug) {
+			problemSnapshot, testdataSnapshot, snapshotErr := s.problemService.SystemPublishedInputs(item.ProblemSlug)
+			if snapshotErr == nil {
+				problems[item.Label] = problemSnapshot
+				testdata[item.Label] = testdataSnapshot
+				if fileIO := problem.ProjectSubmissionConfig(problemSnapshot.CurrentRevision.TypeConfig).FileIO; fileIO != nil {
+					for _, rawName := range []string{fileIO.Input, fileIO.Output} {
+						stem := strings.TrimSpace(strings.TrimSuffix(rawName, path.Ext(rawName)))
+						if stem != "" {
+							aliases = append(aliases, stem)
+						}
+					}
+				}
+			}
+		}
+		aliases = append(aliases, item.ProblemSlug)
+		specs = append(specs, contestarchive.ProblemSpec{Label: item.Label, Aliases: aliases})
 	}
-	sources, err := contestarchive.Parse(bytes.NewReader(archive), int64(len(archive)), labels)
+	sources, err := contestarchive.ParseProblems(bytes.NewReader(archive), int64(len(archive)), specs)
 	if err != nil {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest source archive", nil)
+		slog.Warn("contest batch archive rejected", "contestId", contestID, "userId", actor.ID, "error", err)
+		details := map[string]any{}
+		var parseErr *contestarchive.ParseError
+		if errors.As(err, &parseErr) {
+			if parseErr.Reason != "" {
+				details["reason"] = parseErr.Reason
+			}
+			if parseErr.Path != "" {
+				details["path"] = parseErr.Path
+			}
+			if len(parseErr.Expected) > 0 {
+				details["expected"] = parseErr.Expected
+			}
+		}
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_contest_archive", err.Error(), details)
 		return
 	}
-	problems := make(map[string]problem.ProblemDetail, len(labelToProblem))
-	testdata := make(map[string]problem.TestDataRevision, len(labelToProblem))
 	for _, source := range sources {
 		if _, exists := problems[source.Label]; exists {
 			continue
@@ -268,6 +301,7 @@ func (s *Server) readContestBatchArchive(w http.ResponseWriter, r *http.Request,
 	}
 	reader, err := r.MultipartReader()
 	if err != nil {
+		slog.Warn("contest batch multipart reader failed", "userId", actorID, "contentType", r.Header.Get("Content-Type"), "error", err)
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a ZIP archive in multipart field file", nil)
 		return nil, false
 	}
@@ -282,6 +316,7 @@ func (s *Server) readContestBatchArchive(w http.ResponseWriter, r *http.Request,
 			break
 		}
 		if nextErr != nil {
+			slog.Warn("contest batch multipart part failed", "userId", actorID, "error", nextErr)
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest source upload", nil)
 			return nil, false
 		}

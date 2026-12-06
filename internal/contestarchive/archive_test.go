@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type zipEntry struct {
@@ -148,4 +150,103 @@ func TestParseRejectsLimitsAndNeverReturnsPartialSources(t *testing.T) {
 	if _, err = Parse(makeZIP(t, []zipEntry{{"Ada/A.cpp", "x", 0}}), MaxZIPBytes+1, []string{"A"}); !errors.Is(err, ErrInvalidArchive) {
 		t.Fatalf("expected archive size rejection, got %v", err)
 	}
+}
+
+func makeRawNameZIP(t *testing.T, entries []zipEntry) *bytes.Reader {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for _, entry := range entries {
+		h := &zip.FileHeader{Name: entry.name, NonUTF8: true}
+		f, err := w.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte(entry.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return bytes.NewReader(buf.Bytes())
+}
+
+func toGBK(t *testing.T, value string) string {
+	t.Helper()
+	encoded, err := simplifiedchinese.GB18030.NewEncoder().String(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func TestParseGBKMultiWrapperAndIgnoredMetadata(t *testing.T) {
+	entries := []zipEntry{
+		{toGBK(t, "模拟赛/源码/张三/A.cpp"), "a", 0},
+		{toGBK(t, "模拟赛/源码/李四/B/B.cpp"), "b", 0},
+		{toGBK(t, "模拟赛/源码/张三/._A.cpp"), "meta", 0},
+		{toGBK(t, "模拟赛/源码/Thumbs.db"), "thumb", 0},
+	}
+	got, err := Parse(makeRawNameZIP(t, entries), makeRawNameZIP(t, entries).Size(), []string{"A", "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 sources, got %+v", got)
+	}
+	if got[0].Contestant != "张三" || got[0].Label != "A" || got[1].Contestant != "李四" || got[1].Label != "B" {
+		t.Fatalf("unexpected decoded sources: %+v", got)
+	}
+}
+
+func TestParseProblemsAliasesAndCollisions(t *testing.T) {
+	specs := []ProblemSpec{
+		{Label: "A", Aliases: []string{"color", "shared", "problem-a"}},
+		{Label: "B", Aliases: []string{"tree", "shared", "problem-b"}},
+	}
+	r := makeZIP(t, []zipEntry{
+		{"NOIP/src/Alice/A/color.cpp", "ac", 0},
+		{"NOIP/src/Bob/tree/tree.cpp", "bc", 0},
+		{"NOIP/src/Carol/problem-a.cpp", "cc", 0},
+	})
+	got, err := ParseProblems(r, r.Size(), specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Label != "A" || got[1].Label != "B" || got[2].Label != "A" {
+		t.Fatalf("unexpected alias resolution: %+v", got)
+	}
+
+	ambiguous := makeZIP(t, []zipEntry{{"Alice/shared.cpp", "bad", 0}})
+	_, err = ParseProblems(ambiguous, ambiguous.Size(), specs)
+	var pe *ParseError
+	if !errors.As(err, &pe) || pe.Reason != ReasonInvalidLayout {
+		t.Fatalf("expected ReasonInvalidLayout for ambiguous alias, got %v", err)
+	}
+}
+
+func TestParseErrorDetails(t *testing.T) {
+	assertReason := func(name string, r *bytes.Reader, reason, pathSubstr string) {
+		t.Helper()
+		_, err := ParseProblems(r, r.Size(), []ProblemSpec{{Label: "A", Aliases: []string{"alpha"}}, {Label: "B"}})
+		var pe *ParseError
+		if !errors.Is(err, ErrInvalidArchive) || !errors.As(err, &pe) {
+			t.Fatalf("%s: expected *ParseError, got %v", name, err)
+		}
+		if pe.Reason != reason {
+			t.Fatalf("%s: expected reason %q, got %q (%v)", name, reason, pe.Reason, pe)
+		}
+		if pathSubstr != "" && !strings.Contains(pe.Path, pathSubstr) {
+			t.Fatalf("%s: expected path containing %q, got %q", name, pathSubstr, pe.Path)
+		}
+	}
+
+	assertReason("layout", makeZIP(t, []zipEntry{{"outer/Alice/unknown.cpp", "x", 0}}), ReasonInvalidLayout, "Alice/unknown.cpp")
+	assertReason("empty_source", makeZIP(t, []zipEntry{{"Alice/A.cpp", "", 0}}), ReasonEmptySource, "Alice/A.cpp")
+	assertReason("no_sources", makeZIP(t, []zipEntry{{"README.txt", "hi", 0}}), ReasonNoSources, "")
+	assertReason("duplicate", makeZIP(t, []zipEntry{{"Alice/A.cpp", "1", 0}, {"Alice/a/a.cpp", "2", 0}}), ReasonDuplicateSource, "A")
+
+	notZIP := bytes.NewReader([]byte("not a zip archive"))
+	assertReason("unreadable", notZIP, ReasonUnreadable, "")
 }

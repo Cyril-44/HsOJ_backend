@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -261,5 +262,105 @@ func TestSubmissionMultipartWithUploadIDDoesNotRecurse(t *testing.T) {
 	s.Router().ServeHTTP(rec, answerRequest(t, "/submissions?uploadId="+uuid.NewString(), token, `{"problemSlug":"`+slug+`"}`, files))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("multipart submission with uploadId: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func postContestBatchWithUploadID(t *testing.T, s *Server, path, token string, archive []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "contest.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, &body)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Idempotency-Key", uuid.NewString())
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestContestBatchMultipartArchiveErrorsAndFileIOAliases(t *testing.T) {
+	s := fixServer(t)
+	ownerID, ownerToken := fixUser(t, s, "batch-multipart@example.com")
+	slug := "batch-fileio-" + uuid.NewString()[:8]
+	created, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug:        slug,
+		Branches:    []problem.LocalizedContent{{Branch: "en-US", Language: "en-US", Title: "Color"}},
+		TypeCode:    "traditional",
+		TypeConfig:  map[string]any{"fileIO": map[string]any{"input": "color.in", "output": "color.out"}},
+		Languages:   []problem.ProblemLanguage{{Language: "cpp", Version: "17"}},
+		Grants:      testProblemGrants(false, uuid.Nil),
+		TimeLimitMS: 1000, MemoryLimitKB: 262144,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishStatement(s.problemService, ownerID, slug, created.CurrentRevision.ID, "publish"); err != nil {
+		t.Fatal(err)
+	}
+	publishTestdataFixture(t, s, ownerID, slug, "traditional", []problem.DraftGroup{{
+		Name: "Default", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1\n"}, ExpectedOutput: problem.Asset{Text: "2\n"}}},
+	}})
+	now := time.Now().UTC()
+	contest, err := s.teamService.CreateContest(ownerID, teamModel.ContestInput{
+		Name:                 "Batch Multipart Contest",
+		Format:               teamModel.FormatFullyOpen,
+		StartsAt:             now.Add(-time.Hour),
+		EndsAt:               now.Add(time.Hour),
+		Problems:             []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}},
+		AuthorizedProblemIDs: map[string]uuid.UUID{slug: created.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := "/contests/" + contest.ID.String() + "/batches?uploadId=" + uuid.NewString()
+
+	badArchive := contestBatchZIP(t, map[string]string{
+		"outer/Alice/wrong.cpp": "int main(){return 0;}\n",
+	})
+	resBad := postContestBatchWithUploadID(t, s, endpoint, ownerToken, badArchive)
+	if resBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on bad archive layout, got %d %s", resBad.Code, resBad.Body.String())
+	}
+	var errPayload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Details struct {
+				Reason   string   `json:"reason"`
+				Path     string   `json:"path"`
+				Expected []string `json:"expected"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(resBad.Body.Bytes(), &errPayload); err != nil {
+		t.Fatal(err)
+	}
+	if errPayload.Error.Code != "invalid_contest_archive" ||
+		errPayload.Error.Details.Reason != "archive_invalid_layout" ||
+		errPayload.Error.Details.Path != "Alice/wrong.cpp" ||
+		len(errPayload.Error.Details.Expected) != 1 ||
+		errPayload.Error.Details.Expected[0] != "A (color)" {
+		t.Fatalf("unexpected archive error payload: %+v (%s)", errPayload.Error, resBad.Body.String())
+	}
+
+	aliasArchive := contestBatchZIP(t, map[string]string{
+		"NOIP/day1/Alice/color/color.cpp": "int main(){return 0;}\n",
+	})
+	resAlias := postContestBatchWithUploadID(t, s, "/contests/"+contest.ID.String()+"/batches?uploadId="+uuid.NewString(), ownerToken, aliasArchive)
+	// Memory-only server fixture lacks SQL for judge.CreateContestBatch, so reaching
+	// non-archive validation proves ParseProblems accepted the File IO + nested archive.
+	if resAlias.Code == http.StatusBadRequest && json.Unmarshal(resAlias.Body.Bytes(), &errPayload) == nil && errPayload.Error.Code == "invalid_contest_archive" {
+		t.Fatalf("valid File IO alias archive rejected as invalid_contest_archive: %s", resAlias.Body.String())
 	}
 }
