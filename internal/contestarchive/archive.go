@@ -38,6 +38,13 @@ const (
 	ReasonInvalidContestant   = "archive_invalid_contestant"
 	ReasonAmbiguousContestant = "archive_ambiguous_contestant"
 	ReasonDuplicateSource     = "archive_duplicate_source"
+	SkipUnsupportedFile       = "unsupported_file"
+	SkipSourceTooLarge        = "source_too_large"
+	SkipUnmatchedProblem      = "unmatched_problem"
+	SkipInvalidLayout         = "invalid_layout"
+	SkipInvalidContestant     = "invalid_contestant"
+	SkipDuplicateSource       = "duplicate_source"
+	SkipAmbiguousContestant   = "ambiguous_contestant"
 )
 
 var ErrInvalidArchive = errors.New("invalid contest source archive")
@@ -71,13 +78,22 @@ type Source struct {
 	Code       string
 }
 
+type SkippedFile struct {
+	Path   string
+	Reason string
+}
+type Result struct {
+	Sources []Source
+	Skipped []SkippedFile
+}
+
 type item struct {
 	name string
 	data []byte
 }
 
 // Parse reads source files from a ZIP archive using contest problem labels only.
-func Parse(r io.ReaderAt, size int64, labels []string) ([]Source, error) {
+func Parse(r io.ReaderAt, size int64, labels []string) (Result, error) {
 	specs := make([]ProblemSpec, 0, len(labels))
 	for _, label := range labels {
 		specs = append(specs, ProblemSpec{Label: label})
@@ -87,26 +103,26 @@ func Parse(r io.ReaderAt, size int64, labels []string) ([]Source, error) {
 
 // ParseProblems reads source files from a ZIP archive using primary problem labels
 // and optional unambiguous aliases without extracting entries to disk.
-func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) ([]Source, error) {
+func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, error) {
 	if size < 0 || size > MaxZIPBytes {
-		return nil, parseInvalid(ReasonTooLarge, "", nil, "archive exceeds %d byte limit", MaxZIPBytes)
+		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "archive exceeds %d byte limit", MaxZIPBytes)
 	}
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
-		return nil, parseInvalid(ReasonUnreadable, "", nil, "cannot read ZIP directory: %v", err)
+		return Result{}, parseInvalid(ReasonUnreadable, "", nil, "cannot read ZIP directory: %v", err)
 	}
 	if len(zr.File) > maxEntries {
-		return nil, parseInvalid(ReasonTooManyEntries, "", nil, "archive has too many entries")
+		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "archive has too many entries")
 	}
 
 	labelByFold := make(map[string]string, len(specs))
 	for _, spec := range specs {
 		if spec.Label == "" || !utf8.ValidString(spec.Label) {
-			return nil, parseInvalid(ReasonInvalidLayout, "", nil, "invalid contest label")
+			return Result{}, parseInvalid(ReasonInvalidLayout, "", nil, "invalid contest label")
 		}
 		key := strings.ToLower(spec.Label)
 		if _, exists := labelByFold[key]; exists {
-			return nil, parseInvalid(ReasonInvalidLayout, "", nil, "contest labels are ambiguous")
+			return Result{}, parseInvalid(ReasonInvalidLayout, "", nil, "contest labels are ambiguous")
 		}
 		labelByFold[key] = spec.Label
 	}
@@ -158,110 +174,257 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) ([]Source, er
 	}
 
 	items := make([]item, 0, len(zr.File))
-	var total int64
+	files := make([]*zip.File, 0, len(zr.File))
+	result := Result{}
+	entryOrder := make([]string, 0, len(zr.File))
 	for _, f := range zr.File {
 		name, directory, err := cleanName(f.Name)
 		if err != nil {
-			return nil, err
+			return Result{}, err
 		}
 		mode := f.Mode()
-		if !mode.IsRegular() && !mode.IsDir() {
-			return nil, parseInvalid(ReasonUnsupportedEntry, name, nil, "unsupported entry type: %s", name)
-		}
 		if directory || mode.IsDir() {
 			continue
 		}
+		entryOrder = append(entryOrder, name)
 		if !mode.IsRegular() {
-			return nil, parseInvalid(ReasonUnsupportedEntry, name, nil, "unsupported entry type: %s", name)
-		}
-		isSource := strings.EqualFold(path.Ext(name), ".cpp")
-		// A source above the per-file limit is intentionally skipped without
-		// opening it. It is not part of the data budget for files we read.
-		if isSource && f.UncompressedSize64 > uint64(MaxSourceBytes) {
+			result.Skipped = append(result.Skipped, SkippedFile{name, SkipUnsupportedFile})
 			continue
 		}
-		if f.UncompressedSize64 > uint64(MaxZIPBytes) || total+int64(f.UncompressedSize64) > MaxZIPBytes {
-			return nil, parseInvalid(ReasonTooLarge, name, nil, "archive uncompressed data exceeds %d byte limit", MaxZIPBytes)
-		}
-		total += int64(f.UncompressedSize64)
+		isSource := strings.EqualFold(path.Ext(name), ".cpp")
 		if ignored(name) || !isSource {
+			result.Skipped = append(result.Skipped, SkippedFile{name, SkipUnsupportedFile})
+			continue
+		}
+		if f.UncompressedSize64 > uint64(MaxSourceBytes) {
+			result.Skipped = append(result.Skipped, SkippedFile{name, SkipSourceTooLarge})
 			continue
 		}
 		if len(items) >= MaxSources {
-			return nil, parseInvalid(ReasonTooManyEntries, name, nil, "archive has more than %d sources", MaxSources)
+			return Result{}, parseInvalid(ReasonTooManyEntries, name, nil, "archive has more than %d sources", MaxSources)
 		}
+		items = append(items, item{name: name})
+		files = append(files, f)
+	}
+
+	if len(items) == 0 {
+		if len(result.Skipped) == 0 {
+			return Result{}, parseInvalid(ReasonNoSources, "", expectedLabels, "archive contains no eligible C++ sources")
+		}
+		orderSkipped(result.Skipped, entryOrder)
+		return result, nil
+	}
+	parsed, skipped := resolveItems(items, aliasToLabel)
+	result.Skipped = append(result.Skipped, skipped...)
+	var selectedBytes int64
+	for _, entry := range parsed {
+		selectedBytes += int64(files[entry.index].UncompressedSize64)
+	}
+	if selectedBytes > MaxZIPBytes {
+		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
+	}
+	result.Sources = make([]Source, 0, len(parsed))
+	for _, entry := range parsed {
+		f := files[entry.index]
 		reader, err := f.Open()
 		if err != nil {
-			return nil, parseInvalid(ReasonUnreadable, name, nil, "cannot open %s: %v", name, err)
+			return Result{}, parseInvalid(ReasonUnreadable, items[entry.index].name, nil, "cannot open selected source: %v", err)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(reader, MaxSourceBytes+1))
 		closeErr := reader.Close()
 		if readErr != nil || closeErr != nil || uint64(len(data)) != f.UncompressedSize64 {
-			return nil, parseInvalid(ReasonUnreadable, name, nil, "cannot read source %s", name)
+			return Result{}, parseInvalid(ReasonUnreadable, items[entry.index].name, nil, "cannot read selected source")
 		}
-		items = append(items, item{name: name, data: data})
+		entry.source.Code = string(data)
+		result.Sources = append(result.Sources, entry.source)
 	}
-
-	if len(items) == 0 {
-		return nil, parseInvalid(ReasonNoSources, "", expectedLabels, "archive contains no eligible C++ sources")
-	}
-
-	parsed, bestUnmatched := mapArchive(items, aliasToLabel, "")
-	if len(parsed) != len(items) {
-		bestCount := len(parsed)
-		prefix := ""
-		for depth := 0; depth < maxWrapperDepth; depth++ {
-			next := nextCommonPrefix(items, prefix)
-			if next == "" {
-				break
-			}
-			if prefix == "" {
-				prefix = next
-			} else {
-				prefix += "/" + next
-			}
-			wrapped, unmatched := mapArchive(items, aliasToLabel, prefix)
-			if len(wrapped) == len(items) {
-				parsed = wrapped
-				bestUnmatched = ""
-				break
-			}
-			if len(wrapped) >= bestCount && unmatched != "" {
-				bestCount = len(wrapped)
-				bestUnmatched = unmatched
-			}
+	sort.Slice(result.Sources, func(i, j int) bool {
+		if result.Sources[i].Contestant != result.Sources[j].Contestant {
+			return result.Sources[i].Contestant < result.Sources[j].Contestant
 		}
-	}
-	if len(items) != len(parsed) {
-		return nil, parseInvalid(ReasonInvalidLayout, bestUnmatched, expectedLabels, "source paths must match contestant/label.cpp or contestant/label/label.cpp")
-	}
-
-	out := make([]Source, 0, len(parsed))
-	seen := make(map[string]struct{}, len(parsed))
-	contestantNames := make(map[string]string)
-	for _, source := range parsed {
-		if utf8.RuneCountInString(source.Contestant) > 120 || strings.TrimFunc(source.Contestant, unicode.IsSpace) == "" {
-			return nil, parseInvalid(ReasonInvalidContestant, source.Contestant, nil, "invalid contestant name")
-		}
-		foldedContestant := strings.ToLower(source.Contestant)
-		if previous, exists := contestantNames[foldedContestant]; exists && previous != source.Contestant {
-			return nil, parseInvalid(ReasonAmbiguousContestant, source.Contestant, nil, "contestant names differ only by case")
-		}
-		contestantNames[foldedContestant] = source.Contestant
-		key := foldedContestant + "\x00" + strings.ToLower(source.Label)
-		if _, ok := seen[key]; ok {
-			return nil, parseInvalid(ReasonDuplicateSource, source.Contestant+"/"+source.Label, nil, "duplicate contestant/label source")
-		}
-		seen[key] = struct{}{}
-		out = append(out, source)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Contestant != out[j].Contestant {
-			return out[i].Contestant < out[j].Contestant
-		}
-		return out[i].Label < out[j].Label
+		return result.Sources[i].Label < result.Sources[j].Label
 	})
-	return out, nil
+	orderSkipped(result.Skipped, entryOrder)
+	return result, nil
+}
+
+func orderSkipped(skipped []SkippedFile, entries []string) {
+	positions := make(map[string]int, len(entries))
+	for i, name := range entries {
+		if _, ok := positions[name]; !ok {
+			positions[name] = i
+		}
+	}
+	sort.SliceStable(skipped, func(i, j int) bool { return positions[skipped[i].Path] < positions[skipped[j].Path] })
+}
+
+// resolveItems checks the unwrapped archive and every bounded path-derived
+// wrapper in O(entries * maxWrapperDepth), so stray files cannot force quadratic scans.
+type resolvedSource struct {
+	index  int
+	source Source
+}
+type wrapperChoice struct {
+	prefix string
+	depth  int
+	mapped map[int]Source
+}
+
+func resolveItems(items []item, aliases map[string]string) ([]resolvedSource, []SkippedFile) {
+	choices := map[string]*wrapperChoice{"": {prefix: "", mapped: map[int]Source{}}}
+	for i, it := range items {
+		parts := strings.Split(it.name, "/")
+		depths := []int{len(parts) - 2, len(parts) - 3}
+		for _, depth := range depths {
+			if depth < 0 || depth > maxWrapperDepth || depth >= len(parts) {
+				continue
+			}
+			prefix := strings.Join(parts[:depth], "/")
+			if source, ok := mapOne(strings.Join(parts[depth:], "/"), aliases); ok {
+				c := choices[prefix]
+				if c == nil {
+					c = &wrapperChoice{prefix: prefix, depth: depth, mapped: map[int]Source{}}
+					choices[prefix] = c
+				}
+				c.mapped[i] = source
+			}
+		}
+	}
+	var best *wrapperChoice
+	bestScore := -1
+	for _, c := range choices {
+		score := candidateScore(c)
+		if best == nil || score > bestScore || (score == bestScore && c.depth < best.depth) || (score == bestScore && c.depth == best.depth && c.prefix < best.prefix) {
+			best = c
+			bestScore = score
+		}
+	}
+	selected := map[int]Source{}
+	if best != nil {
+		selected = best.mapped
+	}
+	var skipped []SkippedFile
+	for i, it := range items {
+		if _, ok := selected[i]; !ok {
+			reason := SkipUnmatchedProblem
+			if !validSourceShape(it.name, best.prefix) || emptySourceStem(it.name, best.prefix) {
+				reason = SkipInvalidLayout
+			}
+			skipped = append(skipped, SkippedFile{it.name, reason})
+		}
+	}
+	groups := map[string][]int{}
+	contestants := map[string]map[string]bool{}
+	for i, s := range selected {
+		folded := strings.ToLower(s.Contestant)
+		key := folded + "\x00" + strings.ToLower(s.Label)
+		groups[key] = append(groups[key], i)
+		if contestants[folded] == nil {
+			contestants[folded] = map[string]bool{}
+		}
+		contestants[folded][s.Contestant] = true
+	}
+	blocked := map[int]string{}
+	for _, indices := range groups {
+		if len(indices) > 1 {
+			for _, i := range indices {
+				blocked[i] = SkipDuplicateSource
+			}
+		}
+	}
+	for i, s := range selected {
+		if len(contestants[strings.ToLower(s.Contestant)]) > 1 {
+			blocked[i] = SkipAmbiguousContestant
+		} else if !validContestant(s.Contestant) {
+			blocked[i] = SkipInvalidContestant
+		}
+	}
+	var out []resolvedSource
+	for i, s := range selected {
+		if reason := blocked[i]; reason != "" {
+			skipped = append(skipped, SkippedFile{items[i].name, reason})
+			continue
+		}
+		out = append(out, resolvedSource{i, s})
+	}
+	// Keep diagnostics in original ZIP order, independent of the source sort.
+	order := map[string]int{}
+	for i, it := range items {
+		order[it.name] = i
+	}
+	sort.SliceStable(skipped, func(i, j int) bool { return order[skipped[i].Path] < order[skipped[j].Path] })
+	return out, skipped
+}
+
+func candidateScore(c *wrapperChoice) int {
+	keys := map[string]int{}
+	names := map[string]map[string]bool{}
+	for _, s := range c.mapped {
+		if !validContestant(s.Contestant) {
+			continue
+		}
+		k := strings.ToLower(s.Contestant) + "\x00" + strings.ToLower(s.Label)
+		keys[k]++
+		f := strings.ToLower(s.Contestant)
+		if names[f] == nil {
+			names[f] = map[string]bool{}
+		}
+		names[f][s.Contestant] = true
+	}
+	score := 0
+	for _, s := range c.mapped {
+		if !validContestant(s.Contestant) {
+			continue
+		}
+		k := strings.ToLower(s.Contestant) + "\x00" + strings.ToLower(s.Label)
+		if keys[k] == 1 && len(names[strings.ToLower(s.Contestant)]) == 1 {
+			score++
+		}
+	}
+	return score
+}
+
+func emptySourceStem(name, prefix string) bool {
+	if prefix != "" && strings.HasPrefix(name, prefix+"/") {
+		name = strings.TrimPrefix(name, prefix+"/")
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) != 2 && len(parts) != 3 {
+		return false
+	}
+	return strings.TrimSuffix(parts[len(parts)-1], path.Ext(parts[len(parts)-1])) == ""
+}
+
+func validContestant(value string) bool {
+	return utf8.RuneCountInString(value) <= 120 && strings.TrimFunc(value, unicode.IsSpace) != ""
+}
+
+func mapOne(name string, aliases map[string]string) (Source, bool) {
+	parts := strings.Split(name, "/")
+	if len(parts) != 2 && len(parts) != 3 {
+		return Source{}, false
+	}
+	contestant := parts[0]
+	base := strings.TrimSuffix(parts[len(parts)-1], path.Ext(parts[len(parts)-1]))
+	label, ok := aliases[strings.ToLower(base)]
+	if !ok {
+		return Source{}, false
+	}
+	if len(parts) == 3 && !strings.EqualFold(parts[1], base) && aliases[strings.ToLower(parts[1])] != label {
+		return Source{}, false
+	}
+	return Source{Contestant: contestant, Label: label}, true
+}
+
+func validSourceShape(name, prefix string) bool {
+	if prefix != "" {
+		if !strings.HasPrefix(name, prefix+"/") {
+			return false
+		}
+		name = strings.TrimPrefix(name, prefix+"/")
+	}
+	parts := strings.Split(name, "/")
+	return len(parts) == 2 || len(parts) == 3
 }
 
 func mapArchive(items []item, aliasToLabel map[string]string, prefix string) ([]Source, string) {

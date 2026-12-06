@@ -325,33 +325,22 @@ func TestContestBatchMultipartArchiveErrorsAndFileIOAliases(t *testing.T) {
 	}
 	endpoint := "/contests/" + contest.ID.String() + "/batches?uploadId=" + uuid.NewString()
 
-	badArchive := contestBatchZIP(t, map[string]string{
+	withUnknown := contestBatchZIP(t, map[string]string{
 		"outer/Alice/wrong.cpp": "int main(){return 0;}\n",
+		"outer/Alice/A.cpp":     "int main(){return 0;}\n",
+		"outer/notes.txt":       "extra file",
 	})
-	resBad := postContestBatchWithUploadID(t, s, endpoint, ownerToken, badArchive)
-	if resBad.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on bad archive layout, got %d %s", resBad.Code, resBad.Body.String())
-	}
+	resUnknown := postContestBatchWithUploadID(t, s, endpoint, ownerToken, withUnknown)
 	var errPayload struct {
 		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-			Details struct {
-				Reason   string   `json:"reason"`
-				Path     string   `json:"path"`
-				Expected []string `json:"expected"`
-			} `json:"details"`
+			Code string `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(resBad.Body.Bytes(), &errPayload); err != nil {
+	if err := json.Unmarshal(resUnknown.Body.Bytes(), &errPayload); err != nil {
 		t.Fatal(err)
 	}
-	if errPayload.Error.Code != "invalid_contest_archive" ||
-		errPayload.Error.Details.Reason != "archive_invalid_layout" ||
-		errPayload.Error.Details.Path != "Alice/wrong.cpp" ||
-		len(errPayload.Error.Details.Expected) != 1 ||
-		errPayload.Error.Details.Expected[0] != "A (color)" {
-		t.Fatalf("unexpected archive error payload: %+v (%s)", errPayload.Error, resBad.Body.String())
+	if errPayload.Error.Code == "invalid_contest_archive" {
+		t.Fatalf("unknown source/file entries should be skipped, got archive rejection: %s", resUnknown.Body.String())
 	}
 
 	aliasArchive := contestBatchZIP(t, map[string]string{

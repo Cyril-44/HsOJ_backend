@@ -146,7 +146,7 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 		aliases = append(aliases, item.ProblemSlug)
 		specs = append(specs, contestarchive.ProblemSpec{Label: item.Label, Aliases: aliases})
 	}
-	sources, err := contestarchive.ParseProblems(bytes.NewReader(archive), int64(len(archive)), specs)
+	parsed, err := contestarchive.ParseProblems(bytes.NewReader(archive), int64(len(archive)), specs)
 	if err != nil {
 		slog.Warn("contest batch archive rejected", "contestId", contestID, "userId", actor.ID, "error", err)
 		details := map[string]any{}
@@ -165,6 +165,7 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_contest_archive", err.Error(), details)
 		return
 	}
+	sources := parsed.Sources
 	for _, source := range sources {
 		if _, exists := problems[source.Label]; exists {
 			continue
@@ -190,6 +191,10 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 			Contestant: source.Contestant, Label: source.Label, Code: source.Code,
 			Problem: problems[source.Label], Testdata: testdata[source.Label],
 		})
+	}
+	skipped := make([]judge.ContestBatchSkip, 0, len(parsed.Skipped))
+	for _, item := range parsed.Skipped {
+		skipped = append(skipped, judge.ContestBatchSkip{Path: item.Path, Reason: item.Reason})
 	}
 	configVersion := contest.ConfigRevision
 	revalidate := func() error {
@@ -222,7 +227,7 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	s.publishUploadPhase(r, actor.ID, uploadID, progress, "committing", 1, 1, size, size)
-	view, err := s.judgeService.CreateContestBatch(r.Context(), actor.ID, contestID, resolved, revalidate)
+	view, err := s.judgeService.CreateContestBatch(r.Context(), actor.ID, contestID, resolved, skipped, revalidate)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

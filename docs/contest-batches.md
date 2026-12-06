@@ -27,10 +27,11 @@ upload/Alice/B/B.cpp
 ```
 
 ZIP paths using Windows backslashes are normalized. Only `.cpp` files are
-judged; unrelated files are ignored. A zero-byte `.cpp` source is a valid batch
-entry and is compiled as an empty source file. A source larger than 1 MiB is
-skipped and does not count as a solution; the batch is rejected with a clear
-error if no usable source entries remain. Up to 1,000,000 eligible `.cpp` source
+judged; extra files and `.cpp` files that cannot be mapped to a valid contestant
+and contest problem are recorded as skipped entries. A zero-byte `.cpp` source
+is a valid batch entry and is compiled as an empty source file. A source larger
+than 1 MiB is skipped and does not count as a solution. The batch may contain
+only skipped files; it completes immediately with zero solutions. Up to 1,000,000 eligible `.cpp` source
 files can be accepted, subject to the independent byte and testcase budgets
 below, so a practical batch can be smaller. The contestant name comes from the first
 directory below the optional wrapper. The system selects the highest-numbered
@@ -40,16 +41,19 @@ configured C++ version cannot be included.
 
 ## Progress and limits
 
-The batch view reports total and remaining contestants, source solutions, and
-problem labels. Completed solutions appear in completion order in the log with
-contestant, label, verdict, score, maximum score, and finish time. Poll the batch
-detail endpoint with its `after` cursor to fetch subsequent log entries. The
+The batch view reports total and remaining contestants, source solutions, skipped
+file count, and problem labels. Completed solutions and skipped files appear in
+one cursor-ordered log. Result rows contain contestant, label, verdict, score,
+maximum score, and finish time; skipped rows contain `kind: skipped`, path, and
+reason. Poll the batch detail endpoint with its `after` cursor to fetch all
+subsequent log entries (100 per page). The
 batch list contains only the caller's recent batches.
 
 The uploaded archive must be a non-empty real ZIP. The compressed ZIP is
-limited to 32 MiB, and counted uncompressed archive content is independently
-limited to 32 MiB. `.cpp` entries larger than 1 MiB are skipped and excluded
-from the expanded-content budget. The ZIP directory may contain at most
+limited to 32 MiB, and the total uncompressed bytes of selected, mappable
+sources are independently limited to 32 MiB. Unrelated and skipped entries do
+not count toward that selected-source byte budget. `.cpp` entries larger than
+1 MiB are skipped without reading their contents. The ZIP directory may contain at most
 3,000,001 entries, including directories, ignored files, and skipped sources;
 each accepted source is at most 1 MiB and at most 1,000,000 eligible sources
 are allowed. After parsing, the sum of queued source code is independently
@@ -95,7 +99,13 @@ migration as the PostgreSQL database owner:
 
 ```sh
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-skips.sql
 ```
+
+Existing installations must apply `contest-batch-skips.sql` as the database
+owner after `contest-batches.sql` and before deploying the API that records
+skipped archive entries. Existing batches remain readable and have a skipped
+count of zero.
 
 Keep database credentials in the deployment environment or secret store; do not
 put them in this command or in source control.

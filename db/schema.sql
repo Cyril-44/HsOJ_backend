@@ -459,9 +459,11 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  created_at timestamptz NOT NULL,
  status text NOT NULL CHECK(status IN ('queued','running','done')),
- total_solutions integer NOT NULL CHECK(total_solutions > 0),
- total_contestants integer NOT NULL CHECK(total_contestants > 0),
- total_problems integer NOT NULL CHECK(total_problems > 0)
+ total_solutions integer NOT NULL CHECK(total_solutions >= 0),
+ total_contestants integer NOT NULL CHECK(total_contestants >= 0),
+ total_problems integer NOT NULL CHECK(total_problems >= 0),
+ skipped_count integer NOT NULL DEFAULT 0 CHECK(skipped_count >= 0),
+ CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (status='done' AND total_solutions=0 AND total_contestants=0 AND total_problems=0))
 );
 CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_active ON judge.contest_batches(created_at) WHERE status IN ('queued','running');
@@ -484,6 +486,14 @@ CREATE TABLE IF NOT EXISTS judge.contest_batch_entries (
 );
 CREATE INDEX IF NOT EXISTS contest_batch_entries_batch_cursor ON judge.contest_batch_entries(batch_id,cursor) WHERE cursor IS NOT NULL;
 CREATE INDEX IF NOT EXISTS contest_batch_entries_pending ON judge.contest_batch_entries(batch_id,status);
+CREATE TABLE IF NOT EXISTS judge.contest_batch_skips (
+ batch_id uuid NOT NULL REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
+ path text NOT NULL CHECK(path <> ''),
+ reason text NOT NULL CHECK(reason <> ''),
+ finished_at timestamptz NOT NULL,
+ cursor bigint PRIMARY KEY DEFAULT nextval('judge.contest_batch_log_cursor')
+);
+CREATE INDEX IF NOT EXISTS contest_batch_skips_batch_cursor ON judge.contest_batch_skips(batch_id,cursor);
 
 CREATE TABLE IF NOT EXISTS contest.invitations (
  id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES contest.contests(id), current_revision_id uuid NOT NULL,

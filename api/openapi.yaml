@@ -3188,7 +3188,7 @@ paths:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
       summary: Queue a source archive for contest batch judging
-      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries, plus at most 32 MiB uncompressed total excluding skipped oversized `.cpp` entries. `.cpp` entries above 1 MiB are skipped without reading their contents and count as absent submissions. Zero-byte source files are accepted and compiled. The separate judge workload limit is 50,000 testcase jobs per batch. At least one usable source is required. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries; selected mappable source content is limited to 32 MiB uncompressed. Unknown or extra files and malformed or duplicate source mappings are recorded as skipped rows with paths and reasons and do not count toward that byte budget. `.cpp` entries above 1 MiB are skipped without reading their contents. Zero-byte source files are accepted and compiled. A batch containing only skipped files from a valid non-empty ZIP completes immediately. The separate judge workload limit is 50,000 testcase jobs per batch. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
@@ -3202,7 +3202,7 @@ paths:
               type: object
               required: [file]
               properties:
-                file: {type: string, format: binary, description: A valid ZIP archive up to 32 MiB; zero-byte source entries are accepted and entries over 1 MiB are skipped.}
+                file: {type: string, format: binary, description: A valid ZIP archive up to 32 MiB; extra/unmapped files are logged as skipped, zero-byte source entries are accepted, and source entries over 1 MiB are skipped.}
           application/json:
             schema:
               type: object
@@ -3213,7 +3213,7 @@ paths:
                 fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
         "202": {description: Batch queued, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
-        "400": {description: Invalid ZIP/archive, no usable source entries, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "400": {description: Corrupt or unsafe ZIP/archive, archive limits exceeded, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Contest batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "429": {description: Judge capacity is limited, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -11956,18 +11956,21 @@ components:
         error: {nullable: true}
     ContestBatchLog:
       type: object
-      required: [cursor, contestant, label, verdict, score, maxScore, finishedAt]
+      required: [cursor, kind]
       properties:
         cursor: {type: integer, format: int64, minimum: 1}
-        contestant: {type: string}
-        label: {type: string}
-        verdict: {type: string}
-        score: {type: number}
-        maxScore: {type: number}
-        finishedAt: {type: string, format: date-time, nullable: true}
+        kind: {type: string, enum: [result, skipped]}
+        path: {type: string, description: Present for skipped files.}
+        reason: {type: string, enum: [unsupported_file, source_too_large, unmatched_problem, invalid_layout, invalid_contestant, duplicate_source, ambiguous_contestant], description: Present for skipped files.}
+        contestant: {type: string, description: Present for result rows.}
+        label: {type: string, description: Present for result rows.}
+        verdict: {type: string, description: Present for result rows.}
+        score: {type: number, description: Present for result rows.}
+        maxScore: {type: number, description: Present for result rows.}
+        finishedAt: {type: string, format: date-time, nullable: true, description: Present for result rows.}
     ContestBatchView:
       type: object
-      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, remainingProblems, status, logs, nextCursor, hasMore]
+      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore]
       properties:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
@@ -11977,6 +11980,7 @@ components:
         totalSolutions: {type: integer, minimum: 0}
         remainingSolutions: {type: integer, minimum: 0}
         totalProblems: {type: integer, minimum: 0}
+        skippedCount: {type: integer, minimum: 0}
         remainingProblems: {type: integer, minimum: 0}
         status: {type: string, enum: [queued, running, done]}
         logs: {type: array, items: {$ref: '#/components/schemas/ContestBatchLog'}}
