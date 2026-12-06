@@ -87,44 +87,30 @@ type Result struct {
 	Skipped []SkippedFile
 }
 
+// LooseEntry represents an uploaded loose source or extra file with a relative path.
+type LooseEntry struct {
+	Path string
+	Data []byte
+}
+
 type item struct {
 	name string
 	data []byte
 }
 
-// Parse reads source files from a ZIP archive using contest problem labels only.
-func Parse(r io.ReaderAt, size int64, labels []string) (Result, error) {
-	specs := make([]ProblemSpec, 0, len(labels))
-	for _, label := range labels {
-		specs = append(specs, ProblemSpec{Label: label})
-	}
-	return ParseProblems(r, size, specs)
-}
-
-// ParseProblems reads source files from a ZIP archive using primary problem labels
-// and optional unambiguous aliases without extracting entries to disk.
-func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, error) {
-	if size < 0 || size > MaxZIPBytes {
-		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "archive exceeds %d byte limit", MaxZIPBytes)
-	}
-	zr, err := zip.NewReader(r, size)
-	if err != nil {
-		return Result{}, parseInvalid(ReasonUnreadable, "", nil, "cannot read ZIP directory: %v", err)
-	}
-	if len(zr.File) > maxEntries {
-		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "archive has too many entries")
-	}
-
+func buildSpecMaps(specs []ProblemSpec) (map[string]string, map[string]int, []string, error) {
 	labelByFold := make(map[string]string, len(specs))
-	for _, spec := range specs {
+	labelOrder := make(map[string]int, len(specs))
+	for idx, spec := range specs {
 		if spec.Label == "" || !utf8.ValidString(spec.Label) {
-			return Result{}, parseInvalid(ReasonInvalidLayout, "", nil, "invalid contest label")
+			return nil, nil, nil, parseInvalid(ReasonInvalidLayout, "", nil, "invalid contest label")
 		}
 		key := strings.ToLower(spec.Label)
 		if _, exists := labelByFold[key]; exists {
-			return Result{}, parseInvalid(ReasonInvalidLayout, "", nil, "contest labels are ambiguous")
+			return nil, nil, nil, parseInvalid(ReasonInvalidLayout, "", nil, "contest labels are ambiguous")
 		}
 		labelByFold[key] = spec.Label
+		labelOrder[spec.Label] = idx
 	}
 
 	aliasToLabel := make(map[string]string, len(labelByFold)*2)
@@ -171,6 +157,53 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, erro
 			}
 		}
 		expectedLabels = append(expectedLabels, display)
+	}
+	return aliasToLabel, labelOrder, expectedLabels, nil
+}
+
+func sortSources(sources []Source, labelOrder map[string]int) {
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].Contestant != sources[j].Contestant {
+			return sources[i].Contestant < sources[j].Contestant
+		}
+		oi, okI := labelOrder[sources[i].Label]
+		oj, okJ := labelOrder[sources[j].Label]
+		if okI && okJ && oi != oj {
+			return oi < oj
+		}
+		if okI != okJ {
+			return okI
+		}
+		return sources[i].Label < sources[j].Label
+	})
+}
+
+// Parse reads source files from a ZIP archive using contest problem labels only.
+func Parse(r io.ReaderAt, size int64, labels []string) (Result, error) {
+	specs := make([]ProblemSpec, 0, len(labels))
+	for _, label := range labels {
+		specs = append(specs, ProblemSpec{Label: label})
+	}
+	return ParseProblems(r, size, specs)
+}
+
+// ParseProblems reads source files from a ZIP archive using primary problem labels
+// and optional unambiguous aliases without extracting entries to disk.
+func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, error) {
+	if size < 0 || size > MaxZIPBytes {
+		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "archive exceeds %d byte limit", MaxZIPBytes)
+	}
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return Result{}, parseInvalid(ReasonUnreadable, "", nil, "cannot read ZIP directory: %v", err)
+	}
+	if len(zr.File) > maxEntries {
+		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "archive has too many entries")
+	}
+
+	aliasToLabel, labelOrder, expectedLabels, err := buildSpecMaps(specs)
+	if err != nil {
+		return Result{}, err
 	}
 
 	items := make([]item, 0, len(zr.File))
@@ -238,14 +271,120 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, erro
 		entry.source.Code = string(data)
 		result.Sources = append(result.Sources, entry.source)
 	}
-	sort.Slice(result.Sources, func(i, j int) bool {
-		if result.Sources[i].Contestant != result.Sources[j].Contestant {
-			return result.Sources[i].Contestant < result.Sources[j].Contestant
-		}
-		return result.Sources[i].Label < result.Sources[j].Label
-	})
+	sortSources(result.Sources, labelOrder)
 	orderSkipped(result.Skipped, entryOrder)
 	return result, nil
+}
+
+// ParseEntries parses a group of loose uploaded files using the same wrapper-peeling,
+// alias resolution, and skip diagnostics as ParseProblems.
+func ParseEntries(entries []LooseEntry, specs []ProblemSpec) (Result, error) {
+	if len(entries) > maxEntries {
+		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "upload has too many entries")
+	}
+	aliasToLabel, labelOrder, expectedLabels, err := buildSpecMaps(specs)
+	if err != nil {
+		return Result{}, err
+	}
+	items := make([]item, 0, len(entries))
+	result := Result{}
+	entryOrder := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		name, directory, cleanErr := cleanName(raw.Path)
+		if cleanErr != nil {
+			return Result{}, cleanErr
+		}
+		if directory {
+			continue
+		}
+		entryOrder = append(entryOrder, name)
+		isSource := strings.EqualFold(path.Ext(name), ".cpp")
+		if ignored(name) || !isSource {
+			result.Skipped = append(result.Skipped, SkippedFile{name, SkipUnsupportedFile})
+			continue
+		}
+		if int64(len(raw.Data)) > MaxSourceBytes {
+			result.Skipped = append(result.Skipped, SkippedFile{name, SkipSourceTooLarge})
+			continue
+		}
+		if len(items) >= MaxSources {
+			return Result{}, parseInvalid(ReasonTooManyEntries, name, nil, "upload has more than %d sources", MaxSources)
+		}
+		items = append(items, item{name: name, data: raw.Data})
+	}
+	if len(items) == 0 {
+		if len(result.Skipped) == 0 {
+			return Result{}, parseInvalid(ReasonNoSources, "", expectedLabels, "upload contains no eligible C++ sources")
+		}
+		orderSkipped(result.Skipped, entryOrder)
+		return result, nil
+	}
+	parsed, skipped := resolveItems(items, aliasToLabel)
+	result.Skipped = append(result.Skipped, skipped...)
+	var selectedBytes int64
+	for _, entry := range parsed {
+		selectedBytes += int64(len(items[entry.index].data))
+	}
+	if selectedBytes > MaxZIPBytes {
+		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
+	}
+	result.Sources = make([]Source, 0, len(parsed))
+	for _, entry := range parsed {
+		entry.source.Code = string(items[entry.index].data)
+		result.Sources = append(result.Sources, entry.source)
+	}
+	sortSources(result.Sources, labelOrder)
+	orderSkipped(result.Skipped, entryOrder)
+	return result, nil
+}
+
+// MergeResults stitches multiple parsed archive/loose-file uploads into a single
+// batch result, letting later uploads override earlier (contestant, label) pairs
+// while preserving configured problem ordering and byte/source limits.
+func MergeResults(parts []Result, specs []ProblemSpec) (Result, error) {
+	_, labelOrder, expectedLabels, err := buildSpecMaps(specs)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(parts) == 1 {
+		out := parts[0]
+		sortSources(out.Sources, labelOrder)
+		return out, nil
+	}
+	canonicalContestant := make(map[string]string)
+	byKey := make(map[string]Source)
+	var skipped []SkippedFile
+	for _, part := range parts {
+		skipped = append(skipped, part.Skipped...)
+		for _, src := range part.Sources {
+			foldContestant := strings.ToLower(src.Contestant)
+			name, ok := canonicalContestant[foldContestant]
+			if !ok {
+				name = src.Contestant
+				canonicalContestant[foldContestant] = name
+			}
+			src.Contestant = name
+			key := foldContestant + "\x00" + strings.ToLower(src.Label)
+			byKey[key] = src
+		}
+	}
+	if len(byKey) == 0 && len(skipped) == 0 {
+		return Result{}, parseInvalid(ReasonNoSources, "", expectedLabels, "upload contains no eligible C++ sources")
+	}
+	if len(byKey) > MaxSources {
+		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "upload has more than %d sources", MaxSources)
+	}
+	sources := make([]Source, 0, len(byKey))
+	var totalBytes int64
+	for _, src := range byKey {
+		totalBytes += int64(len(src.Code))
+		if totalBytes > MaxZIPBytes {
+			return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
+		}
+		sources = append(sources, src)
+	}
+	sortSources(sources, labelOrder)
+	return Result{Sources: sources, Skipped: skipped}, nil
 }
 
 func orderSkipped(skipped []SkippedFile, entries []string) {

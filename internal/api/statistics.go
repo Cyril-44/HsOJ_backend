@@ -410,24 +410,30 @@ func buildBatchStatisticsInputs(
 	contest teamModel.Contest,
 	entries []judge.ContestBatchEntryResult,
 ) ([]contestStatProblemMeta, []ContestStatisticsRow) {
-	byLabel := make(map[string]contestStatProblemMeta, len(contest.Problems))
+	byFold := make(map[string]contestStatProblemMeta, len(contest.Problems))
 	orderedLabels := make([]string, 0, len(contest.Problems))
-	maxObservedByLabel := map[string]float64{}
+	maxObservedByFold := map[string]float64{}
+	rawLabelByFold := map[string]string{}
 	for _, entry := range entries {
-		if entry.MaxScore > maxObservedByLabel[entry.Label] {
-			maxObservedByLabel[entry.Label] = entry.MaxScore
+		fold := strings.ToLower(entry.Label)
+		if _, exists := rawLabelByFold[fold]; !exists {
+			rawLabelByFold[fold] = entry.Label
+		}
+		if entry.MaxScore > maxObservedByFold[fold] {
+			maxObservedByFold[fold] = entry.MaxScore
 		}
 	}
 
 	for _, item := range contest.Problems {
+		fold := strings.ToLower(item.Label)
 		maxScore := item.Points
 		if maxScore <= 0 {
-			maxScore = maxObservedByLabel[item.Label]
+			maxScore = maxObservedByFold[fold]
 		}
 		if maxScore <= 0 {
 			maxScore = 100
 		}
-		byLabel[item.Label] = contestStatProblemMeta{
+		byFold[fold] = contestStatProblemMeta{
 			Label:       item.Label,
 			ProblemSlug: item.ProblemSlug,
 			MaxScore:    maxScore,
@@ -436,25 +442,28 @@ func buildBatchStatisticsInputs(
 	}
 
 	var extraLabels []string
-	for label, maxObs := range maxObservedByLabel {
-		if _, exists := byLabel[label]; exists {
+	for fold, maxObs := range maxObservedByFold {
+		if _, exists := byFold[fold]; exists {
 			continue
 		}
+		rawLabel := rawLabelByFold[fold]
 		maxScore := maxObs
 		if maxScore <= 0 {
 			maxScore = 100
 		}
-		byLabel[label] = contestStatProblemMeta{Label: label, MaxScore: maxScore}
-		extraLabels = append(extraLabels, label)
+		byFold[fold] = contestStatProblemMeta{Label: rawLabel, MaxScore: maxScore}
+		extraLabels = append(extraLabels, rawLabel)
 	}
 	sort.Strings(extraLabels)
 	orderedLabels = append(orderedLabels, extraLabels...)
 
 	problemsMeta := make([]contestStatProblemMeta, len(orderedLabels))
-	labelIdx := make(map[string]int, len(orderedLabels))
+	labelIdx := make(map[string]int, len(orderedLabels)*2)
 	for i, label := range orderedLabels {
-		problemsMeta[i] = byLabel[label]
+		fold := strings.ToLower(label)
+		problemsMeta[i] = byFold[fold]
 		labelIdx[label] = i
+		labelIdx[fold] = i
 	}
 
 	byContestant := map[string]*ContestStatisticsRow{}
@@ -476,6 +485,9 @@ func buildBatchStatisticsInputs(
 			byContestant[entry.Contestant] = row
 		}
 		idx, ok := labelIdx[entry.Label]
+		if !ok {
+			idx, ok = labelIdx[strings.ToLower(entry.Label)]
+		}
 		if !ok {
 			continue
 		}

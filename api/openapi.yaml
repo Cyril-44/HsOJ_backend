@@ -190,14 +190,12 @@ paths:
   /admin/submissions/batches/{batchId}:
     get:
       summary: Read contest test batch details
-      description: Platform administrators only. Returns grouped contestant programs and current canonical submission projections, without source or testcase details.
+      description: Platform administrators only. Returns all grouped contestant programs and current canonical submission projections in configured problem order, without source or testcase details.
       security: [{bearerAuth: []}]
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
-        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
-        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
       responses:
-        "200": {description: Grouped batch detail page, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchDetailEnvelope'}}}}
+        "200": {description: Grouped batch detail, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchDetailEnvelope'}}}}
         "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_submissions_batches_by_batchId
@@ -3254,15 +3252,18 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [file]
               properties:
-                file: {type: string, format: binary, description: A valid ZIP archive up to 32 MiB; extra/unmapped files are logged as skipped, zero-byte source entries are accepted, and source entries over 1 MiB are skipped.}
+                file: {type: string, format: binary, description: "Single-archive upload up to 32 MiB; extra/unmapped files are logged as skipped, zero-byte source entries are accepted, and source entries over 1 MiB are skipped."}
+                manifest: {type: string, description: "Optional JSON manifest describing stitched zip, loose, and link upload groups."}
+                archive: {type: array, items: {type: string, format: binary}, description: "Stitched ZIP archives referenced by manifest.groups."}
+                loose: {type: array, items: {type: string, format: binary}, description: "Loose source or extra files referenced in order by manifest.groups[].paths."}
           application/json:
             schema:
               type: object
               additionalProperties: false
               properties:
                 url: {type: string, format: uri, description: HTTPS URL to a contest ZIP archive on an allowed import host (max 32 MiB).}
+                urls: {type: array, maxItems: 16, items: {type: string, format: uri}, description: Multiple HTTPS ZIP archive URLs to stitch in order.}
                 name: {type: string, maxLength: 200}
                 fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
@@ -12041,6 +12042,16 @@ components:
         nextCursor: {type: integer, format: int64, minimum: 0}
         hasMore: {type: boolean}
         problemLabels: {type: array, items: {type: string}}
+        problemProgress:
+          type: array
+          items:
+            type: object
+            required: [label, completed, running, total]
+            properties:
+              label: {type: string}
+              completed: {type: integer, minimum: 0}
+              running: {type: integer, minimum: 0}
+              total: {type: integer, minimum: 0}
         activePrograms:
           type: array
           description: Bounded progress projection; child submission identifiers are never included.
@@ -12053,6 +12064,20 @@ components:
               phase: {type: string}
               completed: {type: integer, minimum: 0}
               total: {type: integer, minimum: 0}
+        entries:
+          type: array
+          description: Redacted per-contestant scoreboard projection; child submission identifiers are never included.
+          items:
+            type: object
+            required: [contestant, label, status, verdict, score, maxScore]
+            properties:
+              contestant: {type: string}
+              label: {type: string}
+              status: {type: string}
+              verdict: {type: string}
+              score: {type: number}
+              maxScore: {type: number}
+              finishedAt: {type: string, format: date-time, nullable: true}
     ContestBatchEnvelope:
       type: object
       required: [data, meta]
@@ -12097,7 +12122,7 @@ components:
             items: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchListItem'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     AdminContestBatchProgram:
@@ -12129,7 +12154,7 @@ components:
             contestants: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchContestant'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     ContestListEnvelope:
@@ -12307,7 +12332,7 @@ components:
             revision: {type: integer, format: int64, minimum: 0}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DriveMutationEnvelope:
@@ -12394,7 +12419,7 @@ components:
             items: {type: array, items: {$ref: '#/components/schemas/DriveHistoryItem'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DriveHistoryChangesPageEnvelope:
@@ -12408,7 +12433,7 @@ components:
             items: {type: array, items: {$ref: '#/components/schemas/DriveTreeChange'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DriveHistoryDetailEnvelope:
@@ -12425,7 +12450,7 @@ components:
             revision: {type: integer, format: int64, minimum: 0}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DriveRestoreRequest:
@@ -12471,7 +12496,7 @@ components:
             items: {type: array, items: {$ref: '#/components/schemas/DriveShare'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            pageSize: {type: integer, minimum: 1, maximum: 100}
+            pageSize: {type: integer, minimum: 1}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     DriveShareCreateRequest:

@@ -117,7 +117,9 @@ func (s *Service) virtualSubmissionsInTx(tx *sql.Tx, contestID, virtualID uuid.U
 		return nil
 	}
 	src := s.submissions
-	if withTx, ok := src.(interface{ WithTransaction(*sql.Tx) SubmissionSource }); ok {
+	if withTx, ok := src.(interface {
+		WithTransaction(*sql.Tx) SubmissionSource
+	}); ok {
 		src = withTx.WithTransaction(tx)
 	}
 	if vsrc, ok := src.(VirtualSubmissionSource); ok {
@@ -455,9 +457,9 @@ func (s *Service) CheckVirtualProblemRead(actor, contestID, virtualID uuid.UUID,
 	if view.Status != VirtualStatusRunning {
 		return ContestProblem{}, VirtualParticipationView{}, Contest{}, ErrContestNotRunning
 	}
-	normalized := strings.ToUpper(strings.TrimSpace(label))
+	normalized := strings.TrimSpace(label)
 	for _, p := range c.Problems {
-		if p.Label == normalized {
+		if strings.EqualFold(p.Label, normalized) {
 			return p, view, c, nil
 		}
 	}

@@ -352,4 +352,39 @@ func TestContestBatchMultipartArchiveErrorsAndFileIOAliases(t *testing.T) {
 	if resAlias.Code == http.StatusBadRequest && json.Unmarshal(resAlias.Body.Bytes(), &errPayload) == nil && errPayload.Error.Code == "invalid_contest_archive" {
 		t.Fatalf("valid File IO alias archive rejected as invalid_contest_archive: %s", resAlias.Body.String())
 	}
+
+	// Verify stitched manifest + archive + loose files upload is accepted by parseContestBatchRequest.
+	var stitchedBody bytes.Buffer
+	stitchedWriter := multipart.NewWriter(&stitchedBody)
+	if err := stitchedWriter.WriteField("manifest", `{"groups":[{"kind":"zip"},{"kind":"loose","paths":["Bob/A.cpp"]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	archPart, err := stitchedWriter.CreateFormFile("archive", "room1.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archPart.Write(aliasArchive); err != nil {
+		t.Fatal(err)
+	}
+	loosePart, err := stitchedWriter.CreateFormFile("loose", "A.cpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loosePart.Write([]byte("int main(){return 0;}\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stitchedWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stitchedReq := httptest.NewRequest(http.MethodPost, "/contests/"+contest.ID.String()+"/batches?uploadId="+uuid.NewString(), &stitchedBody)
+	stitchedReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	stitchedReq.Header.Set("Content-Type", stitchedWriter.FormDataContentType())
+	stitchedReq.Header.Set("Idempotency-Key", uuid.NewString())
+	stitchedRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(stitchedRec, stitchedReq)
+	if stitchedRec.Code == http.StatusBadRequest && json.Unmarshal(stitchedRec.Body.Bytes(), &errPayload) == nil && (errPayload.Error.Code == "invalid_contest_archive" || errPayload.Error.Code == "invalid_input") {
+		if bytes.Contains(stitchedRec.Body.Bytes(), []byte("manifest")) || errPayload.Error.Code == "invalid_contest_archive" {
+			t.Fatalf("valid stitched multipart upload rejected at archive/manifest layer: %s", stitchedRec.Body.String())
+		}
+	}
 }

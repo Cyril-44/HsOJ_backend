@@ -51,22 +51,31 @@ type ContestBatchLog struct {
 }
 
 type ContestBatchView struct {
-	ID                   uuid.UUID                   `json:"id"`
-	ContestID            uuid.UUID                   `json:"contestId"`
-	CreatedAt            time.Time                   `json:"createdAt"`
-	TotalContestants     int                         `json:"totalContestants"`
-	RemainingContestants int                         `json:"remainingContestants"`
-	TotalSolutions       int                         `json:"totalSolutions"`
-	RemainingSolutions   int                         `json:"remainingSolutions"`
-	TotalProblems        int                         `json:"totalProblems"`
-	SkippedCount         int                         `json:"skippedCount"`
-	RemainingProblems    int                         `json:"remainingProblems"`
-	Status               string                      `json:"status"`
-	Logs                 []ContestBatchLog           `json:"logs"`
-	NextCursor           int64                       `json:"nextCursor"`
-	HasMore              bool                        `json:"hasMore"`
-	ProblemLabels        []string                    `json:"problemLabels"`
-	ActivePrograms       []ContestBatchActiveProgram `json:"activePrograms"`
+	ID                   uuid.UUID                     `json:"id"`
+	ContestID            uuid.UUID                     `json:"contestId"`
+	CreatedAt            time.Time                     `json:"createdAt"`
+	TotalContestants     int                           `json:"totalContestants"`
+	RemainingContestants int                           `json:"remainingContestants"`
+	TotalSolutions       int                           `json:"totalSolutions"`
+	RemainingSolutions   int                           `json:"remainingSolutions"`
+	TotalProblems        int                           `json:"totalProblems"`
+	SkippedCount         int                           `json:"skippedCount"`
+	RemainingProblems    int                           `json:"remainingProblems"`
+	Status               string                        `json:"status"`
+	Logs                 []ContestBatchLog             `json:"logs"`
+	NextCursor           int64                         `json:"nextCursor"`
+	HasMore              bool                          `json:"hasMore"`
+	ProblemLabels        []string                      `json:"problemLabels"`
+	ProblemProgress      []ContestBatchProblemProgress `json:"problemProgress"`
+	ActivePrograms       []ContestBatchActiveProgram   `json:"activePrograms"`
+	Entries              []ContestBatchEntryResult     `json:"entries"`
+}
+
+type ContestBatchProblemProgress struct {
+	Label     string `json:"label"`
+	Completed int    `json:"completed"`
+	Running   int    `json:"running"`
+	Total     int    `json:"total"`
 }
 
 // ContestBatchActiveProgram is a bounded, redacted projection of canonical
@@ -175,7 +184,7 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 	jobs := make([]queuedJob, 0, len(sources))
 	prepared := make([]*StoredSubmission, 0, len(sources))
 	for _, source := range sources {
-		label := strings.ToUpper(strings.TrimSpace(source.Label))
+		label := strings.TrimSpace(source.Label)
 		if label == "" || strings.TrimSpace(source.Contestant) == "" {
 			return ContestBatchView{}, ErrInvalidSubmission
 		}
@@ -292,8 +301,68 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 		TotalSolutions: len(entries), RemainingSolutions: len(entries),
 		TotalProblems: totalProblems, RemainingProblems: totalProblems,
 		Status: status, SkippedCount: len(skipped), Logs: []ContestBatchLog{},
-		ProblemLabels: append([]string{}, problemLabels...), ActivePrograms: []ContestBatchActiveProgram{},
+		ProblemLabels:   append([]string{}, problemLabels...),
+		ProblemProgress: buildInitialProblemProgress(problemLabels, entries),
+		ActivePrograms:  []ContestBatchActiveProgram{},
+		Entries:         buildInitialEntryResults(entries),
 	}, nil
+}
+
+func buildLabelOrder(labels []string) map[string]int {
+	order := make(map[string]int, len(labels)*2)
+	for i, l := range labels {
+		if _, ok := order[l]; !ok {
+			order[l] = i
+		}
+		fold := strings.ToLower(l)
+		if _, ok := order[fold]; !ok {
+			order[fold] = i
+		}
+	}
+	return order
+}
+
+func labelRank(order map[string]int, label string) (int, bool) {
+	if idx, ok := order[label]; ok {
+		return idx, true
+	}
+	idx, ok := order[strings.ToLower(label)]
+	return idx, ok
+}
+
+func buildInitialProblemProgress(problemLabels []string, entries []contestBatchEntry) []ContestBatchProblemProgress {
+	counts := make(map[string]int, len(problemLabels))
+	for _, e := range entries {
+		counts[strings.ToLower(e.Label)]++
+	}
+	out := make([]ContestBatchProblemProgress, 0, len(problemLabels))
+	seen := make(map[string]bool, len(problemLabels))
+	for _, label := range problemLabels {
+		fold := strings.ToLower(label)
+		if seen[fold] {
+			continue
+		}
+		seen[fold] = true
+		out = append(out, ContestBatchProblemProgress{Label: label, Total: counts[fold]})
+	}
+	return out
+}
+
+func buildInitialEntryResults(entries []contestBatchEntry) []ContestBatchEntryResult {
+	limit := min(len(entries), 5000)
+	out := make([]ContestBatchEntryResult, 0, limit)
+	for i := 0; i < limit; i++ {
+		e := entries[i]
+		out = append(out, ContestBatchEntryResult{
+			Contestant: e.Contestant,
+			Label:      e.Label,
+			Status:     e.Status,
+			Verdict:    "queued",
+			Score:      0,
+			MaxScore:   e.MaxScore,
+		})
+	}
+	return out
 }
 
 func lockContestBatchInputs(ctx context.Context, tx *sql.Tx, actor, contestID uuid.UUID, sources []ContestBatchSource) error {
@@ -379,7 +448,10 @@ func (s *Service) ContestBatches(ctx context.Context, actor, contestID uuid.UUID
 		}
 		view.ContestID = contestID
 		view.Logs = []ContestBatchLog{}
-		view.ProblemLabels, view.ActivePrograms = []string{}, []ContestBatchActiveProgram{}
+		view.ProblemLabels = []string{}
+		view.ProblemProgress = []ContestBatchProblemProgress{}
+		view.ActivePrograms = []ContestBatchActiveProgram{}
+		view.Entries = []ContestBatchEntryResult{}
 		out = append(out, view)
 	}
 	return out, rows.Err()
@@ -435,8 +507,74 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 	if v.ProblemLabels == nil {
 		v.ProblemLabels = []string{}
 	}
+	if len(v.ProblemLabels) == 0 {
+		var contestProblemsRaw []byte
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(c.data->'problems','[]'::jsonb) FROM contest.contests c WHERE c.id=$1`, v.ContestID.String()).Scan(&contestProblemsRaw); err == nil && len(contestProblemsRaw) > 0 {
+			var cp []struct {
+				Label string `json:"label"`
+			}
+			if json.Unmarshal(contestProblemsRaw, &cp) == nil {
+				for _, item := range cp {
+					if strings.TrimSpace(item.Label) != "" {
+						v.ProblemLabels = append(v.ProblemLabels, strings.TrimSpace(item.Label))
+					}
+				}
+			}
+		}
+	}
+	labelOrder := buildLabelOrder(v.ProblemLabels)
+	v.ProblemProgress = []ContestBatchProblemProgress{}
+	progByFold := make(map[string]ContestBatchProblemProgress, len(v.ProblemLabels))
+	var extraLabels []string
+	progRows, err := db.QueryContext(ctx, `SELECT label,COUNT(*),COUNT(*) FILTER(WHERE status IN ('done','failed')),COUNT(*) FILTER(WHERE status='running') FROM judge.contest_batch_entries WHERE batch_id=$1 GROUP BY label`, batchID)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	for progRows.Next() {
+		var p ContestBatchProblemProgress
+		if err := progRows.Scan(&p.Label, &p.Total, &p.Completed, &p.Running); err != nil {
+			progRows.Close()
+			return ContestBatchView{}, err
+		}
+		fold := strings.ToLower(p.Label)
+		if existing, ok := progByFold[fold]; ok {
+			existing.Total += p.Total
+			existing.Completed += p.Completed
+			existing.Running += p.Running
+			progByFold[fold] = existing
+		} else {
+			progByFold[fold] = p
+			if _, known := labelRank(labelOrder, p.Label); !known {
+				extraLabels = append(extraLabels, p.Label)
+			}
+		}
+	}
+	if err := progRows.Err(); err != nil {
+		progRows.Close()
+		return ContestBatchView{}, err
+	}
+	progRows.Close()
+	sort.Strings(extraLabels)
+	if len(extraLabels) > 0 {
+		for _, extra := range extraLabels {
+			v.ProblemLabels = append(v.ProblemLabels, extra)
+		}
+		labelOrder = buildLabelOrder(v.ProblemLabels)
+	}
+	seenProg := make(map[string]bool, len(v.ProblemLabels))
+	for _, label := range v.ProblemLabels {
+		fold := strings.ToLower(label)
+		if seenProg[fold] {
+			continue
+		}
+		seenProg[fold] = true
+		p := progByFold[fold]
+		p.Label = label
+		v.ProblemProgress = append(v.ProblemProgress, p)
+	}
+
 	v.ActivePrograms = []ContestBatchActiveProgram{}
-	active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0) FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY e.contestant,e.label LIMIT 500`, batchID)
+	active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0) FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT 500`, batchID)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -453,6 +591,57 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 		return ContestBatchView{}, err
 	}
 	active.Close()
+	sort.SliceStable(v.ActivePrograms, func(i, j int) bool {
+		if v.ActivePrograms[i].Contestant != v.ActivePrograms[j].Contestant {
+			li, lj := strings.ToLower(v.ActivePrograms[i].Contestant), strings.ToLower(v.ActivePrograms[j].Contestant)
+			if li != lj {
+				return li < lj
+			}
+			return v.ActivePrograms[i].Contestant < v.ActivePrograms[j].Contestant
+		}
+		ri, okI := labelRank(labelOrder, v.ActivePrograms[i].Label)
+		rj, okJ := labelRank(labelOrder, v.ActivePrograms[j].Label)
+		if okI && okJ && ri != rj {
+			return ri < rj
+		}
+		return v.ActivePrograms[i].Label < v.ActivePrograms[j].Label
+	})
+
+	v.Entries = []ContestBatchEntryResult{}
+	if !admin {
+		entryRows, err := db.QueryContext(ctx, `SELECT contestant,label,status,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 ORDER BY lower(contestant),contestant,label LIMIT 5000`, batchID)
+		if err != nil {
+			return ContestBatchView{}, err
+		}
+		for entryRows.Next() {
+			var entry ContestBatchEntryResult
+			if err := entryRows.Scan(&entry.Contestant, &entry.Label, &entry.Status, &entry.Verdict, &entry.Score, &entry.MaxScore, &entry.FinishedAt); err != nil {
+				entryRows.Close()
+				return ContestBatchView{}, err
+			}
+			v.Entries = append(v.Entries, entry)
+		}
+		if err := entryRows.Err(); err != nil {
+			entryRows.Close()
+			return ContestBatchView{}, err
+		}
+		entryRows.Close()
+		sort.SliceStable(v.Entries, func(i, j int) bool {
+			if v.Entries[i].Contestant != v.Entries[j].Contestant {
+				li, lj := strings.ToLower(v.Entries[i].Contestant), strings.ToLower(v.Entries[j].Contestant)
+				if li != lj {
+					return li < lj
+				}
+				return v.Entries[i].Contestant < v.Entries[j].Contestant
+			}
+			ri, okI := labelRank(labelOrder, v.Entries[i].Label)
+			rj, okJ := labelRank(labelOrder, v.Entries[j].Label)
+			if okI && okJ && ri != rj {
+				return ri < rj
+			}
+			return v.Entries[i].Label < v.Entries[j].Label
+		})
+	}
 	v.Logs = []ContestBatchLog{}
 	rows, err := db.QueryContext(ctx, `SELECT cursor,kind,path,reason,contestant,label,verdict,score,max_score,finished_at FROM (SELECT * FROM (SELECT cursor,'result'::text AS kind,''::text AS path,''::text AS reason,contestant,label,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('done','failed') AND cursor>$2 ORDER BY cursor LIMIT $3) results UNION ALL SELECT * FROM (SELECT cursor,'skipped'::text AS kind,path,reason,''::text AS contestant,''::text AS label,'skipped'::text AS verdict,0::float8 AS score,0::float8 AS max_score,finished_at FROM judge.contest_batch_skips WHERE batch_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3) skips) logs ORDER BY cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1)
 	if err != nil {

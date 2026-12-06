@@ -338,15 +338,16 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	labels := make(map[string]struct{}, len(input.Problems))
 	slugs := make(map[string]bool, len(input.Problems))
 	for _, problem := range input.Problems {
-		label := strings.ToUpper(strings.TrimSpace(problem.Label))
+		label := strings.TrimSpace(problem.Label)
+		labelKey := strings.ToLower(label)
 		slug := strings.ToLower(strings.TrimSpace(problem.ProblemSlug))
 		if label == "" || len(label) > 16 || slug == "" || problem.Points < 0 || problem.MaxSubmissions < 0 || slugs[slug] {
 			return Contest{}, ErrInvalidInput
 		}
-		if _, duplicate := labels[label]; duplicate {
+		if _, duplicate := labels[labelKey]; duplicate {
 			return Contest{}, ErrInvalidInput
 		}
-		labels[label] = struct{}{}
+		labels[labelKey] = struct{}{}
 		slugs[slug] = true
 	}
 	if len(input.Problems) == 0 {
@@ -355,7 +356,7 @@ func buildContest(actor uuid.UUID, input ContestInput, now time.Time) (Contest, 
 	problems := make([]ContestProblem, len(input.Problems))
 	copy(problems, input.Problems)
 	for i := range problems {
-		problems[i].Label = strings.ToUpper(strings.TrimSpace(problems[i].Label))
+		problems[i].Label = strings.TrimSpace(problems[i].Label)
 		problems[i].ProblemSlug = strings.ToLower(strings.TrimSpace(problems[i].ProblemSlug))
 	}
 	slug := strings.ToLower(strings.TrimSpace(input.Slug))
@@ -810,7 +811,7 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 		return dbResult0, dbResult1
 	}
 
-	label = strings.ToUpper(strings.TrimSpace(label))
+	label = strings.TrimSpace(label)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.contests[contestID]
@@ -818,7 +819,7 @@ func (s *Service) ContestProblemByLabel(contestID uuid.UUID, label string) (Cont
 		return ContestProblem{}, false
 	}
 	for _, problem := range c.Problems {
-		if problem.Label == label {
+		if strings.EqualFold(problem.Label, label) {
 			return problem, true
 		}
 	}
@@ -936,9 +937,9 @@ func (s *Service) ResolveSubmitTarget(actor, contestID uuid.UUID, label string, 
 	if !access.Submit {
 		return ContestProblem{}, Contest{}, ErrForbidden
 	}
-	label = strings.ToUpper(strings.TrimSpace(label))
+	label = strings.TrimSpace(label)
 	for _, problem := range c.Problems {
-		if problem.Label != label {
+		if !strings.EqualFold(problem.Label, label) {
 			continue
 		}
 		cap := c.MaxSubmissionsPerProblem
@@ -1066,12 +1067,12 @@ type ScoreboardEntry struct {
 }
 
 type Scoreboard struct {
-	ContestID   uuid.UUID             `json:"contestId"`
-	Format      ContestFormat         `json:"format"`
-	GeneratedAt time.Time             `json:"generatedAt"`
-	Freeze      FreezeInfo            `json:"freeze"`
+	ContestID   uuid.UUID              `json:"contestId"`
+	Format      ContestFormat          `json:"format"`
+	GeneratedAt time.Time              `json:"generatedAt"`
+	Freeze      FreezeInfo             `json:"freeze"`
 	Virtual     *VirtualScoreboardMeta `json:"virtual,omitempty"`
-	Entries     []ScoreboardEntry     `json:"entries"`
+	Entries     []ScoreboardEntry      `json:"entries"`
 }
 
 // Scoreboard derives the format-aware ranking from the judge submission

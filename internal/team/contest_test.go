@@ -352,3 +352,38 @@ func TestScoreboardSelectsMatchingSubmissionAndRuntime(t *testing.T) {
 		}
 	}
 }
+
+func TestContestPreservesProblemLabelCasingAndOrder(t *testing.T) {
+	now := time.Now().UTC()
+	f := newContestFixture(t, FormatFullyOpen, now.Add(-time.Minute), now.Add(time.Hour), func(in *ContestInput) {
+		in.Problems = []ContestProblem{
+			{Label: "tree", ProblemSlug: "p-tree", Points: 100},
+			{Label: "Apple", ProblemSlug: "p-apple", Points: 100},
+			{Label: "bag", ProblemSlug: "p-bag", Points: 100},
+		}
+	})
+	want := []string{"tree", "Apple", "bag"}
+	for i, w := range want {
+		if f.contest.Problems[i].Label != w {
+			t.Fatalf("problem[%d].Label = %q, want %q", i, f.contest.Problems[i].Label, w)
+		}
+	}
+	if p, ok := f.service.ContestProblemByLabel(f.contest.ID, "TREE"); !ok || p.Label != "tree" {
+		t.Fatalf("case-insensitive ContestProblemByLabel failed: %+v, %v", p, ok)
+	}
+	if p, _, err := f.service.ResolveSubmitTarget(f.userA, f.contest.ID, "apple", 0, now); err != nil || p.Label != "Apple" {
+		t.Fatalf("case-insensitive ResolveSubmitTarget failed: %+v, %v", p, err)
+	}
+	// Reject case-colliding duplicate labels.
+	_, err := f.service.CreateContest(f.owner, ContestInput{
+		TeamID: f.team.ID, Name: "Dup", StartsAt: now, EndsAt: now.Add(time.Hour),
+		Format: FormatFullyOpen,
+		Problems: []ContestProblem{
+			{Label: "tree", ProblemSlug: "p-1"},
+			{Label: "TREE", ProblemSlug: "p-2"},
+		},
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for case-colliding labels, got %v", err)
+	}
+}

@@ -349,3 +349,51 @@ func TestParseErrorDetails(t *testing.T) {
 	notZIP := bytes.NewReader([]byte("not a zip archive"))
 	assertReason("unreadable", notZIP, ReasonUnreadable, "")
 }
+
+func TestParsePreservesConfiguredOrderCasingAndLooseStitching(t *testing.T) {
+	specs := []ProblemSpec{
+		{Label: "tree", Aliases: []string{"p-tree"}},
+		{Label: "Apple", Aliases: []string{"p-apple"}},
+		{Label: "bag", Aliases: []string{"p-bag"}},
+	}
+	part1 := makeZIP(t, []zipEntry{
+		{"Room1/Alice/bag.cpp", "bag1", 0},
+		{"Room1/Alice/TREE.cpp", "tree1", 0},
+	})
+	res1, err := ParseProblems(part1, part1.Size(), specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Sources) != 2 || res1.Sources[0].Label != "tree" || res1.Sources[1].Label != "bag" {
+		t.Fatalf("sources did not preserve configured order & casing: %+v", res1.Sources)
+	}
+
+	res2, err := ParseEntries([]LooseEntry{
+		{Path: "Alice/apple.cpp", Data: []byte("apple1")},
+		{Path: "Alice/bag.cpp", Data: []byte("bag2-patched")},
+		{Path: "Bob/p-tree.cpp", Data: []byte("bob-tree")},
+		{Path: "Bob/notes.txt", Data: []byte("ignored note")},
+	}, specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	merged, err := MergeResults([]Result{res1, res2}, specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged.Sources) != 4 || len(merged.Skipped) != 1 {
+		t.Fatalf("unexpected merged result: %+v", merged)
+	}
+	want := []Source{
+		{Contestant: "Alice", Label: "tree", Code: "tree1"},
+		{Contestant: "Alice", Label: "Apple", Code: "apple1"},
+		{Contestant: "Alice", Label: "bag", Code: "bag2-patched"},
+		{Contestant: "Bob", Label: "tree", Code: "bob-tree"},
+	}
+	for i, w := range want {
+		if merged.Sources[i] != w {
+			t.Fatalf("merged[%d] = %+v, want %+v", i, merged.Sources[i], w)
+		}
+	}
+}

@@ -67,8 +67,7 @@ func (s *Server) adminContestBatch(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
 		return
 	}
-	page, pageSize := parsePageParams(r, 50, 100)
-	view, err := s.judgeService.AdminContestBatch(r.Context(), actor, batchID, page, pageSize)
+	view, err := s.judgeService.AdminContestBatch(r.Context(), actor, batchID)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

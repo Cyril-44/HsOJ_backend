@@ -1,7 +1,8 @@
 # Contest Batch Testing
 
-Contest batch testing compiles and judges source files from one ZIP against the
-published configuration and test data of the contest's linked problems. It is
+Contest batch testing compiles and judges source files from one or more stitched
+ZIP archives, folders, or loose `.cpp` uploads against the published configuration
+and test data of the contest's linked problems. It is
 separate from official contest participation: each accepted source is persisted
 as a canonical judge submission linked to its batch, without a contest
 participant or leaderboard entry. The ZIP's first path segment is an arbitrary
@@ -51,7 +52,9 @@ configured C++ version cannot be included.
 ## Progress and limits
 
 The batch view reports total and remaining contestants, source solutions, skipped
-file count, problem labels, and redacted active-program progress. Completed
+file count, ordered problem labels (preserving the contest's configured casing and
+order), per-problem judging progress, redacted active-program progress, and a
+redacted per-contestant scoreboard projection. Completed
 solutions and skipped files appear in one cursor-ordered log. Result rows contain
 contestant, label, verdict, score, maximum score, and finish time; skipped rows
 contain `kind: skipped`, path, and reason. Poll the batch detail endpoint with its

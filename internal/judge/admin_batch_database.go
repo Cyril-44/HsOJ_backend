@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -129,20 +130,19 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 	return items, total, nil
 }
 
-func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID, page, pageSize int) (AdminContestBatchDetail, error) {
+func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID) (AdminContestBatchDetail, error) {
 	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || s.identities == nil || !s.identities.IsAdmin(actor) {
 		return AdminContestBatchDetail{}, ErrSubmissionForbidden
 	}
-	page, pageSize = normalizeAdminBatchPage(page, pageSize)
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return AdminContestBatchDetail{}, err
 	}
 	defer tx.Rollback()
 	out := AdminContestBatchDetail{ProblemLabels: []string{}, Contestants: []AdminContestBatchContestant{}}
-	var labelsRaw []byte
-	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels
- FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw)
+	var labelsRaw, contestProblemsRaw []byte
+	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,COALESCE(c.data->'problems','[]'::jsonb)
+ FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw, &contestProblemsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AdminContestBatchDetail{}, ErrSubmissionNotFound
 	}
@@ -157,85 +157,84 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	if out.ProblemLabels == nil {
 		out.ProblemLabels = []string{}
 	}
-	if len(out.ProblemLabels) == 0 {
-		rows, e := tx.QueryContext(ctx, `SELECT DISTINCT label FROM judge.contest_batch_entries WHERE batch_id=$1 ORDER BY label`, batchID)
-		if e != nil {
-			return AdminContestBatchDetail{}, e
+	if len(out.ProblemLabels) == 0 && len(contestProblemsRaw) > 0 {
+		var cp []struct {
+			Label string `json:"label"`
 		}
-		for rows.Next() {
-			var label string
-			if e = rows.Scan(&label); e != nil {
-				rows.Close()
-				return AdminContestBatchDetail{}, e
+		if json.Unmarshal(contestProblemsRaw, &cp) == nil {
+			for _, item := range cp {
+				if trimmed := strings.TrimSpace(item.Label); trimmed != "" {
+					out.ProblemLabels = append(out.ProblemLabels, trimmed)
+				}
 			}
-			out.ProblemLabels = append(out.ProblemLabels, label)
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return AdminContestBatchDetail{}, e
 		}
 	}
-	if err = tx.QueryRowContext(ctx, `SELECT count(DISTINCT contestant) FROM judge.contest_batch_entries WHERE batch_id=$1`, batchID).Scan(&out.Total); err != nil {
-		return AdminContestBatchDetail{}, err
+	labelOrder := buildLabelOrder(out.ProblemLabels)
+	canonicalByFold := make(map[string]string, len(out.ProblemLabels))
+	for _, l := range out.ProblemLabels {
+		canonicalByFold[strings.ToLower(l)] = l
 	}
-	out.Page, out.PageSize = page, pageSize
-	offset, hasPage := adminBatchPageOffset(page, pageSize, out.Total)
-	if !hasPage {
-		if err = tx.Commit(); err != nil {
-			return AdminContestBatchDetail{}, err
-		}
-		return out, nil
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT contestant FROM (SELECT DISTINCT contestant FROM judge.contest_batch_entries WHERE batch_id=$1) names ORDER BY lower(contestant),contestant LIMIT $2 OFFSET $3`, batchID, pageSize, offset)
+	rows, err := tx.QueryContext(ctx, `SELECT e.contestant,e.label,e.submission_id,
+	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status'='running' THEN 'running' ELSE e.status END,
+	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status' IN ('queued','running') THEN r.data->'revision'->>'status' ELSE e.verdict END,
+	 e.score,e.max_score
+	 FROM judge.contest_batch_entries e
+	 LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL
+	 LEFT JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
+	 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label`, batchID)
 	if err != nil {
 		return AdminContestBatchDetail{}, err
 	}
 	nameSet := make(map[string]int)
+	var extraLabels []string
+	extraSeen := make(map[string]bool)
 	for rows.Next() {
 		var name string
-		if err = rows.Scan(&name); err != nil {
+		var program AdminContestBatchProgram
+		if err = rows.Scan(&name, &program.Label, &program.SubmissionID, &program.Status, &program.Verdict, &program.Score, &program.MaxScore); err != nil {
 			rows.Close()
 			return AdminContestBatchDetail{}, err
 		}
-		nameSet[name] = len(out.Contestants)
-		out.Contestants = append(out.Contestants, AdminContestBatchContestant{Name: name, Programs: []AdminContestBatchProgram{}})
+		fold := strings.ToLower(program.Label)
+		if canonical, ok := canonicalByFold[fold]; ok {
+			program.Label = canonical
+		} else if !extraSeen[fold] {
+			extraSeen[fold] = true
+			canonicalByFold[fold] = program.Label
+			extraLabels = append(extraLabels, program.Label)
+		}
+		idx, ok := nameSet[name]
+		if !ok {
+			idx = len(out.Contestants)
+			nameSet[name] = idx
+			out.Contestants = append(out.Contestants, AdminContestBatchContestant{Name: name, Programs: []AdminContestBatchProgram{}})
+		}
+		out.Contestants[idx].Programs = append(out.Contestants[idx].Programs, program)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return AdminContestBatchDetail{}, err
 	}
-	if len(nameSet) > 0 {
-		rows, err = tx.QueryContext(ctx, `SELECT e.contestant,e.label,e.submission_id,
-	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status'='running' THEN 'running' ELSE e.status END,
-	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status' IN ('queued','running') THEN r.data->'revision'->>'status' ELSE e.verdict END,
-	 e.score,e.max_score
-	 FROM judge.contest_batch_entries e
-		LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL
-	 LEFT JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
-	 JOIN (SELECT contestant FROM (SELECT contestant,row_number() OVER(PARTITION BY contestant ORDER BY contestant) AS row_no FROM judge.contest_batch_entries WHERE batch_id=$1) names WHERE row_no=1 ORDER BY lower(contestant),contestant LIMIT $2 OFFSET $3) page ON page.contestant=e.contestant
-		 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label`, batchID, pageSize, offset)
-		if err != nil {
-			return AdminContestBatchDetail{}, err
-		}
-		for rows.Next() {
-			var name string
-			var program AdminContestBatchProgram
-			if err = rows.Scan(&name, &program.Label, &program.SubmissionID, &program.Status, &program.Verdict, &program.Score, &program.MaxScore); err != nil {
-				rows.Close()
-				return AdminContestBatchDetail{}, err
-			}
-			if idx, ok := nameSet[name]; ok {
-				out.Contestants[idx].Programs = append(out.Contestants[idx].Programs, program)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return AdminContestBatchDetail{}, err
-		}
+	if len(extraLabels) > 0 {
+		sort.Strings(extraLabels)
+		out.ProblemLabels = append(out.ProblemLabels, extraLabels...)
+		labelOrder = buildLabelOrder(out.ProblemLabels)
 	}
+	for i := range out.Contestants {
+		progs := out.Contestants[i].Programs
+		sort.SliceStable(progs, func(a, b int) bool {
+			ra, okA := labelRank(labelOrder, progs[a].Label)
+			rb, okB := labelRank(labelOrder, progs[b].Label)
+			if okA && okB && ra != rb {
+				return ra < rb
+			}
+			return progs[a].Label < progs[b].Label
+		})
+	}
+	out.Total = len(out.Contestants)
+	out.Page = 1
+	out.PageSize = max(1, out.Total)
 	if err = tx.Commit(); err != nil {
 		return AdminContestBatchDetail{}, err
 	}
