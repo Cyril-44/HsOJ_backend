@@ -17,12 +17,14 @@ import (
 
 const (
 	MaxZIPBytes    int64 = 32 << 20
-	MaxSources           = 500
+	MaxSources           = 1_000_000
 	MaxSourceBytes int64 = 1 << 20
-	maxEntries           = 5000
-	maxPathBytes         = 4096
-	maxWrapperDepth      = 8
-	maxExpectedLabels    = 16
+	// Each source may have a contestant directory and a per-problem directory,
+	// plus one shared wrapper directory.
+	maxEntries        = 3*MaxSources + 1
+	maxPathBytes      = 4096
+	maxWrapperDepth   = 8
+	maxExpectedLabels = 16
 )
 
 const (

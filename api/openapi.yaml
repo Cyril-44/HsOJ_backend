@@ -3188,7 +3188,7 @@ paths:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
       summary: Queue a source archive for contest batch judging
-      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 32 MiB total uncompressed content, excluding skipped `.cpp` entries above 1 MiB; those entries are skipped without reading their contents and count as absent submissions. Zero-byte source files are accepted and compiled. At least one usable source is required. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries, plus at most 32 MiB uncompressed total excluding skipped oversized `.cpp` entries. `.cpp` entries above 1 MiB are skipped without reading their contents and count as absent submissions. Zero-byte source files are accepted and compiled. The separate judge workload limit is 50,000 testcase jobs per batch. At least one usable source is required. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:

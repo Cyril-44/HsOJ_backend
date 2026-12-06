@@ -143,16 +143,33 @@ func TestParseRejectsLimitsAndNeverReturnsPartialSources(t *testing.T) {
 	if !errors.Is(err, ErrInvalidArchive) || got != nil {
 		t.Fatalf("got partial %#v, %v", got, err)
 	}
-	tooMany := make([]zipEntry, MaxSources+1)
-	for i := range tooMany {
-		tooMany[i] = zipEntry{fmt.Sprintf("u%d/A.cpp", i), "x", 0}
-	}
-	got, err = parse(t, makeZIP(t, tooMany), "A")
-	if !errors.Is(err, ErrInvalidArchive) || got != nil {
-		t.Fatalf("got %#v, %v", got, err)
-	}
 	if _, err = Parse(makeZIP(t, []zipEntry{{"Ada/A.cpp", "x", 0}}), MaxZIPBytes+1, []string{"A"}); !errors.Is(err, ErrInvalidArchive) {
 		t.Fatalf("expected archive size rejection, got %v", err)
+	}
+}
+
+func TestParseAcceptsMoreThanPreviousSourceAndEntryLimits(t *testing.T) {
+	// Include a shared wrapper directory and one directory per contestant so
+	// directory records count toward ZIP entries as they do in normal uploads.
+	const sourceCount = 2600
+	entries := make([]zipEntry, 0, 1+sourceCount*2)
+	entries = append(entries, zipEntry{"bundle/", "", fs.ModeDir | 0o755})
+	for i := 0; i < sourceCount; i++ {
+		contestant := fmt.Sprintf("u%d", i)
+		entries = append(entries,
+			zipEntry{"bundle/" + contestant + "/", "", fs.ModeDir | 0o755},
+			zipEntry{"bundle/" + contestant + "/A.cpp", "x", 0},
+		)
+	}
+	if len(entries) <= 5000 {
+		t.Fatalf("fixture should exceed the previous ZIP entry limit: %d", len(entries))
+	}
+	got, err := parse(t, makeZIP(t, entries), "A")
+	if err != nil {
+		t.Fatalf("accepted source archive rejected: %v", err)
+	}
+	if len(got) != sourceCount {
+		t.Fatalf("parsed %d sources, want %d", len(got), sourceCount)
 	}
 }
 
