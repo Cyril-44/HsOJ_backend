@@ -404,6 +404,7 @@ func (s *Service) ProblemStatistics(problemID uuid.UUID, slug string) (ProblemSt
  JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  WHERE s.deleted_at IS NULL
    AND NOT COALESCE((s.data->'submission'->>'temporary')::boolean,false)
+   AND s.data->'submission'->>'batchId' IS NULL
    AND COALESCE(s.data->'submission'->>'contestId','00000000-0000-0000-0000-000000000000')='00000000-0000-0000-0000-000000000000'
    AND s.data->'submission'->>'problemId'=$1
    AND r.data->'revision'->>'status' IN ('done','failed')`,

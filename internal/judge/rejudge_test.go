@@ -115,6 +115,21 @@ func TestProblemManagerBulkRejudgeSkipsUnmanagedContestSubmissions(t *testing.T)
 	}
 }
 
+func TestBatchChildCannotBeSharedOrRejudged(t *testing.T) {
+	s, owner, view, _ := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "sum")})
+	child := s.items[view.ID]
+	child.BatchID = uuid.New()
+	if _, err := s.UpdateSharing(context.Background(), owner, view.ID, SharingInput{ExpectedVersion: child.Sharing.Version, IsPublic: true, Reason: "share child"}); !errors.Is(err, ErrSubmissionForbidden) {
+		t.Fatalf("batch child sharing err=%v, want forbidden", err)
+	}
+	if _, err := s.Rejudge(context.Background(), owner, view.ID, "rejudge child", nil); !errors.Is(err, ErrSubmissionForbidden) {
+		t.Fatalf("batch child rejudge err=%v, want forbidden", err)
+	}
+	if count, err := s.RejudgeProblem(context.Background(), owner, view.ProblemSlug, "bulk rejudge"); err != nil || count != 0 {
+		t.Fatalf("bulk rejudge included batch child: count=%d err=%v", count, err)
+	}
+}
+
 func TestMaximumCaseTimeDerivedForHistoricalViews(t *testing.T) {
 	s, _, _, owner, _, _, _ := newJudgeFixture(t)
 	view, err := s.Create(context.Background(), SubmissionInput{Actor: owner, ProblemSlug: "judge-task", Language: "go", SourceText: "package main\nfunc main(){}"}, nil)

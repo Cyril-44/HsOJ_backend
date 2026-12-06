@@ -3,21 +3,26 @@ package judge
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"hsoj/internal/store"
 )
 
 type submissionRow struct {
-	SharingHistory []SubmissionSharing `json:"sharingHistory"`
-	Temporary      *TemporarySnapshot  `json:"temporary,omitempty"`
-	Answers        []SubmittedAnswer   `json:"answers,omitempty"`
-	Submission     Submission          `json:"submission"`
-	Source         string              `json:"source"`
-	PartnerSource  string              `json:"partnerSource"`
+	SharingHistory     []SubmissionSharing `json:"sharingHistory"`
+	Temporary          *TemporarySnapshot  `json:"temporary,omitempty"`
+	Answers            []SubmittedAnswer   `json:"answers,omitempty"`
+	Submission         Submission          `json:"submission"`
+	Source             string              `json:"source"`
+	SourceBytes        string              `json:"sourceBytes,omitempty"`
+	PartnerSource      string              `json:"partnerSource"`
+	PartnerSourceBytes string              `json:"partnerSourceBytes,omitempty"`
 }
 type revisionRow struct {
 	Revision        SubmissionRevision `json:"revision"`
@@ -115,7 +120,15 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 		if value.Submission.CodeBytes == 0 {
 			value.Submission.CodeBytes = submissionCodeBytes(value.Source, value.PartnerSource, value.Answers)
 		}
-		next.items[value.Submission.ID] = &StoredSubmission{sharingHistory: value.SharingHistory, Submission: value.Submission, temporary: value.Temporary, source: value.Source, partnerSource: value.PartnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
+		source, err := restorePersistedSource(value.Source, value.SourceBytes)
+		if err != nil {
+			return err
+		}
+		partnerSource, err := restorePersistedSource(value.PartnerSource, value.PartnerSourceBytes)
+		if err != nil {
+			return err
+		}
+		next.items[value.Submission.ID] = &StoredSubmission{sharingHistory: value.SharingHistory, Submission: value.Submission, temporary: value.Temporary, source: source, partnerSource: partnerSource, answers: value.Answers, jobs: map[uuid.UUID]uuid.UUID{}}
 		return nil
 	}); err != nil {
 		return err
@@ -193,7 +206,9 @@ func (s *Service) databaseRows() []store.Row {
 	rows := []store.Row{}
 	add := func(table, parent, id string, value any) { rows = append(rows, store.NewRow(table, parent, id, value)) }
 	for id, value := range s.items {
-		add("judge.submissions", "", id.String(), submissionRow{SharingHistory: value.sharingHistory, Temporary: value.temporary, Submission: value.Submission, Source: value.source, PartnerSource: value.partnerSource, Answers: value.answers})
+		source, sourceBytes := persistSource(value.source)
+		partnerSource, partnerSourceBytes := persistSource(value.partnerSource)
+		add("judge.submissions", "", id.String(), submissionRow{SharingHistory: value.sharingHistory, Temporary: value.temporary, Submission: value.Submission, Source: source, SourceBytes: sourceBytes, PartnerSource: partnerSource, PartnerSourceBytes: partnerSourceBytes, Answers: value.answers})
 		for _, revision := range value.revisions {
 			add("judge.revisions", id.String(), revision.ID.String(), revisionRow{
 				Revision: revision, ExpectedCaseIDs: revision.ExpectedCaseIDs,
@@ -214,6 +229,28 @@ func (s *Service) databaseRows() []store.Row {
 		add("judge.outbox", "", job.Job.JobID, job)
 	}
 	return rows
+}
+
+// persistSource keeps PostgreSQL text JSON valid while retaining arbitrary source bytes.
+func persistSource(source string) (display, encoded string) {
+	if utf8.ValidString(source) && !strings.ContainsRune(source, '\x00') {
+		return source, ""
+	}
+	encoded = base64.StdEncoding.EncodeToString([]byte(source))
+	display = strings.ToValidUTF8(source, "�")
+	display = strings.ReplaceAll(display, "\x00", "�")
+	return display, encoded
+}
+
+func restorePersistedSource(display, encoded string) (string, error) {
+	if encoded == "" {
+		return display, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	return string(decoded), nil
 }
 
 // captureJob stages queue work in the same transaction as the submission.
@@ -295,9 +332,18 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		if _, err = tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
 			return 0, err
 		}
-		if entry.Sample && entry.BatchID != "" {
+		if entry.BatchID != "" {
 			if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batches SET status='running' WHERE id=$1 AND status='queued'`, entry.BatchID); err != nil {
 				return 0, err
+			}
+			if entry.BatchEntryID != "" {
+				if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batch_entries SET status='running' WHERE id=$1 AND batch_id=$2 AND status='queued'`, entry.BatchEntryID, entry.BatchID); err != nil {
+					return 0, err
+				}
+			} else if entry.Job.SubmissionID != "" {
+				if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batch_entries SET status='running' WHERE submission_id=$1 AND batch_id=$2 AND status='queued'`, entry.Job.SubmissionID, entry.BatchID); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}

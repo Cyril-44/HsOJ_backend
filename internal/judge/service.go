@@ -65,10 +65,10 @@ type SubmissionInput struct {
 	Answers     []AnswerInput
 	// PartnerSourceText carries the second program of dual-source
 	// communication submissions; required there, forbidden elsewhere.
-	PartnerSourceText string
-	DefaultOpen       bool
-	OpenSource        *bool
-	Public            *bool
+	PartnerSourceText      string
+	DefaultOpen            bool
+	OpenSource             *bool
+	Public                 *bool
 	Reason                 string
 	IdempotencyKey         string
 	ContestID              uuid.UUID
@@ -134,21 +134,22 @@ type CaseRecord struct {
 }
 
 type Submission struct {
-	Sharing           SubmissionSharing `json:"sharing"`
-	Temporary         bool              `json:"temporary,omitempty"`
+	Sharing                SubmissionSharing `json:"sharing"`
+	Temporary              bool              `json:"temporary,omitempty"`
 	ID                     uuid.UUID         `json:"id"`
 	UserID                 uuid.UUID         `json:"userId"`
 	TeamID                 uuid.UUID         `json:"teamId,omitzero"`
 	ContestID              uuid.UUID         `json:"contestId,omitempty"`
+	BatchID                uuid.UUID         `json:"batchId,omitzero"`
 	VirtualParticipationID uuid.UUID         `json:"virtualParticipationId,omitempty"`
-	ProblemID         uuid.UUID         `json:"problemId"`
-	ProblemSlug       string            `json:"problemSlug"`
-	ProblemTitle      string            `json:"problemTitle,omitempty"`
-	Language          string            `json:"language"`
-	CodeBytes         int64             `json:"codeBytes"`
-	CurrentRevisionID uuid.UUID         `json:"currentRevisionId"`
-	CreatedAt         time.Time         `json:"createdAt"`
-	UpdatedAt         time.Time         `json:"updatedAt"`
+	ProblemID              uuid.UUID         `json:"problemId"`
+	ProblemSlug            string            `json:"problemSlug"`
+	ProblemTitle           string            `json:"problemTitle,omitempty"`
+	Language               string            `json:"language"`
+	CodeBytes              int64             `json:"codeBytes"`
+	CurrentRevisionID      uuid.UUID         `json:"currentRevisionId"`
+	CreatedAt              time.Time         `json:"createdAt"`
+	UpdatedAt              time.Time         `json:"updatedAt"`
 }
 
 type SubmissionView struct {
@@ -380,49 +381,15 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	}
 
 	now := time.Now().UTC()
-	sharing := SubmissionSharing{ID: uuid.New(), Version: 1, IsPublic: isPublic, IsOpenSource: isOpen, ChangedBy: input.Actor, CreatedAt: now, Reason: strings.TrimSpace(input.Reason)}
-	id := uuid.New()
-	jobID := uuid.New()
-	sourceSum := sha256.Sum256([]byte(input.SourceText))
-	revision := SubmissionRevision{
-		ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID,
-		ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID,
-		SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen,
-		RequestedBy: input.Actor, Reason: strings.TrimSpace(input.Reason),
-		Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now,
-	}
-	stored := &StoredSubmission{
-		Submission: Submission{
-			Sharing:   sharing,
-			Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, VirtualParticipationID: input.VirtualParticipationID, ProblemID: detail.ID,
-			ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language,
-			CurrentRevisionID: revision.ID,
-			CreatedAt:         now, UpdatedAt: now,
-		},
-		sharingHistory: []SubmissionSharing{sharing}, temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText,
-		revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id},
-	}
-	objects, storage, err := s.objectPipeline()
+	stored, job, err := s.prepareSubmission(ctx, input, detail, testdata, temporary, uuid.Nil, isOpen, isPublic, now)
 	if err != nil {
 		return SubmissionView{}, err
 	}
-	if outputOnly {
-		if err := storeAnswers(ctx, objects, stored, input.Answers); err != nil {
-			return SubmissionView{}, err
-		}
-		revision.SourceSHA256 = answerDigest(input.Answers)
-	}
-	stored.Submission.CodeBytes = submissionCodeBytes(input.SourceText, input.PartnerSourceText, stored.answers)
-	_, languageOptions := resolveLanguageOptions(detail.Languages, stored.Language)
-	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText, languageOptions)
+	id := stored.ID
+	jobID, err := uuid.Parse(job.JobID)
 	if err != nil {
-		return SubmissionView{}, err
+		return SubmissionView{}, ErrInvalidSubmission
 	}
-	revision.RunID = job.RunID
-	revision.ExpectedCaseIDs = testCaseIDs(job.Tests)
-	revision.scoreMeta = problemScoreSnapshot(detail.CurrentRevision, testdata)
-	revision.VerdictCode = VerdictCode(revision.Verdict)
-	stored.revisions = []SubmissionRevision{revision}
 	if publish != nil {
 		if err := publish(ctx, job); err != nil {
 			return SubmissionView{}, ErrJudgeUnavailable
@@ -448,6 +415,36 @@ func (s *Service) Create(ctx context.Context, input SubmissionInput, publish Job
 	return view, nil
 }
 
+// prepareSubmission builds the immutable initial record and materializes its worker job.
+// Admission, access checks, and idempotency remain the caller's responsibility.
+func (s *Service) prepareSubmission(ctx context.Context, input SubmissionInput, detail problem.ProblemDetail, testdata problem.TestDataRevision, temporary *TemporarySnapshot, batchID uuid.UUID, isOpen, isPublic bool, now time.Time) (*StoredSubmission, Job, error) {
+	objects, storage, err := s.objectPipeline()
+	if err != nil {
+		return nil, Job{}, err
+	}
+	sharing := SubmissionSharing{ID: uuid.New(), Version: 1, IsPublic: isPublic, IsOpenSource: isOpen, ChangedBy: input.Actor, CreatedAt: now, Reason: strings.TrimSpace(input.Reason)}
+	id, jobID := uuid.New(), uuid.New()
+	sourceSum := sha256.Sum256([]byte(input.SourceText))
+	revision := SubmissionRevision{ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID, ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID, SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen, RequestedBy: input.Actor, Reason: strings.TrimSpace(input.Reason), Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now}
+	stored := &StoredSubmission{Submission: Submission{Sharing: sharing, Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, BatchID: batchID, VirtualParticipationID: input.VirtualParticipationID, ProblemID: detail.ID, ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language, CurrentRevisionID: revision.ID, CreatedAt: now, UpdatedAt: now}, sharingHistory: []SubmissionSharing{sharing}, temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id}}
+	if detail.CurrentRevision.TypeCode == "output_only" {
+		if err := storeAnswers(ctx, objects, stored, input.Answers); err != nil {
+			return nil, Job{}, err
+		}
+		revision.SourceSHA256 = answerDigest(input.Answers)
+	}
+	stored.Submission.CodeBytes = submissionCodeBytes(input.SourceText, input.PartnerSourceText, stored.answers)
+	_, languageOptions := resolveLanguageOptions(detail.Languages, stored.Language)
+	job, err := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, testdata, revision, input.SourceText, input.PartnerSourceText, languageOptions)
+	if err != nil {
+		return nil, Job{}, err
+	}
+	revision.RunID, revision.ExpectedCaseIDs = job.RunID, testCaseIDs(job.Tests)
+	revision.scoreMeta, revision.VerdictCode = problemScoreSnapshot(detail.CurrentRevision, testdata), VerdictCode(revision.Verdict)
+	stored.revisions = []SubmissionRevision{revision}
+	return stored, job, nil
+}
+
 func (s *Service) List(actor uuid.UUID) []SubmissionView {
 	items, _, _ := s.ListPage(actor, SubmissionQuery{})
 	return items
@@ -459,15 +456,15 @@ func (s *Service) List(actor uuid.UUID) []SubmissionView {
 // submissions whose contest is globally visible with a live scoreboard and
 // public own scores.
 type SubmissionQuery struct {
-	Sort        []SubmissionSort
-	Subject     string // all | personal | team (only with scope=team)
-	Scope       string // "" | mine | public
+	Sort                   []SubmissionSort
+	Subject                string // all | personal | team (only with scope=team)
+	Scope                  string // "" | mine | public
 	ProblemSlug            string
 	ContestID              uuid.UUID
 	VirtualParticipationID uuid.UUID
 	TeamID                 uuid.UUID
-	Limit       int
-	Cursor      string
+	Limit                  int
+	Cursor                 string
 	// Q is a substring search over the problem slug and the submission id
 	// (case-insensitive); UserIDs narrows to submissions authored by any of
 	// the listed users (the API layer resolves name searches into IDs).
@@ -620,6 +617,9 @@ func (s *Service) AdminListPaged(actor uuid.UUID, query SubmissionQuery) ([]Subm
 	defer s.mu.RUnlock()
 	items := make([]SubmissionView, 0, len(s.items))
 	for _, stored := range s.items {
+		if stored.BatchID != uuid.Nil {
+			continue
+		}
 		v, err := s.viewLocked(actor, stored)
 		if err != nil {
 			continue
@@ -742,6 +742,9 @@ func matchesProjectedFilters(view SubmissionView, query SubmissionQuery) bool {
 // matchesQueryLocked applies the listing filters before the regular
 // per-viewer visibility check (which always runs in viewLocked).
 func (s *Service) matchesQueryLocked(actor uuid.UUID, stored *StoredSubmission, query SubmissionQuery) bool {
+	if stored.BatchID != uuid.Nil {
+		return false
+	}
 	if query.Scope == "mine" && stored.UserID != actor {
 		if query.ContestID == uuid.Nil {
 			return false
@@ -832,7 +835,7 @@ func (s *Service) ProblemStats() map[uuid.UUID]problem.ProblemStats {
 	defer s.mu.RUnlock()
 	out := map[uuid.UUID]problem.ProblemStats{}
 	for _, stored := range s.items {
-		if stored.ContestID != uuid.Nil {
+		if stored.ContestID != uuid.Nil || stored.BatchID != uuid.Nil {
 			continue
 		}
 		revision := stored.currentRevision()
@@ -868,7 +871,7 @@ func (s *Service) ProblemActorStatus(actor uuid.UUID) map[uuid.UUID]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, stored := range s.items {
-		if stored.UserID != actor || stored.TeamID != uuid.Nil || stored.ContestID != uuid.Nil {
+		if stored.UserID != actor || stored.TeamID != uuid.Nil || stored.ContestID != uuid.Nil || stored.BatchID != uuid.Nil {
 			continue
 		}
 		revision := stored.currentRevision()
@@ -1016,6 +1019,10 @@ func (s *Service) Rejudge(ctx context.Context, actor, id uuid.UUID, reason strin
 		s.mu.Unlock()
 		return SubmissionView{}, ErrSubmissionNotFound
 	}
+	if stored.BatchID != uuid.Nil {
+		s.mu.Unlock()
+		return SubmissionView{}, ErrSubmissionForbidden
+	}
 	if stored.ContestID != uuid.Nil {
 		manage, _, _, _, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		if !manage {
@@ -1143,6 +1150,11 @@ func (s *Service) ApplyResult(result JobResult) error {
 			}
 			if err := rows.ApplyResult(result); err != nil {
 				return err
+			}
+			if stored.BatchID != uuid.Nil {
+				if err := syncBatchSubmissionResult(rows.tx, stored); err != nil {
+					return err
+				}
 			}
 			submissionID = stored.ID
 			return nil
@@ -1312,15 +1324,15 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 	}
 	canSeeCode := s.canSeeCode(actor, stored)
 	view := SubmissionView{
-		CanEditSharing: actor == stored.UserID && !stored.Temporary && stored.ContestID == uuid.Nil,
+		CanEditSharing: stored.BatchID == uuid.Nil && actor == stored.UserID && !stored.Temporary && stored.ContestID == uuid.Nil,
 		Submission:     stored.Submission, SourceAvailable: canSeeCode,
 		CodePermission:   s.codePermission(actor, stored, canSeeCode),
 		CurrentRevision:  stored.currentRevision(),
 		Revisions:        append([]SubmissionRevision(nil), stored.revisions...),
-		ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: true,
+		ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: stored.BatchID == uuid.Nil,
 	}
 	canReadOutput := true
-	if !stored.Temporary && stored.ContestID == uuid.Nil {
+	if stored.BatchID == uuid.Nil && !stored.Temporary && stored.ContestID == uuid.Nil {
 		canReadOutput = s.problems.CanDownloadSubmissionTestdataIDTx(s.tx, actor, stored.ProblemID)
 	}
 	currentRevisionID := view.CurrentRevision.ID
@@ -1364,6 +1376,9 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 }
 
 func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
+	if stored.BatchID != uuid.Nil {
+		return s.identities != nil && s.identities.IsAdmin(actor)
+	}
 	if stored.Temporary {
 		return actor == stored.UserID || s.identities.IsAdmin(actor)
 	}

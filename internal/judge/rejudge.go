@@ -101,7 +101,7 @@ func (s *Service) RejudgeProblem(ctx context.Context, actor uuid.UUID, slug, rea
 	}()
 	items := []*StoredSubmission{}
 	for _, stored := range s.items {
-		if stored.ProblemID == detail.ID {
+		if stored.ProblemID == detail.ID && stored.BatchID == uuid.Nil {
 			if stored.ContestID != uuid.Nil && !s.identities.IsAdmin(actor) {
 				manage, _, _, _, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 				if !manage {

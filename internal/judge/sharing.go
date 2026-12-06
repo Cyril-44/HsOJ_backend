@@ -41,7 +41,7 @@ func (s *Service) sharingOperation(ctx context.Context, actor, id uuid.UUID, wri
 		if item == nil {
 			return ErrSubmissionNotFound
 		}
-		if item.UserID != actor || item.Temporary || item.ContestID != uuid.Nil {
+		if item.UserID != actor || item.Temporary || item.BatchID != uuid.Nil || item.ContestID != uuid.Nil {
 			return ErrSubmissionForbidden
 		}
 		return run(item)
@@ -63,7 +63,7 @@ func (s *Service) sharingOperation(ctx context.Context, actor, id uuid.UUID, wri
 		return err
 	}
 	item := &StoredSubmission{Submission: row.Submission, sharingHistory: row.SharingHistory}
-	if item.UserID != actor || item.Temporary || item.ContestID != uuid.Nil {
+	if item.UserID != actor || item.Temporary || item.BatchID != uuid.Nil || item.ContestID != uuid.Nil {
 		return ErrSubmissionForbidden
 	}
 	if err = run(item); err != nil {

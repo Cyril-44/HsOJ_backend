@@ -35,7 +35,7 @@ func (s *Service) adminListDatabase(q SubmissionQuery) ([]SubmissionView, int, e
 	defer tx.Rollback()
 	args := []any{}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	w := []string{"s.deleted_at IS NULL"}
+	w := []string{"s.deleted_at IS NULL", "s.data->'submission'->>'batchId' IS NULL"}
 	if q.RestrictedAdmin {
 		w = append(w, `(COALESCE(s.data->'submission'->>'contestId','') IN ('','00000000-0000-0000-0000-000000000000') OR EXISTS (
  SELECT 1 FROM contest.contests c

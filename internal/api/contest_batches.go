@@ -227,7 +227,11 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	s.publishUploadPhase(r, actor.ID, uploadID, progress, "committing", 1, 1, size, size)
-	view, err := s.judgeService.CreateContestBatch(r.Context(), actor.ID, contestID, resolved, skipped, revalidate)
+	problemLabels := make([]string, 0, len(contest.Problems))
+	for _, item := range contest.Problems {
+		problemLabels = append(problemLabels, item.Label)
+	}
+	view, err := s.judgeService.CreateContestBatch(r.Context(), actor.ID, contestID, resolved, skipped, problemLabels, revalidate)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

@@ -3,12 +3,15 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math/rand"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -32,6 +35,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	ownerID, _ := fixUser(t, s, uuid.NewString()+"@example.test")
 	viewerID, viewerToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	_, outsiderToken := fixUser(t, s, uuid.NewString()+"@example.test")
+	adminID, adminToken := fixUser(t, s, uuid.NewString()+"@example.test")
+	if err := s.auth.SetRole(adminID, "admin"); err != nil {
+		t.Fatal(err)
+	}
 
 	problemIDs := map[string]uuid.UUID{}
 	problemSlugs := map[string]string{}
@@ -96,11 +103,13 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	largeSources := make(map[string]string, 3)
 	random := rand.New(rand.NewSource(41827))
+	var expectedRawSource []byte
 	for _, name := range []string{"round/Alice/A.cpp"} {
 		content := make([]byte, 1<<20)
 		if _, err := random.Read(content); err != nil {
 			t.Fatal(err)
 		}
+		expectedRawSource = append([]byte(nil), content...)
 		largeSources[name] = string(content)
 	}
 	oversized := make([]byte, (1<<20)+1)
@@ -116,6 +125,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if len(zipBytes) <= 2<<20 {
 		t.Fatalf("large multipart regression fixture is only %d bytes", len(zipBytes))
 	}
+	var unpublishedBefore int
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL`).Scan(&unpublishedBefore); err != nil {
+		t.Fatal(err)
+	}
 	queued := postContestBatch(t, s, base+"/batches", viewerToken, zipBytes)
 	if queued.Code != http.StatusAccepted {
 		t.Fatalf("batch upload: %d %s", queued.Code, queued.Body.String())
@@ -129,6 +142,9 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	batch := batchEnvelope.Data
 	if batch.ID == uuid.Nil || batch.ContestID != contest.ID || batch.TotalContestants != 2 || batch.RemainingContestants != 2 || batch.TotalSolutions != 2 || batch.RemainingSolutions != 2 || batch.TotalProblems != 2 || batch.RemainingProblems != 2 || batch.SkippedCount != 206 {
 		t.Fatalf("unexpected initial batch progress: %+v", batch)
+	}
+	if len(batch.ProblemLabels) != 2 || batch.ProblemLabels[0] != "A" || batch.ProblemLabels[1] != "B" {
+		t.Fatalf("batch did not retain ordered contest labels: %v", batch.ProblemLabels)
 	}
 
 	list := doJSON(t, s, http.MethodGet, base+"/batches", viewerToken, "")
@@ -165,18 +181,81 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 
 	var submissions int
-	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'contestId'=$1`, contest.ID.String()).Scan(&submissions); err != nil {
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'batchId'=$1`, batch.ID.String()).Scan(&submissions); err != nil {
 		t.Fatal(err)
 	}
-	if submissions != 0 {
-		t.Fatalf("batch created %d ordinary submissions", submissions)
+	if submissions != 2 {
+		t.Fatalf("batch created %d canonical child submissions; want 2", submissions)
+	}
+	var childID uuid.UUID
+	var childData []byte
+	if err := s.stateStore.DB.QueryRow(`SELECT id,data FROM judge.submissions WHERE data->'submission'->>'batchId'=$1 ORDER BY id LIMIT 1`, batch.ID.String()).Scan(&childID, &childData); err != nil {
+		t.Fatal(err)
+	}
+	var child struct {
+		Submission struct {
+			BatchID   uuid.UUID `json:"batchId"`
+			ContestID uuid.UUID `json:"contestId"`
+		} `json:"submission"`
+	}
+	if err := json.Unmarshal(childData, &child); err != nil || child.Submission.BatchID != batch.ID || child.Submission.ContestID != uuid.Nil {
+		t.Fatalf("batch child is not canonical/private: data=%s err=%v", childData, err)
+	}
+	var sourceData []byte
+	if err := s.stateStore.DB.QueryRow(`SELECT s.data FROM judge.submissions s JOIN judge.contest_batch_entries e ON e.submission_id::text=s.id WHERE e.batch_id=$1 AND e.label='A'`, batch.ID.String()).Scan(&sourceData); err != nil {
+		t.Fatal(err)
+	}
+	var persistedSource struct {
+		SourceBytes string `json:"sourceBytes"`
+	}
+	if err := json.Unmarshal(sourceData, &persistedSource); err != nil {
+		t.Fatal(err)
+	}
+	restoredSource, err := base64.StdEncoding.DecodeString(persistedSource.SourceBytes)
+	if err != nil || !bytes.Equal(restoredSource, expectedRawSource) {
+		t.Fatalf("arbitrary source bytes were not preserved exactly: decoded=%d expected=%d err=%v", len(restoredSource), len(expectedRawSource), err)
+	}
+	childDetail := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), viewerToken, "")
+	if childDetail.Code != http.StatusNotFound && childDetail.Code != http.StatusForbidden {
+		t.Fatalf("batch owner can read child submission detail: %d %s", childDetail.Code, childDetail.Body.String())
+	}
+	var ownerName string
+	if err := s.stateStore.DB.QueryRow(`SELECT display_name FROM auth.users WHERE id=$1`, viewerID).Scan(&ownerName); err != nil {
+		t.Fatal(err)
+	}
+	createdFrom := url.QueryEscape(batch.CreatedAt.Add(-time.Minute).Format(time.RFC3339Nano))
+	createdBefore := url.QueryEscape(batch.CreatedAt.Add(time.Minute).Format(time.RFC3339Nano))
+	adminList := doJSON(t, s, http.MethodGet, "/admin/submissions/batches?q="+batch.ID.String()+"&user="+url.QueryEscape(ownerName)+"&status=queued&createdFrom="+createdFrom+"&createdBefore="+createdBefore, adminToken, "")
+	if adminList.Code != http.StatusOK || !strings.Contains(adminList.Body.String(), batch.ID.String()) || !strings.Contains(adminList.Body.String(), `"total":1`) {
+		t.Fatalf("platform administrator cannot find grouped batch: %d %s", adminList.Code, adminList.Body.String())
+	}
+	if denied := doJSON(t, s, http.MethodGet, "/admin/submissions/batches", viewerToken, ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("non-admin can access grouped batch administration: %d %s", denied.Code, denied.Body.String())
+	}
+	grouped := doJSON(t, s, http.MethodGet, "/admin/submissions/batches/"+batch.ID.String(), adminToken, "")
+	if grouped.Code != http.StatusOK || !strings.Contains(grouped.Body.String(), childID.String()) || !strings.Contains(grouped.Body.String(), `"problemLabels":["A","B"]`) {
+		t.Fatalf("platform administrator cannot inspect grouped child details: %d %s", grouped.Code, grouped.Body.String())
+	}
+	ordinaryAdminList := doJSON(t, s, http.MethodGet, "/admin/submissions?q="+childID.String(), adminToken, "")
+	if ordinaryAdminList.Code != http.StatusOK || strings.Contains(ordinaryAdminList.Body.String(), childID.String()) {
+		t.Fatalf("batch child appeared in ordinary administrator submission list: %d %s", ordinaryAdminList.Code, ordinaryAdminList.Body.String())
 	}
 	var queuedJobs int
-	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE data->>'batchId'=$1 AND data->>'batchEntryId' IS NOT NULL AND deleted_at IS NULL`, batch.ID.String()).Scan(&queuedJobs); err != nil {
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE data->>'batchId'=$1 AND data->'job'->>'submission_id' IS NOT NULL AND COALESCE(data->>'sample','false')='false' AND deleted_at IS NULL`, batch.ID.String()).Scan(&queuedJobs); err != nil {
 		t.Fatal(err)
 	}
 	if queuedJobs != 2 {
 		t.Fatalf("expected two durable judge jobs after skipping the oversized source, got %d", queuedJobs)
+	}
+	var dispatched []judge.Job
+	if err := s.judgeService.DispatchJobs(context.Background(), func(_ context.Context, jobs []judge.Job) error {
+		dispatched = append(dispatched, jobs...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(dispatched) != unpublishedBefore+2 {
+		t.Fatalf("dispatch published %d jobs with %d preexisting pending; want two batch children", len(dispatched), unpublishedBefore)
 	}
 	var emptySourceJobs int
 	emptyRows, err := s.stateStore.DB.Query(`SELECT data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL`, batch.ID.String())
@@ -190,7 +269,8 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		var payload struct {
-			Job struct {
+			Sample bool `json:"sample"`
+			Job    struct {
 				Sources []struct {
 					FileID string `json:"file_id"`
 				} `json:"sources"`
@@ -204,6 +284,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			emptyRows.Close()
 			t.Fatal(err)
+		}
+		if payload.Sample {
+			emptyRows.Close()
+			t.Fatalf("batch child was incorrectly queued as an IDE sample job: %s", raw)
 		}
 		if len(payload.Job.Sources) != 1 {
 			emptyRows.Close()
@@ -228,8 +312,8 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("expected one durable job with a zero-byte source FileEntry, got %d", emptySourceJobs)
 	}
 
-	// Deliver a worker-shaped accepted result through the same durable sample
-	// result path used by the result consumer.
+	// Deliver progress and a worker-shaped result through the production
+	// consumer handlers so canonical revision and batch projections advance.
 	var jobID string
 	var raw []byte
 	if err := s.stateStore.DB.QueryRow(`SELECT id,data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL ORDER BY id LIMIT 1`, batch.ID.String()).Scan(&jobID, &raw); err != nil {
@@ -237,10 +321,12 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	var queuedJob struct {
 		Job struct {
-			JobID   string `json:"job_id"`
-			RunID   string `json:"run_id"`
-			Attempt int    `json:"attempt"`
-			Tests   []struct {
+			JobID        string `json:"job_id"`
+			SubmissionID string `json:"submission_id"`
+			RevisionNo   int    `json:"revision_no"`
+			RunID        string `json:"run_id"`
+			Attempt      int    `json:"attempt"`
+			Tests        []struct {
 				CaseID string `json:"case_id"`
 			} `json:"tests"`
 		} `json:"job"`
@@ -251,24 +337,50 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if queuedJob.Job.JobID != jobID || len(queuedJob.Job.Tests) != 1 {
 		t.Fatalf("malformed batch job payload: %s", raw)
 	}
+	if err := s.handleJudgeProgress(context.Background(), "1-0", judge.JobProgress{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Phase: judge.ProgressCompiling}); err != nil {
+		t.Fatal(err)
+	}
+	started := judge.JobProgress{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Phase: judge.ProgressCaseStarted,
+		Case: &judge.CaseProgress{CaseID: queuedJob.Job.Tests[0].CaseID, CaseNo: 1}}
+	if err := s.handleJudgeProgress(context.Background(), "1-1", started); err != nil {
+		t.Fatal(err)
+	}
+	active := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
+	var activePage struct {
+		Data judge.ContestBatchView `json:"data"`
+	}
+	if active.Code != http.StatusOK || json.Unmarshal(active.Body.Bytes(), &activePage) != nil || len(activePage.Data.ActivePrograms) != 1 || strings.Contains(active.Body.String(), childID.String()) {
+		t.Fatalf("batch active progress is missing or exposes child identity: %d %s", active.Code, active.Body.String())
+	}
+	resultCursorStart := cursor
 	finished := time.Now().UTC()
-	result := judge.JobResult{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Verdict: "accepted", Score: 100, CaseCount: 1, TotalTimeMS: 1, PeakMemoryKB: 16, FinishedAt: &finished,
+	result := judge.JobResult{JobID: jobID, SubmissionID: queuedJob.Job.SubmissionID, RevisionNo: queuedJob.Job.RevisionNo, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Verdict: "accepted", Score: 100, CaseCount: 1, TotalTimeMS: 1, PeakMemoryKB: 16, FinishedAt: &finished,
 		CaseResults: []judge.CaseResult{{JobID: jobID, RunID: queuedJob.Job.RunID, CaseID: queuedJob.Job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 16}},
 	}
-	if err := s.judgeService.StoreSampleResult(result); err != nil {
+	if err := s.handleJudgeResult(context.Background(), result); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.handleJudgeResult(context.Background(), result); err != nil {
+		t.Fatalf("terminal result replay was not idempotent: %v", err)
+	}
+	if err := s.handleJudgeProgress(context.Background(), "2-0", started); err != nil {
+		t.Fatalf("late progress after terminal result was not safely ignored: %v", err)
 	}
 	detail = doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
 	var progressed struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.NextCursor <= 0 {
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.NextCursor <= 0 || len(progressed.Data.ActivePrograms) != 0 {
 		t.Fatalf("batch log/progress did not advance: %d %s", detail.Code, detail.Body.String())
 	}
 	cursor = progressed.Data.NextCursor
 	page := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `"logs":[]`) {
 		t.Fatalf("after-cursor read repeated the log: %d %s", page.Code, page.Body.String())
+	}
+	adminLog := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=%d", batch.ID, resultCursorStart), adminToken, "")
+	if adminLog.Code != http.StatusOK || !strings.Contains(adminLog.Body.String(), `"verdict":"accepted"`) || strings.Contains(adminLog.Body.String(), childID.String()) {
+		t.Fatalf("administrator batch log is missing or leaks child detail identity: %d %s", adminLog.Code, adminLog.Body.String())
 	}
 	rows, err := s.stateStore.DB.Query(`SELECT id,data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL ORDER BY id`, batch.ID.String())
 	if err != nil {
@@ -286,10 +398,12 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		}
 		var pending struct {
 			Job struct {
-				JobID   string `json:"job_id"`
-				RunID   string `json:"run_id"`
-				Attempt int    `json:"attempt"`
-				Tests   []struct {
+				JobID        string `json:"job_id"`
+				SubmissionID string `json:"submission_id"`
+				RevisionNo   int    `json:"revision_no"`
+				RunID        string `json:"run_id"`
+				Attempt      int    `json:"attempt"`
+				Tests        []struct {
 					CaseID string `json:"case_id"`
 				} `json:"tests"`
 			} `json:"job"`
@@ -298,10 +412,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 			rows.Close()
 			t.Fatalf("invalid pending job payload %s: %v", pendingRaw, err)
 		}
-		result := judge.JobResult{JobID: pending.Job.JobID, RunID: pending.Job.RunID, Attempt: pending.Job.Attempt, Verdict: "accepted", Score: 100, CaseCount: 1, TotalTimeMS: 1, PeakMemoryKB: 16,
+		result := judge.JobResult{JobID: pending.Job.JobID, SubmissionID: pending.Job.SubmissionID, RevisionNo: pending.Job.RevisionNo, RunID: pending.Job.RunID, Attempt: pending.Job.Attempt, Verdict: "accepted", Score: 100, CaseCount: 1, TotalTimeMS: 1, PeakMemoryKB: 16,
 			CaseResults: []judge.CaseResult{{JobID: pending.Job.JobID, RunID: pending.Job.RunID, CaseID: pending.Job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 16}},
 		}
-		if err := s.judgeService.StoreSampleResult(result); err != nil {
+		if err := s.handleJudgeResult(context.Background(), result); err != nil {
 			rows.Close()
 			t.Fatal(err)
 		}
@@ -329,7 +443,11 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("batch test changed the contest scoreboard: before=%s after=%s", beforeBoard.Body.String(), afterBoard.Body.String())
 	}
 	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'contestId'=$1`, contest.ID.String()).Scan(&submissions); err != nil || submissions != 0 {
-		t.Fatalf("batch result created a normal submission (count=%d, err=%v)", submissions, err)
+		t.Fatalf("batch child leaked into contest submissions (count=%d, err=%v)", submissions, err)
+	}
+	contestSubmissionList := doJSON(t, s, http.MethodGet, base+"/submissions", viewerToken, "")
+	if contestSubmissionList.Code != http.StatusOK || strings.Contains(contestSubmissionList.Body.String(), childID.String()) {
+		t.Fatalf("batch child affected ordinary contest submission list: %d %s", contestSubmissionList.Code, contestSubmissionList.Body.String())
 	}
 
 	allSkipped := postContestBatch(t, s, base+"/batches", viewerToken, contestBatchZIP(t, map[string]string{"extras/readme.txt": "no source files"}))

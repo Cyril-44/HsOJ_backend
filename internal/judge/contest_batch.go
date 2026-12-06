@@ -51,20 +51,32 @@ type ContestBatchLog struct {
 }
 
 type ContestBatchView struct {
-	ID                   uuid.UUID         `json:"id"`
-	ContestID            uuid.UUID         `json:"contestId"`
-	CreatedAt            time.Time         `json:"createdAt"`
-	TotalContestants     int               `json:"totalContestants"`
-	RemainingContestants int               `json:"remainingContestants"`
-	TotalSolutions       int               `json:"totalSolutions"`
-	RemainingSolutions   int               `json:"remainingSolutions"`
-	TotalProblems        int               `json:"totalProblems"`
-	SkippedCount         int               `json:"skippedCount"`
-	RemainingProblems    int               `json:"remainingProblems"`
-	Status               string            `json:"status"`
-	Logs                 []ContestBatchLog `json:"logs"`
-	NextCursor           int64             `json:"nextCursor"`
-	HasMore              bool              `json:"hasMore"`
+	ID                   uuid.UUID                   `json:"id"`
+	ContestID            uuid.UUID                   `json:"contestId"`
+	CreatedAt            time.Time                   `json:"createdAt"`
+	TotalContestants     int                         `json:"totalContestants"`
+	RemainingContestants int                         `json:"remainingContestants"`
+	TotalSolutions       int                         `json:"totalSolutions"`
+	RemainingSolutions   int                         `json:"remainingSolutions"`
+	TotalProblems        int                         `json:"totalProblems"`
+	SkippedCount         int                         `json:"skippedCount"`
+	RemainingProblems    int                         `json:"remainingProblems"`
+	Status               string                      `json:"status"`
+	Logs                 []ContestBatchLog           `json:"logs"`
+	NextCursor           int64                       `json:"nextCursor"`
+	HasMore              bool                        `json:"hasMore"`
+	ProblemLabels        []string                    `json:"problemLabels"`
+	ActivePrograms       []ContestBatchActiveProgram `json:"activePrograms"`
+}
+
+// ContestBatchActiveProgram is a bounded, redacted projection of canonical
+// submission progress for programs that are currently being judged.
+type ContestBatchActiveProgram struct {
+	Contestant string `json:"contestant"`
+	Label      string `json:"label"`
+	Phase      string `json:"phase"`
+	Completed  int    `json:"completed"`
+	Total      int    `json:"total"`
 }
 
 type ContestBatchEntryResult struct {
@@ -80,6 +92,7 @@ type ContestBatchEntryResult struct {
 type contestBatchEntry struct {
 	ID                 uuid.UUID
 	BatchID            uuid.UUID
+	SubmissionID       uuid.UUID
 	Contestant         string
 	Label              string
 	JobID              uuid.UUID
@@ -138,7 +151,7 @@ type ContestBatchSkip struct {
 	Reason string `json:"reason"`
 }
 
-func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.UUID, sources []ContestBatchSource, skipped []ContestBatchSkip, revalidate func() error) (ContestBatchView, error) {
+func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.UUID, sources []ContestBatchSource, skipped []ContestBatchSkip, problemLabels []string, revalidate func() error) (ContestBatchView, error) {
 	if s.db == nil || actor == uuid.Nil || contestID == uuid.Nil || revalidate == nil || (len(sources) == 0 && len(skipped) == 0) {
 		return ContestBatchView{}, ErrInvalidSubmission
 	}
@@ -162,15 +175,6 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 			return ContestBatchView{}, ErrContestBatchLimit
 		}
 	}
-	var objects ObjectStore
-	var storage StorageEndpoint
-	if len(sources) > 0 {
-		var pipelineErr error
-		objects, storage, pipelineErr = s.objectPipeline()
-		if pipelineErr != nil {
-			return ContestBatchView{}, pipelineErr
-		}
-	}
 	for i := range skipped {
 		skipped[i].Reason = strings.TrimSpace(skipped[i].Reason)
 		if skipped[i].Path == "" || skipped[i].Reason == "" {
@@ -180,6 +184,7 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 	batchID, now := uuid.New(), time.Now().UTC()
 	entries := make([]contestBatchEntry, 0, len(sources))
 	jobs := make([]queuedJob, 0, len(sources))
+	prepared := make([]*StoredSubmission, 0, len(sources))
 	for _, source := range sources {
 		label := strings.ToUpper(strings.TrimSpace(source.Label))
 		if label == "" || strings.TrimSpace(source.Contestant) == "" {
@@ -203,18 +208,16 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 		if language == "" {
 			return ContestBatchView{}, ErrUnsupportedLanguage
 		}
-		_, opts := resolveLanguageOptions(detail.Languages, language)
-		submissionID, jobID := uuid.New(), uuid.New()
-		revision := SubmissionRevision{ID: uuid.New(), RevisionNo: 1, Trigger: "contest_batch", JobID: jobID, ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: source.Testdata.ID, RequestedBy: actor, Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now}
-		stored := &StoredSubmission{Submission: Submission{ID: submissionID, UserID: actor, ContestID: contestID, ProblemID: detail.ID, ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: language, CreatedAt: now, UpdatedAt: now}, source: source.Code}
-		job, buildErr := buildJob(ctx, objects, storage, stored, detail.CurrentRevision, source.Testdata, revision, source.Code, "", opts)
+		stored, job, buildErr := s.prepareSubmission(ctx, SubmissionInput{Actor: actor, ProblemSlug: detail.Slug, Language: language, SourceText: source.Code}, detail, source.Testdata, nil, batchID, false, false, now)
 		if buildErr != nil {
 			return ContestBatchView{}, buildErr
 		}
-		scoreMeta := batchScoreSnapshot(problemScoreSnapshot(detail.CurrentRevision, source.Testdata))
-		entry := contestBatchEntry{ID: uuid.New(), BatchID: batchID, Contestant: source.Contestant, Label: label, JobID: jobID, RevisionID: detail.CurrentRevision.ID, TestdataRevisionID: source.Testdata.ID, ExpectedCaseIDs: testCaseIDs(job.Tests), ScoreSnapshot: scoreMeta, Status: "queued", MaxScore: scoreMeta.TotalMax}
+		revision := stored.currentRevision()
+		scoreMeta := batchScoreSnapshot(revision.scoreMeta)
+		entry := contestBatchEntry{ID: uuid.New(), BatchID: batchID, SubmissionID: stored.ID, Contestant: source.Contestant, Label: label, JobID: revision.JobID, RevisionID: detail.CurrentRevision.ID, TestdataRevisionID: source.Testdata.ID, ExpectedCaseIDs: revision.ExpectedCaseIDs, ScoreSnapshot: scoreMeta, Status: "queued", MaxScore: scoreMeta.TotalMax}
 		entries = append(entries, entry)
-		jobs = append(jobs, queuedJob{Job: job, Sample: true, BatchID: batchID.String(), BatchEntryID: entry.ID.String()})
+		jobs = append(jobs, queuedJob{Job: job, BatchID: batchID.String()})
+		prepared = append(prepared, stored)
 	}
 	unit, err := store.BeginUnit(s.db, ctx, true, actor, "contest_batch_create", "")
 	if err != nil {
@@ -240,7 +243,14 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 	if len(entries) == 0 {
 		status = "done"
 	}
-	if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.contest_batches(id,contest_id,owner_id,created_at,status,total_solutions,total_contestants,total_problems,skipped_count) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, batchID, contestID.String(), actor, now, status, len(entries), distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Contestant }), distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Label }), len(skipped)); err != nil {
+	if problemLabels == nil {
+		problemLabels = []string{}
+	}
+	labelsJSON, err := json.Marshal(problemLabels)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.contest_batches(id,contest_id,owner_id,created_at,status,total_solutions,total_contestants,total_problems,skipped_count,problem_labels) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`, batchID, contestID.String(), actor, now, status, len(entries), distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Contestant }), distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Label }), len(skipped), string(labelsJSON)); err != nil {
 		return ContestBatchView{}, err
 	}
 	if len(skipped) > 0 {
@@ -260,7 +270,7 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 			return ContestBatchView{}, err
 		}
 	}
-	for i, entry := range entries {
+	for _, entry := range entries {
 		caseIDsJSON, err := json.Marshal(entry.ExpectedCaseIDs)
 		if err != nil {
 			return ContestBatchView{}, err
@@ -269,16 +279,18 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 		if err != nil {
 			return ContestBatchView{}, err
 		}
-		if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.contest_batch_entries(id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status,max_score) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,'queued',$10)`, entry.ID, batchID, entry.Contestant, entry.Label, entry.JobID, entry.RevisionID, entry.TestdataRevisionID, string(caseIDsJSON), string(scoreJSON), entry.MaxScore); err != nil {
+		if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.contest_batch_entries(id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status,max_score,submission_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,'queued',$10,$11)`, entry.ID, batchID, entry.Contestant, entry.Label, entry.JobID, entry.RevisionID, entry.TestdataRevisionID, string(caseIDsJSON), string(scoreJSON), entry.MaxScore, entry.SubmissionID); err != nil {
 			return ContestBatchView{}, err
 		}
-		raw, marshalErr := json.Marshal(jobs[i])
-		if marshalErr != nil {
-			return ContestBatchView{}, marshalErr
-		}
-		if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.outbox(parent_id,id,data) VALUES('', $1, $2)`, entry.JobID.String(), raw); err != nil {
-			return ContestBatchView{}, err
-		}
+	}
+	canonical := NewService(s.problems, s.identities)
+	canonical.items = make(map[uuid.UUID]*StoredSubmission, len(prepared))
+	for _, stored := range prepared {
+		canonical.items[stored.ID] = stored
+	}
+	canonical.pendingJobs = jobs
+	if err := unit.SaveWithinTransaction(canonical.databaseRows()); err != nil {
+		return ContestBatchView{}, err
 	}
 	if err := unit.Tx.Commit(); err != nil {
 		return ContestBatchView{}, err
@@ -291,6 +303,7 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 		TotalSolutions: len(entries), RemainingSolutions: len(entries),
 		TotalProblems: totalProblems, RemainingProblems: totalProblems,
 		Status: status, SkippedCount: len(skipped), Logs: []ContestBatchLog{},
+		ProblemLabels: append([]string{}, problemLabels...), ActivePrograms: []ContestBatchActiveProgram{},
 	}, nil
 }
 
@@ -377,6 +390,7 @@ func (s *Service) ContestBatches(ctx context.Context, actor, contestID uuid.UUID
 		}
 		view.ContestID = contestID
 		view.Logs = []ContestBatchLog{}
+		view.ProblemLabels, view.ActivePrograms = []string{}, []ContestBatchActiveProgram{}
 		out = append(out, view)
 	}
 	return out, rows.Err()
@@ -407,14 +421,49 @@ type contestBatchQueryer interface {
 }
 
 func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64) (ContestBatchView, error) {
+	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, false)
+}
+
+// loadContestBatchViewAdmin is used only after the caller has authorized an
+// active platform administrator for the contest batch audit surface.
+func loadContestBatchViewAdmin(ctx context.Context, db contestBatchQueryer, batchID uuid.UUID, after int64) (ContestBatchView, error) {
+	return loadContestBatchViewScoped(ctx, db, uuid.Nil, uuid.Nil, batchID, after, true)
+}
+
+func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, admin bool) (ContestBatchView, error) {
 	var v ContestBatchView
-	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count FROM judge.contest_batches b LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND b.contest_id=$2 AND b.owner_id=$3 GROUP BY b.id,b.contest_id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count`, batchID, contestID.String(), actor).Scan(&v.ID, &v.ContestID, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount)
+	var labelsRaw []byte
+	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count,b.problem_labels FROM judge.contest_batches b LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND ($4::boolean OR (b.contest_id=$2 AND b.owner_id=$3)) GROUP BY b.id,b.contest_id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels`, batchID, contestID.String(), actor, admin).Scan(&v.ID, &v.ContestID, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount, &labelsRaw)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return ContestBatchView{}, ErrSubmissionNotFound
 		}
 		return ContestBatchView{}, err
 	}
+	if err := json.Unmarshal(labelsRaw, &v.ProblemLabels); err != nil {
+		return ContestBatchView{}, err
+	}
+	if v.ProblemLabels == nil {
+		v.ProblemLabels = []string{}
+	}
+	v.ActivePrograms = []ContestBatchActiveProgram{}
+	active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0) FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY e.contestant,e.label LIMIT 500`, batchID)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	for active.Next() {
+		var p ContestBatchActiveProgram
+		if err := active.Scan(&p.Contestant, &p.Label, &p.Phase, &p.Completed, &p.Total); err != nil {
+			active.Close()
+			return ContestBatchView{}, err
+		}
+		v.ActivePrograms = append(v.ActivePrograms, p)
+	}
+	if err := active.Err(); err != nil {
+		active.Close()
+		return ContestBatchView{}, err
+	}
+	active.Close()
 	v.Logs = []ContestBatchLog{}
 	rows, err := db.QueryContext(ctx, `SELECT cursor,kind,path,reason,contestant,label,verdict,score,max_score,finished_at FROM (SELECT * FROM (SELECT cursor,'result'::text AS kind,''::text AS path,''::text AS reason,contestant,label,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('done','failed') AND cursor>$2 ORDER BY cursor LIMIT $3) results UNION ALL SELECT * FROM (SELECT cursor,'skipped'::text AS kind,path,reason,''::text AS contestant,''::text AS label,'skipped'::text AS verdict,0::float8 AS score,0::float8 AS max_score,finished_at FROM judge.contest_batch_skips WHERE batch_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3) skips) logs ORDER BY cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1)
 	if err != nil {
@@ -481,6 +530,10 @@ func (s *Service) ContestBatchEntriesAll(ctx context.Context, actor, contestID, 
 }
 
 func storeSQLContestBatchResult(tx *sql.Tx, queued queuedJob, result JobResult) error {
+	var lockedBatch uuid.UUID
+	if err := tx.QueryRow(`SELECT id FROM judge.contest_batches WHERE id=$1 FOR UPDATE`, queued.BatchID).Scan(&lockedBatch); err != nil {
+		return err
+	}
 	var entry contestBatchEntry
 	var rawCases, rawScore []byte
 	err := tx.QueryRow(`SELECT id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status FROM judge.contest_batch_entries WHERE id=$1 AND batch_id=$2 AND job_id=$3 FOR UPDATE`, queued.BatchEntryID, queued.BatchID, result.JobID).Scan(&entry.ID, &entry.BatchID, &entry.Contestant, &entry.Label, &entry.JobID, &entry.RevisionID, &entry.TestdataRevisionID, &rawCases, &rawScore, &entry.Status)
@@ -532,6 +585,40 @@ func storeSQLContestBatchResult(tx *sql.Tx, queued queuedJob, result JobResult) 
 	if _, err := tx.Exec(`UPDATE judge.contest_batch_entries SET status=$2,verdict=$3,score=$4,finished_at=$5,cursor=nextval('judge.contest_batch_log_cursor') WHERE id=$1`, entry.ID, status, verdict, score, finished); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE judge.contest_batches SET status=CASE WHEN EXISTS(SELECT 1 FROM judge.contest_batch_entries WHERE batch_id=$1 AND status NOT IN ('done','failed')) THEN 'running' ELSE 'done' END WHERE id=$1`, entry.BatchID)
+	_, err = tx.Exec(`UPDATE judge.contest_batches SET status=CASE WHEN EXISTS(SELECT 1 FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('queued','running')) THEN 'running' ELSE 'done' END WHERE id=$1`, entry.BatchID)
+	return err
+}
+
+// syncBatchSubmissionResult projects the already aggregated canonical result
+// into the batch summary in the same transaction as ApplyResult. The guarded
+// update assigns one cursor only, so retries cannot append duplicate log rows.
+func syncBatchSubmissionResult(tx *sql.Tx, stored *StoredSubmission) error {
+	if stored == nil || stored.BatchID == uuid.Nil {
+		return nil
+	}
+	revision := stored.currentRevision()
+	if revision.FinishedAt == nil {
+		return nil
+	}
+	var lockedBatch uuid.UUID
+	if err := tx.QueryRow(`SELECT id FROM judge.contest_batches WHERE id=$1 FOR UPDATE`, stored.BatchID).Scan(&lockedBatch); err != nil {
+		return err
+	}
+	status, verdict := "done", revision.Verdict
+	if revision.Status == SubmissionStatusFailed || VerdictCode(revision.Verdict) == "system_error" {
+		status = "failed"
+	}
+	result, err := tx.Exec(`UPDATE judge.contest_batch_entries SET status=$3,verdict=$4,score=$5,finished_at=$6,cursor=nextval('judge.contest_batch_log_cursor') WHERE submission_id=$1 AND batch_id=$2 AND status IN ('queued','running')`, stored.ID, stored.BatchID, status, VerdictCode(verdict), revision.Score, revision.FinishedAt.UTC())
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return nil
+	}
+	_, err = tx.Exec(`UPDATE judge.contest_batches b SET status=CASE WHEN EXISTS(SELECT 1 FROM judge.contest_batch_entries e WHERE e.batch_id=b.id AND e.status IN ('queued','running')) THEN 'running' ELSE 'done' END WHERE b.id=$1`, stored.BatchID)
 	return err
 }

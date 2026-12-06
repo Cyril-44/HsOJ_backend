@@ -2,9 +2,13 @@
 
 Contest batch testing compiles and judges source files from one ZIP against the
 published configuration and test data of the contest's linked problems. It is
-separate from official contest submissions: it creates no contestant identity,
-official submission record, or leaderboard entry. The ZIP's first path segment
-is an arbitrary display name, not a user account.
+separate from official contest participation: each accepted source is persisted
+as a canonical judge submission linked to its batch, without a contest
+participant or leaderboard entry. The ZIP's first path segment is an arbitrary
+display name, not a user account. These child submissions use the normal
+revision, judge-job and outbox transaction, but remain private to the batch
+owner and platform administrators; they do not appear in ordinary contest or
+submission listings.
 
 ## ZIP layout
 
@@ -42,12 +46,12 @@ configured C++ version cannot be included.
 ## Progress and limits
 
 The batch view reports total and remaining contestants, source solutions, skipped
-file count, and problem labels. Completed solutions and skipped files appear in
-one cursor-ordered log. Result rows contain contestant, label, verdict, score,
-maximum score, and finish time; skipped rows contain `kind: skipped`, path, and
-reason. Poll the batch detail endpoint with its `after` cursor to fetch all
-subsequent log entries (100 per page). The
-batch list contains only the caller's recent batches.
+file count, problem labels, and redacted active-program progress. Completed
+solutions and skipped files appear in one cursor-ordered log. Result rows contain
+contestant, label, verdict, score, maximum score, and finish time; skipped rows
+contain `kind: skipped`, path, and reason. Poll the batch detail endpoint with its
+`after` cursor to fetch subsequent log entries (100 per page). The batch list
+contains only the caller's recent batches.
 
 The uploaded archive must be a non-empty real ZIP. The compressed ZIP is
 limited to 32 MiB, and the total uncompressed bytes of selected, mappable
@@ -74,7 +78,12 @@ behavior, and related submission and temporary-file boundaries.
 Batch testing has a separate `batch_test` permission in each contest's ACL.
 Every list, upload, and progress request requires an active account, current
 contest visibility, and current batch-test access. Only the batch owner can
-read its progress and logs. The server rechecks permissions and the contest's
+read its progress and logs; owner responses never expose child submission IDs or
+detailed submission views. Platform administrators can use the grouped
+`/admin/submissions/batches` endpoints to find batches and inspect contestant,
+label, status, verdict and score projections. Batch child rows are excluded
+from the ordinary `/admin/submissions` list, including for Moderators delegated
+`admin.submissions.view`. The server rechecks permissions and the contest's
 linked problem mapping when it queues the jobs.
 
 - A viewer of a Fully Open contest may batch-test from its start time by
@@ -100,12 +109,21 @@ migration as the PostgreSQL database owner:
 ```sh
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-skips.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-submissions.sql
 ```
 
 Existing installations must apply `contest-batch-skips.sql` as the database
 owner after `contest-batches.sql` and before deploying the API that records
-skipped archive entries. Existing batches remain readable and have a skipped
-count of zero.
+canonical child submissions. Apply `contest-batch-submissions.sql` after the
+skip migration and before rolling out this API. The additive schema change can
+be applied while workers continue consuming already queued Redis jobs.
+
+Once any batch has canonical child submissions, an older API version is unsafe:
+its ordinary submission detail paths do not know to redact batch children and
+can treat them as standard submissions. Upgrade all API readers together after
+the migration. Existing pre-migration batches remain available in the grouped
+admin listing with their verdict and score logs; they do not gain child
+submission detail records.
 
 Keep database credentials in the deployment environment or secret store; do not
 put them in this command or in source control.

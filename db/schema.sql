@@ -463,6 +463,7 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  total_contestants integer NOT NULL CHECK(total_contestants >= 0),
  total_problems integer NOT NULL CHECK(total_problems >= 0),
  skipped_count integer NOT NULL DEFAULT 0 CHECK(skipped_count >= 0),
+ problem_labels jsonb NOT NULL DEFAULT '[]'::jsonb CONSTRAINT contest_batches_problem_labels_array CHECK(jsonb_typeof(problem_labels)='array'),
  CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (status='done' AND total_solutions=0 AND total_contestants=0 AND total_problems=0))
 );
 CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
@@ -481,11 +482,14 @@ CREATE TABLE IF NOT EXISTS judge.contest_batch_entries (
  verdict text NOT NULL DEFAULT 'queued',
  score double precision NOT NULL DEFAULT 0 CHECK(score >= 0),
  max_score double precision NOT NULL CHECK(max_score >= 0),
+ submission_id uuid,
  finished_at timestamptz,
  cursor bigint UNIQUE
 );
 CREATE INDEX IF NOT EXISTS contest_batch_entries_batch_cursor ON judge.contest_batch_entries(batch_id,cursor) WHERE cursor IS NOT NULL;
 CREATE INDEX IF NOT EXISTS contest_batch_entries_pending ON judge.contest_batch_entries(batch_id,status);
+CREATE UNIQUE INDEX IF NOT EXISTS contest_batch_entries_submission ON judge.contest_batch_entries(submission_id) WHERE submission_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS contest_batch_entries_active_projection ON judge.contest_batch_entries(batch_id,status,submission_id) WHERE submission_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS judge.contest_batch_skips (
  batch_id uuid NOT NULL REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
  path text NOT NULL CHECK(path <> ''),

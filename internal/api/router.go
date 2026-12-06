@@ -661,6 +661,9 @@ func (s *Server) Router() http.Handler {
 			// Platform administration.
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
+				r.Get("/admin/submissions/batches", s.adminContestBatches)
+				r.Get("/admin/submissions/batches/{batchId}", s.adminContestBatch)
+				r.Get("/admin/submissions/batches/{batchId}/log", s.adminContestBatchLog)
 				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
 				r.Get("/admin/auth/settings", s.loginSettings)
 				r.Get("/admin/logs/settings", s.auditSettings)

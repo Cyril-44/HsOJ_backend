@@ -166,6 +166,60 @@ paths:
           action: read
           defaultEnabled: false
           legacyOperation: admin_read
+  /admin/submissions/batches:
+    get:
+      summary: List contest test batches
+      description: Platform administrators only. Returns grouped batch metadata; child submissions are not added to the ordinary administrator submission list.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: user, in: query, schema: {type: string}, description: Batch owner display name or UUID}
+        - {name: status, in: query, schema: {type: string, enum: [queued, running, done]}}
+        - {name: createdFrom, in: query, schema: {type: string, format: date-time}}
+        - {name: createdBefore, in: query, schema: {type: string, format: date-time}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        "200": {description: Grouped batch page, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchListEnvelope'}}}}
+        "400": {description: Invalid filter, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_admin_submissions_batches
+      x-hsoj-family: admin
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: admin_read}
+  /admin/submissions/batches/{batchId}:
+    get:
+      summary: Read contest test batch details
+      description: Platform administrators only. Returns grouped contestant programs and current canonical submission projections, without source or testcase details.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        "200": {description: Grouped batch detail page, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchDetailEnvelope'}}}}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_admin_submissions_batches_by_batchId
+      x-hsoj-family: admin
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: admin_read}
+  /admin/submissions/batches/{batchId}/log:
+    get:
+      summary: Read contest test batch logs
+      description: Platform administrators only. Uses the same bounded cursor log projection as the owner batch view.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_admin_submissions_batches_by_batchId_log
+      x-hsoj-family: admin
+      x-hsoj-operation:
+        captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: admin_read}
   /admin/recaptcha:
     get:
       summary: Read verification policy and operation catalog
@@ -11970,7 +12024,7 @@ components:
         finishedAt: {type: string, format: date-time, nullable: true, description: Present for result rows.}
     ContestBatchView:
       type: object
-      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore]
+      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore, problemLabels, activePrograms]
       properties:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
@@ -11986,6 +12040,19 @@ components:
         logs: {type: array, items: {$ref: '#/components/schemas/ContestBatchLog'}}
         nextCursor: {type: integer, format: int64, minimum: 0}
         hasMore: {type: boolean}
+        problemLabels: {type: array, items: {type: string}}
+        activePrograms:
+          type: array
+          description: Bounded progress projection; child submission identifiers are never included.
+          items:
+            type: object
+            required: [contestant, label, phase, completed, total]
+            properties:
+              contestant: {type: string}
+              label: {type: string}
+              phase: {type: string}
+              completed: {type: integer, minimum: 0}
+              total: {type: integer, minimum: 0}
     ContestBatchEnvelope:
       type: object
       required: [data, meta]
@@ -12002,6 +12069,67 @@ components:
           required: [items]
           properties:
             items: {type: array, items: {$ref: '#/components/schemas/ContestBatchView'}}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    AdminContestBatchListItem:
+      type: object
+      required: [id, contestId, contestTitle, ownerId, ownerName, createdAt, status, totalContestants, totalSolutions, totalProblems, skippedCount]
+      properties:
+        id: {type: string, format: uuid}
+        contestId: {type: string, format: uuid}
+        contestTitle: {type: string}
+        ownerId: {type: string, format: uuid}
+        ownerName: {type: string}
+        createdAt: {type: string, format: date-time}
+        status: {type: string, enum: [queued, running, done]}
+        totalContestants: {type: integer, minimum: 0}
+        totalSolutions: {type: integer, minimum: 0}
+        totalProblems: {type: integer, minimum: 0}
+        skippedCount: {type: integer, minimum: 0}
+    AdminContestBatchListEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchListItem'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {nullable: true}
+    AdminContestBatchProgram:
+      type: object
+      required: [label, status, verdict, score, maxScore]
+      properties:
+        label: {type: string}
+        submissionId: {type: string, format: uuid}
+        status: {type: string}
+        verdict: {type: string}
+        score: {type: number}
+        maxScore: {type: number}
+    AdminContestBatchContestant:
+      type: object
+      required: [name, programs]
+      properties:
+        name: {type: string}
+        programs: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchProgram'}}
+    AdminContestBatchDetailEnvelope:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          required: [batch, problemLabels, contestants, total, page, pageSize]
+          properties:
+            batch: {$ref: '#/components/schemas/AdminContestBatchListItem'}
+            problemLabels: {type: array, items: {type: string}}
+            contestants: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchContestant'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
     ContestListEnvelope:

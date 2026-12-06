@@ -114,7 +114,7 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 		return nil, 0, ErrSubmissionForbidden
 	}
 	args := []any{}
-	where := []string{"s.deleted_at IS NULL"}
+	where := []string{"s.deleted_at IS NULL", "s.data->'submission'->>'batchId' IS NULL"}
 	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	store := &listProblemStore{ProblemStore: s.problems, details: map[listProblemKey]listProblemResult{}, permissions: map[string]bool{}, permissionsByID: map[listProblemPermissionKey]bool{}}
 	next := NewService(store, s.identities)
@@ -255,7 +255,7 @@ func contestSubmissionsQuery(query interface {
  r.data->'revision'->>'status', r.data->'revision'->>'verdict', COALESCE((r.data->'revision'->>'score')::float8,0), COALESCE((r.data->'revision'->>'totalTimeMs')::bigint,0), r.data->'revision'->>'finishedAt'
  FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid
- WHERE s.deleted_at IS NULL AND s.data->'submission'->>'contestId'=$1`+virtualClause+` ORDER BY s.data->'submission'->>'createdAt',s.id`, args...)
+ WHERE s.deleted_at IS NULL AND s.data->'submission'->>'batchId' IS NULL AND s.data->'submission'->>'contestId'=$1`+virtualClause+` ORDER BY s.data->'submission'->>'createdAt',s.id`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"hsoj/internal/auth"
@@ -705,3 +706,19 @@ func TestRunSampleExpectedOutputAndExecutionOnly(t *testing.T) {
 }
 
 func stringPointer(value string) *string { return &value }
+
+func TestPersistSourcePreservesArbitraryBytes(t *testing.T) {
+	raw := string([]byte{'a', 0, 0xff, 'b'})
+	display, encoded := persistSource(raw)
+	if encoded == "" || !utf8.ValidString(display) || strings.ContainsRune(display, '\x00') {
+		t.Fatalf("source not made safe for PostgreSQL: display=%q encoded=%q", display, encoded)
+	}
+	restored, err := restorePersistedSource(display, encoded)
+	if err != nil || restored != raw {
+		t.Fatalf("restorePersistedSource() = %q, %v; want exact bytes %q", restored, err, raw)
+	}
+	display, encoded = persistSource("ordinary source\n")
+	if display != "ordinary source\n" || encoded != "" {
+		t.Fatalf("ordinary source changed during persistence: %q, %q", display, encoded)
+	}
+}
