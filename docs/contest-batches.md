@@ -30,7 +30,9 @@ ZIP paths using Windows backslashes are normalized. Only `.cpp` files are
 judged; unrelated files are ignored. A zero-byte `.cpp` source is a valid batch
 entry and is compiled as an empty source file. A source larger than 1 MiB is
 skipped and does not count as a solution; the batch is rejected with a clear
-error if no usable source entries remain. The contestant name comes from the first
+error if no usable source entries remain. Up to 1,000,000 eligible `.cpp` source
+files can be accepted, subject to the independent byte and testcase budgets
+below, so a practical batch can be smaller. The contestant name comes from the first
 directory below the optional wrapper. The system selects the highest-numbered
 C++ version configured for each linked problem. Output-only problems and
 dual-source communication problems are not supported; a problem with no
@@ -44,12 +46,24 @@ contestant, label, verdict, score, maximum score, and finish time. Poll the batc
 detail endpoint with its `after` cursor to fetch subsequent log entries. The
 batch list contains only the caller's recent batches.
 
-The uploaded archive must be a real ZIP. Limits are 32 MiB for the ZIP and
-32 MiB total uncompressed archive content, excluding skipped `.cpp` entries
-larger than 1 MiB, 500 source files, 5,000 ZIP entries, and 50,000
-test cases across the batch. A caller may have at most two queued/running
+The uploaded archive must be a non-empty real ZIP. The compressed ZIP is
+limited to 32 MiB, and counted uncompressed archive content is independently
+limited to 32 MiB. `.cpp` entries larger than 1 MiB are skipped and excluded
+from the expanded-content budget. The ZIP directory may contain at most
+3,000,001 entries, including directories, ignored files, and skipped sources;
+each accepted source is at most 1 MiB and at most 1,000,000 eligible sources
+are allowed. After parsing, the sum of queued source code is independently
+limited to 32 MiB and linked test cases to 50,000 across the batch. The ZIP,
+entry-count, expanded-content, source-count, queued-code, and testcase limits
+apply independently, so satisfying one does not imply that a batch fits the
+others. In practice these combined budgets can admit fewer than 1,000,000
+sources. A caller may have at most two queued/running
 batches; the site may have at most ten. These limits protect the shared judge
 queue and apply independently of the contest's ordinary submission limits.
+
+See [Judge and contest upload limits](./judge-upload-limits.md) for the
+multipart, URL and `fileId` transports, request-body limits, skip/reject
+behavior, and related submission and temporary-file boundaries.
 
 ## Access rules
 

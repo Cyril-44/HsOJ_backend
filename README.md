@@ -64,6 +64,8 @@ API 使用 `hsoj_api` 专用账户；管理员建表后执行 `db/api-permission
 
 - [架构与接口约定](./docs/structure.md)
 - [开发约束](./docs/development-constraints.md)
+- [通用文件上传与导入限制](./docs/upload-limits.md)
+- [判题上传限制](./docs/judge-upload-limits.md)
 - [域与权限模型](./docs/domain-authorization.md)
 - [OpenAPI](./api/openapi.yaml)
 - [前端文件模块更新提示词](./docs/frontend-file-storage-prompt.md)
