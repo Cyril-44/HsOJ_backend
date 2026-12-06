@@ -163,7 +163,7 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities,
 			}
 			return asset, nil
 		}
-		if asset.Text == "" {
+		if asset.Text == "" && !asset.ForceObject {
 			return asset, nil
 		}
 		object := objects.seedTestdata(slug, asset.Text)
@@ -443,6 +443,39 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 	}
 	if roundTrip.Tests[0].CaseID != caseID.String() || roundTrip.Tests[0].Input == "" || roundTrip.Tests[0].Answer == "" {
 		t.Fatalf("case wiring lost: %+v", roundTrip.Tests[0])
+	}
+}
+
+func TestBuildJobKeepsEmptyContestSourceAndConfiguredChecker(t *testing.T) {
+	_, _, _, _, _, caseIDs, _ := newJudgeFixture(t)
+	objects := newFakeObjectStore()
+	storage := StorageEndpoint{Kind: "minio", Endpoint: "192.168.0.107:9000", Bucket: "hsoj-files"}
+	stored := &StoredSubmission{Submission: Submission{
+		ID: uuid.New(), UserID: uuid.New(), ProblemID: uuid.New(), ProblemSlug: "judge-task", Language: "python/3",
+	}, revisions: []SubmissionRevision{{ID: uuid.New(), JobID: uuid.New(), RevisionNo: 1}}}
+	revision := stored.currentRevision()
+	problemRevision := problem.Revision{
+		TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		TypeConfig: map[string]any{"checker": map[string]any{
+			"kind": "testlib", "source": map[string]any{"text": ""},
+		}},
+	}
+	job, err := buildJob(context.Background(), objects, storage, stored, problemRevision,
+		problem.TestDataRevision{Groups: []problem.Group{{Cases: []problem.Case{{
+			ID: uuid.MustParse(caseIDs[0]), Type: "traditional",
+			Input: problem.Asset{Text: ""}, ExpectedOutput: problem.Asset{Text: ""},
+		}}}}}, revision, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(job.Sources) != 1 || job.Config.Checker == nil || job.Config.Checker.Kind != "testlib" || job.Config.Checker.Source == nil {
+		t.Fatalf("empty source/configured checker lost: sources=%+v config=%+v", job.Sources, job.Config)
+	}
+	for _, id := range []string{job.Sources[0].FileID, job.Config.Checker.Source.FileID} {
+		file, ok := objects.Record(id)
+		if !ok || file.Bytes != 0 {
+			t.Fatalf("expected explicit zero-byte object %q, got %+v (exists=%v)", id, file, ok)
+		}
 	}
 }
 

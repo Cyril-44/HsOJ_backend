@@ -78,6 +78,27 @@ func TestUploadMultipartAssetsAndTestdata(t *testing.T) {
 		t.Fatalf("userdata record: %v", u)
 	}
 
+	// A present file part with no bytes is still a real stored file, and can
+	// be retrieved as an empty response. The multipart parser distinguishes it
+	// from a request with no file part at all.
+	w = multipartUpload(t, s, token, "file_write", "userdata", "", "empty.txt", "text/plain", "")
+	if w.Code != 201 {
+		t.Fatalf("zero-byte userdata upload: %d — %s", w.Code, w.Body.String())
+	}
+	emptyFile := importEnvelope(t, w)
+	if emptyFile["name"] != "empty.txt" || emptyFile["size"] != float64(0) {
+		t.Fatalf("zero-byte userdata metadata: %v", emptyFile)
+	}
+	fileID, _ := emptyFile["id"].(string)
+	r := httptest.NewRequest("GET", "/personal/files/"+fileID+"/raw", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("X-Recaptcha-Token", "file_read")
+	got := httptest.NewRecorder()
+	s.Router().ServeHTTP(got, r)
+	if got.Code != 200 || got.Body.Len() != 0 {
+		t.Fatalf("zero-byte userdata download: %d — %q", got.Code, got.Body.String())
+	}
+
 	// Unknown category or missing file part → invalid_input.
 	w = multipartUpload(t, s, token, "file_write", "unknown", "", "x.txt", "text/plain", "x")
 	if w.Code != 400 {

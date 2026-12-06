@@ -189,7 +189,7 @@ func newServer(cfg config.Config) (server *Server, err error) {
 			}
 			return asset, nil
 		}
-		if asset.Text == "" {
+		if asset.Text == "" && !asset.ForceObject {
 			return asset, nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -215,7 +215,7 @@ func TestCommunicationJobUsesOnlyActiveInteractorAndScoreScale(t *testing.T) {
 			objects := newFakeObjectStore()
 			materializer := newMaterializer(objects, uuid.New(), "communication")
 			job := Job{ProblemType: "communication"}
-			config := problem.JudgeConfig{Interactor: &problem.JudgeAsset{Text: "active"}, ScoreMax: 100, Communication: &problem.JudgeCommunication{Mode: mode, Interactors: map[string]problem.JudgeAsset{"dual_source": {Text: "private inactive"}, "shared_source": {Text: "private inactive"}, "single_source": {Text: "private inactive"}}}}
+			config := problem.JudgeConfig{Interactor: &problem.JudgeAsset{Text: new("active")}, ScoreMax: 100, Communication: &problem.JudgeCommunication{Mode: mode, Interactors: map[string]problem.JudgeAsset{"dual_source": {Text: new("private inactive")}, "shared_source": {Text: new("private inactive")}, "single_source": {Text: new("private inactive")}}}}
 			if err := applyJobConfig(context.Background(), materializer, &job, config); err != nil {
 				t.Fatal(err)
 			}

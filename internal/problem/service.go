@@ -219,8 +219,9 @@ type ProblemUpdate struct {
 }
 
 type Asset struct {
-	Text   string    `json:"text,omitempty"`
-	FileID uuid.UUID `json:"fileId,omitempty"`
+	Text        string    `json:"text,omitempty"`
+	FileID      uuid.UUID `json:"fileId,omitempty"`
+	ForceObject bool      `json:"-"`
 }
 
 func (a Asset) present() bool { return strings.TrimSpace(a.Text) != "" || a.FileID != uuid.Nil }
@@ -1833,7 +1834,14 @@ func (s *Service) materializeTypeConfigLocked(actor uuid.UUID, slug string, raw 
 		if asset == nil {
 			return nil, nil
 		}
-		stored, err := s.testAssetStore(actor, slug, Asset{Text: asset.Text, FileID: asset.FileID})
+		if err := asset.present(); err != nil {
+			return nil, ErrInvalidInput
+		}
+		text := ""
+		if asset.Text != nil {
+			text = *asset.Text
+		}
+		stored, err := s.testAssetStore(actor, slug, Asset{Text: text, FileID: asset.FileID, ForceObject: asset.Text != nil && text == ""})
 		if err != nil {
 			return nil, err
 		}

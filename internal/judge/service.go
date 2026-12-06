@@ -1462,7 +1462,11 @@ func (m *materializer) text(ctx context.Context, content, kind, contentType stri
 
 // judgeAsset adapts the typed problem-side asset onto the materializer.
 func (m *materializer) judgeAsset(ctx context.Context, asset problem.JudgeAsset, kind, contentType string) (string, error) {
-	return m.asset(ctx, problem.Asset{Text: asset.Text, FileID: asset.FileID}, kind, contentType)
+	text := ""
+	if asset.Text != nil {
+		text = *asset.Text
+	}
+	return m.asset(ctx, problem.Asset{Text: text, FileID: asset.FileID}, kind, contentType)
 }
 
 // asset materializes an authored asset: an uploaded file id is reused from
@@ -1808,14 +1812,14 @@ func applyJobConfig(ctx context.Context, m *materializer, job *Job, config probl
 	}
 	if config.Wrap != nil {
 		wrap := &WrapConfig{}
-		if config.Wrap.Prepend.NonEmpty() {
+		if config.Wrap.Prepend != nil {
 			id, err := m.judgeAsset(ctx, *config.Wrap.Prepend, "wrap", "text/plain; charset=utf-8")
 			if err != nil {
 				return err
 			}
 			wrap.Prepend = &FileRef{FileID: id}
 		}
-		if config.Wrap.Append.NonEmpty() {
+		if config.Wrap.Append != nil {
 			id, err := m.judgeAsset(ctx, *config.Wrap.Append, "wrap", "text/plain; charset=utf-8")
 			if err != nil {
 				return err

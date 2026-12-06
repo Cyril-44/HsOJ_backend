@@ -38,7 +38,7 @@ func (s *Server) forkTemporarySubmission(w http.ResponseWriter, r *http.Request)
 	}
 	tasks := []copyTask{}
 	add := func(name string, asset problem.JudgeAsset) {
-		if asset.NonEmpty() {
+		if asset.Provided() {
 			tasks = append(tasks, copyTask{name, asset})
 		}
 	}
@@ -79,10 +79,14 @@ func (s *Server) forkTemporarySubmission(w http.ResponseWriter, r *http.Request)
 					return err
 				}
 			} else {
-				if !asset.NonEmpty() {
+				if !asset.Provided() {
 					return nil
 				}
-				record, err := s.storageService.PutNamed(ctx, storage.UserData, actor.ID, "", name, asset.Text, "text/plain")
+				content := ""
+				if asset.Text != nil {
+					content = *asset.Text
+				}
+				record, err := s.storageService.PutNamed(ctx, storage.UserData, actor.ID, "", name, content, "text/plain")
 				if err != nil {
 					return err
 				}

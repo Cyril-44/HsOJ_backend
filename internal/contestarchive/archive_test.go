@@ -22,7 +22,7 @@ func makeZIP(t *testing.T, entries []zipEntry) *bytes.Reader {
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
 	for _, entry := range entries {
-		h := &zip.FileHeader{Name: entry.name}
+		h := &zip.FileHeader{Name: entry.name, Method: zip.Deflate}
 		if entry.mode != 0 {
 			h.SetMode(entry.mode)
 		}
@@ -108,7 +108,7 @@ func TestParseRejectsSpecialEntryAndSourceLimits(t *testing.T) {
 	if !errors.Is(err, ErrInvalidArchive) || got != nil {
 		t.Fatalf("directory-named symlink accepted: %#v, %v", got, err)
 	}
-	for _, body := range []string{"", strings.Repeat("x", int(MaxSourceBytes+1))} {
+	for _, body := range []string{strings.Repeat("x", int(MaxSourceBytes+1))} {
 		got, err = parse(t, makeZIP(t, []zipEntry{{"Ada/A.cpp", body, 0}}), "A")
 		if !errors.Is(err, ErrInvalidArchive) || got != nil {
 			t.Fatalf("got %#v, %v", got, err)
@@ -116,7 +116,11 @@ func TestParseRejectsSpecialEntryAndSourceLimits(t *testing.T) {
 	}
 }
 
-func TestParseRejectsEmptyAndInvalidContestantNames(t *testing.T) {
+func TestParseAllowsEmptySourcesAndRejectsInvalidContestantNames(t *testing.T) {
+	got, err := parse(t, makeZIP(t, []zipEntry{{"Ada/A.cpp", "", 0}}), "A")
+	if err != nil || len(got) != 1 || got[0].Code != "" {
+		t.Fatalf("empty source should be preserved: %#v, %v", got, err)
+	}
 	for _, entries := range [][]zipEntry{
 		{{"README.txt", "notes", 0}},
 		{{"   /A.cpp", "x", 0}},
@@ -127,7 +131,7 @@ func TestParseRejectsEmptyAndInvalidContestantNames(t *testing.T) {
 			t.Fatalf("got %#v, %v", got, err)
 		}
 	}
-	got, err := parse(t, makeZIP(t, []zipEntry{{"Ada/A.cpp", "a", 0}, {"ada/B.cpp", "b", 0}}), "A", "B")
+	got, err = parse(t, makeZIP(t, []zipEntry{{"Ada/A.cpp", "a", 0}, {"ada/B.cpp", "b", 0}}), "A", "B")
 	if !errors.Is(err, ErrInvalidArchive) || got != nil {
 		t.Fatalf("case-ambiguous contestant names accepted: %#v, %v", got, err)
 	}
@@ -149,6 +153,31 @@ func TestParseRejectsLimitsAndNeverReturnsPartialSources(t *testing.T) {
 	}
 	if _, err = Parse(makeZIP(t, []zipEntry{{"Ada/A.cpp", "x", 0}}), MaxZIPBytes+1, []string{"A"}); !errors.Is(err, ErrInvalidArchive) {
 		t.Fatalf("expected archive size rejection, got %v", err)
+	}
+}
+
+func TestParseSkipsOversizedSourcesBeforeLayoutResolution(t *testing.T) {
+	// Exceed both the per-source and expanded-archive limits while remaining
+	// highly compressible, proving skipped sources are never expanded/budgeted.
+	oversized := strings.Repeat("x", int(MaxZIPBytes+1))
+	r := makeZIP(t, []zipEntry{
+		{"outer/Ada/A.cpp", "", 0},
+		{"different/Bob/not-a-problem.cpp", oversized, 0},
+		{"outer/Bea/A.cpp", "int main(){}", 0},
+	})
+	got, err := Parse(r, r.Size(), []string{"A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Contestant != "Ada" || got[0].Code != "" || got[1].Contestant != "Bea" {
+		t.Fatalf("kept sources or wrapper resolution are wrong: %+v", got)
+	}
+
+	noSources := makeZIP(t, []zipEntry{{"Ada/A.cpp", oversized, 0}})
+	_, err = Parse(noSources, noSources.Size(), []string{"A"})
+	var parseErr *ParseError
+	if !errors.As(err, &parseErr) || parseErr.Reason != ReasonNoSources {
+		t.Fatalf("oversized-only archive should have no judgeable sources, got %v", err)
 	}
 }
 
@@ -243,7 +272,6 @@ func TestParseErrorDetails(t *testing.T) {
 	}
 
 	assertReason("layout", makeZIP(t, []zipEntry{{"outer/Alice/unknown.cpp", "x", 0}}), ReasonInvalidLayout, "Alice/unknown.cpp")
-	assertReason("empty_source", makeZIP(t, []zipEntry{{"Alice/A.cpp", "", 0}}), ReasonEmptySource, "Alice/A.cpp")
 	assertReason("no_sources", makeZIP(t, []zipEntry{{"README.txt", "hi", 0}}), ReasonNoSources, "")
 	assertReason("duplicate", makeZIP(t, []zipEntry{{"Alice/A.cpp", "1", 0}, {"Alice/a/a.cpp", "2", 0}}), ReasonDuplicateSource, "A")
 

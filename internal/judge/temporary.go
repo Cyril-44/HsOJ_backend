@@ -97,18 +97,18 @@ func (s *Service) temporaryInputs(ctx context.Context, actor uuid.UUID, input *T
 		lower := strings.ToLower(file.Name)
 		switch {
 		case file.FileID == input.SourceFileID:
-			if lower == "checker.cpp" || lower == "interactor.cpp" || strings.HasSuffix(lower, ".in") || strings.HasSuffix(lower, ".out") || strings.HasSuffix(lower, ".ans") || strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".hpp") || object.Bytes == 0 || object.Bytes > 1<<20 {
+			if lower == "checker.cpp" || lower == "interactor.cpp" || strings.HasSuffix(lower, ".in") || strings.HasSuffix(lower, ".out") || strings.HasSuffix(lower, ".ans") || strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".hpp") || object.Bytes > 1<<20 {
 				return fail()
 			}
 			sourceFound = true
 			digests = append(digests, "source")
 		case file.Name == "checker.cpp":
-			if object.Bytes == 0 || object.Bytes > 1<<20 {
+			if object.Bytes > 1<<20 {
 				return fail()
 			}
 			config.Checker = &problem.JudgeChecker{Kind: "testlib", Source: &asset}
 		case file.Name == "interactor.cpp":
-			if input.TypeCode != "interactive" || object.Bytes == 0 || object.Bytes > 1<<20 {
+			if input.TypeCode != "interactive" || object.Bytes > 1<<20 {
 				return fail()
 			}
 			config.Interactor = &asset

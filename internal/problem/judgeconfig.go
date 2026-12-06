@@ -81,9 +81,10 @@ type JudgeWrap struct {
 	Append  *JudgeAsset `json:"append,omitempty"`
 }
 
-// JudgeAsset is authored as inline text or an uploaded file id — exactly one.
+// JudgeAsset is authored as an explicitly present text value or uploaded file
+// id — exactly one. An empty text string is a valid zero-byte asset.
 type JudgeAsset struct {
-	Text   string    `json:"text,omitempty"`
+	Text   *string   `json:"text,omitempty"`
 	FileID uuid.UUID `json:"fileId,omitempty"`
 }
 
@@ -115,7 +116,7 @@ func ParseJudgeConfig(raw map[string]any) (JudgeConfig, error) {
 	if config.Checker != nil && config.Checker.Kind != "" && config.Checker.Kind != "default" && config.Checker.Kind != "testlib" {
 		return JudgeConfig{}, errors.New("checker.kind must be default or testlib")
 	}
-	if config.Checker != nil && config.Checker.Source.NonEmpty() {
+	if config.Checker != nil && config.Checker.Source != nil {
 		config.Checker.Kind = "testlib"
 	}
 	return config, nil
@@ -126,7 +127,7 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 	if config.Checker != nil {
 		switch config.Checker.Kind {
 		case "", "default":
-			if config.Checker.Source.NonEmpty() {
+			if config.Checker.Source != nil {
 				return errors.New("checker.source is only valid with kind=testlib")
 			}
 		case "testlib":
@@ -137,7 +138,7 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 			return errors.New("checker.kind must be default or testlib")
 		}
 	}
-	if config.Interactor.NonEmpty() {
+	if config.Interactor != nil {
 		if err := config.Interactor.present(); err != nil {
 			return fmt.Errorf("interactor: %w", err)
 		}
@@ -215,21 +216,21 @@ func ValidateJudgeConfig(typeCode string, config JudgeConfig) error {
 	}
 	switch typeCode {
 	case "traditional", "output_only":
-		if config.Interactor.NonEmpty() || config.Communication != nil {
+		if config.Interactor != nil || config.Communication != nil {
 			return errors.New("interactor and communication are only valid for interactive/communication problems")
 		}
 		if typeCode == "output_only" && (len(config.Headers) > 0 || config.Wrap != nil) {
 			return errors.New("output-only problems are not compiled: headers and wrap are not supported")
 		}
 	case "interactive":
-		if !config.Interactor.NonEmpty() {
+		if config.Interactor == nil {
 			return errors.New("interactive problems require an interactor")
 		}
 		if config.Communication != nil {
 			return errors.New("communication is only valid for communication problems")
 		}
 	case "communication":
-		if !config.Interactor.NonEmpty() {
+		if config.Interactor == nil {
 			return errors.New("communication problems require an interactor")
 		}
 		if config.Communication == nil {
@@ -276,19 +277,18 @@ func (a *JudgeAsset) present() error {
 	if a == nil {
 		return errors.New("asset is required")
 	}
-	if (strings.TrimSpace(a.Text) != "") == (a.FileID != uuid.Nil) {
+	if (a.Text != nil) == (a.FileID != uuid.Nil) {
 		return errors.New("asset must provide exactly one of text or fileId")
 	}
-	if a.FileID == uuid.Nil && len(a.Text) > maxJudgeAssetBytes {
+	if a.Text != nil && len(*a.Text) > maxJudgeAssetBytes {
 		return errors.New("asset text exceeds 1 MiB; upload a file instead")
 	}
 	return nil
 }
 
-// NonEmpty reports whether the asset carries an actual value (used for
-// optional slots where nil/zero means "not configured").
-func (a *JudgeAsset) NonEmpty() bool {
-	return a != nil && (strings.TrimSpace(a.Text) != "" || a.FileID != uuid.Nil)
+// Provided reports whether either explicitly present representation exists.
+func (a *JudgeAsset) Provided() bool {
+	return a != nil && (a.Text != nil || a.FileID != uuid.Nil)
 }
 
 // ---------------------------------------------------------------------------

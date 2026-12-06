@@ -96,13 +96,19 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	largeSources := make(map[string]string, 3)
 	random := rand.New(rand.NewSource(41827))
-	for _, name := range []string{"round/Alice/A.cpp", "round/Alice/B/B.cpp", "round/Bob/A/A.cpp"} {
-		content := make([]byte, 850<<10)
+	for _, name := range []string{"round/Alice/A.cpp"} {
+		content := make([]byte, 1<<20)
 		if _, err := random.Read(content); err != nil {
 			t.Fatal(err)
 		}
 		largeSources[name] = string(content)
 	}
+	oversized := make([]byte, (1<<20)+1)
+	if _, err := random.Read(oversized); err != nil {
+		t.Fatal(err)
+	}
+	largeSources["round/Alice/B/B.cpp"] = string(oversized)
+	largeSources["round/Bob/B/B.cpp"] = ""
 	zipBytes := contestBatchZIP(t, largeSources)
 	if len(zipBytes) <= 2<<20 {
 		t.Fatalf("large multipart regression fixture is only %d bytes", len(zipBytes))
@@ -118,7 +124,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := batchEnvelope.Data
-	if batch.ID == uuid.Nil || batch.ContestID != contest.ID || batch.TotalContestants != 2 || batch.RemainingContestants != 2 || batch.TotalSolutions != 3 || batch.RemainingSolutions != 3 || batch.TotalProblems != 2 || batch.RemainingProblems != 2 || len(batch.Logs) != 0 {
+	if batch.ID == uuid.Nil || batch.ContestID != contest.ID || batch.TotalContestants != 2 || batch.RemainingContestants != 2 || batch.TotalSolutions != 2 || batch.RemainingSolutions != 2 || batch.TotalProblems != 2 || batch.RemainingProblems != 2 || len(batch.Logs) != 0 {
 		t.Fatalf("unexpected initial batch progress: %+v", batch)
 	}
 
@@ -127,7 +133,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("created batch missing from collection: %d %s", list.Code, list.Body.String())
 	}
 	detail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), viewerToken, "")
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"remainingSolutions":3`) {
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"remainingSolutions":2`) {
 		t.Fatalf("initial progress detail: %d %s", detail.Code, detail.Body.String())
 	}
 
@@ -142,8 +148,57 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE data->>'batchId'=$1 AND data->>'batchEntryId' IS NOT NULL AND deleted_at IS NULL`, batch.ID.String()).Scan(&queuedJobs); err != nil {
 		t.Fatal(err)
 	}
-	if queuedJobs != 3 {
-		t.Fatalf("expected three durable judge jobs, got %d", queuedJobs)
+	if queuedJobs != 2 {
+		t.Fatalf("expected two durable judge jobs after skipping the oversized source, got %d", queuedJobs)
+	}
+	var emptySourceJobs int
+	emptyRows, err := s.stateStore.DB.Query(`SELECT data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL`, batch.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for emptyRows.Next() {
+		var raw []byte
+		if err := emptyRows.Scan(&raw); err != nil {
+			emptyRows.Close()
+			t.Fatal(err)
+		}
+		var payload struct {
+			Job struct {
+				Sources []struct {
+					FileID string `json:"file_id"`
+				} `json:"sources"`
+				Files []struct {
+					ID    string `json:"id"`
+					Kind  string `json:"kind"`
+					Bytes int64  `json:"bytes"`
+				} `json:"files"`
+			} `json:"job"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			emptyRows.Close()
+			t.Fatal(err)
+		}
+		if len(payload.Job.Sources) != 1 {
+			emptyRows.Close()
+			t.Fatalf("expected one source in batch job: %s", raw)
+		}
+		for _, file := range payload.Job.Files {
+			if file.ID == payload.Job.Sources[0].FileID && file.Bytes == 0 {
+				emptySourceJobs++
+				if file.Kind != "source" {
+					emptyRows.Close()
+					t.Fatalf("zero-byte source has unexpected kind %q", file.Kind)
+				}
+			}
+		}
+	}
+	if err := emptyRows.Err(); err != nil {
+		emptyRows.Close()
+		t.Fatal(err)
+	}
+	emptyRows.Close()
+	if emptySourceJobs != 1 {
+		t.Fatalf("expected one durable job with a zero-byte source FileEntry, got %d", emptySourceJobs)
 	}
 
 	// Deliver a worker-shaped accepted result through the same durable sample
@@ -180,7 +235,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	var progressed struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 2 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.NextCursor <= 0 {
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.NextCursor <= 0 {
 		t.Fatalf("batch log/progress did not advance: %d %s", detail.Code, detail.Body.String())
 	}
 	cursor := progressed.Data.NextCursor

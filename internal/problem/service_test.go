@@ -228,8 +228,8 @@ func TestTestDataSupportsAllInitialProblemTypes(t *testing.T) {
 }
 
 func TestWrapSingleSideValidation(t *testing.T) {
-	prepend := func() *JudgeAsset { return &JudgeAsset{Text: "#include \"x.h\"\n"} }
-	append := func() *JudgeAsset { return &JudgeAsset{Text: "// suffix\n"} }
+	prepend := func() *JudgeAsset { return &JudgeAsset{Text: new("#include \"x.h\"\n")} }
+	append := func() *JudgeAsset { return &JudgeAsset{Text: new("// suffix\n")} }
 	cases := []struct {
 		name    string
 		wrap    *JudgeWrap
@@ -240,9 +240,10 @@ func TestWrapSingleSideValidation(t *testing.T) {
 		{"both sides", &JudgeWrap{Prepend: prepend(), Append: append()}, false},
 		{"wrap absent", nil, false},
 		{"empty wrap object", &JudgeWrap{}, true},
-		{"explicit empty prepend", &JudgeWrap{Prepend: &JudgeAsset{}, Append: append()}, true},
-		{"explicit empty append", &JudgeWrap{Prepend: prepend(), Append: &JudgeAsset{}}, true},
-		{"empty via fileId-less asset", &JudgeWrap{Prepend: &JudgeAsset{Text: " ", FileID: uuid.Nil}}, true},
+		{"omitted prepend source", &JudgeWrap{Prepend: &JudgeAsset{}, Append: append()}, true},
+		{"omitted append source", &JudgeWrap{Prepend: prepend(), Append: &JudgeAsset{}}, true},
+		{"explicit empty prepend", &JudgeWrap{Prepend: &JudgeAsset{Text: new("")}, Append: append()}, false},
+		{"text and file id", &JudgeWrap{Prepend: &JudgeAsset{Text: new(" "), FileID: uuid.New()}, Append: append()}, true},
 	}
 	for _, tc := range cases {
 		config := JudgeConfig{Wrap: tc.wrap}
@@ -252,6 +253,42 @@ func TestWrapSingleSideValidation(t *testing.T) {
 		}
 		if !tc.wantErr && err != nil {
 			t.Fatalf("%s: expected acceptance, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestExplicitEmptyJudgeAssetIsMaterializedAndMalformedAssetsFail(t *testing.T) {
+	service := NewService()
+	owner := uuid.New()
+	fileID := uuid.New()
+	seenEmpty := false
+	service.SetTestAssetStore(func(_ uuid.UUID, _ string, asset Asset) (Asset, error) {
+		if asset.ForceObject && asset.Text == "" && asset.FileID == uuid.Nil {
+			seenEmpty = true
+			return Asset{FileID: fileID}, nil
+		}
+		return Asset{}, ErrInvalidInput
+	})
+	config := map[string]any{"checker": map[string]any{
+		"kind": "testlib", "source": map[string]any{"text": ""},
+	}}
+	created, err := service.CreateProblem(owner, problemInput("empty-checker", "traditional", config))
+	if err != nil || !seenEmpty {
+		t.Fatalf("explicit empty checker was not materialized: seen=%v err=%v", seenEmpty, err)
+	}
+	checker := created.CurrentRevision.TypeConfig["checker"].(map[string]any)
+	source := checker["source"].(map[string]any)
+	if source["fileId"] != fileID.String() {
+		t.Fatalf("stored checker did not retain object reference: %#v", source)
+	}
+
+	for name, asset := range map[string]any{
+		"omitted": map[string]any{},
+		"both":    map[string]any{"text": "", "fileId": uuid.NewString()},
+	} {
+		bad := map[string]any{"checker": map[string]any{"kind": "testlib", "source": asset}}
+		if _, err := service.CreateProblem(owner, problemInput("bad-"+name, "traditional", bad)); err != ErrInvalidInput {
+			t.Fatalf("%s asset should be rejected before storage, got %v", name, err)
 		}
 	}
 }

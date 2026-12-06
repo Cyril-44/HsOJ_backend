@@ -31,7 +31,6 @@ const (
 	ReasonTooManyEntries      = "archive_too_many_entries"
 	ReasonUnsupportedEntry    = "archive_unsupported_entry"
 	ReasonUnsafePath          = "archive_unsafe_path"
-	ReasonEmptySource         = "archive_empty_source"
 	ReasonNoSources           = "archive_no_sources"
 	ReasonInvalidLayout       = "archive_invalid_layout"
 	ReasonInvalidContestant   = "archive_invalid_contestant"
@@ -173,18 +172,18 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) ([]Source, er
 		if !mode.IsRegular() {
 			return nil, parseInvalid(ReasonUnsupportedEntry, name, nil, "unsupported entry type: %s", name)
 		}
+		isSource := strings.EqualFold(path.Ext(name), ".cpp")
+		// A source above the per-file limit is intentionally skipped without
+		// opening it. It is not part of the data budget for files we read.
+		if isSource && f.UncompressedSize64 > uint64(MaxSourceBytes) {
+			continue
+		}
 		if f.UncompressedSize64 > uint64(MaxZIPBytes) || total+int64(f.UncompressedSize64) > MaxZIPBytes {
 			return nil, parseInvalid(ReasonTooLarge, name, nil, "archive uncompressed data exceeds %d byte limit", MaxZIPBytes)
 		}
 		total += int64(f.UncompressedSize64)
-		if ignored(name) {
+		if ignored(name) || !isSource {
 			continue
-		}
-		if !strings.EqualFold(path.Ext(name), ".cpp") {
-			continue
-		}
-		if f.UncompressedSize64 == 0 || f.UncompressedSize64 > uint64(MaxSourceBytes) {
-			return nil, parseInvalid(ReasonEmptySource, name, nil, "source %s must be between 1 byte and %d bytes", name, MaxSourceBytes)
 		}
 		if len(items) >= MaxSources {
 			return nil, parseInvalid(ReasonTooManyEntries, name, nil, "archive has more than %d sources", MaxSources)
@@ -202,7 +201,7 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) ([]Source, er
 	}
 
 	if len(items) == 0 {
-		return nil, parseInvalid(ReasonNoSources, "", expectedLabels, "archive contains no C++ sources")
+		return nil, parseInvalid(ReasonNoSources, "", expectedLabels, "archive contains no eligible C++ sources")
 	}
 
 	parsed, bestUnmatched := mapArchive(items, aliasToLabel, "")

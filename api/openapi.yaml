@@ -3188,7 +3188,7 @@ paths:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
       summary: Queue a source archive for contest batch judging
-      description: Upload one ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (at most 32 MiB). Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 32 MiB total uncompressed content, excluding skipped `.cpp` entries above 1 MiB; those entries are skipped without reading their contents and count as absent submissions. Zero-byte source files are accepted and compiled. At least one usable source is required. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
@@ -3202,7 +3202,7 @@ paths:
               type: object
               required: [file]
               properties:
-                file: {type: string, format: binary, description: ZIP archive up to 32 MiB.}
+                file: {type: string, format: binary, description: A valid ZIP archive up to 32 MiB; zero-byte source entries are accepted and entries over 1 MiB are skipped.}
           application/json:
             schema:
               type: object
@@ -3213,7 +3213,7 @@ paths:
                 fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
         "202": {description: Batch queued, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
-        "400": {description: Invalid archive, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "400": {description: Invalid ZIP/archive, no usable source entries, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Contest batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "429": {description: Judge capacity is limited, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -5140,7 +5140,10 @@ paths:
         (userdata category). Supports direct HTTPS links matching the current
         server-managed import domains. ZIP entries must be regular
         files with plain names (no directories, paths or links). Each expanded
-        file <=64 MiB, total <=128 MiB, at most 1064 files. The response contains
+        file <=64 MiB, total <=128 MiB, at most 1064 files. Zero-byte uploaded
+        files are retained and may be used for auxiliary judge files; they do not
+        satisfy the required contestant source, which must contain at least one
+        byte. The response contains
         at most 1 KiB of UTF-8 preview per file; execution always uses full bytes.
         No problem, statement, cloud-drive node or catalog entry is created.
         The API allows up to 24 hours per request, shared by body receipt,
@@ -5208,7 +5211,8 @@ paths:
         Supports traditional and interactive formats only. Contestant source may
         be supplied as editor text in source or selected by sourceFileId, exclusively.
         checker.cpp, interactor.cpp and .h/.hpp headers use actor-owned uploaded
-        files. Exactly one contestant source is required; all
+        files; auxiliary code files may be zero bytes. Exactly one non-empty
+        contestant source is required; all
         other files must be recognized data or auxiliary files. Source and each
         auxiliary code file <=1 MiB, 1..500 cases, total <=128 MiB.
         .in files pair with same-stem .out or .ans; duplicate answers are invalid.
@@ -9497,7 +9501,7 @@ components:
     JudgeAsset:
       type: object
       additionalProperties: false
-      description: Exactly one nonempty inline text or immutable file UUID.
+      description: Exactly one inline text (which may be empty) or immutable file UUID. A zero-byte content object is valid; language-specific compile/runtime behavior still applies when used as code.
       properties:
         text: {type: string}
         fileId: {type: string, format: uuid}
@@ -10630,8 +10634,8 @@ components:
       properties:
         typeCode: {type: string, enum: [traditional, interactive]}
         language: {type: string, example: cpp/17}
-        source: {type: string, minLength: 1, maxLength: 1048576, description: Nonblank source text, at most 1 MiB in UTF-8; preserved in full independently of file previews.}
-        sourceFileId: {type: string, format: uuid, description: Select an owned uploaded source file instead of source text.}
+        source: {type: string, minLength: 1, maxLength: 1048576, description: Required non-empty source text, at most 1 MiB in UTF-8; preserved in full independently of file previews.}
+        sourceFileId: {type: string, format: uuid, description: Select an owned uploaded, non-empty contestant source file instead of source text.}
         timeLimitMs: {type: integer, minimum: 100, maximum: 4611686018427, default: 1000}
         memoryLimitKb: {type: integer, minimum: 1024, maximum: 8388608, default: 262144}
         files:
@@ -10770,6 +10774,8 @@ components:
         Match every required filename exactly once. Each file <=64 MiB; total
         <=128 MiB; <=1000 files. ZIP imports are expanded in the browser before
         this request; archive paths and unrelated files are rejected there.
+        Zero-byte answer files remain valid; the required filenames and file
+        count checks still apply.
       properties:
         metadata:
           type: string
@@ -10806,12 +10812,13 @@ components:
             rejects every language with unsupported_language. Submissions
             also require published testdata; drafts alone return
             testdata_unpublished.
-        source: {type: string, minLength: 1, maxLength: 1048576}
+        source: {type: string, minLength: 1, maxLength: 1048576, description: Manual source submission must contain at least one byte; empty source text is rejected.}
         partnerSource:
           type: string
           maxLength: 1048576
           description: |
-            Second program of dual-source communication submissions
+            Second program of dual-source communication submissions; when
+            required, it must contain at least one byte.
             (typeConfig.communication.mode=dual_source); required there and
             rejected for every other problem type.
         openSource:

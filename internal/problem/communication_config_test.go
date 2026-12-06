@@ -29,7 +29,7 @@ func TestCommunicationModeAssetsRemainPrivateAndValid(t *testing.T) {
 	if strings.Contains(string(projected), "private") || strings.Contains(string(projected), "interactors") {
 		t.Fatalf("private mode source leaked: %s", projected)
 	}
-	config.Communication.Interactors["unknown"] = JudgeAsset{Text: "source"}
+	config.Communication.Interactors["unknown"] = JudgeAsset{Text: new("source")}
 	if err = ValidateJudgeConfig("communication", config); err == nil {
 		t.Fatal("unknown mode accepted")
 	}

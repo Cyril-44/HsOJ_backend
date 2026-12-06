@@ -160,7 +160,7 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 	jobs := make([]queuedJob, 0, len(sources))
 	for _, source := range sources {
 		label := strings.ToUpper(strings.TrimSpace(source.Label))
-		if label == "" || strings.TrimSpace(source.Contestant) == "" || len(source.Code) == 0 {
+		if label == "" || strings.TrimSpace(source.Contestant) == "" {
 			return ContestBatchView{}, ErrInvalidSubmission
 		}
 		detail, ready := problem.PublishedDetail(source.Problem)
