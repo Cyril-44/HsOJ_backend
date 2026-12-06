@@ -325,4 +325,46 @@ func liveChatTest(t *testing.T, s *Server, owner, peer uuid.UUID, token, peerTok
 		t.Fatal("notification outbox did not drain", err, pending)
 	}
 	cancel()
+
+	// Verify SQL SSE fallback when Redis user lacks &hsoj:chat:* channel permission.
+	restrictedPassword := uuid.NewString()
+	if err = admin.Do(t.Context(), "ACL", "SETUSER", "social-no-chat", "reset", "on", ">"+restrictedPassword, "+ping", "+hello", "+client|setname", "+client|setinfo").Err(); err != nil {
+		t.Fatal(err)
+	}
+	restricted := redis.NewClient(&redis.Options{Network: "unix", Addr: socket, Username: "social-no-chat", Password: restrictedPassword})
+	defer restricted.Close()
+	s.redis = restricted
+	s.socialService.Redis = restricted
+
+	fallbackCtx, fallbackCancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer fallbackCancel()
+	fallbackReq, _ := http.NewRequestWithContext(fallbackCtx, "GET", server.URL+"/chat/events", nil)
+	fallbackReq.Header.Set("Authorization", "Bearer "+peerToken)
+	fallbackRes, err := http.DefaultClient.Do(fallbackReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackRes.Body.Close()
+	if fallbackRes.StatusCode != 200 {
+		t.Fatalf("expected SQL fallback 200 on NOPERM, got %d", fallbackRes.StatusCode)
+	}
+	fallbackScan := bufio.NewScanner(fallbackRes.Body)
+	for fallbackScan.Scan() {
+		if strings.Contains(fallbackScan.Text(), `"sync":true`) {
+			break
+		}
+	}
+	if _, err = s.socialService.Send(fallbackCtx, owner, peer, uuid.New(), "**fallback live**"); err != nil {
+		t.Fatal(err)
+	}
+	fallbackFound := false
+	for fallbackScan.Scan() {
+		if strings.Contains(fallbackScan.Text(), conversation.String()) {
+			fallbackFound = true
+			break
+		}
+	}
+	if !fallbackFound {
+		t.Fatal("missing SQL fallback live notification", fallbackScan.Err())
+	}
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -269,6 +270,11 @@ func (s *Server) chatEvents(w http.ResponseWriter, r *http.Request) {
 	_, err := subscription.Receive(ready)
 	cancel()
 	if err != nil {
+		if social.IsChannelPermissionError(err) {
+			_ = subscription.Close()
+			s.chatEventsSQLFallback(w, r, actor.ID)
+			return
+		}
 		httpx.Fail(w, r, 503, "live_unavailable", "live notifications are unavailable", nil)
 		return
 	}
@@ -304,6 +310,61 @@ func (s *Server) chatEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			writeEvent(w, flusher, "chat.changed", map[string]string{"notice": message.Payload})
+		}
+	}
+}
+
+func (s *Server) chatEventsSQLFallback(w http.ResponseWriter, r *http.Request, actorID uuid.UUID) {
+	initCtx, initCancel := context.WithTimeout(r.Context(), 3*time.Second)
+	known, err := s.socialService.ConversationSequences(initCtx, actorID)
+	initCancel()
+	if err != nil {
+		httpx.Fail(w, r, 503, "live_unavailable", "live notifications are unavailable", nil)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	writeEvent(w, flusher, "chat.sync", map[string]bool{"sync": true})
+	poll := time.NewTicker(time.Second)
+	defer poll.Stop()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	lifetime := time.NewTimer(5 * time.Minute)
+	defer lifetime.Stop()
+	controller := http.NewResponseController(w)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-lifetime.C:
+			return
+		case <-heartbeat.C:
+			if !s.auth.IsActiveUser(actorID) {
+				return
+			}
+			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			writeEvent(w, flusher, "chat.ping", map[string]bool{"ping": true})
+		case <-poll.C:
+			pollCtx, pollCancel := context.WithTimeout(r.Context(), 2*time.Second)
+			current, pollErr := s.socialService.ConversationSequences(pollCtx, actorID)
+			pollCancel()
+			if pollErr != nil {
+				continue
+			}
+			for convID, seq := range current {
+				if seq <= known[convID] {
+					continue
+				}
+				known[convID] = seq
+				payload, _ := json.Marshal(map[string]any{"conversationId": convID, "sequence": seq})
+				_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				writeEvent(w, flusher, "chat.changed", map[string]string{"notice": string(payload)})
+			}
 		}
 	}
 }

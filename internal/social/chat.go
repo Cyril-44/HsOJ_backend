@@ -158,6 +158,32 @@ func (s *Service) Messages(ctx context.Context, actor, id uuid.UUID, before int6
 	return out, rows.Err()
 }
 
+// IsChannelPermissionError reports whether Redis rejected a Pub/Sub command due
+// to missing channel ACL permissions (NOPERM).
+func IsChannelPermissionError(err error) bool {
+	return err != nil && strings.Contains(strings.ToUpper(err.Error()), "NOPERM")
+}
+
+// ConversationSequences returns the current last_sequence for every conversation
+// involving actor, using the low_user_id and high_user_id indexes directly.
+func (s *Service) ConversationSequences(ctx context.Context, actor uuid.UUID) (map[uuid.UUID]int64, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,last_sequence FROM community.chat_conversations WHERE low_user_id=$1 UNION ALL SELECT id,last_sequence FROM community.chat_conversations WHERE high_user_id=$1`, actor)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[uuid.UUID]int64)
+	for rows.Next() {
+		var id uuid.UUID
+		var seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return nil, err
+		}
+		out[id] = seq
+	}
+	return out, rows.Err()
+}
+
 // A transactional outbox closes the database-commit/publish gap. Notifications
 // may repeat; clients reconcile immutable sequence numbers against SQL history.
 func (s *Service) Dispatch(ctx context.Context) error {
@@ -210,16 +236,38 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	noPermActive := false
+	var nextNoPermRetry time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			operation, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if err := s.Dispatch(operation); err != nil && ctx.Err() == nil {
-				slog.Warn("chat notifications deferred; SQL messages retained", "error", err)
+		case now := <-ticker.C:
+			if noPermActive && now.Before(nextNoPermRetry) {
+				continue
 			}
+			operation, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err := s.Dispatch(operation)
 			cancel()
+			if err == nil {
+				if noPermActive {
+					noPermActive = false
+					slog.Info("chat Redis pub/sub channel permission restored")
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if IsChannelPermissionError(err) {
+				if !noPermActive {
+					noPermActive = true
+					slog.Warn("chat Redis pub/sub channel permission missing (&hsoj:chat:*); using SQL SSE fallback until Redis ACL is updated", "error", err)
+				}
+				nextNoPermRetry = now.Add(60 * time.Second)
+				continue
+			}
+			slog.Warn("chat notifications deferred; SQL messages retained", "error", err)
 		}
 	}
 }
