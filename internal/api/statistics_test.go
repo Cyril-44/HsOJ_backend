@@ -48,25 +48,37 @@ func seedProblemWithPublishedTestdata(t *testing.T, s *Server, owner uuid.UUID, 
 	if _, err := publishStatement(s.problemService, owner, slug, created.CurrentRevision.ID, "publish statement"); err != nil {
 		t.Fatal(err)
 	}
-	return publishTestdataFixture(t, s, owner, slug, "traditional", []problem.DraftGroup{{
-		Name:        "samples",
-		ScoringType: "sum",
-		Score:       100,
-		Cases: []problem.DraftCase{{
-			Type:           "traditional",
-			Input:          problem.Asset{Text: "1"},
-			ExpectedOutput: problem.Asset{Text: "2"},
-		}},
-	}})
+	return publishTestdataFixture(t, s, owner, slug, "traditional", []problem.DraftGroup{
+		{
+			Name:        "g1",
+			ScoringType: "sum",
+			Score:       40,
+			Cases: []problem.DraftCase{{
+				Type:           "traditional",
+				Input:          problem.Asset{Text: "1"},
+				ExpectedOutput: problem.Asset{Text: "2"},
+			}},
+		},
+		{
+			Name:        "g2",
+			ScoringType: "sum",
+			Score:       60,
+			Cases: []problem.DraftCase{{
+				Type:           "traditional",
+				Input:          problem.Asset{Text: "2"},
+				ExpectedOutput: problem.Asset{Text: "3"},
+			}},
+		},
+	})
 }
 
 func submitAndJudgeForStats(
 	t *testing.T,
 	s *Server,
 	route, token, payload string,
-	caseID string,
+	caseIDs []string,
+	passCases int,
 	verdict string,
-	caseScore float64,
 	timeMS int64,
 	memoryKB int64,
 ) {
@@ -86,23 +98,32 @@ func submitAndJudgeForStats(
 	if err := json.Unmarshal(res.Body.Bytes(), &sub); err != nil {
 		t.Fatal(err)
 	}
+	cases := make([]judge.CaseResult, len(caseIDs))
+	for i, cid := range caseIDs {
+		v := "wrong_answer"
+		sc := 0.0
+		if i < passCases {
+			v = "accepted"
+			sc = 100
+		}
+		cases[i] = judge.CaseResult{
+			JobID:   sub.Data.CurrentRevision.JobID,
+			RunID:   sub.Data.CurrentRevision.RunID,
+			CaseID:  cid,
+			CaseNo:  i + 1,
+			Verdict: v,
+			Score:   sc,
+		}
+	}
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID:        sub.Data.CurrentRevision.JobID,
 		RunID:        sub.Data.CurrentRevision.RunID,
 		Attempt:      1,
 		Verdict:      verdict,
-		Score:        caseScore,
-		CaseCount:    1,
+		CaseCount:    len(caseIDs),
 		TotalTimeMS:  timeMS,
 		PeakMemoryKB: memoryKB,
-		CaseResults: []judge.CaseResult{{
-			JobID:   sub.Data.CurrentRevision.JobID,
-			RunID:   sub.Data.CurrentRevision.RunID,
-			CaseID:  caseID,
-			CaseNo:  1,
-			Verdict: verdict,
-			Score:   caseScore,
-		}},
+		CaseResults:  cases,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -111,27 +132,42 @@ func submitAndJudgeForStats(
 func TestProblemStatisticsEndpointAndIsolation(t *testing.T) {
 	s := fixServer(t)
 	owner, ownerToken := fixUser(t, s, "stats-owner@example.com")
-	_, u1Token := fixUser(t, s, "stats-u1@example.com")
-	_, u2Token := fixUser(t, s, "stats-u2@example.com")
+	u1, u1Token := fixUser(t, s, "stats-u1@example.com")
+	u2, u2Token := fixUser(t, s, "stats-u2@example.com")
 	_, strangerToken := fixUser(t, s, "stats-stranger@example.com")
 
 	slug := "stats-demo"
 	testdata := seedProblemWithPublishedTestdata(t, s, owner, slug, true)
-	caseID := testdata.Groups[0].Cases[0].ID.String()
+	caseIDs := []string{
+		testdata.Groups[0].Cases[0].ID.String(),
+		testdata.Groups[1].Cases[0].ID.String(),
+	}
 
 	if res := doJSON(t, s, http.MethodGet, "/problems/"+slug+"/statistics", ownerToken, ""); res.Code != http.StatusOK {
 		t.Fatalf("empty stats GET=%d %s", res.Code, res.Body.String())
 	}
 
-	// u1 submits 40 in python/3, then 100 in cpp/17.
-	submitAndJudgeForStats(t, s, "/submissions", u1Token, `{"problemSlug":"stats-demo","language":"python/3","source":"print(1)"}`, caseID, "Wrong Answer", 40, 120, 4096)
-	submitAndJudgeForStats(t, s, "/submissions", u1Token, `{"problemSlug":"stats-demo","language":"cpp/17","source":"int main(){}"}`, caseID, "Accepted", 100, 20, 2048)
-	// u2 submits 0 in cpp/17.
-	submitAndJudgeForStats(t, s, "/submissions", u2Token, `{"problemSlug":"stats-demo","language":"cpp/17","source":"int main(){}"}`, caseID, "Wrong Answer", 0, 5, 512)
+	// u1 submits 40 (1/2 cases) in python/3, then 100 (2/2 cases) in cpp/17.
+	submitAndJudgeForStats(t, s, "/submissions", u1Token, `{"problemSlug":"stats-demo","language":"python/3","source":"print(1)"}`, caseIDs, 1, "wrong_answer", 120, 4096)
+	submitAndJudgeForStats(t, s, "/submissions", u1Token, `{"problemSlug":"stats-demo","language":"cpp/17","source":"int main(){}"}`, caseIDs, 2, "accepted", 20, 2048)
+	// u2 submits 0 (0/2 cases) in cpp/17.
+	submitAndJudgeForStats(t, s, "/submissions", u2Token, `{"problemSlug":"stats-demo","language":"cpp/17","source":"int main(){}"}`, caseIDs, 0, "wrong_answer", 5, 512)
 
 	// Contest submission must NOT leak into standalone problem statistics.
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{
+		Name: "Iso Team", IsPublic: true, JoinType: teamModel.JoinOpen,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []uuid.UUID{u1, u2} {
+		if _, err := s.teamService.JoinByUUID(uid, team.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	now := time.Now().UTC()
 	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
+		TeamID:   team.ID,
 		Name:     "Isolated Contest",
 		StartsAt: now.Add(-time.Hour),
 		EndsAt:   now.Add(time.Hour),
@@ -141,7 +177,7 @@ func TestProblemStatisticsEndpointAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitAndJudgeForStats(t, s, "/contests/"+contest.ID.String()+"/submit", u2Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, caseID, "Accepted", 100, 10, 1024)
+	submitAndJudgeForStats(t, s, "/contests/"+contest.ID.String()+"/submit", u2Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, caseIDs, 2, "accepted", 10, 1024)
 
 	// Private problem rejects unauthorized caller with 404.
 	privateSlug := "stats-private"
@@ -193,17 +229,30 @@ func TestProblemStatisticsEndpointAndIsolation(t *testing.T) {
 func TestContestStatisticsOfficialPrefixSuffixAndVisibility(t *testing.T) {
 	s := fixServer(t)
 	owner, ownerToken := fixUser(t, s, "cstats-owner@example.com")
-	_, u1Token := fixUser(t, s, "cstats-u1@example.com")
-	_, u2Token := fixUser(t, s, "cstats-u2@example.com")
-	_, u3Token := fixUser(t, s, "cstats-u3@example.com")
+	u1, u1Token := fixUser(t, s, "cstats-u1@example.com")
+	u2, u2Token := fixUser(t, s, "cstats-u2@example.com")
+	u3, u3Token := fixUser(t, s, "cstats-u3@example.com")
+
+	team, err := s.teamService.CreateTeam(owner, teamModel.TeamInput{
+		Name: "Stats Team", IsPublic: true, JoinType: teamModel.JoinOpen,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []uuid.UUID{u1, u2, u3} {
+		if _, err := s.teamService.JoinByUUID(uid, team.ID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	td1 := seedProblemWithPublishedTestdata(t, s, owner, "cstats-p1", true)
 	td2 := seedProblemWithPublishedTestdata(t, s, owner, "cstats-p2", true)
-	c1 := td1.Groups[0].Cases[0].ID.String()
-	c2 := td2.Groups[0].Cases[0].ID.String()
+	c1 := []string{td1.Groups[0].Cases[0].ID.String(), td1.Groups[1].Cases[0].ID.String()}
+	c2 := []string{td2.Groups[0].Cases[0].ID.String(), td2.Groups[1].Cases[0].ID.String()}
 
 	now := time.Now().UTC()
 	contest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
+		TeamID:   team.ID,
 		Name:     "Stats Open Contest",
 		StartsAt: now.Add(-time.Hour),
 		EndsAt:   now.Add(time.Hour),
@@ -217,14 +266,14 @@ func TestContestStatisticsOfficialPrefixSuffixAndVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseRoute := "/contests/" + contest.ID.String() + "/submit"
-	// u1: 100 + 50 = 150
+	// u1: 100 + 40 = 140
 	// u2: 100 + 100 = 200
-	// u3: 50 + 0 = 50
-	submitAndJudgeForStats(t, s, baseRoute, u1Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, c1, "Accepted", 100, 15, 1024)
-	submitAndJudgeForStats(t, s, baseRoute, u1Token, `{"problemLabel":"B","language":"python/3","source":"print(1)"}`, c2, "Wrong Answer", 50, 15, 1024)
-	submitAndJudgeForStats(t, s, baseRoute, u2Token, `{"problemLabel":"A","language":"cpp/20","source":"int main(){}"}`, c1, "Accepted", 100, 15, 1024)
-	submitAndJudgeForStats(t, s, baseRoute, u2Token, `{"problemLabel":"B","language":"cpp/20","source":"int main(){}"}`, c2, "Accepted", 100, 15, 1024)
-	submitAndJudgeForStats(t, s, baseRoute, u3Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, c1, "Wrong Answer", 50, 15, 1024)
+	// u3: 40 + 0 = 40
+	submitAndJudgeForStats(t, s, baseRoute, u1Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, c1, 2, "accepted", 15, 1024)
+	submitAndJudgeForStats(t, s, baseRoute, u1Token, `{"problemLabel":"B","language":"python/3","source":"print(1)"}`, c2, 1, "wrong_answer", 15, 1024)
+	submitAndJudgeForStats(t, s, baseRoute, u2Token, `{"problemLabel":"A","language":"cpp/20","source":"int main(){}"}`, c1, 2, "accepted", 15, 1024)
+	submitAndJudgeForStats(t, s, baseRoute, u2Token, `{"problemLabel":"B","language":"cpp/20","source":"int main(){}"}`, c2, 2, "accepted", 15, 1024)
+	submitAndJudgeForStats(t, s, baseRoute, u3Token, `{"problemLabel":"A","language":"cpp/17","source":"int main(){}"}`, c1, 1, "wrong_answer", 15, 1024)
 
 	res := doJSON(t, s, http.MethodGet, "/contests/"+contest.ID.String()+"/statistics", ownerToken, "")
 	if res.Code != http.StatusOK {
@@ -240,16 +289,16 @@ func TestContestStatisticsOfficialPrefixSuffixAndVisibility(t *testing.T) {
 	if st.Source != "official" || st.Summary.ContestantCount != 3 || st.Summary.MaxTotalScore != 200 {
 		t.Fatalf("summary=%+v source=%s", st.Summary, st.Source)
 	}
-	if st.Summary.HighestScore != 200 || st.Summary.LowestScore != 50 || st.Summary.MedianScore != 150 {
+	if st.Summary.HighestScore != 200 || st.Summary.LowestScore != 40 || st.Summary.MedianScore != 140 {
 		t.Fatalf("stats scores=%+v", st.Summary)
 	}
 	if len(st.TotalPrefixSuffix) != 3 {
 		t.Fatalf("totalPrefixSuffix=%+v", st.TotalPrefixSuffix)
 	}
-	if st.TotalPrefixSuffix[0].Score != 50 || st.TotalPrefixSuffix[0].PrefixCount != 1 || st.TotalPrefixSuffix[0].SuffixCount != 3 {
+	if st.TotalPrefixSuffix[0].Score != 40 || st.TotalPrefixSuffix[0].PrefixCount != 1 || st.TotalPrefixSuffix[0].SuffixCount != 3 {
 		t.Fatalf("pt0=%+v", st.TotalPrefixSuffix[0])
 	}
-	if st.TotalPrefixSuffix[1].Score != 150 || st.TotalPrefixSuffix[1].PrefixCount != 2 || st.TotalPrefixSuffix[1].SuffixCount != 2 {
+	if st.TotalPrefixSuffix[1].Score != 140 || st.TotalPrefixSuffix[1].PrefixCount != 2 || st.TotalPrefixSuffix[1].SuffixCount != 2 {
 		t.Fatalf("pt1=%+v", st.TotalPrefixSuffix[1])
 	}
 	if st.TotalPrefixSuffix[2].Score != 200 || st.TotalPrefixSuffix[2].PrefixCount != 3 || st.TotalPrefixSuffix[2].SuffixCount != 1 {
@@ -269,6 +318,7 @@ func TestContestStatisticsOfficialPrefixSuffixAndVisibility(t *testing.T) {
 
 	// CSP contest in progress hides statistics from regular participant with 403 scoreboard_hidden, while manager still sees them.
 	csp, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
+		TeamID:   team.ID,
 		Name:     "Stats CSP",
 		StartsAt: now.Add(-time.Hour),
 		EndsAt:   now.Add(time.Hour),
