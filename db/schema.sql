@@ -149,7 +149,7 @@ ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS revision_no bigint NOT NULL 
 ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS tree_format_version smallint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS storage.files (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
- category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file')),
+ category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file','judge_artifact')),
  owner_id uuid REFERENCES auth.users(id) ON DELETE RESTRICT, problem_slug text NOT NULL DEFAULT '',
  path text NOT NULL DEFAULT '', object_key text NOT NULL CHECK(object_key=id::text),
  content_type text NOT NULL DEFAULT 'application/octet-stream',

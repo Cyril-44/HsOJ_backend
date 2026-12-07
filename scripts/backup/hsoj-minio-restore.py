@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sqlite3
 import subprocess
 import sys
@@ -59,17 +61,22 @@ def list_existing_objects(s3_client, bucket: str) -> Dict[str, int]:
     return existing
 
 
-def load_available_minio_targets(clients: List[AlistClient]) -> List[Tuple[AlistClient, Dict[str, Any]]]:
+def load_available_minio_targets(clients: List[AlistClient], namespace: str = "minio") -> List[Tuple[AlistClient, Dict[str, Any]]]:
     available: List[Tuple[AlistClient, Dict[str, Any]]] = []
+    if not namespace or namespace.startswith("/") or namespace.endswith("/") or "\\" in namespace:
+        raise ValueError("--namespace must be a relative slash-separated path")
+    namespace_parts = namespace.split("/")
+    if any(not part or part in (".", "..") for part in namespace_parts):
+        raise ValueError("--namespace cannot contain empty, '.' or '..' path segments")
     for client in clients:
         try:
-            idx = client.download_json(client.remote("minio", "index.json"), default=None)
+            idx = client.download_json(client.remote(*namespace_parts, "index.json"), default=None)
             if idx and isinstance(idx, dict) and (idx.get("manifest_db") or {}).get("remote_path"):
                 available.append((client, idx))
             else:
-                LOG.warning("[%s] No valid minio/index.json found.", client.base_path)
+                LOG.warning("[%s] No valid %s/index.json found.", client.base_path, namespace)
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("[%s] Failed querying minio/index.json: %s", client.base_path, exc)
+            LOG.warning("[%s] Failed querying %s/index.json: %s", client.base_path, namespace, exc)
     return available
 
 
@@ -115,6 +122,7 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="HsOJ MinIO restore tool from multi-target Alist")
     ap.add_argument("--env-file", default=DEFAULT_ENV_FILE)
     ap.add_argument("--alist-path", default="", help="Optional specific Alist base path to restore from")
+    ap.add_argument("--namespace", default="minio", help="Alist namespace root (default: minio)")
     ap.add_argument("--list", action="store_true", help="List available backup runs from Alist index.json")
     ap.add_argument("--target-bucket", default="", help="Destination MinIO bucket")
     ap.add_argument("--prefix", default="", help="Optional object key prefix filter")
@@ -131,7 +139,11 @@ def main() -> int:
         LOG.error("Alist is not configured in %s", args.env_file)
         return 1
 
-    available = load_available_minio_targets(clients)
+    try:
+        available = load_available_minio_targets(clients, args.namespace)
+    except ValueError as exc:
+        LOG.error("%s", exc)
+        return 2
     if not available:
         LOG.error("No valid MinIO backups found across %d Alist target(s).", len(clients))
         return 1
@@ -146,8 +158,17 @@ def main() -> int:
                 )
         return 0
 
+    buckets = {str(idx.get("bucket") or "") for _, idx in available}
+    if len(buckets) != 1 or not next(iter(buckets)):
+        LOG.error("Backup indexes in namespace %r disagree on bucket: %s", args.namespace, sorted(buckets))
+        return 1
+    source_bucket = next(iter(buckets))
     minio_cfg = load_minio_config(env)
-    target_bucket = args.target_bucket or str(minio_cfg["bucket"])
+    default_bucket = str(minio_cfg["bucket"]) if args.namespace == "minio" else source_bucket
+    if args.namespace == "minio" and not args.target_bucket and source_bucket != default_bucket:
+        LOG.error("Main namespace backup index bucket %r does not match configured MinIO bucket %r", source_bucket, default_bucket)
+        return 1
+    target_bucket = args.target_bucket or default_bucket
 
     with tempfile.TemporaryDirectory(prefix="hsoj-minio-restore-") as tmpdir:
         tmp = Path(tmpdir)
@@ -240,6 +261,12 @@ def main() -> int:
 
             wanted_arcnames = {f"objects/{k.lstrip('/')}": (k, meta) for k, meta in obj_map.items()}
             with tarfile.open(pack_tar, "r") as tf:
+                object_metadata: Dict[str, Dict[str, Any]] = {}
+                metadata_member = tf.extractfile("metadata.jsonl")
+                if metadata_member is not None:
+                    for line in metadata_member:
+                        entry = json.loads(line)
+                        object_metadata[str(entry.get("key") or "")] = entry
                 for member in tf:
                     if not member.isfile() or member.name not in wanted_arcnames:
                         continue
@@ -248,12 +275,24 @@ def main() -> int:
                     if fh is None:
                         continue
                     try:
-                        s3.upload_fileobj(
-                            fh,
-                            target_bucket,
-                            key,
-                            ExtraArgs={"ContentType": content_type},
-                        )
+                        with tempfile.NamedTemporaryFile(prefix="hsoj-restore-object-") as obj_file:
+                            digest = hashlib.sha256()
+                            while chunk := fh.read(1024 * 1024):
+                                digest.update(chunk)
+                                obj_file.write(chunk)
+                            obj_file.flush()
+                            entry = object_metadata.get(key)
+                            if entry:
+                                if digest.hexdigest() != entry.get("sha256"):
+                                    raise RuntimeError(f"SHA256 mismatch for restored object {key}")
+                                metadata = entry.get("user_metadata") or {}
+                            else:
+                                metadata = {}
+                            obj_file.seek(0)
+                            extra_args = {"ContentType": content_type}
+                            if metadata:
+                                extra_args["Metadata"] = metadata
+                            s3.upload_fileobj(obj_file, target_bucket, key, ExtraArgs=extra_args)
                     finally:
                         fh.close()
                     restored += 1

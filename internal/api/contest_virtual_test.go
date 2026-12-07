@@ -48,11 +48,11 @@ func TestVirtualContestSchedulingIsolationAndMainBankAccess(t *testing.T) {
 
 	// Ongoing contest must reject virtual creation.
 	ongoingContest, err := s.teamService.CreateContest(owner, teamModel.ContestInput{
-		Name:     "Running Contest",
-		StartsAt: time.Now().UTC().Add(-10 * time.Minute),
-		EndsAt:   time.Now().UTC().Add(50 * time.Minute),
-		Format:   teamModel.FormatFullyOpen,
-		Problems: []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}},
+		Name:                 "Running Contest",
+		StartsAt:             time.Now().UTC().Add(-10 * time.Minute),
+		EndsAt:               time.Now().UTC().Add(50 * time.Minute),
+		Format:               teamModel.FormatFullyOpen,
+		Problems:             []teamModel.ContestProblem{{Label: "A", ProblemSlug: slug, Points: 100}},
 		AuthorizedProblemIDs: contestProblemIDs(t, s, owner, slug),
 		Grants: []teamModel.ContestGrant{{
 			SubjectKind: "sitewide",
@@ -341,8 +341,10 @@ func newMemoryIdentitySourceForVirtual(users map[uuid.UUID]string) *memoryIdenti
 	return &memoryIdentitySourceForVirtual{users: users, admins: map[uuid.UUID]bool{}}
 }
 
-func (m *memoryIdentitySourceForVirtual) IsAdmin(id uuid.UUID) bool      { return m.admins[id] }
-func (m *memoryIdentitySourceForVirtual) IsActiveUser(id uuid.UUID) bool { return m.users[id] != "" || m.admins[id] }
+func (m *memoryIdentitySourceForVirtual) IsAdmin(id uuid.UUID) bool { return m.admins[id] }
+func (m *memoryIdentitySourceForVirtual) IsActiveUser(id uuid.UUID) bool {
+	return m.users[id] != "" || m.admins[id]
+}
 func (m *memoryIdentitySourceForVirtual) DisplayName(id uuid.UUID) string {
 	return m.users[id]
 }

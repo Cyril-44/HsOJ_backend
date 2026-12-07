@@ -20,10 +20,11 @@ import (
 )
 
 var (
-	ErrSubmissionNotFound  = errors.New("submission not found")
-	ErrSubmissionForbidden = errors.New("submission permission denied")
-	ErrInvalidSubmission   = errors.New("invalid submission")
-	ErrJudgeUnavailable    = errors.New("judge is unavailable")
+	ErrSubmissionNotFound       = errors.New("submission not found")
+	ErrSubmissionForbidden      = errors.New("submission permission denied")
+	ErrInvalidSubmission        = errors.New("invalid submission")
+	ErrJudgeUnavailable         = errors.New("judge is unavailable")
+	ErrInvalidArtifactReference = errors.New("invalid judge artifact reference")
 	// 细分提交校验失败原因：API 各自映射错误码，前端按码给出准确提示。
 	ErrUnsupportedLanguage       = errors.New("language not supported by this problem")
 	ErrProblemNotReady           = errors.New("problem revision is not published")
@@ -204,12 +205,14 @@ type Service struct {
 	byJob             map[uuid.UUID]uuid.UUID
 	artifacts         map[uuid.UUID]storedArtifact
 	objects           ObjectStore
+	artifactStore     ArtifactStore
 	storageInfo       *StorageEndpoint
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
 
 	subscribers   map[uuid.UUID]map[int64]subscriber
 	sampleResults map[uuid.UUID]JobResult
+	sampleJobs    map[uuid.UUID]queuedJob
 	idempotency   map[string]idempotencyRecord
 	nextSubID     int64
 }
@@ -221,6 +224,7 @@ func NewService(problems ProblemStore, identities IdentityStore) *Service {
 		artifacts:   map[uuid.UUID]storedArtifact{},
 		subscribers: map[uuid.UUID]map[int64]subscriber{},
 		idempotency: map[string]idempotencyRecord{},
+		sampleJobs:  map[uuid.UUID]queuedJob{},
 	}
 }
 
@@ -1099,6 +1103,31 @@ type ObjectStore interface {
 	Get(ctx context.Context, fileID string) (string, error)
 }
 
+// JudgeArtifactScope pins an uploaded result object to one immutable run.
+// CaseID is empty only for compileOutput.
+type JudgeArtifactScope struct {
+	JobID, RunID, CaseID, Kind, SHA256 string
+	Attempt                            int
+}
+
+// ArtifactStore verifies worker-uploaded object metadata and registers all
+// references in the result transaction. Implementations must not read object
+// bodies while preparing a reference.
+type ArtifactStore interface {
+	PrepareJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, size int64, scope JudgeArtifactScope) (StoredObject, error)
+	RegisterJudgeArtifacts(ctx context.Context, tx *sql.Tx, records []StoredObject) error
+}
+
+type JudgeArtifactReader interface {
+	ReadJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, scope JudgeArtifactScope, maxBytes int64) ([]byte, error)
+}
+
+func (s *Service) SetArtifactStore(store ArtifactStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.artifactStore = store
+}
+
 // SetObjectStore attaches the MinIO-backed storage service.
 func (s *Service) SetObjectStore(objects ObjectStore) {
 	s.mu.Lock()
@@ -1127,6 +1156,23 @@ func (s *Service) objectPipeline() (ObjectStore, StorageEndpoint, error) {
 }
 
 func (s *Service) ApplyResult(result JobResult) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.ApplyResultContext(ctx, result)
+}
+
+func (s *Service) ApplyResultContext(ctx context.Context, result JobResult) error {
+	finished, err := s.resultAlreadyFinished(ctx, result)
+	if err != nil {
+		return err
+	}
+	if finished {
+		return nil
+	}
+	records, err := s.prepareResultArtifacts(ctx, result)
+	if err != nil {
+		return err
+	}
 	if s.db != nil {
 		var submissionID uuid.UUID
 		err := s.runDatabase(result.JobID, uuid.Nil, true, "ApplyResult", "judge result", func(rows *Service) error {
@@ -1150,6 +1196,21 @@ func (s *Service) ApplyResult(result JobResult) error {
 			}
 			if err := rows.ApplyResult(result); err != nil {
 				return err
+			}
+			if len(records) > 0 {
+				if rows.artifactStore == nil {
+					return ErrJudgeUnavailable
+				}
+				// A problem slug may be renamed between the preflight Stat and
+				// this transaction. runDatabase projected the current slug into
+				// this pinned submission; register against that value atomically.
+				for i := range records {
+					records[i].OwnerID = stored.UserID
+					records[i].ProblemSlug = stored.ProblemSlug
+				}
+				if err := rows.artifactStore.RegisterJudgeArtifacts(ctx, rows.tx, records); err != nil {
+					return err
+				}
 			}
 			if stored.BatchID != uuid.Nil {
 				if err := syncBatchSubmissionResult(rows.tx, stored); err != nil {
@@ -1201,6 +1262,7 @@ func (s *Service) ApplyResult(result JobResult) error {
 		stored.revisions[i].TotalTimeMS = result.TotalTimeMS
 		stored.revisions[i].PeakMemoryKB = result.PeakMemoryKB
 		stored.revisions[i].CaseResults = s.caseRecordsFromResultLocked(stored.ID, stored.revisions[i].scoreMeta, result.CaseResults)
+		s.linkResultArtifactsLocked(stored.ID, result)
 		if snapshot := stored.revisions[i].scoreMeta; snapshot != nil {
 			total := snapshot.TotalMax
 			stored.revisions[i].MaxScore = &total
@@ -1229,17 +1291,11 @@ func (s *Service) ApplyResult(result JobResult) error {
 			stored.revisions[i].Score = score
 		}
 		if stored.revisions[i].VerdictCode == "compile_error" {
-			// Preference order: the worker's dedicated compile_error log,
-			// then its generic message, then the case-level report.
-			compileLog := result.CompileError
-			if compileLog == "" {
-				compileLog = result.Message
+			if result.CompileFile != nil {
+				if fileID, parseErr := uuid.Parse(result.CompileFile.ID); parseErr == nil {
+					stored.revisions[i].CompileOutput = &Artifact{FileID: fileID, Bytes: result.CompileFile.Bytes}
+				}
 			}
-			if compileLog == "" && len(result.CaseResults) > 0 {
-				compileLog = result.CaseResults[0].Message
-			}
-
-			stored.revisions[i].CompileOutput = s.storeArtifactLocked(stored.ID, compileLog)
 			if stored.revisions[i].CompilationFinishedAt == nil {
 				stored.revisions[i].CompilationFinishedAt = &now
 				stored.revisions[i].CompilationStatus = "failed"
@@ -1259,6 +1315,231 @@ func (s *Service) ApplyResult(result JobResult) error {
 	s.mu.Unlock()
 	s.publish(id, LiveEvent{Type: "submission.updated"})
 	return nil
+}
+
+func (s *Service) resultAlreadyFinished(ctx context.Context, result JobResult) (bool, error) {
+	if s.db != nil {
+		var raw []byte
+		err := s.db.QueryRowContext(ctx, `SELECT data->'revision' FROM judge.revisions WHERE data->'revision'->>'jobId'=$1 AND deleted_at IS NULL`, result.JobID).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		var revision SubmissionRevision
+		if err := json.Unmarshal(raw, &revision); err != nil {
+			return false, err
+		}
+		return revision.RunID == result.RunID && revision.FinishedAt != nil, nil
+	}
+	jobID, err := uuid.Parse(result.JobID)
+	if err != nil {
+		return false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	stored := s.items[s.byJob[jobID]]
+	if stored == nil {
+		return false, nil
+	}
+	for _, revision := range stored.revisions {
+		if revision.JobID == jobID && revision.RunID == result.RunID {
+			return revision.FinishedAt != nil, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) linkResultArtifactsLocked(submissionID uuid.UUID, result JobResult) {
+	if s.artifacts == nil {
+		s.artifacts = map[uuid.UUID]storedArtifact{}
+	}
+	link := func(ref *ArtifactRef) {
+		if ref == nil {
+			return
+		}
+		if id, err := uuid.Parse(ref.ID); err == nil {
+			s.artifacts[id] = storedArtifact{SubmissionID: submissionID}
+		}
+	}
+	link(result.CompileFile)
+	for _, item := range result.CaseResults {
+		link(item.OutputFile)
+		link(item.FeedFile)
+		link(item.StageAOutputFile)
+		link(item.StderrFile)
+		link(item.CheckerOutputFile)
+	}
+}
+
+// prepareResultArtifacts verifies every worker reference and pins its storage
+// metadata to the submission/run before the persistence transaction starts.
+func (s *Service) prepareResultArtifacts(ctx context.Context, result JobResult) ([]StoredObject, error) {
+	type refTask struct {
+		ref   *ArtifactRef
+		scope JudgeArtifactScope
+		limit int64
+	}
+	var tasks []refTask
+	if result.CompileFile != nil {
+		tasks = append(tasks, refTask{result.CompileFile, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, Kind: "compileOutput", SHA256: result.CompileFile.SHA256}, 64 << 20})
+	}
+	for _, item := range result.CaseResults {
+		for _, entry := range []struct {
+			ref   *ArtifactRef
+			kind  string
+			limit int64
+		}{
+			{item.OutputFile, "output", 512 << 20}, {item.FeedFile, "feed", 512 << 20},
+			{item.StageAOutputFile, "stageAOutput", 512 << 20}, {item.StderrFile, "stderr", 512 << 20},
+			{item.CheckerOutputFile, "checkerOutput", 512 << 20},
+		} {
+			if entry.ref != nil {
+				tasks = append(tasks, refTask{entry.ref, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: item.CaseID, Kind: entry.kind, SHA256: entry.ref.SHA256}, entry.limit})
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	for i := range tasks {
+		ref := tasks[i].ref
+		if ref.Bytes < 0 || ref.Bytes > tasks[i].limit || !sha256Pattern.MatchString(ref.SHA256) {
+			return nil, fmt.Errorf("%w: invalid %s metadata", ErrInvalidArtifactReference, tasks[i].scope.Kind)
+		}
+		id, err := uuid.Parse(ref.ID)
+		if err != nil || id.String() != strings.ToLower(ref.ID) {
+			return nil, fmt.Errorf("%w: invalid %s id", ErrInvalidArtifactReference, tasks[i].scope.Kind)
+		}
+		if _, ok := seen[ref.ID]; ok {
+			return nil, fmt.Errorf("%w: ids must be unique", ErrInvalidArtifactReference)
+		}
+		seen[ref.ID] = struct{}{}
+	}
+	if s.artifactStore == nil {
+		return nil, ErrJudgeUnavailable
+	}
+	var owner uuid.UUID
+	var slug string
+	if s.db != nil {
+		jobID, err := uuid.Parse(result.JobID)
+		if err != nil {
+			return nil, ErrInvalidSubmission
+		}
+		var queuedRaw []byte
+		err = s.db.QueryRowContext(ctx, `SELECT data FROM judge.outbox WHERE id=$1 AND deleted_at IS NULL`, jobID.String()).Scan(&queuedRaw)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrSubmissionNotFound
+			}
+			return nil, err
+		}
+		var queued queuedJob
+		if err := json.Unmarshal(queuedRaw, &queued); err != nil {
+			return nil, err
+		}
+		if queued.Sample {
+			return nil, ErrSubmissionNotFound
+		}
+		if queued.Job.RunID != result.RunID || queued.Job.Attempt != result.Attempt || !validJobResult(result, testCaseIDs(queued.Job.Tests)) {
+			return nil, fmt.Errorf("%w: result identity or case scope mismatch", ErrInvalidArtifactReference)
+		}
+		if !validArtifactKinds(queued.Job, result) {
+			return nil, fmt.Errorf("%w: result artifact kind does not match job", ErrInvalidArtifactReference)
+		}
+		owner, slug, err = s.resultArtifactOwnerSlug(ctx, result.JobID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		jobID, err := uuid.Parse(result.JobID)
+		if err != nil {
+			return nil, ErrInvalidSubmission
+		}
+		s.mu.RLock()
+		stored := s.items[s.byJob[jobID]]
+		if stored == nil {
+			s.mu.RUnlock()
+			return nil, ErrSubmissionNotFound
+		}
+		var expected []string
+		for _, rev := range stored.revisions {
+			if rev.JobID == jobID {
+				expected = append([]string(nil), rev.ExpectedCaseIDs...)
+				break
+			}
+		}
+		if !validJobResult(result, expected) {
+			s.mu.RUnlock()
+			return nil, fmt.Errorf("%w: result identity or case scope mismatch", ErrInvalidArtifactReference)
+		}
+		owner, slug = stored.UserID, stored.ProblemSlug
+		s.mu.RUnlock()
+	}
+	records := make([]StoredObject, 0, len(tasks))
+	for _, task := range tasks {
+		if (task.scope.Kind == "output" || task.scope.Kind == "feed" || task.scope.Kind == "stageAOutput") && task.ref.Bytes > 512<<20 {
+			return nil, fmt.Errorf("%w: artifact exceeds global bound", ErrInvalidArtifactReference)
+		}
+		record, err := s.artifactStore.PrepareJudgeArtifact(ctx, task.ref.ID, owner, slug, task.ref.Bytes, task.scope)
+		if err != nil {
+			return nil, err
+		}
+		if record.ID != task.ref.ID || record.Bytes != task.ref.Bytes || record.SHA256 != task.ref.SHA256 {
+			return nil, fmt.Errorf("%w: %s metadata mismatch", ErrInvalidArtifactReference, task.scope.Kind)
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+func validArtifactKinds(job Job, result JobResult) bool {
+	communicationMode := ""
+	if job.Config.Communication != nil {
+		communicationMode = job.Config.Communication.Mode
+	}
+	for _, item := range result.CaseResults {
+		if item.FeedFile != nil && job.ProblemType != "interactive" && !(job.ProblemType == "communication" && communicationMode == "single_source") {
+			return false
+		}
+		if item.StageAOutputFile != nil && !(job.ProblemType == "communication" && (communicationMode == "dual_source" || communicationMode == "shared_source")) {
+			return false
+		}
+		if item.StderrFile != nil && job.ProblemType == "output_only" {
+			return false
+		}
+	}
+	if result.CompileFile != nil && VerdictCode(result.Verdict) != "compile_error" {
+		return false
+	}
+	return true
+}
+
+func (s *Service) resultArtifactOwnerSlug(ctx context.Context, jobID string) (uuid.UUID, string, error) {
+	if s.db != nil {
+		var owner uuid.UUID
+		var slug string
+		err := s.db.QueryRowContext(ctx, `SELECT (s.data->'submission'->>'userId')::uuid,COALESCE(p.slug,NULLIF(s.data->'submission'->>'problemSlug',''),'') FROM judge.jobs j JOIN judge.submissions s ON s.id=j.parent_id AND s.deleted_at IS NULL LEFT JOIN problem.problems p ON p.id=NULLIF(s.data->'submission'->>'problemId','')::uuid WHERE j.id=$1 AND j.deleted_at IS NULL`, jobID).Scan(&owner, &slug)
+		if errors.Is(err, sql.ErrNoRows) {
+			return uuid.Nil, "", ErrSubmissionNotFound
+		}
+		return owner, slug, err
+	}
+	id, err := uuid.Parse(jobID)
+	if err != nil {
+		return uuid.Nil, "", ErrInvalidSubmission
+	}
+	s.mu.RLock()
+	stored := s.items[s.byJob[id]]
+	if stored == nil {
+		s.mu.RUnlock()
+		return uuid.Nil, "", ErrSubmissionNotFound
+	}
+	owner, slug := stored.UserID, stored.ProblemSlug
+	s.mu.RUnlock()
+	return owner, slug, nil
 }
 
 // ApplyResultMessage applies one decoded result XADD message.
@@ -1892,8 +2173,23 @@ func (s *Service) WaitSample(ctx context.Context, jobID string) (JobResult, erro
 // StoreSampleResult is wired from the results consumer for sample jobs
 // (before ApplyResult's submission lookup rejects the unknown submission).
 func (s *Service) StoreSampleResult(result JobResult) error {
+	return s.StoreSampleResultContext(context.Background(), result)
+}
+
+func (s *Service) StoreSampleResultContext(ctx context.Context, result JobResult) error {
+	stored, err := s.sampleResultAlreadyStored(ctx, result)
+	if err != nil {
+		return err
+	}
+	if stored {
+		return nil
+	}
+	records, err := s.prepareSampleResultArtifacts(ctx, result)
+	if err != nil {
+		return err
+	}
 	if s.db != nil {
-		return s.storeSQLSampleResult(result)
+		return s.storeSQLSampleResult(ctx, result, records)
 	}
 	if id, err := uuid.Parse(result.JobID); err == nil {
 		s.mu.Lock()
@@ -1906,20 +2202,208 @@ func (s *Service) StoreSampleResult(result JobResult) error {
 	return nil
 }
 
-// CaseOutputOf returns the first case's stdout (IDE runs are single-case).
-func (r JobResult) CaseOutputOf(jobID string) string {
-	if len(r.CaseResults) != 0 {
-		return r.CaseResults[0].Output
+func (s *Service) sampleResultAlreadyStored(ctx context.Context, result JobResult) (bool, error) {
+	if s.db != nil {
+		var runID string
+		err := s.db.QueryRowContext(ctx, `SELECT data->>'run_id' FROM judge.sample_results WHERE id=$1 AND deleted_at IS NULL`, result.JobID).Scan(&runID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return runID == result.RunID, nil
 	}
-	return ""
+	id, err := uuid.Parse(result.JobID)
+	if err != nil {
+		return false, nil
+	}
+	s.mu.RLock()
+	prior, exists := s.sampleResults[id]
+	s.mu.RUnlock()
+	return exists && prior.RunID == result.RunID, nil
 }
 
-// CaseStderrOf returns the first case's stderr.
-func (r JobResult) CaseStderrOf(jobID string) string {
-	if len(r.CaseResults) != 0 {
-		return r.CaseResults[0].Stderr
+func (s *Service) prepareSampleResultArtifacts(ctx context.Context, result JobResult) ([]StoredObject, error) {
+	var queued queuedJob
+	if s.db != nil {
+		var raw []byte
+		if err := s.db.QueryRowContext(ctx, `SELECT data FROM judge.outbox WHERE id=$1 AND deleted_at IS NULL`, result.JobID).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrSubmissionNotFound
+			}
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &queued); err != nil {
+			return nil, err
+		}
+	} else {
+		id, err := uuid.Parse(result.JobID)
+		if err != nil {
+			return nil, ErrInvalidSubmission
+		}
+		s.mu.RLock()
+		queued = s.sampleJobs[id]
+		s.mu.RUnlock()
+		if queued.Job.JobID == "" {
+			return nil, ErrSubmissionNotFound
+		}
 	}
-	return ""
+	if !queued.Sample {
+		return nil, ErrSubmissionNotFound
+	}
+	if queued.Job.RunID != result.RunID || queued.Job.Attempt != result.Attempt || !validJobResult(result, testCaseIDs(queued.Job.Tests)) || !validArtifactKinds(queued.Job, result) {
+		return nil, fmt.Errorf("%w: sample result identity mismatch", ErrInvalidArtifactReference)
+	}
+	tasks := sampleArtifactTasks(result, queued.Job.Limits.OutputBytes)
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	owner, slug := queued.SampleOwner, queued.SampleSlug
+	if owner == uuid.Nil {
+		return nil, fmt.Errorf("%w: sample owner metadata is missing", ErrInvalidArtifactReference)
+	}
+	if s.artifactStore == nil {
+		return nil, ErrJudgeUnavailable
+	}
+	seen := map[string]struct{}{}
+	records := make([]StoredObject, 0, len(tasks))
+	for _, task := range tasks {
+		if task.ref.Bytes < 0 || task.ref.Bytes > task.limit || !sha256Pattern.MatchString(task.ref.SHA256) {
+			return nil, fmt.Errorf("%w: invalid sample %s metadata", ErrInvalidArtifactReference, task.scope.Kind)
+		}
+		id, err := uuid.Parse(task.ref.ID)
+		if err != nil || id.String() != strings.ToLower(task.ref.ID) {
+			return nil, fmt.Errorf("%w: invalid sample artifact id", ErrInvalidArtifactReference)
+		}
+		if _, ok := seen[task.ref.ID]; ok {
+			return nil, fmt.Errorf("%w: duplicate sample artifact id", ErrInvalidArtifactReference)
+		}
+		seen[task.ref.ID] = struct{}{}
+		record, err := s.artifactStore.PrepareJudgeArtifact(ctx, task.ref.ID, owner, slug, task.ref.Bytes, task.scope)
+		if err != nil {
+			return nil, err
+		}
+		if record.ID != task.ref.ID || record.Bytes != task.ref.Bytes || record.SHA256 != task.ref.SHA256 {
+			return nil, fmt.Errorf("%w: sample artifact metadata mismatch", ErrInvalidArtifactReference)
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+type sampleArtifactTask struct {
+	ref   *ArtifactRef
+	scope JudgeArtifactScope
+	limit int64
+}
+
+func sampleArtifactTasks(result JobResult, outputLimit int64) []sampleArtifactTask {
+	if outputLimit <= 0 || outputLimit > 512<<20 {
+		outputLimit = 512 << 20
+	}
+	var tasks []sampleArtifactTask
+	if result.CompileFile != nil {
+		tasks = append(tasks, sampleArtifactTask{result.CompileFile, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, Kind: "compileOutput", SHA256: result.CompileFile.SHA256}, 64 << 20})
+	}
+	for _, item := range result.CaseResults {
+		for _, ref := range []struct {
+			file  *ArtifactRef
+			kind  string
+			limit int64
+		}{
+			{item.OutputFile, "output", outputLimit}, {item.FeedFile, "feed", outputLimit}, {item.StageAOutputFile, "stageAOutput", outputLimit},
+			{item.StderrFile, "stderr", 512 << 20}, {item.CheckerOutputFile, "checkerOutput", 512 << 20},
+		} {
+			if ref.file != nil {
+				tasks = append(tasks, sampleArtifactTask{ref.file, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: item.CaseID, Kind: ref.kind, SHA256: ref.file.SHA256}, ref.limit})
+			}
+		}
+	}
+	return tasks
+}
+
+// ReadSampleArtifact returns a bounded object body for an online IDE result.
+// An absent kind is an empty successful result, as with a clean compile.
+func (s *Service) ReadSampleArtifact(ctx context.Context, actor uuid.UUID, slug, jobID, kind string) ([]byte, error) {
+	result, err := s.WaitSample(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case "output", "stderr", "feed", "stageAOutput", "checkerOutput", "compileOutput":
+	default:
+		return nil, ErrInvalidSubmission
+	}
+	var ref *ArtifactRef
+	var caseID string
+	if kind == "compileOutput" {
+		ref = result.CompileFile
+	} else if len(result.CaseResults) > 0 {
+		c := result.CaseResults[0]
+		caseID = c.CaseID
+		switch kind {
+		case "output":
+			ref = c.OutputFile
+		case "stderr":
+			ref = c.StderrFile
+		case "feed":
+			ref = c.FeedFile
+		case "stageAOutput":
+			ref = c.StageAOutputFile
+		case "checkerOutput":
+			ref = c.CheckerOutputFile
+		}
+	}
+	var queued queuedJob
+	if s.db != nil {
+		var raw []byte
+		if err := s.db.QueryRowContext(ctx, `SELECT data FROM judge.outbox WHERE id=$1 AND deleted_at IS NULL`, jobID).Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &queued); err != nil {
+			return nil, err
+		}
+	} else {
+		id, err := uuid.Parse(jobID)
+		if err != nil {
+			return nil, ErrInvalidSubmission
+		}
+		s.mu.RLock()
+		queued = s.sampleJobs[id]
+		s.mu.RUnlock()
+	}
+	if !queued.Sample || queued.Job.RunID != result.RunID || queued.Job.Attempt != result.Attempt {
+		return nil, ErrInvalidSubmission
+	}
+	owner, storedSlug := queued.SampleOwner, queued.SampleSlug
+	if owner == uuid.Nil {
+		return nil, ErrInvalidSubmission
+	}
+	if owner != actor || strings.ToLower(strings.TrimSpace(slug)) != storedSlug {
+		return nil, ErrSubmissionForbidden
+	}
+	if ref == nil {
+		return []byte{}, nil
+	}
+	reader, ok := s.artifactStore.(JudgeArtifactReader)
+	if !ok {
+		return nil, ErrJudgeUnavailable
+	}
+	limit := int64(1 << 20)
+	if kind == "compileOutput" {
+		limit = 16 << 10
+	} else if kind == "output" || kind == "feed" || kind == "stageAOutput" {
+		limit = queued.Job.Limits.OutputBytes
+	}
+	if kind == "output" || kind == "feed" || kind == "stageAOutput" {
+		if limit <= 0 || limit > 1<<20 {
+			limit = 1 << 20
+		}
+	} else if limit <= 0 || limit > 1<<20 {
+		limit = 1 << 20
+	}
+	return reader.ReadJudgeArtifact(ctx, ref.ID, owner, storedSlug, JudgeArtifactScope{JobID: jobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: caseID, Kind: kind, SHA256: ref.SHA256}, limit)
 }
 
 // FormatTopCoderValue renders stdout in TopCoder's brace notation when it
@@ -1976,7 +2460,10 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	if s.db != nil {
 		err = s.runDatabase("__new__", req.Actor, true, "RunSample", "", func(rows *Service) error {
 			var err error
-			jobID, runID, err = rows.RunSample(ctx, req, rows.captureSampleJob)
+			jobID, runID, err = rows.RunSample(ctx, req, func(_ context.Context, job Job) error {
+				rows.pendingJobs = append(rows.pendingJobs, queuedJob{Job: job, Sample: true, SampleOwner: req.Actor, SampleSlug: req.ProblemSlug})
+				return nil
+			})
 			return err
 		})
 		return
@@ -2070,6 +2557,9 @@ func (s *Service) RunSample(ctx context.Context, req SampleRunRequest, publish J
 	if err := publish(ctx, job); err != nil {
 		return "", "", ErrJudgeUnavailable
 	}
+	s.mu.Lock()
+	s.sampleJobs[uuid.MustParse(job.JobID)] = queuedJob{Job: job, Sample: true, SampleOwner: req.Actor, SampleSlug: req.ProblemSlug}
+	s.mu.Unlock()
 	return job.JobID, job.RunID, nil
 }
 
@@ -2196,7 +2686,7 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 	if _, err := uuid.Parse(result.RunID); err != nil || result.Attempt < 1 {
 		return false
 	}
-	if len(result.Message) > 4096 || len(result.CompileError) > 16<<10 {
+	if len(result.Message) > 4096 {
 		return false
 	}
 	if !validVerdict(result.Verdict) || result.Score < 0 || result.Score > 100 ||
@@ -2216,9 +2706,6 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 			!validVerdict(item.Verdict) ||
 			item.Score < 0 || item.Score > 100 || item.TimeMS < 0 ||
 			item.WallTimeMS < 0 || item.PeakMemoryKB < 0 || item.OutputBytes < 0 || !validStageTimes(item.TimeMS, item.StageATimeMS, item.StageBTimeMS) {
-			return false
-		}
-		if len(item.Stderr) > 4096 {
 			return false
 		}
 		if len(item.CheckerMessage) > 4096 || len(item.Message) > 4096 || len(item.Sandbox) > 128 {

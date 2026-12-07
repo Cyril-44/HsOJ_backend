@@ -53,7 +53,12 @@ func TestResultConsumerRecoversPendingProgressBeforeNewMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "results", Values: map[string]any{"schema_version": "3", "message_type": kind, "payload": string(body)}}).Err(); err != nil {
+		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "results", Values: map[string]any{"schema_version": func() string {
+			if kind == MessageTypeJobResult {
+				return ResultSchemaVersion
+			}
+			return SchemaVersion
+		}(), "message_type": kind, "payload": string(body)}}).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}

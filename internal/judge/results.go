@@ -2,6 +2,7 @@ package judge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -24,23 +25,25 @@ func ensureGroup(ctx context.Context, client *redis.Client, stream, group string
 	return nil
 }
 
-type deadLetterWriter func(ctx context.Context, reason error, payload string)
+type deadLetterWriter func(ctx context.Context, reason error, payload string) error
 
 func redisDeadLetter(client *redis.Client, sourceStream string) deadLetterWriter {
-	return func(ctx context.Context, reason error, payload string) {
+	return func(ctx context.Context, reason error, payload string) error {
 		values := map[string]any{
 			"source_stream": sourceStream, "reason": reason.Error(), "payload": payload,
 		}
 		if _, err := client.XAdd(ctx, &redis.XAddArgs{Stream: DefaultDeadStream, Values: values}).Result(); err != nil {
 			slog.Error("judge dead-letter write failed", "error", err)
+			return err
 		}
+		return nil
 	}
 }
 
 // ConsumeResults ACKs only after the API has durably handled a result
 // message.  Persistence and authorization remain API responsibilities; this
-// package only owns the Redis delivery contract.  Payload is the JobResult
-// object itself (protocol v3 - no nested envelope). Progress messages share
+// package only owns the Redis delivery contract. Payload is the JobResult
+// object itself (terminal schema v4; no nested envelope). Progress messages share
 // the stream and commit before ACK. A malformed message is
 // dead-lettered and skipped so one bad message can never stop the consumer;
 // only a handler (persistence) failure stops the loop for operator action.
@@ -95,13 +98,25 @@ func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, co
 					payload, _ := message.Values["payload"].(string)
 					slog.Error("judge result decode failed; dead-lettering",
 						"messageId", message.ID, "error", err)
-					deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, err), payload)
+					if err := deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, err), payload); err != nil {
+						return err
+					}
 					if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
 						return err
 					}
 					continue
 				}
 				if deliveryErr != nil {
+					if errors.Is(deliveryErr, ErrInvalidArtifactReference) {
+						payload, _ := message.Values["payload"].(string)
+						if err := deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, deliveryErr), payload); err != nil {
+							return err
+						}
+						if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
+							return err
+						}
+						continue
+					}
 					return deliveryErr
 				}
 				if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {

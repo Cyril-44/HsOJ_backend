@@ -55,7 +55,8 @@ func (s *Service) PreviewRecord(ctx context.Context, record FileRecord) (string,
 	if limit == 0 {
 		return "", 0, false, nil
 	}
-	if s.client == nil {
+	client := s.clientFor(record)
+	if client == nil {
 		data = []byte(record.content)
 		if int64(len(data)) > limit {
 			data = data[:limit]
@@ -65,7 +66,7 @@ func (s *Service) PreviewRecord(ctx context.Context, record FileRecord) (string,
 		if err := options.SetRange(0, limit-1); err != nil {
 			return "", 0, false, err
 		}
-		object, err := s.client.GetObject(ctx, s.bucket, record.ObjectKey, options)
+		object, err := client.GetObject(ctx, s.bucketFor(record), record.ObjectKey, options)
 		if err != nil {
 			return "", 0, false, err
 		}

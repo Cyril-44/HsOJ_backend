@@ -38,6 +38,8 @@ type queuedJob struct {
 	Job         Job        `json:"job"`
 	PublishedAt *time.Time `json:"publishedAt,omitempty"`
 	Sample      bool       `json:"sample,omitempty"`
+	SampleOwner uuid.UUID  `json:"sampleOwner,omitempty"`
+	SampleSlug  string     `json:"sampleSlug,omitempty"`
 	BatchID     string     `json:"batchId,omitempty"`
 }
 
@@ -64,6 +66,7 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	next := NewService(s.problems, s.identities)
 	next.tx = u.Tx
 	next.objects = s.objects
+	next.artifactStore = s.artifactStore
 	next.storageInfo = s.storageInfo
 	next.contestVisibility = s.contestVisibility
 	next.teamAccess = s.teamAccess
@@ -348,8 +351,8 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 	return len(jobs), nil
 }
 
-func (s *Service) storeSQLSampleResult(result JobResult) error {
-	u, err := store.BeginUnit(s.db, context.Background(), true, uuid.Nil, "sample_result", "")
+func (s *Service) storeSQLSampleResult(ctx context.Context, result JobResult, records []StoredObject) error {
+	u, err := store.BeginUnit(s.db, ctx, true, uuid.Nil, "sample_result", "")
 	if err != nil {
 		return err
 	}
@@ -382,6 +385,14 @@ func (s *Service) storeSQLSampleResult(result JobResult) error {
 	}
 	if len(existing) > 0 {
 		return nil
+	}
+	if len(records) > 0 {
+		if s.artifactStore == nil {
+			return ErrJudgeUnavailable
+		}
+		if err := s.artifactStore.RegisterJudgeArtifacts(ctx, u.Tx, records); err != nil {
+			return err
+		}
 	}
 	return u.Save([]store.Row{store.NewRow("judge.sample_results", "", result.JobID, result)})
 }

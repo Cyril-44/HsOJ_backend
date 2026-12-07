@@ -15,6 +15,56 @@ import (
 	"hsoj/internal/storage"
 )
 
+// populateCompileArtifactPreviews restores the bounded compiler excerpt that
+// existing submission detail/history clients display. Full logs stay in the
+// private object store; this performs at most one 1 KiB read per revision.
+func (s *Server) populateCompileArtifactPreviews(ctx context.Context, view *judge.SubmissionView) {
+	cache := map[uuid.UUID]string{}
+	populate := func(revision *judge.SubmissionRevision) {
+		if revision == nil || revision.CompileOutput == nil || revision.CompileOutput.FileID == uuid.Nil {
+			return
+		}
+		artifact := revision.CompileOutput
+		if artifact.Preview != "" {
+			cache[artifact.FileID] = artifact.Preview
+			return
+		}
+		if preview, ok := cache[artifact.FileID]; ok {
+			artifact.Preview = preview
+			return
+		}
+		owner, problemID, slug, _, kind, recognized, err := s.judgeService.ArtifactStorageScope(artifact.FileID)
+		if err != nil || !recognized || kind != "compileOutput" || owner != view.UserID || problemID != view.ProblemID || slug != view.ProblemSlug {
+			return
+		}
+		record, err := s.storageService.PinnedRecord(ctx, artifact.FileID.String())
+		if err != nil || record.OwnerID != owner || record.ProblemSlug != slug || (record.Category != storage.JudgeArtifact && record.Category != storage.UserData) {
+			return
+		}
+		if record.Category == storage.JudgeArtifact {
+			_, err = s.storageService.PrepareJudgeArtifact(ctx, artifact.FileID, owner, slug, record.Size, storage.JudgeArtifactScope{
+				JobID: revision.JobID.String(), RunID: revision.RunID, Attempt: revision.RevisionNo,
+				Kind: "compileOutput", SHA256: record.Checksum,
+			})
+			if err != nil {
+				return
+			}
+		}
+		preview, bytes, truncated, err := s.storageService.PreviewRecord(ctx, record)
+		if err != nil {
+			return
+		}
+		artifact.Preview = preview
+		artifact.Bytes = bytes
+		artifact.Truncated = artifact.Truncated || truncated
+		cache[artifact.FileID] = preview
+	}
+	for i := range view.Revisions {
+		populate(&view.Revisions[i])
+	}
+	populate(&view.CurrentRevision)
+}
+
 type caseFilePreview struct {
 	Status       string  `json:"status"`
 	Preview      *string `json:"preview,omitempty"`
@@ -96,6 +146,13 @@ func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submi
 		}
 		if !valid {
 			value.Downloadable = false
+			return value
+		}
+		record = &saved
+	}
+	if !test && file.Inline == nil && file.Artifact.FileID != uuid.Nil {
+		saved, err := s.storageService.PinnedRecord(ctx, file.Artifact.FileID.String())
+		if err != nil || (saved.Category != storage.JudgeArtifact && saved.Category != storage.UserData) || saved.OwnerID != submission.UserID || saved.ProblemSlug != submission.ProblemSlug {
 			return value
 		}
 		record = &saved

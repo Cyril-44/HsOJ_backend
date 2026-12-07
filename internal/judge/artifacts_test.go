@@ -6,7 +6,6 @@ import (
 	"hsoj/internal/problem"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
 func TestErrorDiagnosticsAreNotCheckerArtifacts(t *testing.T) {
@@ -15,7 +14,8 @@ func TestErrorDiagnosticsAreNotCheckerArtifacts(t *testing.T) {
 			s, _, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
 			report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: verdict, CaseCount: 1, Message: "direct error", CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: verdict, Message: "case error", CheckerMessage: "must not appear as checker"}}}
 			if verdict == "compile_error" {
-				report.CompileError = "compiler details"
+				store := s.artifactStore.(*fakeObjectStore).artifacts
+				report.CompileFile = store.attach(&report, view.UserID, view.ProblemSlug, -1, "compileOutput", "compiler details")
 			}
 			if err := s.ApplyResult(report); err != nil {
 				t.Fatal(err)
@@ -29,6 +29,25 @@ func TestErrorDiagnosticsAreNotCheckerArtifacts(t *testing.T) {
 				t.Fatalf("diagnostics mixed into checker: %+v %+v", got.CurrentRevision, c)
 			}
 		})
+	}
+}
+
+func TestArtifactPreparationTransientFailureCanRetry(t *testing.T) {
+	s, _, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
+	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "accepted", Score: 100, CaseCount: 1,
+		CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100}}}
+	setCaseArtifact(s, &report, view.UserID, view.ProblemSlug, 0, "output", "exact worker bytes\n")
+	store := s.artifactStore.(*fakeObjectStore).artifacts
+	store.failNextPrepare(report.CaseResults[0].OutputFile.ID)
+	if err := s.ApplyResult(report); err == nil {
+		t.Fatal("transient artifact-store failure was accepted")
+	}
+	if err := s.ApplyResult(report); err != nil {
+		t.Fatalf("retry after transient artifact-store failure: %v", err)
+	}
+	got, err := s.View(view.UserID, view.ID)
+	if err != nil || got.CurrentRevision.CaseResults[0].Artifacts.Output == nil {
+		t.Fatalf("retried result was not applied: %+v %v", got, err)
 	}
 }
 
@@ -80,8 +99,9 @@ func TestOutputProjectionHidesRuntimeStderrEvenWithoutArtifactBundle(t *testing.
 func TestColoredCompilerLogPreservesRawBytesAndBoundedPreview(t *testing.T) {
 	s, _, view, ids := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("all", 1, "")})
 	log := "\x1b[1;31merror:\x1b[0m " + strings.Repeat("details\n", 1000)
-	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "compile_error", CaseCount: 1, CompileError: log,
+	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "compile_error", CaseCount: 1,
 		CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "compile_error", Message: "compiler failed"}}}
+	report.CompileFile = s.artifactStore.(*fakeObjectStore).artifacts.attach(&report, view.UserID, view.ProblemSlug, -1, "compileOutput", log)
 	if err := s.ApplyResult(report); err != nil {
 		t.Fatal(err)
 	}
@@ -90,18 +110,24 @@ func TestColoredCompilerLogPreservesRawBytesAndBoundedPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := got.CurrentRevision.CompileOutput
-	if artifact == nil || !strings.HasPrefix(artifact.Preview, "\x1b[1;31merror:\x1b[0m") || len(artifact.Preview) != 1024 || !artifact.Truncated {
+	if artifact == nil || artifact.Bytes != int64(len(log)) || artifact.FileID == uuid.Nil {
 		t.Fatal("compiler colour bytes or preview boundary changed")
 	}
-	full, err := s.objects.Get(context.Background(), artifact.FileID.String())
-	if err != nil || full != log {
+	full := readTestArtifact(t, s, view.UserID, view.ProblemSlug, artifact)
+	if string(full) != log {
 		t.Fatal("original compiler log was not retained")
 	}
 }
 func TestCommunicationSixArtifactsAndCapturedPrefix(t *testing.T) {
 	config := map[string]any{"interactor": map[string]any{"text": "int main(){}"}, "communication": map[string]any{"mode": "shared_source"}}
 	s, _, view, ids := scoredFixture(t, "communication", []problem.DraftGroup{typedGroup("all", 1, "", "communication")}, config)
-	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "accepted", Score: 100, CaseCount: 1, CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, StageAOutput: "A transfer", Output: "B final", Stderr: "[A] diagnostic\n[B] diagnostic", CheckerMessage: "accepted", Feed: "must not be a seventh file", StageAOutputTruncated: true}}}
+	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "accepted", Score: 100, CaseCount: 1, CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, CheckerMessage: "accepted", StageAOutputTruncated: true}}}
+	store := s.artifactStore.(*fakeObjectStore).artifacts
+	c := &report.CaseResults[0]
+	c.StageAOutputFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "stageAOutput", "A transfer")
+	c.OutputFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "output", "B final")
+	c.StderrFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "stderr", "[A] diagnostic\n[B] diagnostic")
+	c.CheckerOutputFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "checkerOutput", "accepted")
 	if err := s.ApplyResult(report); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +136,7 @@ func TestCommunicationSixArtifactsAndCapturedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := got.CurrentRevision.CaseResults[0].Artifacts
-	if a.Feed != nil || a.StageAOutput == nil || a.StageAOutput.Preview != "A transfer" || !a.StageAOutput.CaptureTruncated || a.Output == nil || a.Output.Preview != "B final" || a.Stderr == nil || a.CheckerOutput == nil {
+	if a.Feed != nil || a.StageAOutput == nil || string(readTestArtifact(t, s, view.UserID, view.ProblemSlug, a.StageAOutput)) != "A transfer" || !a.StageAOutput.CaptureTruncated || a.Output == nil || string(readTestArtifact(t, s, view.UserID, view.ProblemSlug, a.Output)) != "B final" || a.Stderr == nil || a.CheckerOutput == nil {
 		t.Fatalf("communication artifacts: %+v", a)
 	}
 	if !validJobResult(JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "uke", Message: "bad job"}, []string{ids[0][0]}) {
@@ -145,8 +171,14 @@ func TestLargeResultKeepsCompleteFilesAndIndependentPreviews(t *testing.T) {
 	output := strings.Repeat("x", 700_000) + "last byte"
 	transfer := strings.Repeat("a", 1023) + "汉" + strings.Repeat("b", 100_000)
 	report := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "accepted", Score: 100, CaseCount: 2}
+	store := s.artifactStore.(*fakeObjectStore).artifacts
 	for i, id := range ids[0] {
-		report.CaseResults = append(report.CaseResults, CaseResult{JobID: report.JobID, RunID: report.RunID, CaseID: id, CaseNo: i + 1, Verdict: "accepted", Score: 100, Output: output, StageAOutput: transfer, Stderr: strings.Repeat("e", 4000), CheckerMessage: strings.Repeat("c", 4000)})
+		report.CaseResults = append(report.CaseResults, CaseResult{JobID: report.JobID, RunID: report.RunID, CaseID: id, CaseNo: i + 1, Verdict: "accepted", Score: 100})
+		c := &report.CaseResults[i]
+		c.OutputFile = store.attach(&report, view.UserID, view.ProblemSlug, i, "output", output)
+		c.StageAOutputFile = store.attach(&report, view.UserID, view.ProblemSlug, i, "stageAOutput", transfer)
+		c.StderrFile = store.attach(&report, view.UserID, view.ProblemSlug, i, "stderr", strings.Repeat("e", 4000))
+		c.CheckerOutputFile = store.attach(&report, view.UserID, view.ProblemSlug, i, "checkerOutput", strings.Repeat("c", 4000))
 	}
 	if err := s.ApplyResult(report); err != nil {
 		t.Fatal(err)
@@ -161,16 +193,13 @@ func TestLargeResultKeepsCompleteFilesAndIndependentPreviews(t *testing.T) {
 			full     string
 		}{{c.Artifacts.Output, output}, {c.Artifacts.StageAOutput, transfer}, {c.Artifacts.Stderr, strings.Repeat("e", 4000)}, {c.Artifacts.CheckerOutput, strings.Repeat("c", 4000)}} {
 			a := pair.artifact
-			if a == nil || len(a.Preview) > 1024 || !utf8.ValidString(a.Preview) || !a.Truncated || a.CaptureTruncated || a.Bytes != int64(len(pair.full)) {
+			if a == nil || a.CaptureTruncated || a.Bytes != int64(len(pair.full)) {
 				t.Fatalf("invalid file preview: %+v", a)
 			}
-			full, err := s.objects.Get(context.Background(), a.FileID.String())
-			if err != nil || full != pair.full {
+			full := readTestArtifact(t, s, view.UserID, view.ProblemSlug, a)
+			if string(full) != pair.full {
 				t.Fatal("persisted full file was truncated")
 			}
-		}
-		if len(c.Artifacts.Output.Preview) != 1024 || len(c.Artifacts.StageAOutput.Preview) != 1023 {
-			t.Fatal("preview byte/UTF-8 boundaries differ")
 		}
 	}
 }
@@ -181,12 +210,19 @@ func TestCommunicationParticipantTimesAndSingleRunArtifacts(t *testing.T) {
 			config := map[string]any{"interactor": map[string]any{"text": "int main(){}"}, "communication": map[string]any{"mode": mode}, "scoreMax": 100}
 			service, _, view, ids := scoredFixture(t, "communication", []problem.DraftGroup{typedGroup("all", 1, "", "communication")}, config)
 			a, b := int64(10), int64(20)
-			c := CaseResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 30, Output: "reply", Feed: "prompt"}
+			c := CaseResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 30}
 			if mode == "shared_source" {
 				c.StageATimeMS, c.StageBTimeMS = &a, &b
-				c.StageAOutput = "A reply"
 			}
 			report := JobResult{JobID: c.JobID, RunID: c.RunID, Attempt: 1, Verdict: "accepted", Score: 100, TotalTimeMS: 30, CaseCount: 1, CaseResults: []CaseResult{c}}
+			store := service.artifactStore.(*fakeObjectStore).artifacts
+			ref := store.attach(&report, view.UserID, view.ProblemSlug, 0, "output", "reply")
+			report.CaseResults[0].OutputFile = ref
+			if mode == "shared_source" {
+				report.CaseResults[0].StageAOutputFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "stageAOutput", "A reply")
+			} else {
+				report.CaseResults[0].FeedFile = store.attach(&report, view.UserID, view.ProblemSlug, 0, "feed", "prompt")
+			}
 			if err := service.ApplyResult(report); err != nil {
 				t.Fatal(err)
 			}

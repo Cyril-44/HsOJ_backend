@@ -201,16 +201,20 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
 	caseID := caseIDs[0][0]
 	longOutput := strings.Repeat("x", 3000)
-	if err := service.ApplyResult(JobResult{
+	report := JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
 			CaseID: caseID, CaseNo: 1, Verdict: "wrong_answer",
-			Output: longOutput, Stderr: "boom", CheckerMessage: "output differs",
-			TimeMS: 3, PeakMemoryKB: 512, Sandbox: "isolate",
+			CheckerMessage: "output differs",
+			TimeMS:         3, PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
-	}); err != nil {
+	}
+	setCaseArtifact(service, &report, view.UserID, view.ProblemSlug, 0, "output", longOutput)
+	setCaseArtifact(service, &report, view.UserID, view.ProblemSlug, 0, "stderr", "boom")
+	setCaseArtifact(service, &report, view.UserID, view.ProblemSlug, 0, "checkerOutput", "output differs")
+	if err := service.ApplyResult(report); err != nil {
 		t.Fatal(err)
 	}
 	result, err := service.View(view.UserID, view.ID)
@@ -222,10 +226,10 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		artifacts.Stderr == nil || artifacts.CheckerOutput == nil || artifacts.Output == nil {
 		t.Fatalf("traditional artifacts incomplete: %+v", artifacts)
 	}
-	if artifacts.Output.Preview != longOutput[:1024] || !artifacts.Output.Truncated || artifacts.Output.Bytes != 3000 {
+	if artifacts.Output.Bytes != 3000 || string(readTestArtifact(t, service, view.UserID, view.ProblemSlug, artifacts.Output)) != longOutput {
 		t.Fatalf("output preview/truncation: %+v", artifacts.Output)
 	}
-	if artifacts.Stderr.Preview != "boom" || artifacts.Stderr.Truncated {
+	if string(readTestArtifact(t, service, view.UserID, view.ProblemSlug, artifacts.Stderr)) != "boom" {
 		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
 	}
 	// Input/answer expose metadata only; their content still requires the original testdata download policy.
@@ -239,37 +243,45 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 
 	// Interactive: feed + output + stderr + checkerOutput, no input/answer.
 	interactiveService, _, iview, icaseIDs := scoredFixture(t, "interactive", []problem.DraftGroup{typedGroup("g", 1, "", "interactive")}, map[string]any{"interactor": map[string]any{"text": "#include \"testlib.h\"\nint main(){}"}})
-	if err := interactiveService.ApplyResult(JobResult{
+	ireport := JobResult{
 		JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: iview.CurrentRevision.JobID.String(), RunID: iview.CurrentRevision.RunID,
 			CaseID: icaseIDs[0][0], CaseNo: 1, Verdict: "accepted",
-			Feed: "> 3 4", Output: "< 7", Stderr: "", Message: "ok",
-			TimeMS: 2, PeakMemoryKB: 256, Sandbox: "isolate",
+			Message: "ok",
+			TimeMS:  2, PeakMemoryKB: 256, Sandbox: "isolate",
 		}},
-	}); err != nil {
+	}
+	setCaseArtifact(interactiveService, &ireport, iview.UserID, iview.ProblemSlug, 0, "feed", "> 3 4")
+	setCaseArtifact(interactiveService, &ireport, iview.UserID, iview.ProblemSlug, 0, "output", "< 7")
+	setCaseArtifact(interactiveService, &ireport, iview.UserID, iview.ProblemSlug, 0, "stderr", "")
+	setCaseArtifact(interactiveService, &ireport, iview.UserID, iview.ProblemSlug, 0, "checkerOutput", "")
+	if err := interactiveService.ApplyResult(ireport); err != nil {
 		t.Fatal(err)
 	}
 	iresult, _ := interactiveService.View(iview.UserID, iview.ID)
 	iartifacts := iresult.CurrentRevision.CaseResults[0].Artifacts
-	if iartifacts.Feed == nil || iartifacts.Feed.Preview != "> 3 4" || iartifacts.Output == nil ||
+	if iartifacts.Feed == nil || string(readTestArtifact(t, interactiveService, iview.UserID, iview.ProblemSlug, iartifacts.Feed)) != "> 3 4" || iartifacts.Output == nil ||
 		iartifacts.Input != nil || iartifacts.Answer != nil {
 		t.Fatalf("interactive artifacts: %+v", iartifacts)
 	}
 
 	// Output-only: answer + output + checkerOutput, nothing else.
 	ooService, _, ooview, oocaseIDs := scoredFixture(t, "output_only", []problem.DraftGroup{typedGroup("g", 1, "", "output_only")})
-	if err := ooService.ApplyResult(JobResult{
+	ooreport := JobResult{
 		JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 1,
 		CaseResults: []CaseResult{{
 			JobID: ooview.CurrentRevision.JobID.String(), RunID: ooview.CurrentRevision.RunID,
 			CaseID: oocaseIDs[0][0], CaseNo: 1, Verdict: "accepted",
-			Output: "42\n", Message: "matched",
-			TimeMS: 0, PeakMemoryKB: 0, Sandbox: "isolate",
+			Message: "matched",
+			TimeMS:  0, PeakMemoryKB: 0, Sandbox: "isolate",
 		}},
-	}); err != nil {
+	}
+	setCaseArtifact(ooService, &ooreport, ooview.UserID, ooview.ProblemSlug, 0, "output", "42\n")
+	setCaseArtifact(ooService, &ooreport, ooview.UserID, ooview.ProblemSlug, 0, "checkerOutput", "")
+	if err := ooService.ApplyResult(ooreport); err != nil {
 		t.Fatal(err)
 	}
 	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
@@ -323,20 +335,21 @@ func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
 	// Compile errors persist the compile log artifact; the deployed worker
 	// reports it via the dedicated top-level compile_error field (dump shape).
 	compileService, _, cview, compileCases := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 1, "")})
-	if err := compileService.ApplyResult(JobResult{
+	compileReport := JobResult{
 		JobID: cview.CurrentRevision.JobID.String(), RunID: cview.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "compile_error", Score: 0, CaseCount: 1,
-		CompileError: "main.c: In function 'int main()':\nmain.c:1:1: error: expected ';' before 'return'",
 		CaseResults: []CaseResult{{
 			JobID: cview.CurrentRevision.JobID.String(), RunID: cview.CurrentRevision.RunID,
 			CaseID: compileCases[0][0], CaseNo: 1, Verdict: "compile_error", Message: "truncated case-level echo",
 		}},
-	}); err != nil {
+	}
+	setCompileArtifact(compileService, &compileReport, cview.UserID, cview.ProblemSlug, "main.c: In function 'int main()':\nmain.c:1:1: error: expected ';' before 'return'")
+	if err := compileService.ApplyResult(compileReport); err != nil {
 		t.Fatal(err)
 	}
 	cresult, _ := compileService.View(cview.UserID, cview.ID)
 	compile := cresult.CurrentRevision.CompileOutput
-	if compile == nil || !strings.Contains(compile.Preview, "error: expected ';'") || compile.FileID == uuid.Nil {
+	if compile == nil || !strings.Contains(string(readTestArtifact(t, compileService, cview.UserID, cview.ProblemSlug, compile)), "error: expected ';'") || compile.FileID == uuid.Nil {
 		t.Fatalf("compile output artifact must prefer the compile_error log: %+v", compile)
 	}
 	if cresult.CurrentRevision.VerdictCode != "compile_error" {
@@ -347,6 +360,11 @@ func TestLegacyRevisionsAndCompileOutput(t *testing.T) {
 // Acceptance 5: SSE snapshots and /result share one shape.
 func TestSSEAndResultShareShape(t *testing.T) {
 	service, _, view, caseIDs := scoredFixture(t, "traditional", []problem.DraftGroup{evenGroup("g", 2, "")})
+	events, cancel, err := service.Subscribe(view.UserID, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
 	if err := service.ApplyResult(JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "accepted", Score: 100, CaseCount: 2,
@@ -373,22 +391,7 @@ func TestSSEAndResultShareShape(t *testing.T) {
 		revision.CaseResults[0].Artifacts == nil || revision.CaseResults[0].Score != 50 {
 		t.Fatalf("result contract shape: %+v", revision)
 	}
-	events, cancel, err := service.Subscribe(view.UserID, view.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cancel()
-	// A fresh result broadcast re-enters through the same View path.
-	if err := service.ApplyResult(JobResult{
-		JobID: revision.JobID.String(), RunID: revision.RunID, Attempt: 1,
-		Verdict: "accepted", Score: 100, CaseCount: 2,
-		CaseResults: []CaseResult{
-			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][0], CaseNo: 1, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 8},
-			{JobID: revision.JobID.String(), RunID: revision.RunID, CaseID: caseIDs[0][1], CaseNo: 2, Verdict: "accepted", Score: 100, TimeMS: 1, PeakMemoryKB: 8},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// The terminal result invalidates the subscribed view exactly once.
 	select {
 	case event := <-events:
 		if event.Type != "submission.updated" {
@@ -422,6 +425,10 @@ func TestSubtaskDependencyGating(t *testing.T) {
 
 	apply := func(verdicts ...string) []SubtaskResult {
 		t.Helper()
+		runView, err := service.Create(context.Background(), SubmissionInput{Actor: view.UserID, ProblemSlug: view.ProblemSlug, Language: "python/3", SourceText: "print(2)", IdempotencyKey: uuid.NewString()}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		results := make([]CaseResult, 0, len(verdicts))
 		for gi, verdict := range verdicts {
 			percent := 0.0
@@ -429,18 +436,18 @@ func TestSubtaskDependencyGating(t *testing.T) {
 				percent = 100
 			}
 			results = append(results, CaseResult{
-				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				JobID: runView.CurrentRevision.JobID.String(), RunID: runView.CurrentRevision.RunID,
 				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Verdict: verdict, Score: percent,
 				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 			})
 		}
 		if err := service.ApplyResult(JobResult{
-			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+			JobID: runView.CurrentRevision.JobID.String(), RunID: runView.CurrentRevision.RunID, Attempt: 1,
 			Verdict: "wrong_answer", Score: 25, CaseCount: len(results), CaseResults: results,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		finished, err := service.View(view.UserID, view.ID)
+		finished, err := service.View(runView.UserID, runView.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -532,6 +539,10 @@ func TestCyclicDependencySCCGating(t *testing.T) {
 
 	apply := func(verdicts ...string) map[string]SubtaskResult {
 		t.Helper()
+		runView, err := service.Create(context.Background(), SubmissionInput{Actor: view.UserID, ProblemSlug: view.ProblemSlug, Language: "python/3", SourceText: "print(2)", IdempotencyKey: uuid.NewString()}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		results := make([]CaseResult, 0, len(verdicts))
 		for gi, verdict := range verdicts {
 			percent := 0.0
@@ -539,18 +550,18 @@ func TestCyclicDependencySCCGating(t *testing.T) {
 				percent = 100
 			}
 			results = append(results, CaseResult{
-				JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID,
+				JobID: runView.CurrentRevision.JobID.String(), RunID: runView.CurrentRevision.RunID,
 				CaseID: caseIDs[gi][0], CaseNo: gi + 1, Verdict: verdict, Score: percent,
 				TimeMS: 1, PeakMemoryKB: 8, Sandbox: "isolate",
 			})
 		}
 		if err := service.ApplyResult(JobResult{
-			JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1,
+			JobID: runView.CurrentRevision.JobID.String(), RunID: runView.CurrentRevision.RunID, Attempt: 1,
 			Verdict: "wrong_answer", Score: 0, CaseCount: len(results), CaseResults: results,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		finished, err := service.View(view.UserID, view.ID)
+		finished, err := service.View(runView.UserID, runView.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

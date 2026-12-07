@@ -69,7 +69,8 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if err = s.judgeService.ApplyProgress("800-1", event); err != nil {
 		t.Fatalf("compilation checkpoint: %v", err)
 	}
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "wrong_answer", CaseCount: 1, Score: 20, TotalTimeMS: 987, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "wrong_answer", Score: 20, TimeMS: 987, Output: "PRIVATE-OUTPUT"}}}); err != nil {
+	outputRef := seedJudgeResultArtifact(t, s, reader, slug, event.JobID, event.RunID, 1, tests.Groups[0].Cases[0].ID.String(), "output", "PRIVATE-OUTPUT")
+	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "wrong_answer", CaseCount: 1, Score: 20, TotalTimeMS: 987, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "wrong_answer", Score: 20, TimeMS: 987, OutputFile: outputRef}}}); err != nil {
 		t.Fatalf("initial judgment: %v", err)
 	}
 	// Preserve a past evaluation and create a compilation failure in the next.
@@ -77,7 +78,8 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if err != nil {
 		t.Fatalf("prepare past revision: %v", err)
 	}
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, Attempt: next.CurrentRevision.RevisionNo, Verdict: "compile_error", CaseCount: 1, CompileError: "fixture compiler error", CaseResults: []judge.CaseResult{{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error"}}}); err != nil {
+	compileRef := seedJudgeResultArtifact(t, s, reader, slug, next.CurrentRevision.JobID.String(), next.CurrentRevision.RunID, next.CurrentRevision.RevisionNo, "", "compileOutput", "fixture compiler error")
+	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, Attempt: next.CurrentRevision.RevisionNo, Verdict: "compile_error", CaseCount: 1, CompileFile: compileRef, CaseResults: []judge.CaseResult{{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error"}}}); err != nil {
 		t.Fatalf("failed rejudge: %v", err)
 	}
 	list := func(token string, want int) []judge.SubmissionView {

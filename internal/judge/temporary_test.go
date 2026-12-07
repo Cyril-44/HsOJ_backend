@@ -46,7 +46,8 @@ func TestTemporarySubmissionPinsOwnedFilesWithoutCreatingProblem(t *testing.T) {
 			t.Fatal("temporary submission entered public plaza")
 		}
 	}
-	results := JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, CaseResults: []CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Output: "2\n"}}}
+	results := JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, CaseResults: []CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted"}}}
+	setCaseArtifact(s, &results, owner, view.ProblemSlug, 0, "output", "2\n")
 	if err := s.ApplyResult(results); err != nil {
 		t.Fatal(err)
 	}

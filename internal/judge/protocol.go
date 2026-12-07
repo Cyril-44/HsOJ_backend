@@ -13,16 +13,17 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// SchemaVersion is the wire schema shared with the judge worker.  The Redis
-// message carries schema_version/message_type as XADD fields and payload is
-// the domain object itself — never a nested envelope (the worker parses the
-// payload with DisallowUnknownFields and rejects unknown fields).
+// SchemaVersion is the job/progress schema. Terminal results have their own
+// version because v4 replaces inline captures with private object references.
+// The Redis message carries schema_version/message_type as XADD fields and
+// payload is the domain object itself — never a nested envelope.
 //
 // Protocol v3 replaced the /tmp bootstrap-directory transfer with an object
 // store exchange: the job carries a table of file uuids (with object keys and
 // integrity digests) plus a storage endpoint pointer, and the worker pulls
 // the bytes itself using its own credentials.
 const SchemaVersion = "3"
+const ResultSchemaVersion = "4"
 
 const (
 	MessageTypeJob       = "judge.job"
@@ -192,7 +193,7 @@ type FileIOConfig struct {
 	Output string `json:"output"`
 }
 
-// Job is the judge.job payload (schema_version 3).  It marshals to exactly
+// Job is the judge.job payload (schema_version 3). It marshals to exactly
 // the fields below; schema_version/message_type live in the XADD fields.
 type Job struct {
 	JobID        string `json:"job_id"`
@@ -221,31 +222,39 @@ type Job struct {
 // outcome, memory arrives as peak_memory_kb, output_bytes/message are
 // informational.
 type CaseResult struct {
-	StageAOutput          string  `json:"stage_a_output,omitempty"`
-	OutputTruncated       bool    `json:"output_truncated,omitempty"`
-	FeedTruncated         bool    `json:"feed_truncated,omitempty"`
-	StageAOutputTruncated bool    `json:"stage_a_output_truncated,omitempty"`
-	JobID                 string  `json:"job_id"`
-	RunID                 string  `json:"run_id"`
-	CaseID                string  `json:"case_id"`
-	CaseNo                int     `json:"case_no"`
-	CPUId                 int     `json:"cpu_id,omitempty"`
-	Verdict               string  `json:"verdict"`
-	Score                 float64 `json:"score"`
-	StageATimeMS          *int64  `json:"stage_a_time_ms,omitempty"`
-	StageBTimeMS          *int64  `json:"stage_b_time_ms,omitempty"`
-	TimeMS                int64   `json:"time_ms"`
-	WallTimeMS            int64   `json:"wall_time_ms,omitempty"`
-	PeakMemoryKB          int64   `json:"peak_memory_kb,omitempty"`
-	OutputBytes           int64   `json:"output_bytes,omitempty"`
-	ExitCode              int     `json:"exit_code,omitempty"`
-	Input                 string  `json:"input,omitempty"`
-	Output                string  `json:"output,omitempty"`
-	Stderr                string  `json:"stderr,omitempty"`
-	CheckerMessage        string  `json:"checker_message,omitempty"`
-	Message               string  `json:"message,omitempty"`
-	Feed                  string  `json:"feed,omitempty"`
-	Sandbox               string  `json:"sandbox,omitempty"`
+	OutputFile            *ArtifactRef `json:"output_file,omitempty"`
+	FeedFile              *ArtifactRef `json:"feed_file,omitempty"`
+	StageAOutputFile      *ArtifactRef `json:"stage_a_output_file,omitempty"`
+	StderrFile            *ArtifactRef `json:"stderr_file,omitempty"`
+	CheckerOutputFile     *ArtifactRef `json:"checker_output_file,omitempty"`
+	OutputTruncated       bool         `json:"output_truncated,omitempty"`
+	FeedTruncated         bool         `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool         `json:"stage_a_output_truncated,omitempty"`
+	JobID                 string       `json:"job_id"`
+	RunID                 string       `json:"run_id"`
+	CaseID                string       `json:"case_id"`
+	CaseNo                int          `json:"case_no"`
+	CPUId                 int          `json:"cpu_id,omitempty"`
+	Verdict               string       `json:"verdict"`
+	Score                 float64      `json:"score"`
+	StageATimeMS          *int64       `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS          *int64       `json:"stage_b_time_ms,omitempty"`
+	TimeMS                int64        `json:"time_ms"`
+	WallTimeMS            int64        `json:"wall_time_ms,omitempty"`
+	PeakMemoryKB          int64        `json:"peak_memory_kb,omitempty"`
+	OutputBytes           int64        `json:"output_bytes,omitempty"`
+	ExitCode              int          `json:"exit_code,omitempty"`
+	CheckerMessage        string       `json:"checker_message,omitempty"`
+	Message               string       `json:"message,omitempty"`
+	Sandbox               string       `json:"sandbox,omitempty"`
+}
+
+// ArtifactRef identifies a worker-uploaded immutable result object. The API
+// validates the metadata and scope without loading the object body.
+type ArtifactRef struct {
+	ID     string `json:"id"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
 }
 
 type JobResult struct {
@@ -263,7 +272,7 @@ type JobResult struct {
 	Compiler     string       `json:"compiler_version,omitempty"`
 	Isolate      string       `json:"isolate_version,omitempty"`
 	Message      string       `json:"message,omitempty"`
-	CompileError string       `json:"compile_error,omitempty"`
+	CompileFile  *ArtifactRef `json:"compile_file,omitempty"`
 	Sandbox      string       `json:"sandbox,omitempty"`
 	StartedAt    *time.Time   `json:"started_at,omitempty"`
 	FinishedAt   *time.Time   `json:"finished_at,omitempty"`
@@ -545,8 +554,12 @@ func decodeStrict(raw string, target any) error {
 func streamHeaders(values map[string]any, messageType string) error {
 	version, _ := values["schema_version"].(string)
 	kind, _ := values["message_type"].(string)
-	if version != SchemaVersion || kind != messageType {
-		return fmt.Errorf("unsupported judge stream headers (want schema_version=%s message_type=%s)", SchemaVersion, messageType)
+	wantVersion := SchemaVersion
+	if messageType == MessageTypeJobResult {
+		wantVersion = ResultSchemaVersion
+	}
+	if version != wantVersion || kind != messageType {
+		return fmt.Errorf("unsupported judge stream headers (want schema_version=%s message_type=%s)", wantVersion, messageType)
 	}
 	return nil
 }
@@ -669,6 +682,6 @@ func PublishResult(ctx context.Context, client *redis.Client, stream string, res
 		return "", err
 	}
 	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
 	}}).Result()
 }

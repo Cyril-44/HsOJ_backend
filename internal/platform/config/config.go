@@ -13,23 +13,24 @@ import (
 )
 
 type Config struct {
-	AuthTrustedProxyCIDRs                                      []string
-	AppEnv, HTTPAddr, DatabaseURL, RedisURL                    string
-	HTTPPort                                                   int
-	JudgeJobsStream, JudgeResultsStream                        string
-	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey, MinIOBucket string
-	MinIOUseSSL                                                bool
-	AuditGeoIPV4Path, AuditGeoIPV6Path                         string
-	JWTAccessSecret, JWTRefreshSecret                          string
-	AccessTokenTTL, RefreshTokenTTL                            time.Duration
-	RecaptchaEnabled                                           bool
-	RecaptchaAllowedHostnames                                  []string
-	RecaptchaVerifyURL                                         string
-	RecaptchaV2SiteKey, RecaptchaV2SecretKey                   string
-	RecaptchaV3SiteKey, RecaptchaV3SecretKey                   string
-	RecaptchaProxy                                             string
-	FileImportProxy                                            string
-	RecaptchaV3MinScore                                        float64
+	AuthTrustedProxyCIDRs                                                           []string
+	AppEnv, HTTPAddr, DatabaseURL, RedisURL                                         string
+	HTTPPort                                                                        int
+	JudgeJobsStream, JudgeResultsStream                                             string
+	MinIOEndpoint, MinIOAccessKey, MinIOSecretKey, MinIOBucket, JudgeArtifactBucket string
+	JudgeArtifactAccessKey, JudgeArtifactSecretKey                                  string
+	MinIOUseSSL                                                                     bool
+	AuditGeoIPV4Path, AuditGeoIPV6Path                                              string
+	JWTAccessSecret, JWTRefreshSecret                                               string
+	AccessTokenTTL, RefreshTokenTTL                                                 time.Duration
+	RecaptchaEnabled                                                                bool
+	RecaptchaAllowedHostnames                                                       []string
+	RecaptchaVerifyURL                                                              string
+	RecaptchaV2SiteKey, RecaptchaV2SecretKey                                        string
+	RecaptchaV3SiteKey, RecaptchaV3SecretKey                                        string
+	RecaptchaProxy                                                                  string
+	FileImportProxy                                                                 string
+	RecaptchaV3MinScore                                                             float64
 }
 
 // Load applies defaults, optional YAML configuration, then environment
@@ -73,7 +74,8 @@ func defaults() Config {
 		JWTAccessSecret: "development-access-secret", JWTRefreshSecret: "development-refresh-secret",
 		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 30 * 24 * time.Hour,
 		RecaptchaVerifyURL: "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
-		MinIOBucket: "hsoj-files",
+		MinIOBucket:         "hsoj-files",
+		JudgeArtifactBucket: "hsoj-judge-artifacts",
 	}
 }
 
@@ -88,11 +90,14 @@ type fileConfig struct {
 		ResultsStream string `yaml:"results_stream"`
 	} `yaml:"judge"`
 	MinIO struct {
-		Endpoint  string `yaml:"endpoint"`
-		AccessKey string `yaml:"access_key"`
-		SecretKey string `yaml:"secret_key"`
-		Bucket    string `yaml:"bucket"`
-		UseSSL    bool   `yaml:"use_ssl"`
+		Endpoint               string `yaml:"endpoint"`
+		AccessKey              string `yaml:"access_key"`
+		SecretKey              string `yaml:"secret_key"`
+		Bucket                 string `yaml:"bucket"`
+		JudgeArtifactBucket    string `yaml:"judge_artifact_bucket"`
+		JudgeArtifactAccessKey string `yaml:"judge_artifact_access_key"`
+		JudgeArtifactSecretKey string `yaml:"judge_artifact_secret_key"`
+		UseSSL                 bool   `yaml:"use_ssl"`
 	} `yaml:"minio"`
 	Auth struct {
 		TrustedProxyCIDRs []string `yaml:"trusted_proxy_cidrs"`
@@ -157,6 +162,11 @@ func applyFile(cfg *Config, path string) error {
 	if f.MinIO.Bucket != "" {
 		cfg.MinIOBucket = f.MinIO.Bucket
 	}
+	if f.MinIO.JudgeArtifactBucket != "" {
+		cfg.JudgeArtifactBucket = f.MinIO.JudgeArtifactBucket
+	}
+	cfg.JudgeArtifactAccessKey = f.MinIO.JudgeArtifactAccessKey
+	cfg.JudgeArtifactSecretKey = f.MinIO.JudgeArtifactSecretKey
 	if f.MinIO.AccessKey != "" {
 		cfg.MinIOAccessKey = f.MinIO.AccessKey
 	}
@@ -222,6 +232,9 @@ func applyEnv(cfg *Config) {
 	cfg.JudgeResultsStream = env("JUDGE_RESULTS_STREAM", cfg.JudgeResultsStream)
 	cfg.MinIOEndpoint = env("MINIO_ENDPOINT", cfg.MinIOEndpoint)
 	cfg.MinIOBucket = env("MINIO_BUCKET", cfg.MinIOBucket)
+	cfg.JudgeArtifactBucket = env("JUDGE_ARTIFACT_BUCKET", cfg.JudgeArtifactBucket)
+	cfg.JudgeArtifactAccessKey = env("JUDGE_ARTIFACT_ACCESS_KEY", cfg.JudgeArtifactAccessKey)
+	cfg.JudgeArtifactSecretKey = env("JUDGE_ARTIFACT_SECRET_KEY", cfg.JudgeArtifactSecretKey)
 	cfg.MinIOAccessKey = env("MINIO_ACCESS_KEY", cfg.MinIOAccessKey)
 	cfg.MinIOSecretKey = env("MINIO_SECRET_KEY", cfg.MinIOSecretKey)
 	cfg.MinIOUseSSL = envBool("MINIO_USE_SSL", cfg.MinIOUseSSL)

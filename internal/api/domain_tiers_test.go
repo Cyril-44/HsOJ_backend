@@ -198,13 +198,15 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	caseID := testdata.Groups[0].Cases[0].ID.String()
+	outputRef := seedJudgeResultArtifact(t, s, ownerID, "artifact-task", created.Data.CurrentRevision.JobID, created.Data.CurrentRevision.RunID, 1, caseID, "output", "3")
+	stderrRef := seedJudgeResultArtifact(t, s, ownerID, "artifact-task", created.Data.CurrentRevision.JobID, created.Data.CurrentRevision.RunID, 1, caseID, "stderr", "note")
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID: created.Data.CurrentRevision.JobID, RunID: created.Data.CurrentRevision.RunID, Attempt: 1,
 		Verdict: "wrong_answer", Score: 0, CaseCount: 1,
 		CaseResults: []judge.CaseResult{{
 			JobID: created.Data.CurrentRevision.JobID, RunID: created.Data.CurrentRevision.RunID,
 			CaseID: caseID, CaseNo: 1, Verdict: "wrong_answer",
-			Output: "3", Stderr: "note", Message: "differs", PeakMemoryKB: 512, Sandbox: "isolate",
+			OutputFile: outputRef, StderrFile: stderrRef, Message: "differs", PeakMemoryKB: 512, Sandbox: "isolate",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -254,7 +256,7 @@ func TestArtifactDownloadEndpoints(t *testing.T) {
 		t.Fatalf("stranger input download must stay policy-gated: %d", denied.Code)
 	}
 	output := cases[0].Artifacts.Output
-	if output.Preview != "3" || output.Truncated || output.FileID == "" {
+	if output.Preview != "" || output.Truncated || output.FileID == "" {
 		t.Fatalf("output artifact: %+v", output)
 	}
 	if cases[0].Verdict != "wrong_answer" || cases[0].MaxScore == nil || *cases[0].MaxScore != 100 {

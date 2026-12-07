@@ -1,0 +1,13 @@
+[Unit]
+Description=HsOJ judge artifact MinIO backup to Alist
+After=network-online.target minio.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/cyril/HsOJ/api/scripts/backup/hsoj-minio-backup.py --env-file /etc/hsoj/artifact-backup.env --bucket hsoj-judge-artifacts --namespace minio/hsoj-judge-artifacts --manifest-db /var/lib/hsoj-backup/minio-judge-artifacts-manifest.db --lock-file /run/lock/hsoj-minio-judge-artifacts-backup.lock
+StandardOutput=journal
+StandardError=journal
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

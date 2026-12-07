@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HsOJ judge artifact MinIO backup daily at 03:45 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:45:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=hsoj-minio-artifact-backup.service
+
+[Install]
+WantedBy=timers.target

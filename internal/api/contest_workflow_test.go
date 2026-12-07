@@ -95,7 +95,8 @@ func TestContestDefaultsAndCSPHTTPProjection(t *testing.T) {
 	if v.UserID != reader || v.ContestID != contest.ID {
 		t.Fatal("contest linkage lost")
 	}
-	if err := s.judgeService.ApplyResult(judge.JobResult{JobID: v.CurrentRevision.JobID.String(), RunID: v.CurrentRevision.RunID, Attempt: 1, Verdict: "compile_error", CaseCount: 1, CompileError: "\x1b[31mcompiler information\x1b[0m", CaseResults: []judge.CaseResult{{JobID: v.CurrentRevision.JobID.String(), RunID: v.CurrentRevision.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error", Message: "compiler information"}}}); err != nil {
+	compileRef := seedJudgeResultArtifact(t, s, reader, "contest-workflow-private", v.CurrentRevision.JobID.String(), v.CurrentRevision.RunID, 1, "", "compileOutput", "compiler information")
+	if err := s.judgeService.ApplyResult(judge.JobResult{JobID: v.CurrentRevision.JobID.String(), RunID: v.CurrentRevision.RunID, Attempt: 1, Verdict: "compile_error", CaseCount: 1, CompileFile: compileRef, CaseResults: []judge.CaseResult{{JobID: v.CurrentRevision.JobID.String(), RunID: v.CurrentRevision.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error", Message: "compiler information"}}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/submissions/" + v.ID.String(), "/submissions/" + v.ID.String() + "/result", "/submissions/" + v.ID.String() + "/revisions"} {

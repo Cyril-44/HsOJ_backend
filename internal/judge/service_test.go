@@ -3,6 +3,7 @@ package judge
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,13 +24,132 @@ func boolPointer(value bool) *bool { return &value }
 // fakeObjectStore is the in-memory materialization backend for fixtures:
 // Put mints uuid-keyed objects, Record reuses them, Get reads them back.
 type fakeObjectStore struct {
-	mu       sync.Mutex
-	objects  map[string]StoredObject
-	contents map[string]string
+	mu        sync.Mutex
+	objects   map[string]StoredObject
+	contents  map[string]string
+	artifacts *fakeJudgeArtifactStore
 }
 
 func newFakeObjectStore() *fakeObjectStore {
-	return &fakeObjectStore{objects: map[string]StoredObject{}, contents: map[string]string{}}
+	return &fakeObjectStore{objects: map[string]StoredObject{}, contents: map[string]string{}, artifacts: newFakeJudgeArtifactStore()}
+}
+
+func (f *fakeObjectStore) PrepareJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, size int64, scope JudgeArtifactScope) (StoredObject, error) {
+	return f.artifacts.PrepareJudgeArtifact(ctx, id, owner, slug, size, scope)
+}
+func (f *fakeObjectStore) RegisterJudgeArtifacts(ctx context.Context, tx *sql.Tx, records []StoredObject) error {
+	return f.artifacts.RegisterJudgeArtifacts(ctx, tx, records)
+}
+func (f *fakeObjectStore) ReadJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, scope JudgeArtifactScope, maxBytes int64) ([]byte, error) {
+	return f.artifacts.ReadJudgeArtifact(ctx, id, owner, slug, scope, maxBytes)
+}
+
+func setCaseArtifact(s *Service, result *JobResult, owner uuid.UUID, slug string, index int, kind, content string) {
+	ref := s.artifactStore.(*fakeObjectStore).artifacts.attach(result, owner, slug, index, kind, content)
+	item := &result.CaseResults[index]
+	switch kind {
+	case "output":
+		item.OutputFile = ref
+	case "feed":
+		item.FeedFile = ref
+	case "stageAOutput":
+		item.StageAOutputFile = ref
+	case "stderr":
+		item.StderrFile = ref
+	case "checkerOutput":
+		item.CheckerOutputFile = ref
+	}
+}
+
+func setCompileArtifact(s *Service, result *JobResult, owner uuid.UUID, slug, content string) {
+	result.CompileFile = s.artifactStore.(*fakeObjectStore).artifacts.attach(result, owner, slug, -1, "compileOutput", content)
+}
+
+func readTestArtifact(t *testing.T, s *Service, actor uuid.UUID, slug string, artifact *Artifact) []byte {
+	t.Helper()
+	f := s.artifactStore.(*fakeObjectStore).artifacts
+	f.mu.Lock()
+	scope, ok := f.scopes[artifact.FileID.String()]
+	f.mu.Unlock()
+	if !ok {
+		t.Fatalf("missing test artifact %s", artifact.FileID)
+	}
+	data, err := f.ReadJudgeArtifact(context.Background(), artifact.FileID.String(), actor, slug, scope, 512<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// fakeJudgeArtifactStore models immutable worker uploads and their run scope.
+type fakeJudgeArtifactStore struct {
+	mu       sync.Mutex
+	objects  map[string]StoredObject
+	contents map[string][]byte
+	scopes   map[string]JudgeArtifactScope
+	failures map[string]int
+}
+
+func newFakeJudgeArtifactStore() *fakeJudgeArtifactStore {
+	return &fakeJudgeArtifactStore{objects: map[string]StoredObject{}, contents: map[string][]byte{}, scopes: map[string]JudgeArtifactScope{}, failures: map[string]int{}}
+}
+
+func (f *fakeJudgeArtifactStore) put(owner uuid.UUID, slug string, scope JudgeArtifactScope, content string) *ArtifactRef {
+	id := uuid.NewString()
+	sum := sha256.Sum256([]byte(content))
+	ref := &ArtifactRef{ID: id, Bytes: int64(len(content)), SHA256: hex.EncodeToString(sum[:])}
+	scope.SHA256 = ref.SHA256
+	f.mu.Lock()
+	f.contents[id] = []byte(content)
+	f.scopes[id] = scope
+	f.objects[id] = StoredObject{OwnerID: owner, ID: id, ObjectKey: id, SHA256: ref.SHA256, Bytes: ref.Bytes, Category: "userdata", ProblemSlug: slug}
+	f.mu.Unlock()
+	return ref
+}
+
+func (f *fakeJudgeArtifactStore) PrepareJudgeArtifact(_ context.Context, id string, owner uuid.UUID, slug string, size int64, scope JudgeArtifactScope) (StoredObject, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failures[id] > 0 {
+		f.failures[id]--
+		return StoredObject{}, errors.New("temporary fake artifact metadata outage")
+	}
+	obj, ok := f.objects[id]
+	if !ok || obj.OwnerID != owner || obj.ProblemSlug != slug || obj.Bytes != size || f.scopes[id] != scope {
+		return StoredObject{}, ErrInvalidArtifactReference
+	}
+	return obj, nil
+}
+
+func (f *fakeJudgeArtifactStore) failNextPrepare(id string) {
+	f.mu.Lock()
+	f.failures[id]++
+	f.mu.Unlock()
+}
+
+func (f *fakeJudgeArtifactStore) RegisterJudgeArtifacts(_ context.Context, _ *sql.Tx, _ []StoredObject) error {
+	return nil
+}
+
+func (f *fakeJudgeArtifactStore) ReadJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, scope JudgeArtifactScope, maxBytes int64) ([]byte, error) {
+	f.mu.Lock()
+	size := int64(len(f.contents[id]))
+	f.mu.Unlock()
+	obj, err := f.PrepareJudgeArtifact(ctx, id, owner, slug, size, scope)
+	if err != nil || obj.Bytes > maxBytes {
+		return nil, ErrInvalidArtifactReference
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]byte(nil), f.contents[id]...), nil
+}
+
+func (f *fakeJudgeArtifactStore) attach(result *JobResult, owner uuid.UUID, slug string, caseIndex int, kind, content string) *ArtifactRef {
+	scope := JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, Kind: kind}
+	if caseIndex >= 0 {
+		scope.CaseID = result.CaseResults[caseIndex].CaseID
+	}
+	return f.put(owner, slug, scope, content)
 }
 
 func (f *fakeObjectStore) Put(_ context.Context, owner uuid.UUID, slug string, content, _ string) (StoredObject, error) {
@@ -172,6 +292,7 @@ func newJudgeFixture(t *testing.T) (*Service, *problem.Service, *testIdentities,
 	})
 	service := NewService(problems, identities)
 	service.SetObjectStore(objects)
+	service.SetArtifactStore(objects)
 	service.SetStorageInfo("192.168.0.107:9000", "hsoj-files", false)
 	return service, problems, identities, owner.ID, published.CurrentRevision.ID, caseIDs, objects
 }

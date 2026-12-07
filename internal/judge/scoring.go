@@ -262,9 +262,11 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		return nil
 	}
 	artifacts := &Artifacts{}
-	put := func(target **Artifact, content string) {
-		if stored := s.storeArtifactLocked(submissionID, content); stored != nil {
-			*target = stored
+	putRef := func(target **Artifact, ref *ArtifactRef) {
+		if ref != nil {
+			if id, err := uuid.Parse(ref.ID); err == nil {
+				*target = &Artifact{FileID: id, Bytes: ref.Bytes}
+			}
 		}
 	}
 	// Input/answer retain the original testdata policy. Never inline their
@@ -284,39 +286,35 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		}
 		*target = artifact
 	}
-	checkerMessage := caseReport.CheckerMessage
-	if code := VerdictCode(caseReport.Verdict); code == "compile_error" || code == "system_error" || code == "uke" {
-		checkerMessage = ""
-	}
 	problemType := snapshot.ProblemType
 	if problemType == "communication" && snapshot.CommunicationMode == "single_source" {
 		problemType = "interactive"
 	}
 	switch problemType {
 	case "interactive":
-		put(&artifacts.Feed, caseReport.Feed)
-		put(&artifacts.Output, caseReport.Output)
-		put(&artifacts.Stderr, caseReport.Stderr)
-		put(&artifacts.CheckerOutput, checkerMessage)
+		putRef(&artifacts.Feed, caseReport.FeedFile)
+		putRef(&artifacts.Output, caseReport.OutputFile)
+		putRef(&artifacts.Stderr, caseReport.StderrFile)
+		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
 	case "communication":
 		meta := snapshot.Cases[caseReport.CaseID]
 		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText)
 		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
-		put(&artifacts.StageAOutput, caseReport.StageAOutput)
-		put(&artifacts.Output, caseReport.Output)
-		put(&artifacts.Stderr, caseReport.Stderr)
-		put(&artifacts.CheckerOutput, checkerMessage)
+		putRef(&artifacts.StageAOutput, caseReport.StageAOutputFile)
+		putRef(&artifacts.Output, caseReport.OutputFile)
+		putRef(&artifacts.Stderr, caseReport.StderrFile)
+		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
 	case "output_only":
 		putTestData(&artifacts.Answer, snapshot.Cases[caseReport.CaseID].AnswerFileID, snapshot.Cases[caseReport.CaseID].AnswerText)
-		put(&artifacts.Output, caseReport.Output)
-		put(&artifacts.CheckerOutput, checkerMessage)
+		putRef(&artifacts.Output, caseReport.OutputFile)
+		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
 	default: // traditional
 		meta := snapshot.Cases[caseReport.CaseID]
 		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText)
-		put(&artifacts.Output, caseReport.Output)
+		putRef(&artifacts.Output, caseReport.OutputFile)
 		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
-		put(&artifacts.Stderr, caseReport.Stderr)
-		put(&artifacts.CheckerOutput, checkerMessage)
+		putRef(&artifacts.Stderr, caseReport.StderrFile)
+		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
 	}
 	for _, entry := range []struct {
 		artifact  **Artifact

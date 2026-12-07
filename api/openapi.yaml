@@ -5051,6 +5051,10 @@ paths:
         a fresh X-Recaptcha-Token or a short-lived X-Recaptcha-Proof).
         This endpoint can be fetched directly with the file ID; a pointer request is
         optional. Always send Authorization.
+        Judge result objects use the private judge-artifact bucket and require a
+        recognized result reference plus its submission and testcase permissions.
+        The endpoint streams bytes and supports one `Range: bytes=START-END`
+        request; mismatched `If-Range` validators cause a full response.
         Safe raster assets are inline; other files are attachments. Responses include
         private/no-store, nosniff and a sandbox CSP. Use authenticated fetch plus Blob
         URLs for images, because ordinary img tags cannot attach a bearer header.
@@ -5058,12 +5062,27 @@ paths:
       x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: Range, in: header, required: false, schema: {type: string}, description: "One byte range, for example bytes=0-1023 or bytes=-1024"}
+        - {name: If-Range, in: header, required: false, schema: {type: string}, description: "Strong ETag validator; a mismatch returns the full object"}
       responses:
         "200":
           description: Original file bytes with the stored Content-Type
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+          headers:
+            Accept-Ranges: {schema: {type: string}, example: bytes}
+            ETag: {schema: {type: string}}
+        "206":
+          description: Requested byte range
+          headers:
+            Accept-Ranges: {schema: {type: string}, example: bytes}
+            Content-Range: {schema: {type: string}, example: "bytes 0-1023/4096"}
+            ETag: {schema: {type: string}}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        "416": {description: Range is malformed or cannot be satisfied}
         "401": {description: Login required}
         "403": {description: Download denied or CAPTCHA failed}
         "404": {description: File missing or deleted}

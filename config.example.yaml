@@ -23,6 +23,11 @@ database_url: ""
 minio:
   endpoint: 192.168.0.107:9000
   bucket: hsoj-files
+  judge_artifact_bucket: hsoj-judge-artifacts
+  # Optional read-only identity for worker artifacts; override with
+  # JUDGE_ARTIFACT_ACCESS_KEY / JUDGE_ARTIFACT_SECRET_KEY in production.
+  judge_artifact_access_key: ""
+  judge_artifact_secret_key: ""
   use_ssl: false
   # access_key / secret_key 建议用环境变量 MINIO_ACCESS_KEY / MINIO_SECRET_KEY
   access_key: ""

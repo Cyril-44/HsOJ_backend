@@ -141,8 +141,8 @@ func TestExampleConfigParsesAndApplies(t *testing.T) {
 	if cfg.HTTPPort != 8080 {
 		t.Fatalf("ports not applied: %+v", cfg)
 	}
-	if cfg.MinIOEndpoint != "192.168.0.107:9000" || cfg.MinIOBucket != "hsoj-files" || cfg.MinIOUseSSL {
-		t.Fatalf("minio not applied: %s %s", cfg.MinIOEndpoint, cfg.MinIOBucket)
+	if cfg.MinIOEndpoint != "192.168.0.107:9000" || cfg.MinIOBucket != "hsoj-files" || cfg.JudgeArtifactBucket != "hsoj-judge-artifacts" || cfg.MinIOUseSSL {
+		t.Fatalf("minio not applied: %s %s %s", cfg.MinIOEndpoint, cfg.MinIOBucket, cfg.JudgeArtifactBucket)
 	}
 	if cfg.RecaptchaEnabled || cfg.RecaptchaV3MinScore != 0.5 {
 		t.Fatalf("recaptcha defaults drifted: %+v", cfg)
@@ -192,6 +192,24 @@ func TestYAMLBucketWithoutEndpoint(t *testing.T) {
 	}
 	if cfg.MinIOBucket != "custom-bucket" {
 		t.Fatalf("bucket must apply without an endpoint key: %s", cfg.MinIOBucket)
+	}
+}
+
+func TestJudgeArtifactMinIOConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("minio:\n  judge_artifact_bucket: artifacts-private\n  judge_artifact_access_key: yaml-reader\n  judge_artifact_secret_key: yaml-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	t.Setenv("JUDGE_ARTIFACT_ACCESS_KEY", "env-reader")
+	t.Setenv("JUDGE_ARTIFACT_SECRET_KEY", "yaml-secret")
+	t.Setenv("JUDGE_ARTIFACT_BUCKET", "artifacts-private")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.JudgeArtifactBucket != "artifacts-private" || cfg.JudgeArtifactAccessKey != "env-reader" || cfg.JudgeArtifactSecretKey != "yaml-secret" {
+		t.Fatalf("judge artifact MinIO configuration mismatch: %+v", cfg)
 	}
 }
 

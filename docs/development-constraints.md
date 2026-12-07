@@ -72,6 +72,14 @@ change.
    storage credentials; jobs never carry secrets. Submission and outbox rows
    commit before publishing; result rows commit before stream ACK.
 
+   Judge artifacts use the separate private MinIO bucket selected by
+   `JUDGE_ARTIFACT_BUCKET` (default `hsoj-judge-artifacts`) and the canonical
+   `judge_artifact` registry category. Their UUID keys remain plain UUIDs;
+   PostgreSQL stores their owner/problem association. API reads must validate
+   the staged object's size and job/run/attempt/case/kind/SHA-256 metadata,
+   then apply judge authorization. They must never fall through generic file
+   authorization or be written through generic file upload paths.
+
    Output-only submissions retain immutable per-filename objects and bounded
    previews. Each testcase references its corresponding submitted file; no
    source-language fallback or shared single answer text. Rejudges reuse the

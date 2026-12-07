@@ -200,6 +200,12 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 			if err != nil {
 				return CaseFileContext{}, err
 			}
+			// New result refs have a judge.artifacts association row with no
+			// copied object body. Keep their declared size and let the authorized
+			// storage preview endpoint read a bounded prefix from judge_artifact.
+			if size == 0 && artifact.Bytes > 0 {
+				continue
+			}
 			artifact.Bytes = size
 			next.artifacts[artifact.FileID] = storedArtifact{Content: text, SubmissionID: id}
 		}

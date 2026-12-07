@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +19,16 @@ import (
 	"hsoj/internal/storage"
 	teamModel "hsoj/internal/team"
 )
+
+type artifactReferenceFixture struct{}
+
+func (artifactReferenceFixture) PrepareJudgeArtifact(_ context.Context, id string, owner uuid.UUID, slug string, size int64, scope judge.JudgeArtifactScope) (judge.StoredObject, error) {
+	return judge.StoredObject{ID: id, ObjectKey: id, OwnerID: owner, ProblemSlug: slug, Bytes: size, SHA256: scope.SHA256, Category: string(storage.JudgeArtifact)}, nil
+}
+
+func (artifactReferenceFixture) RegisterJudgeArtifacts(context.Context, *sql.Tx, []judge.StoredObject) error {
+	return nil
+}
 
 func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 	s := fixServer(t)
@@ -39,9 +52,10 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	outputRef := seedJudgeResultArtifact(t, s, entrant, slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "output", "private output")
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "wrong_answer", CaseCount: 1,
-		CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "wrong_answer", Output: "private output"}},
+		CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "wrong_answer", OutputFile: outputRef}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -114,17 +128,18 @@ func TestSQLTemporarySubmissionRejectsRememberedJudgeArtifacts(t *testing.T) {
 	if len(view.CurrentRevision.ExpectedCaseIDs) != 1 {
 		t.Fatalf("SQL submission case IDs: %+v", view.CurrentRevision.ExpectedCaseIDs)
 	}
+	// A result reference enters the canonical judge-artifact relation without
+	// requiring an external object server in this SQL authorization test.
+	s.judgeService.SetArtifactStore(artifactReferenceFixture{})
+	artifactID := uuid.New()
+	artifactContent := []byte("remembered protected output")
+	digest := sha256.Sum256(artifactContent)
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: view.CurrentRevision.RevisionNo, Verdict: "wrong_answer", CaseCount: 1,
-		CaseResults: []judge.CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: view.CurrentRevision.ExpectedCaseIDs[0], CaseNo: 1, Verdict: "wrong_answer", Output: "remembered protected output"}},
+		CaseResults: []judge.CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: view.CurrentRevision.ExpectedCaseIDs[0], CaseNo: 1, Verdict: "wrong_answer", OutputFile: &judge.ArtifactRef{ID: artifactID.String(), Bytes: int64(len(artifactContent)), SHA256: hex.EncodeToString(digest[:])}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := s.judgeService.View(owner, view.ID)
-	if err != nil || len(stored.CurrentRevision.CaseResults) != 1 || stored.CurrentRevision.CaseResults[0].Artifacts.Output == nil {
-		t.Fatalf("SQL artifact fixture unavailable: %v", err)
-	}
-	artifactID := stored.CurrentRevision.CaseResults[0].Artifacts.Output.FileID
 	put := func(content string) uuid.UUID {
 		t.Helper()
 		file, err := s.storageService.Put(context.Background(), storage.UserData, owner, "", content, "text/plain")

@@ -26,8 +26,12 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 	stored.ContestID = uuid.New()
 	policy := &contestPolicyFixture{manager: uuid.New()}
 	s.SetContestVisibilitySource(policy)
-	result := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "wrong_answer", Score: 40, CaseCount: 1, TotalTimeMS: 42, PeakMemoryKB: 512, CompileError: "compiler information",
-		CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "wrong_answer", Score: 40, TimeMS: 42, Output: "PRIVATE-OUTPUT", Stderr: "PRIVATE-STDERR", CheckerMessage: "PRIVATE-CHECKER", Message: "PRIVATE-MESSAGE"}}}
+	result := JobResult{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, Attempt: 1, Verdict: "wrong_answer", Score: 40, CaseCount: 1, TotalTimeMS: 42, PeakMemoryKB: 512,
+		CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "wrong_answer", Score: 40, TimeMS: 42, CheckerMessage: "PRIVATE-CHECKER", Message: "PRIVATE-MESSAGE"}}}
+	setCompileArtifact(s, &result, owner, view.ProblemSlug, "compiler information")
+	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "output", "PRIVATE-OUTPUT")
+	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "stderr", "PRIVATE-STDERR")
+	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "checkerOutput", "PRIVATE-CHECKER")
 	if err := s.ApplyResult(result); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +80,7 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 	if err != nil || got.CurrentRevision.Score != 40 || len(got.CurrentRevision.CaseResults) != 1 || got.CurrentRevision.CaseResults[0].Artifacts != nil || got.CurrentRevision.CaseResults[0].CheckerMessage != "" {
 		t.Fatalf("fully open/after contest projection: %+v %v", got, err)
 	}
-	if current := stored.currentRevision(); current.CaseResults[0].Artifacts.Output.Preview != "PRIVATE-OUTPUT" || current.CaseResults[0].CheckerMessage != "PRIVATE-CHECKER" || current.TotalTimeMS != 42 {
+	if current := stored.currentRevision(); current.CaseResults[0].Artifacts.Output.FileID == uuid.Nil || current.CaseResults[0].CheckerMessage != "PRIVATE-CHECKER" || current.TotalTimeMS != 42 {
 		t.Fatal("read projection rewrote original results")
 	}
 	manager, err := s.View(policy.manager, view.ID)

@@ -95,6 +95,58 @@ func (a objectStoreAdapter) Get(ctx context.Context, fileID string) (string, err
 	return a.service.Get(ctx, fileID)
 }
 
+// ArtifactStore methods keep judge-result objects in their dedicated storage
+// category. The result transaction registers all prepared rows atomically.
+func (a objectStoreAdapter) PrepareJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, size int64, scope judge.JudgeArtifactScope) (judge.StoredObject, error) {
+	fileID, err := uuid.Parse(id)
+	if err != nil {
+		return judge.StoredObject{}, storage.ErrInvalid
+	}
+	record, err := a.service.PrepareJudgeArtifact(ctx, fileID, owner, slug, size, storage.JudgeArtifactScope{
+		JobID: scope.JobID, RunID: scope.RunID, Attempt: scope.Attempt, CaseID: scope.CaseID,
+		Kind: scope.Kind, SHA256: scope.SHA256,
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrInvalid) || errors.Is(err, storage.ErrNotFound) {
+			return judge.StoredObject{}, judge.ErrInvalidArtifactReference
+		}
+		return judge.StoredObject{}, err
+	}
+	return judge.StoredObject{
+		ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size,
+		OwnerID: record.OwnerID, Category: string(record.Category), ProblemSlug: record.ProblemSlug,
+	}, nil
+}
+
+func (a objectStoreAdapter) RegisterJudgeArtifacts(ctx context.Context, tx *sql.Tx, records []judge.StoredObject) error {
+	prepared := make([]storage.FileRecord, 0, len(records))
+	for _, record := range records {
+		prepared = append(prepared, storage.FileRecord{
+			ID: record.ID, ObjectKey: record.ObjectKey, Checksum: record.SHA256, Size: record.Bytes,
+			OwnerID: record.OwnerID, Category: storage.Category(record.Category), ProblemSlug: record.ProblemSlug,
+			ContentType: "application/octet-stream",
+		})
+	}
+	if err := a.service.RegisterJudgeArtifacts(ctx, tx, prepared); err != nil {
+		if errors.Is(err, storage.ErrInvalid) {
+			return judge.ErrInvalidArtifactReference
+		}
+		return err
+	}
+	return nil
+}
+
+func (a objectStoreAdapter) ReadJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, scope judge.JudgeArtifactScope, maxBytes int64) ([]byte, error) {
+	fileID, err := uuid.Parse(id)
+	if err != nil {
+		return nil, storage.ErrInvalid
+	}
+	return a.service.ReadJudgeArtifact(ctx, fileID, owner, slug, storage.JudgeArtifactScope{
+		JobID: scope.JobID, RunID: scope.RunID, Attempt: scope.Attempt, CaseID: scope.CaseID,
+		Kind: scope.Kind, SHA256: scope.SHA256,
+	}, maxBytes)
+}
+
 // NewWithError requires durable dependencies before serving requests.
 func NewWithError(cfg config.Config) (*Server, error) {
 	if cfg.DatabaseURL == "" {
@@ -152,7 +204,7 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		if stateStore != nil {
 			db = stateStore.DB
 		}
-		if service, err := storage.New(cfg.MinIOEndpoint, cfg.MinIOAccessKey, cfg.MinIOSecretKey, cfg.MinIOBucket, cfg.MinIOUseSSL, db); err == nil {
+		if service, err := storage.NewWithJudgeArtifactStorage(cfg.MinIOEndpoint, cfg.MinIOAccessKey, cfg.MinIOSecretKey, cfg.MinIOBucket, cfg.JudgeArtifactBucket, cfg.JudgeArtifactAccessKey, cfg.JudgeArtifactSecretKey, cfg.MinIOUseSSL, db); err == nil {
 			storageService = service
 		} else {
 			return nil, fmt.Errorf("initialize file storage: %w", err)
@@ -233,6 +285,7 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	judgeService.SetTeamAccessSource(teamService)
 	if storageService != nil {
 		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
+		judgeService.SetArtifactStore(objectStoreAdapter{service: storageService})
 		// Jobs reference the object store by endpoint/bucket; the worker
 		// authenticates with its own credentials.  Offline/memory runs (no
 		// MinIO configured, nothing ever published) keep jobs protocol-valid
@@ -1782,6 +1835,9 @@ func (s *Server) writeSubmissionOrResult(w http.ResponseWriter, r *http.Request,
 		s.writeJudgeError(w, r, err)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	s.populateCompileArtifactPreviews(ctx, &view)
+	cancel()
 	w.Header().Set("Cache-Control", "private, no-store")
 	if resultOnly {
 		httpx.Write(w, r, http.StatusOK, view.CurrentRevision)
@@ -1802,6 +1858,9 @@ func (s *Server) submissionRevisions(w http.ResponseWriter, r *http.Request) {
 		s.writeJudgeError(w, r, err)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	s.populateCompileArtifactPreviews(ctx, &view)
+	cancel()
 	w.Header().Set("Cache-Control", "private, no-store")
 	httpx.Write(w, r, http.StatusOK, map[string]any{"items": view.Revisions})
 }
@@ -2031,12 +2090,32 @@ func (s *Server) ideRun(w http.ResponseWriter, r *http.Request) {
 		s.writeJudgeError(w, r, err)
 		return
 	}
+	readSample := func(kind string) (string, bool) {
+		content, readErr := s.judgeService.ReadSampleArtifact(r.Context(), u.ID, chi.URLParam(r, "slug"), jobID, kind)
+		if readErr != nil {
+			s.writeJudgeError(w, r, readErr)
+			return "", false
+		}
+		return string(content), true
+	}
+	stdout, ok := readSample("output")
+	if !ok {
+		return
+	}
+	stderr, ok := readSample("stderr")
+	if !ok {
+		return
+	}
+	compileError, ok := readSample("compileOutput")
+	if !ok {
+		return
+	}
 	httpx.Write(w, r, http.StatusOK, map[string]any{
 		"jobId": jobID, "runId": runID,
 		"verdict":      result.Verdict,
-		"stdout":       judge.FormatTopCoderValue(result.CaseOutputOf(jobID)),
-		"stderr":       result.CaseStderrOf(jobID),
-		"compileError": result.CompileError,
+		"stdout":       judge.FormatTopCoderValue(stdout),
+		"stderr":       stderr,
+		"compileError": compileError,
 	})
 }
 
@@ -2059,7 +2138,7 @@ func (s *Server) writeJudgeError(w http.ResponseWriter, r *http.Request, err err
 		httpx.Fail(w, r, http.StatusBadRequest, "testdata_unpublished", "problem has no published test data", nil)
 	case errors.Is(err, judge.ErrSharingConflict):
 		httpx.Fail(w, r, http.StatusConflict, "sharing_conflict", "submission sharing changed; reload before saving", nil)
-	case errors.Is(err, judge.ErrInvalidSubmission):
+	case errors.Is(err, judge.ErrInvalidSubmission), errors.Is(err, judge.ErrInvalidArtifactReference):
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid submission request", nil)
 	case errors.Is(err, judge.ErrSubmissionForbidden):
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "submission permission denied", nil)
@@ -2105,17 +2184,21 @@ func (s *Server) handleJudgeProgress(_ context.Context, version string, event ju
 // semantically invalid results are logged and skipped (ACK + continue) — a
 // single bad worker message must never stop the consumer; only genuine
 // persistence failures propagate and halt the loop for operators.
-func (s *Server) handleJudgeResult(_ context.Context, result judge.JobResult) error {
+func (s *Server) handleJudgeResult(ctx context.Context, result judge.JobResult) error {
 	// Online-IDE sample runs are not submissions; park their results for
 	// the polling waiter (bounded map, pruned on read).
-	err := s.judgeService.ApplyResult(result)
+	err := s.judgeService.ApplyResultContext(ctx, result)
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, judge.ErrSubmissionNotFound), errors.Is(err, problem.ErrNotFound):
 		// Online-IDE sample runs are not submissions; park their results
 		// for the polling waiter.
-		return s.judgeService.StoreSampleResult(result)
+		sampleErr := s.judgeService.StoreSampleResultContext(ctx, result)
+		if errors.Is(sampleErr, judge.ErrSubmissionNotFound) {
+			return nil
+		}
+		return sampleErr
 	case errors.Is(err, judge.ErrInvalidSubmission):
 		slog.Error("judge result rejected as invalid; skipping",
 			"jobId", result.JobID, "runId", result.RunID, "attempt", result.Attempt)

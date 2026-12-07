@@ -44,7 +44,10 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "runtime_error", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "runtime_error", Message: "stderr diagnostic", CheckerMessage: "checker diagnostic", Stderr: "stderr diagnostic", Output: strings.Repeat("o", 4096)}}}); err != nil {
+	outputRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "output", strings.Repeat("o", 4096))
+	stderrRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "stderr", "stderr diagnostic")
+	checkerRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "checkerOutput", "checker diagnostic")
+	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "runtime_error", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "runtime_error", Message: "stderr diagnostic", CheckerMessage: "checker diagnostic", StderrFile: stderrRef, OutputFile: outputRef, CheckerOutputFile: checkerRef}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := "/submissions/" + view.ID.String() + "/revisions/" + view.CurrentRevisionID.String() + "/cases/" + job.Tests[0].CaseID + "/previews"
@@ -233,7 +236,7 @@ func TestSubmissionPreviewsFetchInputAndAnswerConcurrently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Output: "ok"}}}); err != nil {
+	if err := s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: 1, Verdict: "accepted", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted"}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s/previews", v.ID, v.CurrentRevision.ID, job.Tests[0].CaseID)

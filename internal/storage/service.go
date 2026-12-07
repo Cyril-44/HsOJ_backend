@@ -23,14 +23,16 @@ import (
 )
 
 const DefaultBucket = "hsoj-files"
+const DefaultJudgeArtifactBucket = "hsoj-judge-artifacts"
 
 type Category string
 
 const (
-	TestData    Category = "testdata"
-	UserData    Category = "userdata"
-	Assets      Category = "assets"
-	ProblemFile Category = "problem_file"
+	TestData      Category = "testdata"
+	UserData      Category = "userdata"
+	Assets        Category = "assets"
+	ProblemFile   Category = "problem_file"
+	JudgeArtifact Category = "judge_artifact"
 )
 
 var (
@@ -77,9 +79,11 @@ type Service struct {
 	problemFileHead     func(string) uuid.UUID
 	mu                  sync.RWMutex
 
-	client *minio.Client
-	bucket string
-	db     *sql.DB
+	client         *minio.Client
+	artifactClient *minio.Client
+	bucket         string
+	artifactBucket string
+	db             *sql.DB
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
@@ -92,13 +96,28 @@ type Service struct {
 	drivePendingUploads  map[string]pendingDriveUpload    // isolated fixture fallback; production metadata lives in PostgreSQL
 	problemHistory       map[string][]problemFileSnapshot // isolated fixtures only
 	statementAttachments map[string]map[string]bool       // isolated fixtures only; problem slug -> file id
+	judgeArtifactScopes  map[string]JudgeArtifactScope
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for
 // an in-memory fallback; db may be nil likewise.
 func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB) (*Service, error) {
+	return NewWithJudgeArtifactStorage(endpoint, accessKey, secretKey, bucket, DefaultJudgeArtifactBucket, "", "", useSSL, db)
+}
+
+func NewWithJudgeArtifactBucket(endpoint, accessKey, secretKey, bucket, artifactBucket string, useSSL bool, db *sql.DB) (*Service, error) {
+	return NewWithJudgeArtifactStorage(endpoint, accessKey, secretKey, bucket, artifactBucket, "", "", useSSL, db)
+}
+
+// NewWithJudgeArtifactStorage accepts a separate read-only MinIO identity for
+// judge artifacts. Empty alternate credentials retain the main client for
+// compatibility with isolated fixtures and existing self-hosted configs.
+func NewWithJudgeArtifactStorage(endpoint, accessKey, secretKey, bucket, artifactBucket, artifactAccessKey, artifactSecretKey string, useSSL bool, db *sql.DB) (*Service, error) {
 	if (endpoint != "" || accessKey != "" || secretKey != "") && (endpoint == "" || accessKey == "" || secretKey == "") {
 		return nil, fmt.Errorf("MinIO requires MINIO_ENDPOINT, MINIO_ACCESS_KEY and MINIO_SECRET_KEY together; leave all three empty for memory-only file storage")
+	}
+	if (artifactAccessKey == "") != (artifactSecretKey == "") {
+		return nil, fmt.Errorf("judge artifact MinIO access and secret keys must be configured together")
 	}
 	s := &Service{
 		bucket: bucket, db: db,
@@ -109,10 +128,18 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		drivePendingUploads:  map[string]pendingDriveUpload{},
 		problemHistory:       map[string][]problemFileSnapshot{},
 		statementAttachments: map[string]map[string]bool{},
+		judgeArtifactScopes:  map[string]JudgeArtifactScope{},
 		durableFallback:      db == nil,
 	}
 	if s.bucket == "" {
 		s.bucket = DefaultBucket
+	}
+	s.artifactBucket = artifactBucket
+	if s.artifactBucket == "" {
+		s.artifactBucket = DefaultJudgeArtifactBucket
+	}
+	if s.artifactBucket == s.bucket {
+		return nil, fmt.Errorf("judge artifact bucket must be separate from the general file bucket")
 	}
 	if endpoint != "" && accessKey != "" {
 		client, err := minio.New(endpoint, &minio.Options{
@@ -122,6 +149,7 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 			return nil, err
 		}
 		s.client = client
+		s.artifactClient = client
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		exists, err := client.BucketExists(ctx, s.bucket)
@@ -133,6 +161,16 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 				return nil, fmt.Errorf("minio make bucket: %w", err)
 			}
 		}
+	}
+	if artifactAccessKey != "" {
+		if endpoint == "" {
+			return nil, fmt.Errorf("MINIO_ENDPOINT is required for the judge artifact MinIO identity")
+		}
+		client, err := minio.New(endpoint, &minio.Options{Creds: credentials.NewStaticV4(artifactAccessKey, artifactSecretKey, ""), Secure: useSSL})
+		if err != nil {
+			return nil, fmt.Errorf("initialize judge artifact MinIO client: %w", err)
+		}
+		s.artifactClient = client
 	}
 	if db != nil {
 		var ready bool
@@ -147,6 +185,20 @@ func New(endpoint, accessKey, secretKey, bucket string, useSSL bool, db *sql.DB)
 		}
 	}
 	return s, nil
+}
+
+func (s *Service) bucketFor(record FileRecord) string {
+	if record.Category == JudgeArtifact {
+		return s.artifactBucket
+	}
+	return s.bucket
+}
+
+func (s *Service) clientFor(record FileRecord) *minio.Client {
+	if record.Category == JudgeArtifact {
+		return s.artifactClient
+	}
+	return s.client
 }
 
 // validateDriveSchema is structural/read-only startup validation. The only
@@ -296,10 +348,11 @@ func (s *Service) Get(ctx context.Context, fileID string) (string, error) {
 }
 
 func (s *Service) readObject(ctx context.Context, record FileRecord) (string, error) {
-	if s.client == nil {
+	client := s.clientFor(record)
+	if client == nil {
 		return record.content, nil
 	}
-	object, err := s.client.GetObject(ctx, s.bucket, record.ObjectKey, minio.GetObjectOptions{})
+	object, err := client.GetObject(ctx, s.bucketFor(record), record.ObjectKey, minio.GetObjectOptions{})
 	if err != nil {
 		return "", err
 	}
@@ -316,6 +369,34 @@ func (s *Service) readObject(ctx context.Context, record FileRecord) (string, er
 		return "", fmt.Errorf("object checksum mismatch")
 	}
 	return string(raw), nil
+}
+
+// OpenRecord opens an authorized record for streaming. When start is negative,
+// the complete object is returned; otherwise [start,end] is read inclusively.
+// Authorization and registry resolution are the caller's responsibility.
+func (s *Service) OpenRecord(ctx context.Context, record FileRecord, start, end int64) (io.ReadCloser, error) {
+	if start < 0 {
+		client := s.clientFor(record)
+		if client == nil {
+			return io.NopCloser(strings.NewReader(record.content)), nil
+		}
+		return client.GetObject(ctx, s.bucketFor(record), record.ObjectKey, minio.GetObjectOptions{})
+	}
+	if start > end || start < 0 || end >= record.Size {
+		return nil, ErrInvalid
+	}
+	client := s.clientFor(record)
+	if client == nil {
+		if end >= int64(len(record.content)) {
+			return nil, ErrNotFound
+		}
+		return io.NopCloser(strings.NewReader(record.content[start : end+1])), nil
+	}
+	options := minio.GetObjectOptions{}
+	if err := options.SetRange(start, end); err != nil {
+		return nil, err
+	}
+	return client.GetObject(ctx, s.bucketFor(record), record.ObjectKey, options)
 }
 
 // SoftDelete hides a file while keeping registry + object history.

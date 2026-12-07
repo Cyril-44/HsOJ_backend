@@ -1,13 +1,20 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +46,167 @@ func (testObjects) Put(_ context.Context, _ uuid.UUID, slug, content, _ string) 
 }
 func (testObjects) Record(string) (judge.StoredObject, bool)    { return judge.StoredObject{}, false }
 func (testObjects) Get(context.Context, string) (string, error) { return "", storage.ErrNotFound }
+
+type sqlJudgeArtifactAdapter struct{ service *storage.Service }
+
+func artifactScope(scope judge.JudgeArtifactScope) storage.JudgeArtifactScope {
+	return storage.JudgeArtifactScope{JobID: scope.JobID, RunID: scope.RunID, Attempt: scope.Attempt, CaseID: scope.CaseID, Kind: scope.Kind, SHA256: scope.SHA256}
+}
+
+func (a sqlJudgeArtifactAdapter) PrepareJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, size int64, scope judge.JudgeArtifactScope) (judge.StoredObject, error) {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return judge.StoredObject{}, err
+	}
+	record, err := a.service.PrepareJudgeArtifact(ctx, parsed, owner, slug, size, artifactScope(scope))
+	if err != nil {
+		return judge.StoredObject{}, err
+	}
+	return judge.StoredObject{OwnerID: record.OwnerID, ID: record.ID, ObjectKey: record.ObjectKey, SHA256: record.Checksum, Bytes: record.Size, Category: string(record.Category), ProblemSlug: record.ProblemSlug}, nil
+}
+
+func (a sqlJudgeArtifactAdapter) RegisterJudgeArtifacts(ctx context.Context, tx *sql.Tx, records []judge.StoredObject) error {
+	converted := make([]storage.FileRecord, 0, len(records))
+	for _, record := range records {
+		converted = append(converted, storage.FileRecord{ID: record.ID, ObjectKey: record.ObjectKey, Category: storage.JudgeArtifact, OwnerID: record.OwnerID, ProblemSlug: record.ProblemSlug, Checksum: record.SHA256, Size: record.Bytes})
+	}
+	return a.service.RegisterJudgeArtifacts(ctx, tx, converted)
+}
+
+func (a sqlJudgeArtifactAdapter) ReadJudgeArtifact(ctx context.Context, id string, owner uuid.UUID, slug string, scope judge.JudgeArtifactScope, maxBytes int64) ([]byte, error) {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return nil, err
+	}
+	return a.service.ReadJudgeArtifact(ctx, parsed, owner, slug, artifactScope(scope), maxBytes)
+}
+
+// judgeArtifactS3Fixture is an isolated S3-compatible endpoint. The API uses
+// the real MinIO client for metadata checks and reads; this fixture only holds
+// object bytes and worker metadata in memory.
+func judgeArtifactS3Fixture(t *testing.T) (string, func(bucket, id string, scope storage.JudgeArtifactScope, data []byte)) {
+	t.Helper()
+	type object struct {
+		data     []byte
+		metadata map[string]string
+	}
+	var mu sync.Mutex
+	objects := map[string]object{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.Trim(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		if strings.Count(key, "/") == 0 {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/xml")
+				if r.URL.Query().Has("location") {
+					_, _ = io.WriteString(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`)
+					return
+				}
+				_, _ = io.WriteString(w, `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				return
+			}
+			if r.Method == http.MethodPut {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			metadata := map[string]string{}
+			for key, values := range r.Header {
+				if strings.HasPrefix(strings.ToLower(key), "x-amz-meta-") && len(values) > 0 {
+					metadata[strings.TrimPrefix(strings.ToLower(key), "x-amz-meta-")] = values[0]
+				}
+			}
+			objects[key] = object{data: append([]byte(nil), data...), metadata: metadata}
+			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+		case http.MethodHead, http.MethodGet:
+			item, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(item.data)))
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+			for name, value := range item.metadata {
+				w.Header().Set("X-Amz-Meta-"+name, value)
+			}
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(item.data)
+			}
+		case http.MethodDelete:
+			delete(objects, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unsupported fake S3 request: %s %s", r.Method, r.URL)
+			http.Error(w, "unsupported", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	seed := func(bucket, id string, scope storage.JudgeArtifactScope, data []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPut, server.URL+"/"+bucket+"/"+id, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Amz-Meta-Hsoj-Job-Id", scope.JobID)
+		req.Header.Set("X-Amz-Meta-Hsoj-Run-Id", scope.RunID)
+		req.Header.Set("X-Amz-Meta-Hsoj-Attempt", strconv.Itoa(scope.Attempt))
+		req.Header.Set("X-Amz-Meta-Hsoj-Kind", scope.Kind)
+		req.Header.Set("X-Amz-Meta-Hsoj-Sha256", scope.SHA256)
+		if scope.CaseID != "" {
+			req.Header.Set("X-Amz-Meta-Hsoj-Case-Id", scope.CaseID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed fake S3 artifact: %s", resp.Status)
+		}
+	}
+	return endpoint, seed
+}
+
+func TestJudgeArtifactS3FixtureRoundTrip(t *testing.T) {
+	endpoint, seed := judgeArtifactS3Fixture(t)
+	mainBucket := "judge-files-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	artifactBucket := "judge-artifacts-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	objects, err := storage.NewWithJudgeArtifactStorage(endpoint, "fixture-access", "fixture-secret", mainBucket, artifactBucket, "", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, id := uuid.New(), uuid.New()
+	content := []byte(strings.Repeat("x", 2<<20) + "END")
+	hash := sha256.Sum256(content)
+	scope := storage.JudgeArtifactScope{JobID: uuid.NewString(), RunID: uuid.NewString(), Attempt: 1, CaseID: uuid.NewString(), Kind: "output", SHA256: hex.EncodeToString(hash[:])}
+	seed(artifactBucket, id.String(), scope, content)
+	record, err := objects.PrepareJudgeArtifact(context.Background(), id, owner, "fixture-problem", int64(len(content)), scope)
+	if err != nil {
+		t.Fatalf("MinIO StatObject did not validate worker upload: %v", err)
+	}
+	if err := objects.RegisterJudgeArtifacts(context.Background(), nil, []storage.FileRecord{record}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := objects.ReadJudgeArtifact(context.Background(), id, owner, "fixture-problem", scope, int64(len(content)))
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("MinIO GET did not return exact bytes: bytes=%d err=%v", len(got), err)
+	}
+}
 
 type sqlContestProblemStore struct {
 	*problem.Service
@@ -91,11 +259,23 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if _, err := publishDataset(problems, owner.ID, slug, datasetInput{TypeCode: "traditional", Groups: []problem.DraftGroup{{Name: "full", ScoringType: "sum", Score: 200, Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}}}}, Reason: "publish data"}); err != nil {
 		t.Fatal(err)
 	}
+	endpoint, seedArtifact := judgeArtifactS3Fixture(t)
+	mainBucket := "judge-files-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	artifactBucket := "judge-artifacts-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	t.Setenv("JUDGE_ARTIFACT_BUCKET", artifactBucket)
+	openArtifactStorage := func() *storage.Service {
+		objects, err := storage.NewWithJudgeArtifactStorage(endpoint, "fixture-access", "fixture-secret", mainBucket, os.Getenv("JUDGE_ARTIFACT_BUCKET"), "", "", false, db.DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return objects
+	}
 	open := func() *judge.Service {
 		s := judge.NewService(sqlContestProblemStore{problems, domains}, sqlJudgeIdentities{accounts, domains})
 		s.SetContestVisibilitySource(domains)
 		s.SetObjectStore(testObjects{})
-		s.SetStorageInfo("127.0.0.1:9000", "fixture", false)
+		s.SetArtifactStore(sqlJudgeArtifactAdapter{service: openArtifactStorage()})
+		s.SetStorageInfo(endpoint, mainBucket, false)
 		if err := s.UseDatabase(db.DB); err != nil {
 			t.Fatal(err)
 		}
@@ -173,11 +353,16 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 	if err != nil || snapshot.CurrentRevision.Score != 200 || snapshot.CurrentRevision.Progress.Completed != 1 {
 		t.Fatal("live scoring did not persist")
 	}
-	results := judge.JobResult{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseCount: 1, Verdict: "accepted", Score: 100, CaseResults: []judge.CaseResult{{JobID: sent.JobID, RunID: sent.RunID, CaseID: sent.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100}}}
-	results.CaseResults[0].Output = strings.Repeat("x", 2<<20) + "END"
+	output := []byte(strings.Repeat("x", 2<<20) + "END")
+	outputHash := sha256.Sum256(output)
+	outputSHA := hex.EncodeToString(outputHash[:])
+	outputID := uuid.NewString()
+	outputScope := storage.JudgeArtifactScope{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseID: sent.Tests[0].CaseID, Kind: "output", SHA256: outputSHA}
+	seedArtifact(artifactBucket, outputID, outputScope, output)
+	results := judge.JobResult{JobID: sent.JobID, RunID: sent.RunID, Attempt: 1, CaseCount: 1, Verdict: "accepted", Score: 100, CaseResults: []judge.CaseResult{{JobID: sent.JobID, RunID: sent.RunID, CaseID: sent.Tests[0].CaseID, CaseNo: 1, Verdict: "accepted", Score: 100, OutputFile: &judge.ArtifactRef{ID: outputID, Bytes: int64(len(output)), SHA256: outputSHA}}}}
 	bad := results
 	bad.RunID = "wrong-run"
-	if err := open().ApplyResult(bad); !errors.Is(err, judge.ErrInvalidSubmission) {
+	if err := open().ApplyResult(bad); !errors.Is(err, judge.ErrInvalidSubmission) && !errors.Is(err, judge.ErrInvalidArtifactReference) {
 		t.Fatal("mismatched run accepted")
 	}
 	if err := open().ApplyResult(results); err != nil {
@@ -188,8 +373,12 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		t.Fatalf("scoring snapshot lost across restart: %+v %v", current.CurrentRevision, err)
 	}
 	artifact := current.CurrentRevision.CaseResults[0].Artifacts.Output
-	if artifact == nil || len(artifact.Preview) != 1024 || !artifact.Truncated || artifact.CaptureTruncated || artifact.Bytes != int64(len(results.CaseResults[0].Output)) {
+	if artifact == nil || artifact.Bytes != int64(len(output)) || artifact.FileID.String() != outputID {
 		t.Fatal("large output metadata did not persist across service instances")
+	}
+	fullOutput, err := sqlJudgeArtifactAdapter{service: openArtifactStorage()}.ReadJudgeArtifact(ctx, outputID, owner.ID, slug, judge.JudgeArtifactScope{JobID: outputScope.JobID, RunID: outputScope.RunID, Attempt: outputScope.Attempt, CaseID: outputScope.CaseID, Kind: outputScope.Kind, SHA256: outputScope.SHA256}, int64(len(output)))
+	if err != nil || !bytes.Equal(fullOutput, output) {
+		t.Fatalf("exact worker output bytes did not survive S3 PUT/GET: bytes=%d err=%v", len(fullOutput), err)
 	}
 	files, err := open().CaseFiles(owner.ID, view.ID, view.CurrentRevision.ID, sent.Tests[0].CaseID)
 	if err != nil || len(files) != 3 {
@@ -199,8 +388,8 @@ func TestSQLJudgeOutboxAndScoringSurviveRestart(t *testing.T) {
 		if file.Kind == "input" && (file.Inline == nil || *file.Inline != "1") {
 			t.Fatal("pinned inline input was not available to the authorized preview handler")
 		}
-		if file.Kind == "output" && len(file.Artifact.Preview) != 1024 {
-			t.Fatal("output preview did not survive SQL reload")
+		if file.Kind == "output" && (file.Artifact.Bytes != int64(len(output)) || file.Artifact.FileID.String() != outputID) {
+			t.Fatal("output metadata did not survive SQL reload")
 		}
 	}
 	stats, statuses, err := open().ProblemReadStats(owner.ID, []uuid.UUID{detail.ID})

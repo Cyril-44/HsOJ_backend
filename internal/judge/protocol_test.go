@@ -290,7 +290,7 @@ func TestResultMessageDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoded, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
 	})
 	if err != nil || decoded.JobID != result.JobID {
 		t.Fatalf("result decode: %#v %v", decoded, err)
@@ -299,6 +299,11 @@ func TestResultMessageDecode(t *testing.T) {
 		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
 	}); err == nil {
 		t.Fatal("result decode must require judge.job_result headers")
+	}
+	if _, err := DecodeResult(map[string]any{
+		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+	}); err == nil {
+		t.Fatal("v3 terminal results must be rejected; artifact refs require schema v4")
 	}
 }
 
@@ -315,7 +320,7 @@ func TestResultDecodeToleratesWorkerExtensions(t *testing.T) {
 		`"run_id":"5aade971-dd7c-4f5e-97d6-25bc35874fa3","case_id":"case-1","case_no":1,` +
 		`"status":"done","verdict":"accepted","score":100,"sandbox":"isolate"}]}`
 	result, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
 	})
 	if err != nil {
 		t.Fatalf("worker extension fields must not break result decoding: %v", err)
@@ -328,12 +333,12 @@ func TestResultDecodeToleratesWorkerExtensions(t *testing.T) {
 	}
 	// Structurally broken payloads still fail loudly (and get dead-lettered).
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": "{not-json",
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": "{not-json",
 	}); err == nil {
 		t.Fatal("malformed JSON must still fail")
 	}
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult,
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult,
 		"payload": `{"job_id":"j","run_id":"r","attempt":0}`,
 	}); err == nil {
 		t.Fatal("invalid identity must still fail")
@@ -360,7 +365,7 @@ func TestResultFromDeployedWorkerApplies(t *testing.T) {
 		`"started_at":"2026-09-11T14:27:36.694967276Z",` +
 		`"finished_at":"2026-09-11T14:27:36.710442996Z","sandbox":"isolate"}`
 	result, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
+		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
 	})
 	if err != nil {
 		t.Fatalf("deployed payload must decode: %v", err)

@@ -45,7 +45,39 @@ DEFAULT_LOCK_FILE = "/run/lock/hsoj-minio-backup.lock"
 KEEP_MANIFEST_SNAPSHOTS = 7
 
 
-def init_db(conn: sqlite3.Connection, fallback_base_path: str) -> None:
+def namespace_parts(namespace: str) -> List[str]:
+    if not namespace or namespace.startswith("/") or namespace.endswith("/") or "\\" in namespace:
+        raise ValueError("--namespace must be a relative slash-separated path")
+    parts = namespace.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        raise ValueError("--namespace cannot contain empty, '.' or '..' path segments")
+    return parts
+
+
+def manifest_selection_error(
+    manifest_path: Path,
+    configured_manifest_path: Path,
+    bucket: str,
+    configured_bucket: str,
+    namespace: str,
+) -> Optional[str]:
+    is_override = bucket != configured_bucket or namespace != "minio"
+    if is_override and manifest_path.resolve() == configured_manifest_path.resolve():
+        return "A bucket or namespace override cannot use the configured main manifest path; choose a separate --manifest-db"
+    return None
+
+
+def init_db(conn: sqlite3.Connection, fallback_base_path: str, bucket: str, namespace: str) -> None:
+    existing_tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if namespace != "minio" and "backup_identity" not in existing_tables:
+        for table in ("objects", "packs"):
+            if table in existing_tables and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                raise RuntimeError(
+                    "Legacy manifest contains backup rows but has no bucket/namespace identity; "
+                    "custom namespaces require a new --manifest-db"
+                )
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """
@@ -102,6 +134,18 @@ def init_db(conn: sqlite3.Connection, fallback_base_path: str) -> None:
         );
         """
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS backup_identity (bucket TEXT NOT NULL);")
+    identity_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(backup_identity)")}
+    if "namespace" not in identity_columns:
+        conn.execute("ALTER TABLE backup_identity ADD COLUMN namespace TEXT NOT NULL DEFAULT 'minio'")
+    identities = [(str(row[0]), str(row[1])) for row in conn.execute("SELECT bucket, namespace FROM backup_identity")]
+    if identities and identities != [(bucket, namespace)]:
+        raise RuntimeError(
+            f"Manifest is bound to bucket/namespace {identities[0]!r}, not {(bucket, namespace)!r}; "
+            "choose a separate --manifest-db"
+        )
+    if not identities:
+        conn.execute("INSERT INTO backup_identity (bucket, namespace) VALUES (?, ?)", (bucket, namespace))
     conn.commit()
 
     # Auto-migrate legacy single-target rows into pack_uploads without re-uploading existing packs
@@ -197,6 +241,11 @@ def build_and_compress_pack(
                 key = item["key"]
                 resp = s3_client.get_object(Bucket=bucket, Key=key)
                 content_type = str(resp.get("ContentType") or "application/octet-stream")
+                user_metadata = {
+                    str(k).lower(): str(v)
+                    for k, v in (resp.get("Metadata") or {}).items()
+                    if str(k).lower().startswith("hsoj-")
+                }
                 body = resp["Body"]
                 digest = hashlib.sha256()
                 actual_size = 0
@@ -226,6 +275,7 @@ def build_and_compress_pack(
                         "size": actual_size,
                         "last_modified": item["last_modified"],
                         "content_type": content_type,
+                        "user_metadata": user_metadata,
                         "sha256": digest.hexdigest(),
                     }
                 )
@@ -275,13 +325,15 @@ def sync_manifest_to_client(
     db_sha: str,
     run_manifest: Optional[Dict[str, Any]],
     runs_summary: List[Dict[str, Any]],
+    namespace: str = "minio",
 ) -> None:
-    manifests_dir = client.remote("minio", "manifests")
+    ns_parts = namespace_parts(namespace)
+    manifests_dir = client.remote(*ns_parts, "manifests")
     if run_manifest is not None:
-        client.put_json(run_manifest, client.remote("minio", "manifests", f"{run_id}.json"))
+        client.put_json(run_manifest, client.remote(*ns_parts, "manifests", f"{run_id}.json"))
 
     ver_db_name = f"manifest_{run_id}.db.zst"
-    ver_db_remote = client.remote("minio", "manifests", ver_db_name)
+    ver_db_remote = client.remote(*ns_parts, "manifests", ver_db_name)
     client.put_file(db_zst, ver_db_remote)
 
     # Prune older versioned manifest DB snapshots beyond KEEP_MANIFEST_SNAPSHOTS
@@ -294,7 +346,7 @@ def sync_manifest_to_client(
     if len(ver_names) > KEEP_MANIFEST_SNAPSHOTS:
         client.remove(manifests_dir, ver_names[:-KEEP_MANIFEST_SNAPSHOTS])
 
-    remote_db_zst = client.remote("minio", "manifest.db.zst")
+    remote_db_zst = client.remote(*ns_parts, "manifest.db.zst")
     client.put_file(db_zst, remote_db_zst)
 
     index = {
@@ -311,7 +363,7 @@ def sync_manifest_to_client(
         },
         "runs": runs_summary,
     }
-    client.put_json(index, client.remote("minio", "index.json"))
+    client.put_json(index, client.remote(*ns_parts, "index.json"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -319,6 +371,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--env-file", default=DEFAULT_ENV_FILE)
     ap.add_argument("--alist-path", default="", help="Optional single Alist base path override")
     ap.add_argument("--bucket", default="", help="Override MinIO bucket name")
+    ap.add_argument("--namespace", default="minio", help="Alist namespace root (default: minio)")
     ap.add_argument("--manifest-db", default="")
     ap.add_argument("--max-pack-mb", type=int, default=0)
     ap.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
@@ -336,16 +389,42 @@ def main() -> int:
 
     minio_cfg = load_minio_config(env)
     bucket = args.bucket or str(minio_cfg["bucket"])
+    configured_bucket = str(minio_cfg["bucket"])
+    try:
+        ns_parts = namespace_parts(args.namespace)
+    except ValueError as exc:
+        LOG.error("%s", exc)
+        return 2
+    if bucket != configured_bucket and args.namespace == "minio":
+        LOG.error("A non-default --bucket requires a distinct --namespace")
+        return 2
+    if (bucket != configured_bucket or args.namespace != "minio") and not args.manifest_db:
+        LOG.error("A non-default --bucket or --namespace requires a dedicated --manifest-db")
+        return 2
     if not minio_cfg["access_key"] or not minio_cfg["secret_key"]:
         LOG.error("MinIO credentials are missing; configure /etc/hsoj/backup.env or MINIO_CONFIG_YAML")
         return 1
 
-    manifest_path = Path(args.manifest_db or env_get(env, "MINIO_MANIFEST_DB", DEFAULT_MANIFEST_DB))
+    configured_manifest_path = Path(env_get(env, "MINIO_MANIFEST_DB", DEFAULT_MANIFEST_DB))
+    manifest_path = Path(args.manifest_db or configured_manifest_path)
+    manifest_error = manifest_selection_error(
+        manifest_path,
+        configured_manifest_path,
+        bucket,
+        configured_bucket,
+        args.namespace,
+    )
+    if manifest_error:
+        LOG.error("%s", manifest_error)
+        return 2
     max_pack_mb = args.max_pack_mb or env_int(env, "MINIO_MAX_PACK_MB", 512)
     max_pack_bytes = max(1, max_pack_mb) * 1024 * 1024
 
     try:
-        lock_ctx = acquire_flock(args.lock_file)
+        lock_file = args.lock_file
+        if (bucket != configured_bucket or args.namespace != "minio") and lock_file == DEFAULT_LOCK_FILE:
+            lock_file = str(Path(DEFAULT_LOCK_FILE).with_name(f"hsoj-minio-backup-{bucket}.lock"))
+        lock_ctx = acquire_flock(lock_file)
         lock_ctx.__enter__()
     except LockHeldError as exc:
         LOG.info("%s; exiting cleanly", exc)
@@ -355,7 +434,7 @@ def main() -> int:
     try:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(manifest_path), timeout=60.0)
-        init_db(conn, clients[0].base_path)
+        init_db(conn, clients[0].base_path, bucket, args.namespace)
 
         s3 = create_s3_client(minio_cfg)
         LOG.info("Scanning MinIO bucket '%s' at %s...", bucket, minio_cfg["endpoint_url"])
@@ -425,7 +504,7 @@ def main() -> int:
                     ok_targets: List[Tuple[str, str]] = []
                     for client in clients:
                         try:
-                            remote_pack = client.remote("minio", "packs", date_dir, f"{pack_id}.tar.zst")
+                            remote_pack = client.remote(*ns_parts, "packs", date_dir, f"{pack_id}.tar.zst")
                             LOG.info("[%s] Uploading %s (%d bytes, raw=%d) -> %s", client.base_path, pack_id, comp_size, raw_bytes, remote_pack)
                             client.put_file(pack_file, remote_pack)
                             ok_targets.append((client.base_path, remote_pack))
@@ -514,7 +593,7 @@ def main() -> int:
                     SET finished_at = ?, added_or_updated = ?, deleted_count = ?, pack_count = ?, manifest_remote_path = ?
                     WHERE run_id = ?
                     """,
-                    (finished_iso, len(to_pack), len(deleted_keys), len(uploaded_packs_primary), f"minio/manifests/{run_id}.json", run_id),
+                    (finished_iso, len(to_pack), len(deleted_keys), len(uploaded_packs_primary), f"{'/'.join(ns_parts)}/manifests/{run_id}.json", run_id),
                 )
 
         # Backfill historical missing packs to any newly added or previously failed targets
@@ -548,7 +627,7 @@ def main() -> int:
                         _, _ = build_and_compress_pack(s3, bucket, live_items, pack_id, pack_file)
                         comp_size = pack_file.stat().st_size
                         pack_sha = sha256_file(pack_file)
-                        remote_pack = client.remote("minio", "packs", pack_date, f"{pack_id}.tar.zst")
+                        remote_pack = client.remote(*ns_parts, "packs", pack_date, f"{pack_id}.tar.zst")
                         LOG.info("[%s] Backfill %d/%d: %s (%d bytes) -> %s", client.base_path, b_idx, len(missing_list), pack_id, comp_size, remote_pack)
                         client.put_file(pack_file, remote_pack)
                         with conn:
@@ -624,6 +703,7 @@ def main() -> int:
                             db_sha=db_sha,
                             run_manifest=run_manifest_payload,
                             runs_summary=runs_summary,
+                            namespace=args.namespace,
                         )
                     except Exception as exc:  # noqa: BLE001
                         LOG.error("[%s] Failed syncing MinIO manifest/index: %s", client.base_path, exc)

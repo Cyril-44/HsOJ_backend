@@ -1,14 +1,17 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -58,24 +61,127 @@ func (s *Server) downloadURL(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) fileRaw(w http.ResponseWriter, r *http.Request) {
 	record := r.Context().Value(downloadRecordKey{}).(storage.FileRecord)
-	content, err := s.storageService.Get(r.Context(), record.ID)
+	s.streamRawRecord(w, r, record)
+}
+
+// streamRawRecord serves authorized objects without buffering them in the API
+// process. It accepts one byte range and rejects malformed or unsatisfiable
+// ranges before opening the object.
+func (s *Server) streamRawRecord(w http.ResponseWriter, r *http.Request, record storage.FileRecord) {
+	size := record.Size
+	start, end := int64(-1), int64(-1)
+	status := http.StatusOK
+	rangeHeader := strings.TrimSpace(r.Header.Get("Range"))
+	if ifRange := strings.TrimSpace(r.Header.Get("If-Range")); ifRange != "" && ifRange != `"`+record.Checksum+`"` {
+		rangeHeader = ""
+	}
+	if rangeHeader != "" {
+		var ok bool
+		start, end, ok = parseSingleByteRange(rangeHeader, size)
+		if !ok {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "requested range is not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		status = http.StatusPartialContent
+	}
+	length := size
+	if status == http.StatusPartialContent {
+		length = end - start + 1
+	}
+	object, err := s.storageService.OpenRecord(r.Context(), record, start, end)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
 	}
+	defer object.Close()
+	reader := bufio.NewReader(object)
+	if length == 0 {
+		if _, readErr := reader.ReadByte(); readErr != io.EOF {
+			if readErr == nil {
+				err = storage.ErrInvalid
+			} else {
+				err = readErr
+			}
+			s.writeStorageError(w, r, err)
+			return
+		}
+	} else if _, err := reader.Peek(1); err != nil {
+		s.writeStorageError(w, r, err)
+		return
+	}
 	w.Header().Set("X-Request-ID", httpx.RequestID(r))
-	w.Header().Set("Content-Type", record.ContentType)
+	contentType := record.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	disposition := "attachment"
 	if record.Category == storage.Assets {
-		switch strings.ToLower(strings.TrimSpace(strings.Split(record.ContentType, ";")[0])) {
+		switch strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0])) {
 		case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif":
 			disposition = "inline"
 		}
 	}
 	w.Header().Set("Content-Disposition", disposition+`; filename="`+record.ID+`"`)
-	_, _ = w.Write([]byte(content))
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", `"`+record.Checksum+`"`)
+	if status == http.StatusPartialContent {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(status)
+	_, _ = io.CopyN(w, reader, length)
+}
+
+func parseSingleByteRange(value string, size int64) (int64, int64, bool) {
+	if size <= 0 || !strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(value, "bytes="), "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	if parts[0] == "" {
+		suffix, ok := parseRangeDecimal(parts[1])
+		if !ok || suffix <= 0 {
+			return 0, 0, false
+		}
+		if suffix > size {
+			suffix = size
+		}
+		return size - suffix, size - 1, true
+	}
+	start, ok := parseRangeDecimal(parts[0])
+	if !ok || start >= size {
+		return 0, 0, false
+	}
+	end := size - 1
+	if parts[1] != "" {
+		end, ok = parseRangeDecimal(parts[1])
+		if !ok || end < start {
+			return 0, 0, false
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	return start, end, true
+}
+
+func parseRangeDecimal(value string) (int64, bool) {
+	if value == "" {
+		return 0, false
+	}
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return 0, false
+		}
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	return parsed, err == nil
 }
 
 func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {

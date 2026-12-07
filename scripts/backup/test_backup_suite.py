@@ -8,8 +8,10 @@ import http.server
 import json
 import os
 import posixpath
+import runpy
 import shutil
 import socket
+import sqlite3
 import socketserver
 import subprocess
 import sys
@@ -294,6 +296,39 @@ def test_alist_client(base_url: str, tmp: Path) -> None:
     print("  OK AlistClient")
 
 
+def test_minio_manifest_guards(tmp: Path) -> None:
+    backup = runpy.run_path(str(SCRIPT_DIR / "hsoj-minio-backup.py"))
+    configured_manifest = tmp / "configured-manifest.db"
+    actual_manifest = tmp / "main-manifest.db"
+    actual_manifest.touch()
+    configured_manifest.symlink_to(actual_manifest)
+    guard = backup["manifest_selection_error"]
+    assert guard(actual_manifest, configured_manifest, "artifact-bucket", "main-bucket", "minio/artifacts")
+    assert guard(configured_manifest, configured_manifest, "main-bucket", "main-bucket", "minio") is None
+
+    legacy_path = tmp / "legacy-manifest.db"
+    conn = sqlite3.connect(legacy_path)
+    init_db = backup["init_db"]
+    init_db(conn, "/backup-target", "main-bucket", "minio")
+    conn.execute(
+        "INSERT INTO packs (pack_id, run_id, remote_path, object_count, raw_bytes, compressed_bytes, sha256, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("p1", "r1", "/backup-target/minio/packs/p1.tar.zst", 1, 1, 1, "abc", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute("DROP TABLE backup_identity")
+    conn.commit()
+    try:
+        init_db(conn, "/backup-target", "main-bucket", "minio/artifacts")
+    except RuntimeError as exc:
+        assert "no bucket/namespace identity" in str(exc)
+    else:
+        raise AssertionError("Custom namespace adopted rows from a legacy manifest")
+    init_db(conn, "/backup-target", "main-bucket", "minio")
+    assert conn.execute("SELECT bucket, namespace FROM backup_identity").fetchone() == ("main-bucket", "minio")
+    conn.close()
+    print("  OK MinIO manifest path and legacy identity guards")
+
+
 def test_postgres_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp: Path) -> None:
     print("2/3 Testing PostgreSQL 18 multi-target base + idle skip + WAL + primary-outage failover rebuild...")
     pg_work = tmp / "pg"
@@ -572,10 +607,13 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
     stamp = str(int(time.time()))
     src_bucket = f"hsoj-bkp-test-src-{stamp}"
     dst_bucket = f"hsoj-bkp-test-dst-{stamp}"
+    artifact_dst_bucket = f"hsoj-bkp-test-artifact-{stamp}"
+    artifact_src_bucket = f"hsoj-bkp-test-artifact-src-{stamp}"
     m_work = tmp / "minio"
     m_work.mkdir(parents=True, exist_ok=True)
     env_file = m_work / "backup.env"
     manifest_db = m_work / "minio-manifest.db"
+    artifact_manifest_db = m_work / "artifact-manifest.db"
 
     # Start with single target /minio-target-a
     env_file.write_text(
@@ -588,6 +626,8 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
 
     s3.create_bucket(Bucket=src_bucket)
     s3.create_bucket(Bucket=dst_bucket)
+    s3.create_bucket(Bucket=artifact_dst_bucket)
+    s3.create_bucket(Bucket=artifact_src_bucket)
     try:
         s3.put_object(Bucket=src_bucket, Key="uuid-keep-1", Body=b"alpha-content-123", ContentType="text/plain")
         s3.put_object(Bucket=src_bucket, Key="uuid-del-2", Body=b"to-be-deleted", ContentType="application/octet-stream")
@@ -596,13 +636,33 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
             sys.executable, str(SCRIPT_DIR / "hsoj-minio-backup.py"),
             "--env-file", str(env_file),
             "--bucket", src_bucket,
+            "--namespace", "minio/test-main",
             "--manifest-db", str(manifest_db),
             "--max-pack-mb", "1",
             "--lock-file", str(m_work / "minio.lock"),
         ]
 
         # Run 1 on target-a only
+        no_namespace_override = backup_cmd[:backup_cmd.index("--namespace")]
+        no_namespace_override += backup_cmd[backup_cmd.index("--namespace") + 2:]
+        rejected = subprocess.run(no_namespace_override, capture_output=True, text=True)
+        assert rejected.returncode == 2 and "requires a distinct --namespace" in rejected.stderr
         subprocess.run(backup_cmd, check=True)
+        mismatch = subprocess.run(
+            backup_cmd[:backup_cmd.index("--bucket") + 1] + [artifact_src_bucket]
+            + backup_cmd[backup_cmd.index("--bucket") + 2:],
+            capture_output=True,
+            text=True,
+        )
+        assert mismatch.returncode != 0 and "Manifest is bound to bucket/namespace" in mismatch.stderr, mismatch.stderr
+        wrong_namespace = backup_cmd.copy()
+        wrong_namespace[wrong_namespace.index("--namespace") + 1] = "minio/other"
+        namespace_mismatch = subprocess.run(wrong_namespace, capture_output=True, text=True)
+        assert namespace_mismatch.returncode != 0 and "Manifest is bound to bucket/namespace" in namespace_mismatch.stderr, namespace_mismatch.stderr
+        bad_namespace = backup_cmd.copy()
+        bad_namespace[bad_namespace.index("--namespace") + 1] = "minio/../minio"
+        invalid_namespace = subprocess.run(bad_namespace, capture_output=True, text=True)
+        assert invalid_namespace.returncode == 2 and "cannot contain" in invalid_namespace.stderr, invalid_namespace.stderr
 
         # Now add second target /minio-target-b -> must backfill historical pack to target-b ONLY, without re-uploading to target-a!
         env_file.write_text(
@@ -617,8 +677,8 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
         subprocess.run(backup_cmd, check=True)
         bf_puts = state.put_log[puts_before:]
         assert not any(p.startswith("/minio-target-a/") for p in bf_puts), f"Unexpected redundant upload to target-a: {bf_puts}"
-        assert any(p.startswith("/minio-target-b/minio/packs/") for p in bf_puts), f"Expected backfill pack to target-b: {bf_puts}"
-        assert any(p == "/minio-target-b/minio/index.json" for p in bf_puts)
+        assert any(p.startswith("/minio-target-b/minio/test-main/packs/") for p in bf_puts), f"Expected backfill pack to target-b: {bf_puts}"
+        assert any(p == "/minio-target-b/minio/test-main/index.json" for p in bf_puts)
 
         # Run 3: idle across both targets -> 0 uploads
         puts_before = len(state.put_log)
@@ -633,8 +693,8 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
         puts_before = len(state.put_log)
         subprocess.run(backup_cmd, check=True)
         delta_puts = state.put_log[puts_before:]
-        assert any(p.startswith("/minio-target-a/minio/packs/") for p in delta_puts)
-        assert any(p.startswith("/minio-target-b/minio/packs/") for p in delta_puts)
+        assert any(p.startswith("/minio-target-a/minio/test-main/packs/") for p in delta_puts)
+        assert any(p.startswith("/minio-target-b/minio/test-main/packs/") for p in delta_puts)
 
         # Simulate primary MinIO backup outage by removing /minio-target-a
         shutil.rmtree(state.fs_path("/minio-target-a"))
@@ -644,6 +704,7 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
             [
                 sys.executable, str(SCRIPT_DIR / "hsoj-minio-restore.py"),
                 "--env-file", str(env_file),
+                "--namespace", "minio/test-main",
                 "--target-bucket", dst_bucket,
                 "--yes",
             ],
@@ -660,9 +721,56 @@ def test_minio_multi_target_lifecycle(base_url: str, state: MockAlistState, tmp:
         obj3 = s3.get_object(Bucket=dst_bucket, Key="uuid-add-3")
         assert obj3["Body"].read() == b"{\"ok\":true}"
         assert obj3["ContentType"] == "application/json"
+
+        # Artifact runs get an independent namespace and manifest, preserving worker user metadata.
+        s3.put_object(
+            Bucket=artifact_src_bucket,
+            Key="8ca8050f-331e-4a10-948e-41f9b2aacb22",
+            Body=b"terminal-result-bytes",
+            ContentType="application/octet-stream",
+            Metadata={"hsoj-job-id": "job-1", "hsoj-run-id": "run-1", "hsoj-attempt": "2", "hsoj-kind": "output", "hsoj-sha256": hashlib.sha256(b"terminal-result-bytes").hexdigest()},
+        )
+        artifact_namespace = "minio/hsoj-judge-artifacts"
+        env_file.write_text(
+            f"ALIST_URL={base_url}\n"
+            f"ALIST_TOKEN=static-test-token\n"
+            f"ALIST_BASE_PATHS=/minio-target-b\n"
+            f"MINIO_CONFIG_YAML=/home/cyril/HsOJ/api/config.yaml\n",
+            encoding="utf-8",
+        )
+        artifact_backup_cmd = [
+            sys.executable, str(SCRIPT_DIR / "hsoj-minio-backup.py"),
+            "--env-file", str(env_file),
+            "--bucket", artifact_src_bucket,
+            "--namespace", artifact_namespace,
+            "--manifest-db", str(artifact_manifest_db),
+            "--max-pack-mb", "1",
+            "--lock-file", str(m_work / "artifact.lock"),
+        ]
+        subprocess.run(artifact_backup_cmd, check=True)
+        artifact_index = state.fs_path(f"/minio-target-b/{artifact_namespace}/index.json")
+        artifact_index_data = json.loads(artifact_index.read_text())
+        assert artifact_index_data["bucket"] == artifact_src_bucket
+        versioned_manifest = artifact_index_data["manifest_db"]["versioned_remote_path"]
+        assert versioned_manifest == f"/minio-target-b/{artifact_namespace}/manifests/manifest_{artifact_index_data['latest_run_id']}.db.zst"
+        assert state.fs_path(versioned_manifest).is_file(), f"Versioned artifact manifest missing: {versioned_manifest}"
+        subprocess.run(
+            [
+                sys.executable, str(SCRIPT_DIR / "hsoj-minio-restore.py"),
+                "--env-file", str(env_file),
+                "--namespace", artifact_namespace,
+                "--target-bucket", artifact_dst_bucket,
+                "--yes",
+            ],
+            check=True,
+        )
+        restored_artifact = s3.get_object(Bucket=artifact_dst_bucket, Key="8ca8050f-331e-4a10-948e-41f9b2aacb22")
+        assert restored_artifact["Body"].read() == b"terminal-result-bytes"
+        assert restored_artifact["Metadata"]["hsoj-job-id"] == "job-1"
+        assert restored_artifact["Metadata"]["hsoj-sha256"] == hashlib.sha256(b"terminal-result-bytes").hexdigest()
         print("  OK MinIO multi-target backfill + delta + failover restore verified")
     finally:
-        for b in (src_bucket, dst_bucket):
+        for b in (src_bucket, dst_bucket, artifact_dst_bucket, artifact_src_bucket):
             try:
                 resp = s3.list_objects_v2(Bucket=b)
                 for item in resp.get("Contents") or []:
@@ -678,6 +786,7 @@ def main() -> int:
         tmp = Path(tmpdir)
         srv, state, base_url = start_mock_alist(tmp / "alist-data")
         try:
+            test_minio_manifest_guards(tmp)
             if not postgres_only:
                 test_alist_client(base_url, tmp)
             test_postgres_multi_target_lifecycle(base_url, state, tmp)

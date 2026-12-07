@@ -27,6 +27,28 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 	if err != nil {
 		return record, err
 	}
+	// A UUID recognized by the judge domain must resolve to the dedicated
+	// private category. Never let a stale/mismatched judge registry entry fall
+	// through to generic public-asset or owner authorization.
+	if artifact {
+		owner, problemID, slug, contestID, kind, recognized, scopeErr := s.judgeService.ArtifactStorageScope(fileID)
+		if scopeErr != nil || !recognized || !allowed || kind == "" || record.OwnerID != owner || record.ProblemSlug != slug || (record.Category != storage.JudgeArtifact && record.Category != storage.UserData) {
+			return storage.FileRecord{}, storage.ErrForbidden
+		}
+		if record.Category == storage.UserData && actor != owner && !bypassOwner {
+			return storage.FileRecord{}, storage.ErrForbidden
+		}
+		protectedOutput := kind == "output" || kind == "stageAOutput" || kind == "stderr" || kind == "feed"
+		// Temporary runs have no problem ACL or testcase-download setting; the
+		// judge decision above already limits them to their owner/admin.
+		if contestID == uuid.Nil && problemID != uuid.Nil && protectedOutput && !s.problemService.CanDownloadSubmissionTestdataIDTx(nil, actor, problemID) {
+			return storage.FileRecord{}, storage.ErrForbidden
+		}
+		return record, nil
+	}
+	if record.Category == storage.JudgeArtifact {
+		return storage.FileRecord{}, storage.ErrForbidden
+	}
 	if record.Category == storage.TestData || record.Category == storage.ProblemFile {
 		if !s.problemService.CanDownloadBoundFile(actor, fileID, record.ProblemSlug) {
 			return record, storage.ErrForbidden
@@ -38,9 +60,6 @@ func (s *Server) downloadableFile(actor uuid.UUID, id string) (storage.FileRecor
 	// problem binding into an implicit public asset grant.
 	if record.Category == storage.Assets && s.storageService.IsProblemBoundStatementAttachment(context.Background(), id) {
 		return record, storage.ErrForbidden
-	}
-	if artifact && bypassOwner {
-		return record, nil
 	}
 	return s.storageService.AuthorizeDownload(actor, id)
 }
