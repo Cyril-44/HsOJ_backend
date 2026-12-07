@@ -225,6 +225,9 @@ func (s *Service) TerminateJudgeJob(ctx context.Context, actor, jobID uuid.UUID,
 		if err := json.Unmarshal(raw, &entry); err != nil {
 			return err
 		}
+		if entry.Job.JobID != jobID.String() || entry.Job.SubmissionID != sub.ID.String() {
+			return ErrJudgeJobNotActive
+		}
 		var revision *SubmissionRevision
 		for i := range sub.revisions {
 			if sub.revisions[i].JobID == jobID {

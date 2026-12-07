@@ -152,7 +152,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("large multipart regression fixture is only %d bytes", len(zipBytes))
 	}
 	var unpublishedBefore int
-	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL`).Scan(&unpublishedBefore); err != nil {
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL`).Scan(&unpublishedBefore); err != nil {
 		t.Fatal(err)
 	}
 	queued := postContestBatch(t, s, base+"/batches", viewerToken, zipBytes)
