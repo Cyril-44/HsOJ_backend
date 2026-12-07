@@ -714,9 +714,6 @@ func (s *Server) Router() http.Handler {
 			// Platform administration.
 			r.Group(func(r chi.Router) {
 				r.Use(s.requirePlatformAdmin)
-				r.Get("/admin/submissions/batches", s.adminContestBatches)
-				r.Get("/admin/submissions/batches/{batchId}", s.adminContestBatch)
-				r.Get("/admin/submissions/batches/{batchId}/log", s.adminContestBatchLog)
 				r.Get("/admin/file-import-domains", s.adminFileImportDomains)
 				r.Get("/admin/auth/settings", s.loginSettings)
 				r.Get("/admin/logs/settings", s.auditSettings)
@@ -744,6 +741,9 @@ func (s *Server) Router() http.Handler {
 			r.Group(func(r chi.Router) {
 				r.With(s.requireAdminCapability("admin.logs.view")).Get("/admin/logs", s.adminLogs)
 				r.With(s.requireAdminCapability("admin.submissions.view")).Get("/admin/submissions", s.adminSubmissions)
+				r.With(s.requireAdminCapability("admin.submissions.view")).Get("/admin/submissions/batches", s.adminContestBatches)
+				r.With(s.requireAdminCapability("admin.submissions.view")).Get("/admin/submissions/batches/{batchId}", s.adminContestBatch)
+				r.With(s.requireAdminCapability("admin.submissions.view")).Get("/admin/submissions/batches/{batchId}/log", s.adminContestBatchLog)
 				r.With(s.requireAdminCapability("admin.users.manage")).Get("/admin/users", s.adminListUsers)
 				r.With(s.requireAdminCapability("admin.users.manage")).Patch("/admin/users/{userId}", s.adminPatchUser)
 				r.With(s.requireAdminCapability("admin.users.manage")).Patch("/admin/users/{userId}/password", s.adminSetPassword)

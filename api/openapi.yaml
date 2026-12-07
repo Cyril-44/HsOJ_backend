@@ -169,7 +169,7 @@ paths:
   /admin/submissions/batches:
     get:
       summary: List contest test batches
-      description: Platform administrators only. Returns grouped batch metadata; child submissions are not added to the ordinary administrator submission list.
+      description: Available to platform administrators and active moderators with `admin.submissions.view`. Returns grouped metadata for all contest batches; child submissions are not added to the ordinary submissions list.
       security: [{bearerAuth: []}]
       parameters:
         - {name: q, in: query, schema: {type: string}}
@@ -182,7 +182,7 @@ paths:
       responses:
         "200": {description: Grouped batch page, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchListEnvelope'}}}}
         "400": {description: Invalid filter, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Active platform administrator or moderator with `admin.submissions.view` required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_submissions_batches
       x-hsoj-family: admin
       x-hsoj-operation:
@@ -190,13 +190,13 @@ paths:
   /admin/submissions/batches/{batchId}:
     get:
       summary: Read contest test batch details
-      description: Platform administrators only. Returns all grouped contestant programs and current canonical submission projections in configured problem order, without source or testcase details.
+      description: Available to platform administrators and active moderators with `admin.submissions.view`. Returns all grouped contestant programs and current canonical submission projections in configured problem order, without source or testcase details. Child submission IDs are included only for platform administrators; direct child submission detail and file access retain their existing authorization.
       security: [{bearerAuth: []}]
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
         "200": {description: Grouped batch detail, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchDetailEnvelope'}}}}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Active platform administrator or moderator with `admin.submissions.view` required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_submissions_batches_by_batchId
       x-hsoj-family: admin
@@ -205,14 +205,14 @@ paths:
   /admin/submissions/batches/{batchId}/log:
     get:
       summary: Read contest test batch logs
-      description: Platform administrators only. Uses the same bounded cursor log projection as the owner batch view.
+      description: Available to platform administrators and active moderators with `admin.submissions.view`. Uses the same bounded cursor log projection as the owner batch view. Child submission IDs are included only for platform administrators.
       security: [{bearerAuth: []}]
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
         - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
       responses:
         "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
-        "403": {description: Platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Active platform administrator or moderator with `admin.submissions.view` required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_admin_submissions_batches_by_batchId_log
       x-hsoj-family: admin
@@ -12163,7 +12163,7 @@ components:
       required: [label, status, verdict, score, maxScore]
       properties:
         label: {type: string}
-        submissionId: {type: string, format: uuid}
+        submissionId: {type: string, format: uuid, description: Present only for platform administrators; moderators with admin.submissions.view receive metadata without child submission links.}
         status: {type: string}
         verdict: {type: string}
         score: {type: number}

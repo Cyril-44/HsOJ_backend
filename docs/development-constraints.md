@@ -378,9 +378,11 @@ change.
     administrator-only.
 
     Capability scopes are narrow: `admin.logs.view` reads only `GET /admin/logs`;
-    `admin.submissions.view` reads only bounded metadata from
-    `GET /admin/submissions`, omitting contests that are active or have unknown
-    end times, and does not alter ordinary detail/source/code/file ACLs;
+    `admin.submissions.view` reads bounded metadata from `GET /admin/submissions`
+    (omitting contests that are active or have unknown end times) and all
+    grouped batch metadata from `/admin/submissions/batches`; it omits child
+    submission IDs for delegated moderators and does not alter direct
+    detail/source/code/file ACLs;
     `admin.trash.manage` reads `/admin/trash` and `/admin/problems/trash` and
     restores through the existing platform trash restore route;
     `admin.recaptcha.manage` reads and updates `/admin/recaptcha` while retaining

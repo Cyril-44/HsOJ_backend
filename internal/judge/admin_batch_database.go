@@ -74,9 +74,10 @@ func adminBatchPageOffset(page, pageSize, total int) (int, bool) {
 	return (page - 1) * pageSize, true
 }
 
-// AdminContestBatches is deliberately gated here as well as at the HTTP layer.
+// AdminContestBatches returns metadata for the admin.submissions.view HTTP
+// surface. Callers must authorize the capability before calling this method.
 func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, status, user string, createdFrom, createdBefore *time.Time, page, pageSize int) ([]AdminContestBatchSummary, int, error) {
-	if s.db == nil || actor == uuid.Nil || s.identities == nil || !s.identities.IsAdmin(actor) {
+	if s.db == nil || actor == uuid.Nil {
 		return nil, 0, ErrSubmissionForbidden
 	}
 	page, pageSize = normalizeAdminBatchPage(page, pageSize)
@@ -130,8 +131,10 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 	return items, total, nil
 }
 
-func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID) (AdminContestBatchDetail, error) {
-	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || s.identities == nil || !s.identities.IsAdmin(actor) {
+// AdminContestBatch returns grouped metadata. The HTTP capability guard
+// authorizes access; includeSubmissionIDs is true only for full administrators.
+func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID, includeSubmissionIDs bool) (AdminContestBatchDetail, error) {
+	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil {
 		return AdminContestBatchDetail{}, ErrSubmissionForbidden
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -174,14 +177,14 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	for _, l := range out.ProblemLabels {
 		canonicalByFold[strings.ToLower(l)] = l
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.contestant,e.label,e.submission_id,
+	rows, err := tx.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id END,
 	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status'='running' THEN 'running' ELSE e.status END,
 	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status' IN ('queued','running') THEN r.data->'revision'->>'status' ELSE e.verdict END,
 	 e.score,e.max_score
 	 FROM judge.contest_batch_entries e
 	 LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL
 	 LEFT JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
-	 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label`, batchID)
+	 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label`, batchID, includeSubmissionIDs)
 	if err != nil {
 		return AdminContestBatchDetail{}, err
 	}
@@ -241,8 +244,10 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	return out, nil
 }
 
-func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, after int64) (ContestBatchView, error) {
-	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || after < 0 || s.identities == nil || !s.identities.IsAdmin(actor) {
+// AdminContestBatchLog returns the global metadata-only audit projection.
+// Callers must authorize admin.submissions.view before calling this method.
+func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, after int64, includeSubmissionIDs bool) (ContestBatchView, error) {
+	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || after < 0 {
 		return ContestBatchView{}, ErrSubmissionForbidden
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -250,7 +255,7 @@ func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	v, err := loadContestBatchViewAdmin(ctx, tx, batchID, after)
+	v, err := loadContestBatchViewAdmin(ctx, tx, batchID, after, includeSubmissionIDs)
 	if err != nil {
 		return ContestBatchView{}, err
 	}

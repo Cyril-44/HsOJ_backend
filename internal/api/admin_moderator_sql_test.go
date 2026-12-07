@@ -109,6 +109,13 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.revisions(parent_id,id,data,updated_at) VALUES($1, $2, $3, $4)`, submissionID.String(), revisionID.String(), revision, createdAt); err != nil {
 		t.Fatal(err)
 	}
+	batchID, batchEntryID := uuid.New(), uuid.New()
+	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.contest_batches(id,contest_id,owner_id,created_at,status,total_solutions,total_contestants,total_problems,skipped_count,problem_labels) VALUES($1,$2,$3,$4,'done',1,1,1,0,'["A"]'::jsonb)`, batchID, contest.ID.String(), userID, createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.contest_batch_entries(id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status,verdict,score,max_score,submission_id,finished_at,cursor) VALUES($1,$2,'Alice','A',$3,$4,$5,'[]'::jsonb,'{}'::jsonb,'done','accepted',100,100,$6,$7,nextval('judge.contest_batch_log_cursor'))`, batchEntryID, batchID, uuid.New(), uuid.New(), uuid.New(), submissionID, createdAt); err != nil {
+		t.Fatal(err)
+	}
 	ordinarySlug := "moderator-ordinary-" + uuid.NewString()[:8]
 	ordinaryID, ordinaryRevisionID := uuid.New(), uuid.New()
 	ordinarySubmission, _ := json.Marshal(map[string]any{"submission": map[string]any{"id": ordinaryID, "userId": userID, "problemId": uuid.Nil, "problemSlug": ordinarySlug, "problemTitle": "Ordinary submission fixture", "language": "cpp/17", "contestId": uuid.Nil, "currentRevisionId": ordinaryRevisionID, "createdAt": createdAt, "sharing": map[string]any{"isPublic": false}}})
@@ -119,7 +126,7 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.revisions(parent_id,id,data,updated_at) VALUES($1, $2, $3, $4)`, ordinaryID.String(), ordinaryRevisionID.String(), ordinaryRevision, createdAt); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/admin/logs", "/admin/logs/settings", "/admin/submissions", "/admin/trash", "/admin/problems/trash", "/admin/users", "/admin/recaptcha", "/admin/translate/tasks"} {
+	for _, path := range []string{"/admin/logs", "/admin/logs/settings", "/admin/submissions", "/admin/submissions/batches", "/admin/submissions/batches/" + batchID.String(), "/admin/submissions/batches/" + batchID.String() + "/log", "/admin/trash", "/admin/problems/trash", "/admin/users", "/admin/recaptcha", "/admin/translate/tasks"} {
 		request(http.MethodGet, path, moderatorToken, nil, http.StatusForbidden)
 		request(http.MethodGet, path, userToken, nil, http.StatusForbidden)
 	}
@@ -180,6 +187,19 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 		me([]string{capability.code})
 		request(http.MethodGet, capability.path, moderatorToken, nil, http.StatusOK)
 		if capability.code == "admin.submissions.view" {
+			batchList := request(http.MethodGet, "/admin/submissions/batches?q="+batchID.String(), moderatorToken, nil, http.StatusOK)
+			batchDetail := request(http.MethodGet, "/admin/submissions/batches/"+batchID.String(), moderatorToken, nil, http.StatusOK)
+			batchLog := request(http.MethodGet, "/admin/submissions/batches/"+batchID.String()+"/log?after=0", moderatorToken, nil, http.StatusOK)
+			if !strings.Contains(batchList.Body.String(), batchID.String()) || !strings.Contains(batchDetail.Body.String(), "Alice") || strings.Contains(batchDetail.Body.String(), submissionID.String()) || strings.Contains(batchLog.Body.String(), submissionID.String()) || strings.Contains(batchDetail.Body.String(), `"submissionId"`) || strings.Contains(batchLog.Body.String(), `"submissionId"`) {
+				t.Errorf("delegated batch metadata visibility or child-id redaction failed: list=%s detail=%s log=%s", batchList.Body.String(), batchDetail.Body.String(), batchLog.Body.String())
+			}
+			adminBatchDetail := request(http.MethodGet, "/admin/submissions/batches/"+batchID.String(), adminToken, nil, http.StatusOK)
+			adminBatchLog := request(http.MethodGet, "/admin/submissions/batches/"+batchID.String()+"/log?after=0", adminToken, nil, http.StatusOK)
+			if !strings.Contains(adminBatchDetail.Body.String(), submissionID.String()) || !strings.Contains(adminBatchLog.Body.String(), submissionID.String()) {
+				t.Errorf("full administrator lost child submission IDs: detail=%s log=%s", adminBatchDetail.Body.String(), adminBatchLog.Body.String())
+			}
+			childDetail := request(http.MethodGet, "/submissions/"+submissionID.String(), moderatorToken, nil, http.StatusForbidden)
+			_ = childDetail
 			request(http.MethodGet, "/submissions?scope=all&problemSlug=judge-task", moderatorToken, nil, http.StatusForbidden)
 			listing := request(http.MethodGet, "/admin/submissions?q="+contestSlug, moderatorToken, nil, http.StatusOK)
 			if strings.Contains(listing.Body.String(), submissionID.String()) {
@@ -223,6 +243,11 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 		grant(moderatorID, nil, nil, []string{capability.code}, http.StatusOK)
 		me([]string{})
 		request(http.MethodGet, capability.path, moderatorToken, nil, http.StatusForbidden)
+		if capability.code == "admin.submissions.view" {
+			for _, path := range []string{"/admin/submissions/batches", "/admin/submissions/batches/" + batchID.String(), "/admin/submissions/batches/" + batchID.String() + "/log"} {
+				request(http.MethodGet, path, moderatorToken, nil, http.StatusForbidden)
+			}
+		}
 	}
 
 	// User management allows account state and password operations only for
@@ -250,5 +275,11 @@ func TestSQLModeratorPlatformCapabilities(t *testing.T) {
 	request(http.MethodPatch, "/admin/users/"+userID.String(), adminToken, map[string]any{"role": "admin", "reason": "forbid role escalation"}, http.StatusBadRequest)
 	if !s.auth.IsAdmin(adminID) || s.auth.IsAdmin(userID) || s.auth.IsAdmin(moderatorID) {
 		t.Fatal("account roles changed unexpectedly")
+	}
+	if err := s.auth.SetActive(moderatorID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/admin/submissions/batches", "/admin/submissions/batches/" + batchID.String(), "/admin/submissions/batches/" + batchID.String() + "/log"} {
+		request(http.MethodGet, path, moderatorToken, nil, http.StatusForbidden)
 	}
 }

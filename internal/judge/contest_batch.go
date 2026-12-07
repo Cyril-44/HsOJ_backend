@@ -527,19 +527,19 @@ type contestBatchQueryer interface {
 }
 
 func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage bool) (ContestBatchView, error) {
-	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, manage, false)
+	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, manage, false, false)
 }
 
-// loadContestBatchViewAdmin is used only after the caller has authorized an
-// active platform administrator for the contest batch audit surface.
-func loadContestBatchViewAdmin(ctx context.Context, db contestBatchQueryer, batchID uuid.UUID, after int64) (ContestBatchView, error) {
-	return loadContestBatchViewScoped(ctx, db, uuid.Nil, uuid.Nil, batchID, after, false, true)
+// loadContestBatchViewAdmin is used only after the caller has authorized the
+// admin.submissions.view capability for the global batch audit surface.
+func loadContestBatchViewAdmin(ctx context.Context, db contestBatchQueryer, batchID uuid.UUID, after int64, includeSubmissionIDs bool) (ContestBatchView, error) {
+	return loadContestBatchViewScoped(ctx, db, uuid.Nil, uuid.Nil, batchID, after, false, true, includeSubmissionIDs)
 }
 
-func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage, admin bool) (ContestBatchView, error) {
+func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage, globalScope, includeSubmissionIDs bool) (ContestBatchView, error) {
 	var v ContestBatchView
 	var labelsRaw []byte
-	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count,b.problem_labels FROM judge.contest_batches b LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND ($5::boolean OR (b.contest_id=$2 AND ($4::boolean OR b.owner_id=$3))) GROUP BY b.id,b.contest_id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels`, batchID, contestID.String(), actor, manage, admin).Scan(&v.ID, &v.ContestID, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount, &labelsRaw)
+	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count,b.problem_labels FROM judge.contest_batches b LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND ($5::boolean OR (b.contest_id=$2 AND ($4::boolean OR b.owner_id=$3))) GROUP BY b.id,b.contest_id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels`, batchID, contestID.String(), actor, manage, globalScope).Scan(&v.ID, &v.ContestID, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount, &labelsRaw)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return ContestBatchView{}, ErrSubmissionNotFound
@@ -653,7 +653,7 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 	})
 
 	v.Entries = []ContestBatchEntryResult{}
-	if !admin {
+	if !globalScope {
 		entryRows, err := db.QueryContext(ctx, `SELECT contestant,label,status,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 ORDER BY lower(contestant),contestant,label LIMIT 5000`, batchID)
 		if err != nil {
 			return ContestBatchView{}, err
@@ -711,7 +711,7 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 			logs.verdict,logs.score,logs.max_score,logs.finished_at,s.id
 		FROM logs
 		LEFT JOIN judge.submissions s ON $4::boolean AND s.id=logs.submission_id AND s.deleted_at IS NULL
-		ORDER BY logs.cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1, admin)
+		ORDER BY logs.cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1, includeSubmissionIDs)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -722,7 +722,7 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 		if err := rows.Scan(&log.Cursor, &log.Kind, &log.Path, &log.Reason, &log.Contestant, &log.Label, &log.Verdict, &log.Score, &log.MaxScore, &log.FinishedAt, &submissionID); err != nil {
 			return ContestBatchView{}, err
 		}
-		if admin && submissionID.Valid {
+		if includeSubmissionIDs && submissionID.Valid {
 			id, err := uuid.Parse(submissionID.String)
 			if err != nil {
 				return ContestBatchView{}, err

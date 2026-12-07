@@ -11,20 +11,8 @@ import (
 	"hsoj/internal/platform/httpx"
 )
 
-func (s *Server) requireAdminBatchActor(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
-	actor, _ := s.auth.ContextUser(r.Context())
-	if actor.ID == uuid.Nil || !s.auth.IsAdmin(actor.ID) {
-		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "active platform administrator required", nil)
-		return uuid.Nil, false
-	}
-	return actor.ID, true
-}
-
 func (s *Server) adminContestBatches(w http.ResponseWriter, r *http.Request) {
-	actor, ok := s.requireAdminBatchActor(w, r)
-	if !ok {
-		return
-	}
+	actor, _ := s.auth.ContextUser(r.Context())
 	status := r.URL.Query().Get("status")
 	if status != "" && status != "queued" && status != "running" && status != "done" {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "status must be queued, running, or done", nil)
@@ -49,7 +37,7 @@ func (s *Server) adminContestBatches(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "createdFrom must be earlier than createdBefore", nil)
 		return
 	}
-	items, total, err := s.judgeService.AdminContestBatches(r.Context(), actor, r.URL.Query().Get("q"), status, r.URL.Query().Get("user"), createdFrom, createdBefore, page, pageSize)
+	items, total, err := s.judgeService.AdminContestBatches(r.Context(), actor.ID, r.URL.Query().Get("q"), status, r.URL.Query().Get("user"), createdFrom, createdBefore, page, pageSize)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return
@@ -58,16 +46,13 @@ func (s *Server) adminContestBatches(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminContestBatch(w http.ResponseWriter, r *http.Request) {
-	actor, ok := s.requireAdminBatchActor(w, r)
-	if !ok {
-		return
-	}
+	actor, _ := s.auth.ContextUser(r.Context())
 	batchID, err := uuid.Parse(chi.URLParam(r, "batchId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
 		return
 	}
-	view, err := s.judgeService.AdminContestBatch(r.Context(), actor, batchID)
+	view, err := s.judgeService.AdminContestBatch(r.Context(), actor.ID, batchID, s.auth.IsAdmin(actor.ID))
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return
@@ -76,10 +61,7 @@ func (s *Server) adminContestBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminContestBatchLog(w http.ResponseWriter, r *http.Request) {
-	actor, ok := s.requireAdminBatchActor(w, r)
-	if !ok {
-		return
-	}
+	actor, _ := s.auth.ContextUser(r.Context())
 	batchID, err := uuid.Parse(chi.URLParam(r, "batchId"))
 	if err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
@@ -93,7 +75,7 @@ func (s *Server) adminContestBatchLog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor, batchID, after)
+	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor.ID, batchID, after, s.auth.IsAdmin(actor.ID))
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

@@ -92,12 +92,15 @@ Uploads require current batch-test access; list, progress, and per-batch
 statistics reads require current batch-test access or contest management.
 Ordinary users can read only their own runs. Managers can read every run in
 their managed contest. Read responses never expose child submission IDs or
-detailed submission views. Platform administrators can use the grouped
-`/admin/submissions/batches` endpoints to find batches and inspect contestant,
-label, status, verdict and score projections. Batch child rows are excluded
-from the ordinary `/admin/submissions` list, including for Moderators delegated
-`admin.submissions.view`. The server rechecks permissions and the contest's
-linked problem mapping when it queues the jobs.
+detailed submission views. Platform administrators and active Moderators with
+`admin.submissions.view` can use the grouped `/admin/submissions/batches`
+endpoints to find batches and inspect contestant, label, status, verdict and
+score projections across all contests. Delegated Moderators do not receive
+child submission IDs, and this metadata capability does not grant access to
+direct child submission details, source files or judge artifacts. Batch child
+rows remain excluded from the ordinary `/admin/submissions` list. The server
+rechecks permissions and the contest's linked problem mapping when it queues
+the jobs.
 
 - A viewer with an effective `batch_test` allow in a Fully Open contest may
   batch-test from its start time, unless a current deny overrides the allow.
