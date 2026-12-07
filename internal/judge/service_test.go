@@ -843,3 +843,34 @@ func TestPersistSourcePreservesArbitraryBytes(t *testing.T) {
 		t.Fatalf("ordinary source changed during persistence: %q, %q", display, encoded)
 	}
 }
+
+func TestBatchChildViewExposesBatchContestantAndKeepsOwner(t *testing.T) {
+	service, _, _, ownerID, problemID, _, _ := newJudgeFixture(t)
+	bootstrapAdmin, _, err := service.identities.(*testIdentities).Service.Login("judge-bootstrap@example.com", "password1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subID := uuid.New()
+	revID := uuid.New()
+	now := time.Now().UTC()
+	service.mu.Lock()
+	service.items[subID] = &StoredSubmission{
+		Submission: Submission{
+			ID: subID, UserID: ownerID, ProblemID: problemID, ProblemSlug: "judge-task",
+			Language: "cpp/17", BatchID: uuid.New(), BatchContestant: "BJ-01",
+			CurrentRevisionID: revID, CreatedAt: now, UpdatedAt: now,
+		},
+		revisions: []SubmissionRevision{{ID: revID, RevisionNo: 1, Status: SubmissionStatusDone, Verdict: "accepted", VerdictCode: "accepted", CreatedAt: now}},
+	}
+	service.mu.Unlock()
+	if _, err := service.View(ownerID, subID); !errors.Is(err, ErrSubmissionForbidden) {
+		t.Fatalf("non-admin View() error = %v, want ErrSubmissionForbidden", err)
+	}
+	view, err := service.View(bootstrapAdmin.ID, subID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.BatchContestant != "BJ-01" || view.UserID != ownerID {
+		t.Fatalf("batch child View() = %+v, want BatchContestant=%q and UserID=%s", view, "BJ-01", ownerID)
+	}
+}

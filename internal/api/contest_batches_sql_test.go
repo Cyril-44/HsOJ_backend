@@ -262,12 +262,38 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	var child struct {
 		Submission struct {
-			BatchID   uuid.UUID `json:"batchId"`
-			ContestID uuid.UUID `json:"contestId"`
+			BatchID         uuid.UUID `json:"batchId"`
+			BatchContestant string    `json:"batchContestant"`
+			ContestID       uuid.UUID `json:"contestId"`
 		} `json:"submission"`
 	}
 	if err := json.Unmarshal(childData, &child); err != nil || child.Submission.BatchID != batch.ID || child.Submission.ContestID != uuid.Nil {
 		t.Fatalf("batch child is not canonical/private: data=%s err=%v", childData, err)
+	}
+	var wantContestant string
+	if err := s.stateStore.DB.QueryRow(`SELECT contestant FROM judge.contest_batch_entries WHERE submission_id=$1`, childID).Scan(&wantContestant); err != nil {
+		t.Fatal(err)
+	}
+	if child.Submission.BatchContestant != wantContestant {
+		t.Fatalf("persisted batchContestant = %q, want %q", child.Submission.BatchContestant, wantContestant)
+	}
+	adminChildDetail := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), adminToken, "")
+	var childEnvelope struct {
+		Data struct {
+			BatchContestant string `json:"batchContestant"`
+		} `json:"data"`
+	}
+	if adminChildDetail.Code != http.StatusOK || json.Unmarshal(adminChildDetail.Body.Bytes(), &childEnvelope) != nil || childEnvelope.Data.BatchContestant != wantContestant {
+		t.Fatalf("admin child submission detail missing batchContestant: %d %s", adminChildDetail.Code, adminChildDetail.Body.String())
+	}
+	// Strip batchContestant from persisted JSONB to verify PostgreSQL backfill for historical batches.
+	if _, err := s.stateStore.DB.Exec(`UPDATE judge.submissions SET data = jsonb_set(data, '{submission}', (data->'submission') - 'batchContestant') WHERE id=$1`, childID.String()); err != nil {
+		t.Fatal(err)
+	}
+	backfilledDetail := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), adminToken, "")
+	childEnvelope.Data.BatchContestant = ""
+	if backfilledDetail.Code != http.StatusOK || json.Unmarshal(backfilledDetail.Body.Bytes(), &childEnvelope) != nil || childEnvelope.Data.BatchContestant != wantContestant {
+		t.Fatalf("historical batch child submission backfill failed: %d %s", backfilledDetail.Code, backfilledDetail.Body.String())
 	}
 	var sourceData []byte
 	if err := s.stateStore.DB.QueryRow(`SELECT s.data FROM judge.submissions s JOIN judge.contest_batch_entries e ON e.submission_id::text=s.id WHERE e.batch_id=$1 AND e.label='A'`, batch.ID.String()).Scan(&sourceData); err != nil {

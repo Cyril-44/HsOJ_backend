@@ -135,6 +135,34 @@ func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action,
 	}); err != nil {
 		return err
 	}
+	missingBatchSubIDs := make([]uuid.UUID, 0)
+	for id, sub := range next.items {
+		if sub.BatchID != uuid.Nil && sub.BatchContestant == "" {
+			missingBatchSubIDs = append(missingBatchSubIDs, id)
+		}
+	}
+	if len(missingBatchSubIDs) > 0 {
+		batchRows, err := u.Tx.Query(`SELECT submission_id,contestant FROM judge.contest_batch_entries WHERE submission_id=ANY($1::uuid[])`, missingBatchSubIDs)
+		if err != nil {
+			return err
+		}
+		for batchRows.Next() {
+			var subID uuid.UUID
+			var contestant string
+			if err := batchRows.Scan(&subID, &contestant); err != nil {
+				batchRows.Close()
+				return err
+			}
+			if sub := next.items[subID]; sub != nil {
+				sub.BatchContestant = strings.TrimSpace(contestant)
+			}
+		}
+		err = batchRows.Err()
+		batchRows.Close()
+		if err != nil {
+			return err
+		}
+	}
 	for _, table := range []string{"judge.revisions", "judge.jobs", "judge.artifacts"} {
 		if err := load(table, scope, func(row store.Row) error {
 			parent, err := uuid.Parse(row.Parent)

@@ -10735,6 +10735,8 @@ components:
         userId: {type: string, format: uuid}
         teamId: {type: string, format: uuid, nullable: true}
         contestId: {type: string, format: uuid}
+        batchId: {type: string, format: uuid, description: "Present on privately exposed child submissions from a contest batch test."}
+        batchContestant: {type: string, description: "Contestant name from the contest batch archive for batch child submissions."}
         virtualParticipationId: {type: string, format: uuid}
         problemId: {type: string, format: uuid}
         problemSlug: {type: string}

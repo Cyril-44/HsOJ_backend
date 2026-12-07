@@ -191,7 +191,8 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 	prepared := make([]*StoredSubmission, 0, len(sources))
 	for _, source := range sources {
 		label := strings.TrimSpace(source.Label)
-		if label == "" || strings.TrimSpace(source.Contestant) == "" {
+		contestant := strings.TrimSpace(source.Contestant)
+		if label == "" || contestant == "" {
 			return ContestBatchView{}, ErrInvalidSubmission
 		}
 		detail, ready := problem.PublishedDetail(source.Problem)
@@ -216,9 +217,10 @@ func (s *Service) CreateContestBatch(ctx context.Context, actor, contestID uuid.
 		if buildErr != nil {
 			return ContestBatchView{}, buildErr
 		}
+		stored.Submission.BatchContestant = contestant
 		revision := stored.currentRevision()
 		scoreMeta := batchScoreSnapshot(revision.scoreMeta)
-		entry := contestBatchEntry{ID: uuid.New(), BatchID: batchID, SubmissionID: stored.ID, Contestant: source.Contestant, Label: label, JobID: revision.JobID, RevisionID: detail.CurrentRevision.ID, TestdataRevisionID: source.Testdata.ID, ExpectedCaseIDs: revision.ExpectedCaseIDs, ScoreSnapshot: scoreMeta, Status: "queued", MaxScore: scoreMeta.TotalMax}
+		entry := contestBatchEntry{ID: uuid.New(), BatchID: batchID, SubmissionID: stored.ID, Contestant: contestant, Label: label, JobID: revision.JobID, RevisionID: detail.CurrentRevision.ID, TestdataRevisionID: source.Testdata.ID, ExpectedCaseIDs: revision.ExpectedCaseIDs, ScoreSnapshot: scoreMeta, Status: "queued", MaxScore: scoreMeta.TotalMax}
 		entries = append(entries, entry)
 		jobs = append(jobs, queuedJob{Job: job, BatchID: batchID.String()})
 		prepared = append(prepared, stored)

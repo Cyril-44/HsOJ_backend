@@ -142,6 +142,7 @@ type Submission struct {
 	TeamID                 uuid.UUID         `json:"teamId,omitzero"`
 	ContestID              uuid.UUID         `json:"contestId,omitempty"`
 	BatchID                uuid.UUID         `json:"batchId,omitzero"`
+	BatchContestant        string            `json:"batchContestant,omitempty"`
 	VirtualParticipationID uuid.UUID         `json:"virtualParticipationId,omitempty"`
 	ProblemID              uuid.UUID         `json:"problemId"`
 	ProblemSlug            string            `json:"problemSlug"`
