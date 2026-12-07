@@ -12034,6 +12034,7 @@ components:
       properties:
         cursor: {type: integer, format: int64, minimum: 1}
         kind: {type: string, enum: [result, skipped]}
+        submissionId: {type: string, format: uuid, description: Present only on administrator result log rows when the canonical submission is not deleted.}
         path: {type: string, description: Present for skipped files.}
         reason: {type: string, enum: [unsupported_file, source_too_large, unmatched_problem, invalid_layout, invalid_contestant, duplicate_source, ambiguous_contestant], description: Present for skipped files.}
         contestant: {type: string, description: Present for result rows.}

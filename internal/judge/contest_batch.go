@@ -38,16 +38,17 @@ type ContestBatchSource struct {
 }
 
 type ContestBatchLog struct {
-	Cursor     int64      `json:"cursor"`
-	Kind       string     `json:"kind"`
-	Path       string     `json:"path,omitempty"`
-	Reason     string     `json:"reason,omitempty"`
-	Contestant string     `json:"contestant"`
-	Label      string     `json:"label"`
-	Verdict    string     `json:"verdict"`
-	Score      float64    `json:"score"`
-	MaxScore   float64    `json:"maxScore"`
-	FinishedAt *time.Time `json:"finishedAt"`
+	Cursor       int64      `json:"cursor"`
+	Kind         string     `json:"kind"`
+	SubmissionID *uuid.UUID `json:"submissionId,omitempty"`
+	Path         string     `json:"path,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	Contestant   string     `json:"contestant"`
+	Label        string     `json:"label"`
+	Verdict      string     `json:"verdict"`
+	Score        float64    `json:"score"`
+	MaxScore     float64    `json:"maxScore"`
+	FinishedAt   *time.Time `json:"finishedAt"`
 }
 
 type ContestBatchView struct {
@@ -643,15 +644,46 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 		})
 	}
 	v.Logs = []ContestBatchLog{}
-	rows, err := db.QueryContext(ctx, `SELECT cursor,kind,path,reason,contestant,label,verdict,score,max_score,finished_at FROM (SELECT * FROM (SELECT cursor,'result'::text AS kind,''::text AS path,''::text AS reason,contestant,label,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('done','failed') AND cursor>$2 ORDER BY cursor LIMIT $3) results UNION ALL SELECT * FROM (SELECT cursor,'skipped'::text AS kind,path,reason,''::text AS contestant,''::text AS label,'skipped'::text AS verdict,0::float8 AS score,0::float8 AS max_score,finished_at FROM judge.contest_batch_skips WHERE batch_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3) skips) logs ORDER BY cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1)
+	rows, err := db.QueryContext(ctx, `
+		WITH result_logs AS (
+			SELECT cursor, 'result'::text AS kind, ''::text AS path, ''::text AS reason,
+				contestant, label, verdict, score, max_score, finished_at, submission_id::text AS submission_id
+			FROM judge.contest_batch_entries
+			WHERE batch_id=$1 AND status IN ('done','failed') AND cursor>$2
+			ORDER BY cursor LIMIT $3
+		), skipped_logs AS (
+			SELECT cursor, 'skipped'::text AS kind, path, reason, ''::text AS contestant,
+				''::text AS label, 'skipped'::text AS verdict, 0::float8 AS score,
+				0::float8 AS max_score, finished_at, NULL::text AS submission_id
+			FROM judge.contest_batch_skips
+			WHERE batch_id=$1 AND cursor>$2
+			ORDER BY cursor LIMIT $3
+		), logs AS (
+			SELECT * FROM result_logs
+			UNION ALL
+			SELECT * FROM skipped_logs
+		)
+		SELECT logs.cursor,logs.kind,logs.path,logs.reason,logs.contestant,logs.label,
+			logs.verdict,logs.score,logs.max_score,logs.finished_at,s.id
+		FROM logs
+		LEFT JOIN judge.submissions s ON $4::boolean AND s.id=logs.submission_id AND s.deleted_at IS NULL
+		ORDER BY logs.cursor LIMIT $3`, batchID, after, contestBatchLogLimit+1, admin)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var log ContestBatchLog
-		if err := rows.Scan(&log.Cursor, &log.Kind, &log.Path, &log.Reason, &log.Contestant, &log.Label, &log.Verdict, &log.Score, &log.MaxScore, &log.FinishedAt); err != nil {
+		var submissionID sql.NullString
+		if err := rows.Scan(&log.Cursor, &log.Kind, &log.Path, &log.Reason, &log.Contestant, &log.Label, &log.Verdict, &log.Score, &log.MaxScore, &log.FinishedAt, &submissionID); err != nil {
 			return ContestBatchView{}, err
+		}
+		if admin && submissionID.Valid {
+			id, err := uuid.Parse(submissionID.String)
+			if err != nil {
+				return ContestBatchView{}, err
+			}
+			log.SubmissionID = &id
 		}
 		v.Logs = append(v.Logs, log)
 	}

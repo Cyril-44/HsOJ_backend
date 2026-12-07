@@ -370,7 +370,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	var progressed struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.NextCursor <= 0 || len(progressed.Data.ActivePrograms) != 0 {
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.Logs[0].SubmissionID != nil || strings.Contains(detail.Body.String(), `"submissionId"`) || progressed.Data.NextCursor <= 0 || len(progressed.Data.ActivePrograms) != 0 {
 		t.Fatalf("batch log/progress did not advance: %d %s", detail.Code, detail.Body.String())
 	}
 	cursor = progressed.Data.NextCursor
@@ -379,8 +379,14 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("after-cursor read repeated the log: %d %s", page.Code, page.Body.String())
 	}
 	adminLog := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=%d", batch.ID, resultCursorStart), adminToken, "")
-	if adminLog.Code != http.StatusOK || !strings.Contains(adminLog.Body.String(), `"verdict":"accepted"`) || strings.Contains(adminLog.Body.String(), childID.String()) {
-		t.Fatalf("administrator batch log is missing or leaks child detail identity: %d %s", adminLog.Code, adminLog.Body.String())
+	var adminLogPage struct {
+		Data struct {
+			Logs []judge.ContestBatchLog `json:"logs"`
+		} `json:"data"`
+	}
+	resultSubmissionID, parseErr := uuid.Parse(queuedJob.Job.SubmissionID)
+	if adminLog.Code != http.StatusOK || json.Unmarshal(adminLog.Body.Bytes(), &adminLogPage) != nil || len(adminLogPage.Data.Logs) != 1 || adminLogPage.Data.Logs[0].Verdict != "accepted" || adminLogPage.Data.Logs[0].SubmissionID == nil || *adminLogPage.Data.Logs[0].SubmissionID != resultSubmissionID || parseErr != nil {
+		t.Fatalf("administrator batch log does not identify its canonical submission: %d %s", adminLog.Code, adminLog.Body.String())
 	}
 	rows, err := s.stateStore.DB.Query(`SELECT id,data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL ORDER BY id`, batch.ID.String())
 	if err != nil {
@@ -429,6 +435,43 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if final.Code != http.StatusOK || !strings.Contains(final.Body.String(), `"remainingSolutions":0`) || !strings.Contains(final.Body.String(), `"status":"done"`) {
 		t.Fatalf("completed batch summary did not settle: %d %s", final.Code, final.Body.String())
 	}
+	adminFinalLogs := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=%d", batch.ID, resultCursorStart), adminToken, "")
+	var adminFinalPage struct {
+		Data struct {
+			Logs []judge.ContestBatchLog `json:"logs"`
+		} `json:"data"`
+	}
+	if adminFinalLogs.Code != http.StatusOK || json.Unmarshal(adminFinalLogs.Body.Bytes(), &adminFinalPage) != nil {
+		t.Fatalf("administrator could not read completed result logs: %d %s", adminFinalLogs.Code, adminFinalLogs.Body.String())
+	}
+	canonicalByContestantLabel := make(map[string]uuid.UUID, 2)
+	canonicalRows, err := s.stateStore.DB.Query(`SELECT contestant,label,submission_id::uuid FROM judge.contest_batch_entries WHERE batch_id=$1 AND status IN ('done','failed')`, batch.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for canonicalRows.Next() {
+		var contestant, label string
+		var id uuid.UUID
+		if err := canonicalRows.Scan(&contestant, &label, &id); err != nil {
+			canonicalRows.Close()
+			t.Fatal(err)
+		}
+		canonicalByContestantLabel[contestant+"\x00"+label] = id
+	}
+	if err := canonicalRows.Err(); err != nil {
+		canonicalRows.Close()
+		t.Fatal(err)
+	}
+	canonicalRows.Close()
+	if len(adminFinalPage.Data.Logs) != len(canonicalByContestantLabel) {
+		t.Fatalf("administrator log has %d result rows for %d terminal entries: %s", len(adminFinalPage.Data.Logs), len(canonicalByContestantLabel), adminFinalLogs.Body.String())
+	}
+	for _, log := range adminFinalPage.Data.Logs {
+		wantID, ok := canonicalByContestantLabel[log.Contestant+"\x00"+log.Label]
+		if log.Kind != "result" || !ok || log.SubmissionID == nil || *log.SubmissionID != wantID {
+			t.Fatalf("administrator result log does not point to the canonical submission: %+v want=%s", log, wantID)
+		}
+	}
 	afterBoard := doJSON(t, s, http.MethodGet, base+"/scoreboard", viewerToken, "")
 	var beforeScore, afterScore struct {
 		Data struct {
@@ -460,6 +503,15 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	skippedDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, skippedBatch.Data.ID), viewerToken, "")
 	if skippedDetail.Code != http.StatusOK || !strings.Contains(skippedDetail.Body.String(), `"kind":"skipped"`) || !strings.Contains(skippedDetail.Body.String(), `"path":"extras/readme.txt"`) {
 		t.Fatalf("all-skipped batch detail omitted its log: %d %s", skippedDetail.Code, skippedDetail.Body.String())
+	}
+	adminSkipped := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=0", skippedBatch.Data.ID), adminToken, "")
+	var adminSkippedPage struct {
+		Data struct {
+			Logs []judge.ContestBatchLog `json:"logs"`
+		} `json:"data"`
+	}
+	if adminSkipped.Code != http.StatusOK || json.Unmarshal(adminSkipped.Body.Bytes(), &adminSkippedPage) != nil || len(adminSkippedPage.Data.Logs) != 1 || adminSkippedPage.Data.Logs[0].Kind != "skipped" || adminSkippedPage.Data.Logs[0].SubmissionID != nil || strings.Contains(adminSkipped.Body.String(), `"submissionId"`) {
+		t.Fatalf("administrator skip log unexpectedly has a submission identity: %d %s", adminSkipped.Code, adminSkipped.Body.String())
 	}
 
 	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
