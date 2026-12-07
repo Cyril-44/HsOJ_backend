@@ -1247,6 +1247,11 @@ func (s *Service) ApplyResultContext(ctx context.Context, result JobResult) erro
 			return ErrInvalidSubmission
 		}
 		now := time.Now().UTC()
+		if isAdminTerminationResult(result) {
+			finishAdminTerminatedRevision(&stored.revisions[i], now)
+			stored.UpdatedAt = now
+			break
+		}
 		stored.revisions[i].Status = statusFromVerdict(result.Verdict)
 		stored.revisions[i].Verdict = normalizeVerdict(result.Verdict)
 		stored.revisions[i].VerdictCode = VerdictCode(result.Verdict)
@@ -2697,6 +2702,11 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 	if VerdictCode(result.Verdict) == "uke" {
 		return result.CaseCount == 0 && len(result.CaseResults) == 0 && result.Score == 0 && result.TotalTimeMS == 0 && result.PeakMemoryKB == 0 && result.Message != ""
 	}
+	// Admin termination is the sole zero-case system_error result accepted.
+	// Keep this exact so ordinary worker reports cannot bypass case validation.
+	if isAdminTerminationResult(result) {
+		return result.CaseCount == 0 && len(result.CaseResults) == 0 && result.Score == 0 && result.TotalTimeMS == 0 && result.PeakMemoryKB == 0 && result.CompileFile == nil && result.Compiler == "" && result.Isolate == "" && result.Sandbox == "" && result.StartedAt != nil && result.FinishedAt != nil
+	}
 	if result.CaseCount < 1 || len(result.CaseResults) != result.CaseCount ||
 		len(expectedCaseIDs) != len(result.CaseResults) {
 		return false
@@ -2714,6 +2724,10 @@ func validJobResult(result JobResult, expectedCaseIDs []string) bool {
 		}
 	}
 	return true
+}
+
+func isAdminTerminationResult(result JobResult) bool {
+	return normalizeVerdict(result.Verdict) == "system_error" && result.Message == AdminTerminationMessage && result.CaseCount == 0 && len(result.CaseResults) == 0
 }
 
 func validVerdict(verdict string) bool {

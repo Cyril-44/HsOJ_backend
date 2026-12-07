@@ -62,6 +62,8 @@ CREATE INDEX IF NOT EXISTS content_post_revisions_page ON content.post_revisions
 CREATE INDEX IF NOT EXISTS content_discussion_revisions_page ON content.discussion_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
 CREATE INDEX IF NOT EXISTS content_comment_revisions_page ON content.comment_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
 CREATE INDEX IF NOT EXISTS content_floor_revisions_page ON content.floor_revisions(parent_id, ((data->>'revisionNo')::integer) DESC);
+CREATE INDEX IF NOT EXISTS judge_revisions_active_queue ON judge.revisions((data->'revision'->>'status'), (data->'revision'->>'jobId'), parent_id, id)
+ WHERE deleted_at IS NULL AND data->'revision'->>'finishedAt' IS NULL AND data->'revision'->>'status' IN ('queued','running');
 
 DO $$ BEGIN CREATE TYPE auth.user_role AS ENUM ('user','moderator','admin');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;

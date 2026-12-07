@@ -718,6 +718,8 @@ func (s *Server) Router() http.Handler {
 				r.Get("/admin/auth/settings", s.loginSettings)
 				r.Get("/admin/logs/settings", s.auditSettings)
 				r.Get("/admin/llm", s.adminGetLLMConfig)
+				r.Get("/admin/judge/workers", s.adminJudgeWorkers)
+				r.Get("/admin/judge/queue", s.adminJudgeQueue)
 				r.Put("/admin/llm", s.adminPutLLMConfig)
 				r.Post("/admin/llm/test", s.adminTestLLMConfig)
 				r.Group(func(r chi.Router) {
@@ -725,6 +727,7 @@ func (s *Server) Router() http.Handler {
 					r.Put("/admin/logs/settings", s.updateAuditSettings)
 					r.Group(func(r chi.Router) {
 						r.Use(s.requireReason)
+						r.Post("/admin/judge/queue/{jobId}/terminate", s.adminTerminateJudgeJob)
 						r.Put("/admin/file-import-domains", s.updateFileImportDomains)
 						r.Post("/admin/users/permissions", s.siteBatchPermissions)
 						r.Put("/admin/users/{userId}/tags", s.adminSetUserTags)

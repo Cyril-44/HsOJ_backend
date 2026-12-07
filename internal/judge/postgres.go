@@ -35,12 +35,13 @@ type requestRow struct {
 	Record idempotencyRecord
 }
 type queuedJob struct {
-	Job         Job        `json:"job"`
-	PublishedAt *time.Time `json:"publishedAt,omitempty"`
-	Sample      bool       `json:"sample,omitempty"`
-	SampleOwner uuid.UUID  `json:"sampleOwner,omitempty"`
-	SampleSlug  string     `json:"sampleSlug,omitempty"`
-	BatchID     string     `json:"batchId,omitempty"`
+	Job          Job        `json:"job"`
+	PublishedAt  *time.Time `json:"publishedAt,omitempty"`
+	TerminatedAt *time.Time `json:"terminatedAt,omitempty"`
+	Sample       bool       `json:"sample,omitempty"`
+	SampleOwner  uuid.UUID  `json:"sampleOwner,omitempty"`
+	SampleSlug   string     `json:"sampleSlug,omitempty"`
+	BatchID      string     `json:"batchId,omitempty"`
 }
 
 func (s *Service) UseDatabase(db *sql.DB) error {
@@ -58,7 +59,11 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 }
 
 func (s *Service) runDatabase(scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
-	u, err := store.BeginUnit(s.db, context.Background(), write, actor, action, reason)
+	return s.runDatabaseContext(context.Background(), scope, actor, write, action, reason, run)
+}
+
+func (s *Service) runDatabaseContext(ctx context.Context, scope string, actor uuid.UUID, write bool, action, reason string, run func(*Service) error) error {
+	u, err := store.BeginUnit(s.db, ctx, write, actor, action, reason)
 	if err != nil {
 		return err
 	}
@@ -318,7 +323,7 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 64`)
+	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 64`)
 	if err != nil {
 		return 0, err
 	}

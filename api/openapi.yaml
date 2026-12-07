@@ -8310,6 +8310,103 @@ paths:
           defaultEnabled: true
           legacyOperation: domain_profile
 
+  /admin/judge/workers:
+    get:
+      summary: List recently reporting judge workers
+      description: Direct Redis heartbeat telemetry from the last 45 seconds, capped at 200; this is not an inventory of offline workers.
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Worker telemetry, with lastSeenAt derived from the Redis score; response is no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta, error]
+                properties:
+                  data:
+                    type: object
+                    required: [items, asOf]
+                    properties:
+                      asOf: {type: string, format: date-time}
+                      items:
+                        type: array
+                        maxItems: 200
+                        items: {$ref: '#/components/schemas/AdminJudgeWorker'}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {type: object, nullable: true}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Active platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Redis telemetry unavailable or over limit, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_admin_judge_workers
+      x-hsoj-family: admin
+      x-hsoj-operation: {captcha: {version: 3, action: admin_read, defaultEnabled: false}}
+  /admin/judge/queue:
+    get:
+      summary: List queued or running judge jobs
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      - {name: status, in: query, schema: {type: string, enum: [queued, running]}}
+      responses:
+        '200':
+          description: Queue page and aggregate queued/running counts; response is no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta, error]
+                properties:
+                  data: {$ref: '#/components/schemas/AdminJudgeQueuePage'}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {type: object, nullable: true}
+        '400': {description: Invalid status filter, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Active platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Judge storage unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: get_admin_judge_queue
+      x-hsoj-family: admin
+      x-hsoj-operation: {captcha: {version: 3, action: admin_read, defaultEnabled: false}}
+  /admin/judge/queue/{jobId}/terminate:
+    post:
+      summary: Terminate an active judge job
+      description: Idempotency-Key is supported. The required reason is retained in request audit. A successful response reflects the terminal database state; worker interruption may take up to a few seconds.
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: jobId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: Job marked failed with system_error verdict
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta, error]
+                properties:
+                  data: {$ref: '#/components/schemas/AdminJudgeTermination'}
+                  meta: {$ref: '#/components/schemas/RequestMeta'}
+                  error: {type: object, nullable: true}
+        '400': {description: Invalid job UUID or missing reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Active platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '404': {description: Job not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '409': {description: Job is no longer queued or running, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Judge or Redis unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: post_admin_judge_queue_job_terminate
+      x-hsoj-family: admin
+      x-hsoj-operation: {captcha: {version: 3, action: admin_write, defaultEnabled: false}}
+
 components:
   parameters:
     DirectoryPage:
@@ -8373,6 +8470,63 @@ components:
       name: X-Recaptcha-Token
       description: Required when deployment verification and the matching operation in auth.recaptcha_settings are enabled.
   schemas:
+
+    AdminJudgeWorker:
+      type: object
+      required: [id, hostname, consumer, cpus, concurrency, logicalCpuCount, jobMemoryLimitBytes, sandbox, startedAt, lastSeenAt]
+      properties:
+        id: {type: string}
+        hostname: {type: string}
+        consumer: {type: string}
+        cpus: {type: array, items: {type: integer, minimum: 0}}
+        concurrency: {type: integer, minimum: 1}
+        logicalCpuCount: {type: integer, minimum: 1}
+        cpuModel: {type: string}
+        hostMemoryBytes: {type: integer, format: int64}
+        jobMemoryLimitBytes: {type: integer, format: int64}
+        workerMemoryLimitBytes: {type: integer, format: int64}
+        sandbox: {type: string}
+        startedAt: {type: string, format: date-time}
+        lastSeenAt: {type: string, format: date-time}
+    AdminJudgeQueuePage:
+      type: object
+      required: [items, total, page, pageSize, queued, running]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AdminJudgeQueueItem'}
+        total: {type: integer}
+        page: {type: integer}
+        pageSize: {type: integer}
+        queued: {type: integer}
+        running: {type: integer}
+    AdminJudgeQueueItem:
+      type: object
+      required: [jobId, submissionId, revisionId, status, problemSlug, problemTitle, language, createdAt]
+      properties:
+        jobId: {type: string, format: uuid}
+        submissionId: {type: string, format: uuid}
+        revisionId: {type: string, format: uuid}
+        status: {type: string, enum: [queued, running]}
+        problemSlug: {type: string}
+        problemTitle: {type: string}
+        language: {type: string}
+        createdAt: {type: string, format: date-time}
+        publishedAt: {type: string, format: date-time, nullable: true}
+        contestId: {type: string, format: uuid, nullable: true}
+        batchId: {type: string, format: uuid, nullable: true}
+        progress: {type: object, nullable: true}
+    AdminJudgeTermination:
+      type: object
+      required: [jobId, submissionId, revisionId, status, verdictCode, message, finishedAt]
+      properties:
+        jobId: {type: string, format: uuid}
+        submissionId: {type: string, format: uuid}
+        revisionId: {type: string, format: uuid}
+        status: {type: string, enum: [failed]}
+        verdictCode: {type: string, enum: [system_error]}
+        message: {type: string, enum: [terminated by admin]}
+        finishedAt: {type: string, format: date-time}
 
     SiteHomepage:
       type: object
