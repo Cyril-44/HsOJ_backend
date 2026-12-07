@@ -38,14 +38,41 @@ func (s *Service) ContestAccess(actor, id uuid.UUID, now time.Time) (ContestAcce
 	defer s.mu.RUnlock()
 	decision := s.contestDecisionAtLocked(&c, actor, now)
 	_, registered := s.participants[id][actor]
-	ordinaryBatchTest := c.Format == FormatFullyOpen && !now.Before(c.StartsAt) || decision.BatchTest && !now.Before(c.EndsAt)
+	ordinaryBatchTest := decision.BatchTest && (c.Format == FormatFullyOpen && !now.Before(c.StartsAt) || !now.Before(c.EndsAt))
 	batchTest := decision.View && !decision.BatchTestDenied && (decision.Edit || ordinaryBatchTest)
 	return ContestAccess{Manage: decision.Edit, AssignPermissions: decision.Assign, Sitewide: s.contestSitewideLocked(id), Registered: registered, BatchTest: batchTest, View: decision.View, ReadProblems: decision.Edit || decision.View && c.Running(now), Submit: c.Running(now) && decision.View, Scoreboard: decision.Edit || c.ScoreboardVisibility != ScoreboardHidden || !now.Before(c.EndsAt)}, nil
-
 }
 
-// ContestBatchTarget is the authorization gate for listing and creating a
-// batch test. Call it again inside the durable job creation transaction so a
+// ContestBatchReadTarget authorizes reading batch tests for contest managers
+// and users with effective batch-test access. Editors retain read access even
+// when an explicit batch_test deny prevents them from creating new batches.
+func (s *Service) ContestBatchReadTarget(actor, id uuid.UUID, now time.Time) (Contest, ContestAccess, error) {
+	if s.db != nil {
+		var contest Contest
+		var access ContestAccess
+		err := s.runDatabase(id.String(), actor, false, "ContestBatchReadTarget", "", func(rows *Service) error {
+			var err error
+			contest, access, err = rows.ContestBatchReadTarget(actor, id, now)
+			return err
+		})
+		return contest, access, err
+	}
+	c, ok := s.Contest(id)
+	if !ok || c.DeletedAt != nil || !s.identities.IsActiveUser(actor) {
+		return Contest{}, ContestAccess{}, ErrContestNotFound
+	}
+	access, err := s.ContestAccess(actor, id, now)
+	if err != nil {
+		return Contest{}, ContestAccess{}, ErrForbidden
+	}
+	if !access.Manage && !access.BatchTest {
+		return Contest{}, ContestAccess{}, ErrForbidden
+	}
+	return c, access, nil
+}
+
+// ContestBatchTarget is the authorization gate for creating a batch test.
+// Call it again inside the durable job creation transaction so a
 // revocation or contest update between upload and enqueue takes effect.
 func (s *Service) ContestBatchTarget(actor, id uuid.UUID, now time.Time) (Contest, error) {
 	if s.db != nil {

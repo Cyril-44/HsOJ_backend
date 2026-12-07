@@ -35,31 +35,57 @@ func TestContestBatchTestDefaultAndExplicitRules(t *testing.T) {
 	if _, err := f.service.BatchContestGrants(f.owner, f.contest.ID, ContestACLChange{ExpectedRevision: 2, Subjects: []ContestGrantSubject{aclEditor}, Permissions: []string{"edit"}, Effect: "allow", Reason: "grant contest edit"}); err != nil {
 		t.Fatal(err)
 	}
-	if access, err := f.service.ContestAccess(viewer, f.contest.ID, now); err != nil || !access.BatchTest {
-		t.Fatalf("fully open viewer should be able to batch test from start: %+v %v", access, err)
+	if access, err := f.service.ContestAccess(viewer, f.contest.ID, now); err != nil || access.BatchTest {
+		t.Fatalf("fully open viewer should require explicit batch grant: %+v %v", access, err)
 	}
 	if access, err := f.service.ContestAccess(editor, f.contest.ID, now); err != nil || !access.BatchTest {
 		t.Fatalf("contest editor should be able to batch test: %+v %v", access, err)
 	}
-	if _, err := f.service.ContestBatchTarget(viewer, f.contest.ID, now); err != nil {
-		t.Fatalf("authorized viewer target: %v", err)
+	if _, err := f.service.ContestBatchTarget(viewer, f.contest.ID, now); err == nil {
+		t.Fatal("fully open default unexpectedly allowed batch creation")
+	}
+	setContestGrant(t, f, aclViewer, "batch_test", "allow", nil, 3)
+	if access, err := f.service.ContestAccess(viewer, f.contest.ID, now); err != nil || !access.BatchTest {
+		t.Fatalf("explicit fully open grant should allow from start: %+v %v", access, err)
 	}
 
-	// Explicit deny overrides both the Fully Open default and local editor
-	// access, while a site manager/owner remains exempt.
-	setContestGrant(t, f, aclViewer, "batch_test", "deny", nil, 3)
-	setContestGrant(t, f, aclEditor, "batch_test", "deny", nil, 4)
+	// Explicit deny overrides a viewer grant and local editor creation access,
+	// while a site manager/owner remains exempt.
+	setContestGrant(t, f, aclViewer, "batch_test", "deny", nil, 4)
+	setContestGrant(t, f, aclEditor, "batch_test", "deny", nil, 5)
 	if access, err := f.service.ContestAccess(viewer, f.contest.ID, now); err != nil || access.BatchTest {
 		t.Fatalf("explicit viewer deny was ignored: %+v %v", access, err)
 	}
 	if access, err := f.service.ContestAccess(editor, f.contest.ID, now); err != nil || access.BatchTest {
 		t.Fatalf("explicit editor deny was ignored: %+v %v", access, err)
 	}
+	if _, _, err := f.service.ContestBatchReadTarget(editor, f.contest.ID, now); err != nil {
+		t.Fatalf("manager/editor should retain batch read despite create deny: %v", err)
+	}
 	if access, err := f.service.ContestAccess(f.owner, f.contest.ID, now); err != nil || !access.BatchTest {
 		t.Fatalf("owner should be exempt from batch deny: %+v %v", access, err)
 	}
 	if _, err := f.service.ContestBatchTarget(viewer, f.contest.ID, now); err == nil {
 		t.Fatal("target resolver ignored explicit deny")
+	}
+}
+
+func TestContestBatchTestExplicitGrantRequiresViewAndDenyWins(t *testing.T) {
+	now := time.Now().UTC()
+	f := newContestFixture(t, FormatFullyOpen, now.Add(-time.Hour), now.Add(time.Hour), nil)
+	viewer := f.service.identities.(*fakeIdentities).add("viewer")
+	viewerSubject := ContestGrantSubject{Kind: "user", ID: viewer}
+	setContestGrant(t, f, viewerSubject, "batch_test", "allow", nil, 1)
+	if _, err := f.service.ContestBatchTarget(viewer, f.contest.ID, now); err == nil {
+		t.Fatal("batch grant without contest view unexpectedly allowed creation")
+	}
+	if _, _, err := f.service.ContestBatchReadTarget(viewer, f.contest.ID, now); err == nil {
+		t.Fatal("batch grant without contest view unexpectedly allowed reading")
+	}
+	setContestGrant(t, f, viewerSubject, "view", "allow", nil, 2)
+	setContestGrant(t, f, viewerSubject, "batch_test", "deny", nil, 3)
+	if _, err := f.service.ContestBatchTarget(viewer, f.contest.ID, now); err == nil {
+		t.Fatal("explicit batch deny did not take precedence over allow")
 	}
 }
 

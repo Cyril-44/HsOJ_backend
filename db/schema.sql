@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (status='done' AND total_solutions=0 AND total_contestants=0 AND total_problems=0))
 );
 CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS contest_batches_contest_recent ON judge.contest_batches(contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_active ON judge.contest_batches(created_at) WHERE status IN ('queued','running');
 CREATE TABLE IF NOT EXISTS judge.contest_batch_entries (
  id uuid PRIMARY KEY,

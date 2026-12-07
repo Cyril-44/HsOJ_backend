@@ -58,8 +58,12 @@ redacted per-contestant scoreboard projection. Completed
 solutions and skipped files appear in one cursor-ordered log. Result rows contain
 contestant, label, verdict, score, maximum score, and finish time; skipped rows
 contain `kind: skipped`, path, and reason. Poll the batch detail endpoint with its
-`after` cursor to fetch subsequent log entries (100 per page). The batch list
-contains only the caller's recent batches.
+`after` cursor to fetch subsequent log entries (100 per page). The batch list is
+paginated (20 by default, up to 100 per page) in stable newest-first order.
+Users with effective batch-test access see their own runs; contest managers see
+every run in that contest, with the owner's display name shown on each list
+item. Managers can inspect runs even when a batch-test deny prevents them from
+creating a new run. Per-batch statistics use the same owner-or-manager scope.
 
 The uploaded archive must be a non-empty real ZIP. The compressed ZIP is
 limited to 32 MiB, and the total uncompressed bytes of selected, mappable
@@ -84,9 +88,10 @@ behavior, and related submission and temporary-file boundaries.
 ## Access rules
 
 Batch testing has a separate `batch_test` permission in each contest's ACL.
-Every list, upload, and progress request requires an active account, current
-contest visibility, and current batch-test access. Only the batch owner can
-read its progress and logs; owner responses never expose child submission IDs or
+Uploads require current batch-test access; list, progress, and per-batch
+statistics reads require current batch-test access or contest management.
+Ordinary users can read only their own runs. Managers can read every run in
+their managed contest. Read responses never expose child submission IDs or
 detailed submission views. Platform administrators can use the grouped
 `/admin/submissions/batches` endpoints to find batches and inspect contestant,
 label, status, verdict and score projections. Batch child rows are excluded
@@ -94,14 +99,16 @@ from the ordinary `/admin/submissions` list, including for Moderators delegated
 `admin.submissions.view`. The server rechecks permissions and the contest's
 linked problem mapping when it queues the jobs.
 
-- A viewer of a Fully Open contest may batch-test from its start time by
-  default, unless a current `batch_test` deny applies.
+- A viewer with an effective `batch_test` allow in a Fully Open contest may
+  batch-test from its start time, unless a current deny overrides the allow.
 - For other formats, an explicit `batch_test` allow for a viewer becomes
   effective after the contest ends and until that grant expires.
-- A contest editor may use batch testing at any time, unless explicitly denied.
-- The contest owner, an active platform administrator, and an active Moderator
-  with `contest.manage_all` may manage batches in any contest. These managers
-  bypass contest-level batch-test denies.
+- A contest editor may create batch tests at any time, unless explicitly denied;
+  management permission still allows reading all runs when creation is denied.
+- The contest owner may manage batches in that contest; active platform
+  administrators and active Moderators with `contest.manage_all` may manage
+  batches across contests. Managers bypass contest-level batch-test denies for
+  reads. Creation still requires the batch-test capability.
 
 Platform administrators may grant `problem.manage_all` and `contest.manage_all`
 only to active Moderators. They are separate resource-specific manager rights;
@@ -118,6 +125,8 @@ migration as the PostgreSQL database owner:
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-skips.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-submissions.sql
+# Run outside a transaction because this index is created concurrently.
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches-contest-read-index.sql
 ```
 
 Existing installations must apply `contest-batch-skips.sql` as the database

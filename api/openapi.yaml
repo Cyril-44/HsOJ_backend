@@ -3227,12 +3227,15 @@ paths:
     parameters:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
-      summary: List the caller's contest source batches
-      description: Returns batches owned by the authenticated caller after rechecking current contest access.
+      summary: List contest source batches
+      description: Returns the caller's batches, or all batches in the contest for a contest manager. Requires current batch-test access or management permission. Pages use stable newest-first ordering.
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: pageSize, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
       responses:
         "200": {description: Contest batches, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchListEnvelope'}}}}
-        "403": {description: Current batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Current batch-test access or contest management permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_contests_by_contestId_batches
       x-hsoj-family: contests
@@ -3283,14 +3286,14 @@ paths:
       - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
       - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
-      summary: Read the caller's contest source batch
-      description: Polls only the authenticated caller's batch and rechecks current contest access. `after` is a log cursor.
+      summary: Read a contest source batch
+      description: Polls the caller's batch, or any batch in the contest for a manager, after rechecking current contest access. `after` is a log cursor.
       security: [{bearerAuth: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
       responses:
         "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
-        "403": {description: Current batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Current batch-test access or contest management permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Batch or contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: get_contests_by_contestId_batches_by_batchId
       x-hsoj-family: contests
@@ -11981,7 +11984,7 @@ components:
         submit: {type: boolean}
         scoreboard: {type: boolean}
         registered: {type: boolean}
-        batchTest: {type: boolean, description: Current permission to submit source batches for contest judging.}
+        batchTest: {type: boolean, description: Current permission to create source batches for contest judging; contest managers may read batches independently of this flag.}
     ContestProblem:
       type: object
       required: [label, problemSlug]
@@ -12012,7 +12015,7 @@ components:
         penaltyMode: {type: string, enum: [score, submission_lock], default: score}
         description: {type: string, description: Markdown contest introduction.}
         permissions: {$ref: '#/components/schemas/ContestAccess'}
-        batchTest: {type: boolean, description: Whether the caller may submit contest source batches.}
+        batchTest: {type: boolean, description: Whether the caller may create contest source batches. Managers may read batches regardless of this flag.}
         penaltyMinutes: {type: integer}
         maxSubmissionsPerProblem: {type: integer}
         problems:
@@ -12111,11 +12114,21 @@ components:
       properties:
         data:
           type: object
-          required: [items]
+          required: [items, total, page, pageSize]
           properties:
-            items: {type: array, items: {$ref: '#/components/schemas/ContestBatchView'}}
+            items: {type: array, items: {$ref: '#/components/schemas/ContestBatchListItem'}}
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, minimum: 1, maximum: 100}
         meta: {$ref: '#/components/schemas/RequestMeta'}
         error: {nullable: true}
+    ContestBatchListItem:
+      allOf:
+        - {$ref: '#/components/schemas/ContestBatchView'}
+        - type: object
+          required: [ownerName]
+          properties:
+            ownerName: {type: string, description: Display name of the user who started the batch.}
     AdminContestBatchListItem:
       type: object
       required: [id, contestId, contestTitle, ownerId, ownerName, createdAt, status, totalContestants, totalSolutions, totalProblems, skippedCount]

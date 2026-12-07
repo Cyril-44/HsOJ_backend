@@ -34,6 +34,8 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 
 	ownerID, _ := fixUser(t, s, uuid.NewString()+"@example.test")
 	viewerID, viewerToken := fixUser(t, s, uuid.NewString()+"@example.test")
+	viewOnlyID, viewOnlyToken := fixUser(t, s, uuid.NewString()+"@example.test")
+	editorID, editorToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	_, outsiderToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	adminID, adminToken := fixUser(t, s, uuid.NewString()+"@example.test")
 	if err := s.auth.SetRole(adminID, "admin"); err != nil {
@@ -78,7 +80,25 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
 		ExpectedRevision: 1, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: viewerID}},
-		Permissions: []string{"view"}, Effect: "allow", Reason: "grant batch viewer access",
+		Permissions: []string{"view", "batch_test"}, Effect: "allow", Reason: "grant batch viewer access",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
+		ExpectedRevision: 2, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: editorID}},
+		Permissions: []string{"edit"}, Effect: "allow", Reason: "grant contest manager access",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
+		ExpectedRevision: 3, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: editorID}},
+		Permissions: []string{"batch_test"}, Effect: "deny", Reason: "deny manager batch creation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
+		ExpectedRevision: 4, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: viewOnlyID}},
+		Permissions: []string{"view"}, Effect: "allow", Reason: "grant view-only batch fixture access",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +107,9 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if forbidden := doJSON(t, s, http.MethodGet, base+"/batches", outsiderToken, ""); forbidden.Code != http.StatusForbidden && forbidden.Code != http.StatusNotFound {
 		t.Fatalf("unrelated account can list batches: %d %s", forbidden.Code, forbidden.Body.String())
 	}
+	if denied := doJSON(t, s, http.MethodGet, base+"/batches", viewOnlyToken, ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("view-only contest viewer can list batches: %d %s", denied.Code, denied.Body.String())
+	}
 	var contestView struct {
 		Data struct {
 			Permissions teamModel.ContestAccess `json:"permissions"`
@@ -94,7 +117,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	response := doJSON(t, s, http.MethodGet, base, viewerToken, "")
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &contestView) != nil || !contestView.Data.Permissions.BatchTest {
-		t.Fatalf("Fully Open viewer lacks the default batch test permission: %d %s", response.Code, response.Body.String())
+		t.Fatalf("explicit batch-test viewer grant is not effective: %d %s", response.Code, response.Body.String())
+	}
+	if _, err := s.teamService.ContestBatchTarget(editorID, contest.ID, now); err == nil {
+		t.Fatal("manager with explicit batch-test deny may create a batch")
 	}
 
 	beforeBoard := doJSON(t, s, http.MethodGet, base+"/scoreboard", viewerToken, "")
@@ -150,6 +176,48 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	list := doJSON(t, s, http.MethodGet, base+"/batches", viewerToken, "")
 	if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), batch.ID.String()) {
 		t.Fatalf("created batch missing from collection: %d %s", list.Code, list.Body.String())
+	}
+	var managerList struct {
+		Data struct {
+			Items []struct {
+				ID        uuid.UUID `json:"id"`
+				OwnerName string    `json:"ownerName"`
+			} `json:"items"`
+			Total    int `json:"total"`
+			Page     int `json:"page"`
+			PageSize int `json:"pageSize"`
+		} `json:"data"`
+	}
+	managerListResponse := doJSON(t, s, http.MethodGet, base+"/batches?page=1&pageSize=1", editorToken, "")
+	if managerListResponse.Code != http.StatusOK || json.Unmarshal(managerListResponse.Body.Bytes(), &managerList) != nil || managerList.Data.Total != 1 || managerList.Data.Page != 1 || managerList.Data.PageSize != 1 || len(managerList.Data.Items) != 1 || managerList.Data.Items[0].ID != batch.ID || managerList.Data.Items[0].OwnerName == "" {
+		t.Fatalf("manager did not list another owner's run with pagination/owner identity: %d %s", managerListResponse.Code, managerListResponse.Body.String())
+	}
+	managerDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), editorToken, "")
+	if managerDetail.Code != http.StatusOK || strings.Contains(managerDetail.Body.String(), `"submissionId"`) {
+		t.Fatalf("manager could not read another owner's redacted run: %d %s", managerDetail.Code, managerDetail.Body.String())
+	}
+	if denied := doJSON(t, s, http.MethodPost, base+"/batches", editorToken, "{}"); denied.Code != http.StatusForbidden {
+		t.Fatalf("manager with batch-test deny created a batch: %d %s", denied.Code, denied.Body.String())
+	}
+	managerStats := doJSON(t, s, http.MethodGet, base+"/statistics?batchId="+batch.ID.String(), editorToken, "")
+	if managerStats.Code != http.StatusOK {
+		t.Fatalf("manager could not read another owner's batch statistics: %d %s", managerStats.Code, managerStats.Body.String())
+	}
+	otherContest, err := s.teamService.CreateContest(ownerID, teamModel.ContestInput{
+		Name: "Other batch scope fixture " + uuid.NewString()[:8], StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour),
+		Format:               teamModel.FormatFullyOpen,
+		Problems:             []teamModel.ContestProblem{{Label: "A", ProblemSlug: problemSlugs["A"], Points: 100}},
+		AuthorizedProblemIDs: problemIDs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBatchID := uuid.New()
+	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.contest_batches(id,contest_id,owner_id,created_at,status,total_solutions,total_contestants,total_problems,skipped_count,problem_labels) VALUES($1,$2,$3,$4,'done',0,0,0,0,'[]'::jsonb)`, otherBatchID, otherContest.ID.String(), viewerID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.judgeService.ContestBatch(context.Background(), editorID, contest.ID, otherBatchID, 0, true); err != judge.ErrSubmissionNotFound {
+		t.Fatalf("manager batch SQL scope crossed into another contest: %v", err)
 	}
 	cursor := int64(0)
 	skippedLogs := 0
@@ -515,7 +583,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 
 	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
-		ExpectedRevision: 2, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: viewerID}},
+		ExpectedRevision: 5, Subjects: []teamModel.ContestGrantSubject{{Kind: "user", ID: viewerID}},
 		Permissions: []string{"batch_test"}, Effect: "deny", Reason: "revoke batch testing",
 	}); err != nil {
 		t.Fatal(err)

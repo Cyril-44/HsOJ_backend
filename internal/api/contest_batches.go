@@ -47,16 +47,18 @@ func (s *Server) contestBatches(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := s.teamService.ContestBatchTarget(actor.ID, contestID, time.Now().UTC()); err != nil {
+	_, access, err := s.teamService.ContestBatchReadTarget(actor.ID, contestID, time.Now().UTC())
+	if err != nil {
 		s.writeContestBatchAccessError(w, r, err)
 		return
 	}
-	items, err := s.judgeService.ContestBatches(r.Context(), actor.ID, contestID)
+	page, pageSize := parsePageParams(r, 20, 100)
+	items, total, err := s.judgeService.ContestBatches(r.Context(), actor.ID, contestID, access.Manage, page, pageSize)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": pageSize})
 }
 
 func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +71,8 @@ func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := s.teamService.ContestBatchTarget(actor.ID, contestID, time.Now().UTC()); err != nil {
+	_, access, err := s.teamService.ContestBatchReadTarget(actor.ID, contestID, time.Now().UTC())
+	if err != nil {
 		s.writeContestBatchAccessError(w, r, err)
 		return
 	}
@@ -82,7 +85,7 @@ func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		after = parsed
 	}
-	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, after)
+	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, after, access.Manage)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

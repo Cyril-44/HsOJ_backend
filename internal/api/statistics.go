@@ -567,12 +567,12 @@ func (s *Server) contestStatistics(w http.ResponseWriter, r *http.Request) {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
 			return
 		}
-		contest, err := s.teamService.ContestBatchTarget(actor.ID, contestID, time.Now().UTC())
+		contest, access, err := s.teamService.ContestBatchReadTarget(actor.ID, contestID, time.Now().UTC())
 		if err != nil {
 			s.writeContestBatchAccessError(w, r, err)
 			return
 		}
-		batch, entries, err := s.judgeService.ContestBatchEntriesAll(r.Context(), actor.ID, contestID, batchID)
+		batch, entries, err := s.judgeService.ContestBatchEntriesAll(r.Context(), actor.ID, contestID, batchID, access.Manage)
 		if err != nil {
 			s.writeContestBatchError(w, r, err)
 			return
