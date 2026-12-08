@@ -59,7 +59,7 @@ ZIP 约束由 [`contestarchive.ParseProblems`](../internal/contestarchive/archiv
 - `.cpp` 扩展名不区分大小写；超大 `.cpp` 是“跳过”，而非使整个归档立即失败。危险路径、压缩包损坏、超过 entry/ZIP/展开预算仍会拒绝整批。允许零字节源码。跳过日志支持 `unsupported_file`、`source_too_large`、`unmatched_problem`、`invalid_layout`、`invalid_contestant`、`duplicate_source`、`ambiguous_contestant` 原因。
 - 最多 16 个题目标签/别名用于错误提示；实际选手/题目映射以竞赛配置的题目标签或无歧义别名为准。输出型、双源通信题和未发布测试数据题不支持批测。
 - ZIP 路径最多 4,096 字节，匹配可递归探测最多 8 层公共 wrapper；每个选手名最多 120 个 Unicode 字符且不能为空白，忽略大小写后同名的选手被拒绝。每个选手每个题目最多一个源文件。
-- 单批所有入队源码合计另有 32 MiB 上限；所有关联测试数据合计最多 50,000 个 testcase。两个限制在 ZIP 解析后独立检查，所以压缩包即使满足全部 ZIP 限制，仍可能因源代码总量或 testcase 数被拒绝。另有每用户最多 2 个、全站最多 10 个 queued/running 批次的并发限制。
+- 单批所有入队源码合计另有 32 MiB 上限；累计计划 testcase 执行次数最多 1,000,000,000。两个限制在 ZIP 解析后独立检查，所以压缩包即使满足全部 ZIP 限制，仍可能因源代码总量或 testcase 执行次数被拒绝。另有每用户最多 2 个、全站最多 10 个 queued/running 批次的并发限制。
 
 目录布局、跳过日志分页与权限流程见 [`contest-batches.md`](./contest-batches.md)。已有部署需由数据库 owner 在原 `contest-batches.sql` 迁移之后应用 `db/migrations/contest-batch-skips.sql`；既有批次的跳过数为 0。
 

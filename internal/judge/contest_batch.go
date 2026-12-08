@@ -206,7 +206,7 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 		if bytes > contestBatchMaxSourceBytes {
 			return ContestBatchView{}, ErrContestBatchSourceLimit
 		}
-		if cases > 50000 {
+		if cases > 1_000_000_000 {
 			return ContestBatchView{}, ErrContestBatchCaseLimit
 		}
 	}

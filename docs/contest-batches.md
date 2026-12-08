@@ -64,8 +64,9 @@ Preparation backlog is limited to 20 batches per owner and 100 across the
 site; judging capacity remains limited to two queued/running batches per caller
 and ten across the site. The complete HTTP request is limited to 33 MiB. The
 total selected source code across all archives and loose-file groups is capped
-at 32 MiB, and linked test cases are capped at 50,000. Queue saturation is
-retryable; source and case budget failures are permanent for that upload. An
+at 32 MiB, and cumulative planned testcase executions are capped at
+1,000,000,000. Queue saturation is retryable; source and case budget failures
+are permanent for that upload. An
 upstream import 429 is retried once only when its `Retry-After` value is short;
 a remaining provider limit is recorded as `import_rate_limited`.
 
@@ -91,8 +92,8 @@ not count toward that selected-source byte budget. `.cpp` entries larger than
 3,000,001 entries, including directories, ignored files, and skipped sources;
 each accepted source is at most 1 MiB and at most 1,000,000 eligible sources
 are allowed. The sum of queued source code is independently limited to 32 MiB
-and linked test cases to 50,000 across the batch. The ZIP,
-entry-count, expanded-content, source-count, queued-code, and testcase limits
+and cumulative planned testcase executions to 1,000,000,000 across the batch.
+The ZIP, entry-count, expanded-content, source-count, queued-code, and testcase limits
 apply independently, so satisfying one does not imply that a batch fits the
 others. In practice these combined budgets can admit fewer than 1,000,000
 sources. A caller may have at most two queued/running
