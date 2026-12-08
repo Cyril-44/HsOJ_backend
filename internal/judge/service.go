@@ -2341,13 +2341,11 @@ func (s *Service) ReadSampleArtifact(ctx context.Context, actor uuid.UUID, slug,
 		return nil, ErrInvalidSubmission
 	}
 	var ref *ArtifactRef
-	var caseID string
 	var inlinePreview *CaseArtifactPreview
 	if kind == "compileOutput" {
 		ref = result.CompileFile
 	} else if len(result.CaseResults) > 0 {
 		c := result.CaseResults[0]
-		caseID = c.CaseID
 		var preview *CaseArtifactPreview
 		switch kind {
 		case "output":
@@ -2394,27 +2392,14 @@ func (s *Service) ReadSampleArtifact(ctx context.Context, actor uuid.UUID, slug,
 	if inlinePreview != nil {
 		return []byte(boundedCasePreview(inlinePreview.Preview)), nil
 	}
-	if ref == nil {
+	if kind != "compileOutput" || ref == nil {
 		return []byte{}, nil
 	}
 	reader, ok := s.artifactStore.(JudgeArtifactReader)
 	if !ok {
 		return nil, ErrJudgeUnavailable
 	}
-	limit := int64(1 << 20)
-	if kind == "compileOutput" {
-		limit = 16 << 10
-	} else if kind == "output" || kind == "feed" || kind == "stageAOutput" {
-		limit = queued.Job.Limits.OutputBytes
-	}
-	if kind == "output" || kind == "feed" || kind == "stageAOutput" {
-		if limit <= 0 || limit > 1<<20 {
-			limit = 1 << 20
-		}
-	} else if limit <= 0 || limit > 1<<20 {
-		limit = 1 << 20
-	}
-	return reader.ReadJudgeArtifact(ctx, ref.ID, owner, storedSlug, JudgeArtifactScope{JobID: jobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: caseID, Kind: kind, SHA256: ref.SHA256}, limit)
+	return reader.ReadJudgeArtifact(ctx, ref.ID, owner, storedSlug, JudgeArtifactScope{JobID: jobID, RunID: result.RunID, Attempt: result.Attempt, Kind: "compileOutput", SHA256: ref.SHA256}, 16<<10)
 }
 
 // FormatTopCoderValue renders stdout in TopCoder's brace notation when it
