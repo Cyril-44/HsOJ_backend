@@ -120,21 +120,24 @@ type ContestBatchProblemProgress struct {
 // ContestBatchActiveProgram is a bounded, redacted projection of canonical
 // submission progress for programs that are currently being judged.
 type ContestBatchActiveProgram struct {
-	Contestant string `json:"contestant"`
-	Label      string `json:"label"`
-	Phase      string `json:"phase"`
-	Completed  int    `json:"completed"`
-	Total      int    `json:"total"`
+	Contestant   string     `json:"contestant"`
+	Label        string     `json:"label"`
+	SubmissionID *uuid.UUID `json:"submissionId,omitempty"`
+	Phase        string     `json:"phase"`
+	Completed    int        `json:"completed"`
+	Total        int        `json:"total"`
+	StartedAt    *time.Time `json:"startedAt,omitempty"`
 }
 
 type ContestBatchEntryResult struct {
-	Contestant string     `json:"contestant"`
-	Label      string     `json:"label"`
-	Status     string     `json:"status"`
-	Verdict    string     `json:"verdict"`
-	Score      float64    `json:"score"`
-	MaxScore   float64    `json:"maxScore"`
-	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+	Contestant   string     `json:"contestant"`
+	Label        string     `json:"label"`
+	SubmissionID *uuid.UUID `json:"submissionId,omitempty"`
+	Status       string     `json:"status"`
+	Verdict      string     `json:"verdict"`
+	Score        float64    `json:"score"`
+	MaxScore     float64    `json:"maxScore"`
+	FinishedAt   *time.Time `json:"finishedAt,omitempty"`
 }
 
 type contestBatchEntry struct {
@@ -603,7 +606,7 @@ type contestBatchQueryer interface {
 }
 
 func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage bool) (ContestBatchView, error) {
-	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, manage, false, false)
+	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, manage, false, true)
 }
 
 // loadContestBatchViewAdmin is used only after the caller has authorized the
@@ -701,15 +704,26 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 	}
 
 	v.ActivePrograms = []ContestBatchActiveProgram{}
-	active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0) FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT 500`, batchID)
+	active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id::text END,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0),r.updated_at FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT 500`, batchID, includeSubmissionIDs)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
 	for active.Next() {
 		var p ContestBatchActiveProgram
-		if err := active.Scan(&p.Contestant, &p.Label, &p.Phase, &p.Completed, &p.Total); err != nil {
+		var subIDRaw sql.NullString
+		var startedAt sql.NullTime
+		if err := active.Scan(&p.Contestant, &p.Label, &subIDRaw, &p.Phase, &p.Completed, &p.Total, &startedAt); err != nil {
 			active.Close()
 			return ContestBatchView{}, err
+		}
+		if includeSubmissionIDs && subIDRaw.Valid {
+			if parsed, parseErr := uuid.Parse(subIDRaw.String); parseErr == nil {
+				p.SubmissionID = &parsed
+			}
+		}
+		if startedAt.Valid {
+			t := startedAt.Time.UTC()
+			p.StartedAt = &t
 		}
 		v.ActivePrograms = append(v.ActivePrograms, p)
 	}
@@ -736,15 +750,28 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 
 	v.Entries = []ContestBatchEntryResult{}
 	if !globalScope {
-		entryRows, err := db.QueryContext(ctx, `SELECT contestant,label,status,verdict,score,max_score,finished_at FROM judge.contest_batch_entries WHERE batch_id=$1 ORDER BY lower(contestant),contestant,label LIMIT 5000`, batchID)
+		entryRows, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id::text END,
+		 CASE WHEN e.status IN ('done','failed') THEN e.status WHEN r.data->'revision'->>'status'='running' THEN 'running' ELSE 'queued' END,
+		 CASE WHEN e.status IN ('done','failed') THEN e.verdict WHEN r.data->'revision'->>'status'='running' THEN COALESCE(NULLIF(r.data->'revision'->'progress'->>'phase',''),'running') ELSE 'queued' END,
+		 e.score,e.max_score,e.finished_at
+		 FROM judge.contest_batch_entries e
+		 LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL
+		 LEFT JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
+		 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label LIMIT 5000`, batchID, includeSubmissionIDs)
 		if err != nil {
 			return ContestBatchView{}, err
 		}
 		for entryRows.Next() {
 			var entry ContestBatchEntryResult
-			if err := entryRows.Scan(&entry.Contestant, &entry.Label, &entry.Status, &entry.Verdict, &entry.Score, &entry.MaxScore, &entry.FinishedAt); err != nil {
+			var subIDRaw sql.NullString
+			if err := entryRows.Scan(&entry.Contestant, &entry.Label, &subIDRaw, &entry.Status, &entry.Verdict, &entry.Score, &entry.MaxScore, &entry.FinishedAt); err != nil {
 				entryRows.Close()
 				return ContestBatchView{}, err
+			}
+			if includeSubmissionIDs && subIDRaw.Valid {
+				if parsed, parseErr := uuid.Parse(subIDRaw.String); parseErr == nil {
+					entry.SubmissionID = &parsed
+				}
 			}
 			v.Entries = append(v.Entries, entry)
 		}

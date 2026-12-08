@@ -874,3 +874,99 @@ func TestBatchChildViewExposesBatchContestantAndKeepsOwner(t *testing.T) {
 		t.Fatalf("batch child View() = %+v, want BatchContestant=%q and UserID=%s", view, "BJ-01", ownerID)
 	}
 }
+
+type contestBatchPolicyFixture struct {
+	contestID uuid.UUID
+	managerID uuid.UUID
+	ownerID   uuid.UUID
+}
+
+func (*contestBatchPolicyFixture) ContestPubliclyVisible(uuid.UUID) bool { return false }
+func (p *contestBatchPolicyFixture) CanReadContestBatch(actor, contestID, batchOwnerID uuid.UUID, _ time.Time) bool {
+	if contestID != p.contestID {
+		return false
+	}
+	return actor == p.managerID || actor == batchOwnerID && batchOwnerID == p.ownerID
+}
+
+func TestBatchChildViewRespectsContestBatchPolicyAndTestdataPermission(t *testing.T) {
+	service, problems, identities, ownerID, _, _, _ := newJudgeFixture(t)
+	probDetail, err := problems.Problem(ownerID, "judge-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	problemID := probDetail.ID
+	manager, _, err := identities.Register("batch-manager@example.com", "password1234", "Manager")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchOwner, _, err := identities.Register("batch-owner@example.com", "password1234", "BatchOwner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsider, _, err := identities.Register("batch-outsider@example.com", "password1234", "Outsider")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Grant View (without Edit) so batchOwner can view the problem statement,
+	// while problem testdata download remains disabled unless permitted.
+	_ = problems
+	contestID := uuid.New()
+	service.SetContestVisibilitySource(&contestBatchPolicyFixture{
+		contestID: contestID, managerID: manager.ID, ownerID: batchOwner.ID,
+	})
+	subID := uuid.New()
+	revID := uuid.New()
+	now := time.Now().UTC()
+	service.mu.Lock()
+	service.items[subID] = &StoredSubmission{
+		Submission: Submission{
+			ID: subID, UserID: batchOwner.ID, ProblemID: problemID, ProblemSlug: "judge-task",
+			Language: "cpp/17", BatchID: uuid.New(), BatchContestant: "Alice",
+			CurrentRevisionID: revID, CreatedAt: now, UpdatedAt: now,
+		},
+		batchContestID: contestID,
+		batchOwnerID:   batchOwner.ID,
+		source:         "int main(){return 0;}",
+		revisions: []SubmissionRevision{{
+			ID: revID, RevisionNo: 1, Status: SubmissionStatusDone, Verdict: "runtime_error", VerdictCode: "runtime_error",
+			Message: "SECRET-RE-MSG", CreatedAt: now,
+			CaseResults: []CaseRecord{{
+				CaseID: uuid.NewString(), CaseNo: 1, Verdict: "runtime_error", VerdictCode: "runtime_error",
+				Message:   "SECRET-CASE-MSG",
+				Artifacts: &Artifacts{Output: &Artifact{Preview: "SECRET-OUT", Bytes: 10}, CheckerOutput: &Artifact{Preview: "OK", Bytes: 2}},
+			}},
+		}},
+	}
+	service.mu.Unlock()
+
+	if _, err := service.View(outsider.ID, subID); !errors.Is(err, ErrSubmissionForbidden) {
+		t.Fatalf("outsider View() error = %v, want ErrSubmissionForbidden", err)
+	}
+	// Batch owner without testdata permission sees source + checker output,
+	// while protected output and runtime_error messages are stripped.
+	ownerView, err := service.View(batchOwner.ID, subID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownerView.SourceAvailable || ownerView.Source == nil || *ownerView.Source != "int main(){return 0;}" {
+		t.Fatalf("batch owner lost source visibility: %+v", ownerView)
+	}
+	if ownerView.CurrentRevision.Message != "" || ownerView.CurrentRevision.CaseResults[0].Message != "" || ownerView.CurrentRevision.CaseResults[0].Artifacts.Output != nil {
+		t.Fatalf("protected testdata output leaked to non-privileged batch viewer: %+v", ownerView.CurrentRevision)
+	}
+	if ownerView.CurrentRevision.CaseResults[0].Artifacts.CheckerOutput == nil {
+		t.Fatal("checkerOutput should remain visible")
+	}
+	// Problem author (ownerID added as contest manager here) has testdata access and sees full output.
+	service.SetContestVisibilitySource(&contestBatchPolicyFixture{
+		contestID: contestID, managerID: ownerID, ownerID: batchOwner.ID,
+	})
+	authorView, err := service.View(ownerID, subID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authorView.CurrentRevision.Message != "SECRET-RE-MSG" || authorView.CurrentRevision.CaseResults[0].Artifacts.Output == nil {
+		t.Fatalf("problem editor did not retain protected testdata output: %+v", authorView.CurrentRevision)
+	}
+}

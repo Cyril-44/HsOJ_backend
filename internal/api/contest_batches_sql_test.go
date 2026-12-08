@@ -210,8 +210,8 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("manager did not list another owner's run with pagination/owner identity: %d %s", managerListResponse.Code, managerListResponse.Body.String())
 	}
 	managerDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), editorToken, "")
-	if managerDetail.Code != http.StatusOK || strings.Contains(managerDetail.Body.String(), `"submissionId"`) {
-		t.Fatalf("manager could not read another owner's redacted run: %d %s", managerDetail.Code, managerDetail.Body.String())
+	if managerDetail.Code != http.StatusOK {
+		t.Fatalf("manager could not read another owner's run: %d %s", managerDetail.Code, managerDetail.Body.String())
 	}
 	var persistedReceipt struct {
 		Data judge.ContestBatchView `json:"data"`
@@ -345,8 +345,22 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("arbitrary source bytes were not preserved exactly: decoded=%d expected=%d err=%v", len(restoredSource), len(expectedRawSource), err)
 	}
 	childDetail := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), viewerToken, "")
-	if childDetail.Code != http.StatusNotFound && childDetail.Code != http.StatusForbidden {
-		t.Fatalf("batch owner can read child submission detail: %d %s", childDetail.Code, childDetail.Body.String())
+	if childDetail.Code != http.StatusOK {
+		t.Fatalf("authorized batch owner could not read child submission detail: %d %s", childDetail.Code, childDetail.Body.String())
+	}
+	managerChildDetail := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), editorToken, "")
+	if managerChildDetail.Code != http.StatusOK {
+		t.Fatalf("contest manager could not read child submission detail: %d %s", managerChildDetail.Code, managerChildDetail.Body.String())
+	}
+	if denied := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), outsiderToken, ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("outsider accessed batch child detail: %d %s", denied.Code, denied.Body.String())
+	}
+	if denied := doJSON(t, s, http.MethodGet, "/submissions/"+childID.String(), viewOnlyToken, ""); denied.Code != http.StatusForbidden {
+		t.Fatalf("view-only user without batch permission accessed batch child detail: %d %s", denied.Code, denied.Body.String())
+	}
+	// Entries remain queued (not prematurely running) until worker progress starts.
+	if len(batch.Entries) != 2 || batch.Entries[0].SubmissionID == nil || batch.Entries[0].Status != "queued" {
+		t.Fatalf("prepared batch entries missing submissionId or queued status: %+v", batch.Entries)
 	}
 	var ownerName string
 	if err := s.stateStore.DB.QueryRow(`SELECT display_name FROM auth.users WHERE id=$1`, viewerID).Scan(&ownerName); err != nil {
@@ -478,8 +492,21 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	var activePage struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if active.Code != http.StatusOK || json.Unmarshal(active.Body.Bytes(), &activePage) != nil || len(activePage.Data.ActivePrograms) != 1 || strings.Contains(active.Body.String(), childID.String()) {
-		t.Fatalf("batch active progress is missing or exposes child identity: %d %s", active.Code, active.Body.String())
+	activeSubID, err := uuid.Parse(queuedJob.Job.SubmissionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.Code != http.StatusOK || json.Unmarshal(active.Body.Bytes(), &activePage) != nil || len(activePage.Data.ActivePrograms) != 1 || activePage.Data.ActivePrograms[0].SubmissionID == nil || *activePage.Data.ActivePrograms[0].SubmissionID != activeSubID {
+		t.Fatalf("batch active progress is missing or omitted submissionId for authorized viewer: %d %s", active.Code, active.Body.String())
+	}
+	// Non-editor batch viewer still respects problem testdata download restrictions.
+	previews := doJSON(t, s, http.MethodGet, fmt.Sprintf("/submissions/%s/revisions/%s/cases/%s/previews", queuedJob.Job.SubmissionID, func() string {
+		var revID string
+		_ = s.stateStore.DB.QueryRow(`SELECT id FROM judge.revisions WHERE parent_id=$1 LIMIT 1`, queuedJob.Job.SubmissionID).Scan(&revID)
+		return revID
+	}(), queuedJob.Job.Tests[0].CaseID), viewerToken, "")
+	if previews.Code != http.StatusOK || !strings.Contains(previews.Body.String(), `"forbidden"`) {
+		t.Fatalf("non-editor viewer previews did not enforce testdata permission: %d %s", previews.Code, previews.Body.String())
 	}
 	resultCursorStart := cursor
 	finished := time.Now().UTC()
@@ -499,7 +526,8 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	var progressed struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.Logs[0].SubmissionID != nil || strings.Contains(detail.Body.String(), `"submissionId"`) || progressed.Data.NextCursor <= 0 || len(progressed.Data.ActivePrograms) != 0 {
+	resultSubmissionID, parseErr := uuid.Parse(queuedJob.Job.SubmissionID)
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &progressed) != nil || progressed.Data.RemainingSolutions != 1 || progressed.Data.RemainingContestants < 1 || progressed.Data.RemainingContestants > 2 || len(progressed.Data.Logs) != 1 || progressed.Data.Logs[0].Contestant == "" || progressed.Data.Logs[0].Verdict != "accepted" || progressed.Data.Logs[0].SubmissionID == nil || *progressed.Data.Logs[0].SubmissionID != resultSubmissionID || progressed.Data.NextCursor <= 0 || len(progressed.Data.ActivePrograms) != 0 || parseErr != nil {
 		t.Fatalf("batch log/progress did not advance: %d %s", detail.Code, detail.Body.String())
 	}
 	cursor = progressed.Data.NextCursor
@@ -513,8 +541,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 			Logs []judge.ContestBatchLog `json:"logs"`
 		} `json:"data"`
 	}
-	resultSubmissionID, parseErr := uuid.Parse(queuedJob.Job.SubmissionID)
-	if adminLog.Code != http.StatusOK || json.Unmarshal(adminLog.Body.Bytes(), &adminLogPage) != nil || len(adminLogPage.Data.Logs) != 1 || adminLogPage.Data.Logs[0].Verdict != "accepted" || adminLogPage.Data.Logs[0].SubmissionID == nil || *adminLogPage.Data.Logs[0].SubmissionID != resultSubmissionID || parseErr != nil {
+	if adminLog.Code != http.StatusOK || json.Unmarshal(adminLog.Body.Bytes(), &adminLogPage) != nil || len(adminLogPage.Data.Logs) != 1 || adminLogPage.Data.Logs[0].Verdict != "accepted" || adminLogPage.Data.Logs[0].SubmissionID == nil || *adminLogPage.Data.Logs[0].SubmissionID != resultSubmissionID {
 		t.Fatalf("administrator batch log does not identify its canonical submission: %d %s", adminLog.Code, adminLog.Body.String())
 	}
 	rows, err := s.stateStore.DB.Query(`SELECT id,data FROM judge.outbox WHERE data->>'batchId'=$1 AND deleted_at IS NULL ORDER BY id`, batch.ID.String())

@@ -160,6 +160,15 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 	next := NewService(s.problems, s.identities)
 	next.contestVisibility = s.contestVisibility
 	stored := &StoredSubmission{Submission: submission, revisions: []SubmissionRevision{{ID: revision}}}
+	if submission.BatchID != uuid.Nil {
+		var cID, oID uuid.UUID
+		if batchErr := s.db.QueryRowContext(ctx, `SELECT contest_id::uuid,owner_id FROM judge.contest_batches WHERE id=$1`, submission.BatchID).Scan(&cID, &oID); batchErr == nil {
+			stored.batchContestID = cID
+			stored.batchOwnerID = oID
+		} else if !errors.Is(batchErr, sql.ErrNoRows) {
+			return CaseFileContext{}, batchErr
+		}
+	}
 	storedCaseFilesAvailable := false
 	if submission.ContestID != uuid.Nil {
 		_, _, _, allowed, _ := s.submissionContestAccess(actor, submission.ContestID, submission.VirtualParticipationID)

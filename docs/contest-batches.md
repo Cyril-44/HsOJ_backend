@@ -109,8 +109,10 @@ Batch testing has a separate `batch_test` permission in each contest's ACL.
 Uploads require current batch-test access; list, progress, and per-batch
 statistics reads require current batch-test access or contest management.
 Ordinary users can read only their own runs. Managers can read every run in
-their managed contest. Read responses never expose child submission IDs or
-detailed submission views. Platform administrators and active Moderators with
+their managed contest. Contest batch read responses include child submission IDs
+for authorized contest batch viewers (allowing them to open child submission
+details), while problem testdata and protected output previews remain gated by
+each problem's existing testdata download policy. Platform administrators and active Moderators with
 `admin.submissions.view` can use the grouped `/admin/submissions/batches`
 endpoints to find batches and inspect contestant, label, status, verdict and
 score projections across all contests. Delegated Moderators do not receive

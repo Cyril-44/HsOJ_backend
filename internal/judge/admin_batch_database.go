@@ -192,8 +192,8 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 		canonicalByFold[strings.ToLower(l)] = l
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id END,
-	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status'='running' THEN 'running' ELSE e.status END,
-	 CASE WHEN e.status NOT IN ('done','failed') AND r.data->'revision'->>'status' IN ('queued','running') THEN r.data->'revision'->>'status' ELSE e.verdict END,
+	 CASE WHEN e.status IN ('done','failed') THEN e.status WHEN r.data->'revision'->>'status'='running' THEN 'running' ELSE 'queued' END,
+	 CASE WHEN e.status IN ('done','failed') THEN e.verdict WHEN r.data->'revision'->>'status'='running' THEN COALESCE(NULLIF(r.data->'revision'->'progress'->>'phase',''),'running') ELSE 'queued' END,
 	 e.score,e.max_score
 	 FROM judge.contest_batch_entries e
 	 LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL

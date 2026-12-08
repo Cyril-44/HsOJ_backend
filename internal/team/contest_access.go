@@ -71,6 +71,19 @@ func (s *Service) ContestBatchReadTarget(actor, id uuid.UUID, now time.Time) (Co
 	return c, access, nil
 }
 
+// CanReadContestBatch reports whether actor currently has read access to a
+// contest batch (contest manager, or the batch owner with active batch-test access).
+func (s *Service) CanReadContestBatch(actor, contestID, batchOwnerID uuid.UUID, now time.Time) bool {
+	if actor == uuid.Nil || contestID == uuid.Nil {
+		return false
+	}
+	_, access, err := s.ContestBatchReadTarget(actor, contestID, now)
+	if err != nil {
+		return false
+	}
+	return access.Manage || (access.BatchTest && actor == batchOwnerID)
+}
+
 // ContestBatchTarget is the authorization gate for creating a batch test.
 // Call it again inside the durable job creation transaction so a
 // revocation or contest update between upload and enqueue takes effect.

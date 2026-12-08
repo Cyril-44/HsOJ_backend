@@ -172,11 +172,13 @@ type StoredSubmission struct {
 	sharingHistory []SubmissionSharing
 	temporary      *TemporarySnapshot
 	Submission
-	source        string
-	partnerSource string
-	answers       []SubmittedAnswer
-	revisions     []SubmissionRevision
-	jobs          map[uuid.UUID]uuid.UUID
+	batchContestID uuid.UUID
+	batchOwnerID   uuid.UUID
+	source         string
+	partnerSource  string
+	answers        []SubmittedAnswer
+	revisions      []SubmissionRevision
+	jobs           map[uuid.UUID]uuid.UUID
 }
 
 type LiveEvent struct {
@@ -492,6 +494,10 @@ type SubmissionQuery struct {
 // public plaza; *domain.Service implements it.
 type ContestVisibilitySource interface {
 	ContestPubliclyVisible(contestID uuid.UUID) bool
+}
+
+type contestBatchAccessPolicy interface {
+	CanReadContestBatch(actor, contestID, batchOwnerID uuid.UUID, now time.Time) bool
 }
 
 // TeamAccessSource authorizes scope=team listings (team members, team
@@ -1619,7 +1625,7 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 		ResultVisibility: "full", CaseFilesAvailable: true, CanRejudge: stored.BatchID == uuid.Nil,
 	}
 	canReadOutput := true
-	if stored.BatchID == uuid.Nil && !stored.Temporary && stored.ContestID == uuid.Nil {
+	if !stored.Temporary && stored.ContestID == uuid.Nil {
 		canReadOutput = s.problems.CanDownloadSubmissionTestdataIDTx(s.tx, actor, stored.ProblemID)
 	}
 	currentRevisionID := view.CurrentRevision.ID
@@ -1664,7 +1670,17 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 
 func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
 	if stored.BatchID != uuid.Nil {
-		return s.identities != nil && s.identities.IsAdmin(actor)
+		if s.identities != nil && s.identities.IsAdmin(actor) {
+			return true
+		}
+		if policy, ok := s.contestVisibility.(contestBatchAccessPolicy); ok && stored.batchContestID != uuid.Nil {
+			owner := stored.batchOwnerID
+			if owner == uuid.Nil {
+				owner = stored.UserID
+			}
+			return policy.CanReadContestBatch(actor, stored.batchContestID, owner, time.Now().UTC())
+		}
+		return false
 	}
 	if stored.Temporary {
 		return actor == stored.UserID || s.identities.IsAdmin(actor)
@@ -1683,6 +1699,9 @@ func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) b
 }
 
 func (s *Service) canSeeCode(actor uuid.UUID, stored *StoredSubmission) bool {
+	if stored.BatchID != uuid.Nil {
+		return s.canViewSubmission(actor, stored)
+	}
 	if stored.ContestID != uuid.Nil {
 		manage, _, _, _, _ := s.submissionContestAccess(actor, stored.ContestID, stored.VirtualParticipationID)
 		return manage || actor == stored.UserID

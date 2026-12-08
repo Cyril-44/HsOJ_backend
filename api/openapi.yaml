@@ -12236,25 +12236,28 @@ components:
               total: {type: integer, minimum: 0}
         activePrograms:
           type: array
-          description: Bounded progress projection; child submission identifiers are never included.
+          description: "Bounded progress projection; child submission identifiers are included only for authorized contest batch viewers or full administrators."
           items:
             type: object
             required: [contestant, label, phase, completed, total]
             properties:
               contestant: {type: string}
               label: {type: string}
+              submissionId: {type: string, format: uuid}
               phase: {type: string}
               completed: {type: integer, minimum: 0}
               total: {type: integer, minimum: 0}
+              startedAt: {type: string, format: date-time, nullable: true}
         entries:
           type: array
-          description: Redacted per-contestant scoreboard projection; child submission identifiers are never included.
+          description: "Per-contestant scoreboard projection; child submission identifiers are included for authorized contest batch viewers."
           items:
             type: object
             required: [contestant, label, status, verdict, score, maxScore]
             properties:
               contestant: {type: string}
               label: {type: string}
+              submissionId: {type: string, format: uuid}
               status: {type: string}
               verdict: {type: string}
               score: {type: number}

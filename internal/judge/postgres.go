@@ -141,9 +141,45 @@ func (s *Service) runDatabaseContext(ctx context.Context, scope string, actor uu
 		return err
 	}
 	missingBatchSubIDs := make([]uuid.UUID, 0)
+	batchIDSet := make(map[uuid.UUID]struct{})
+	batchIDs := make([]uuid.UUID, 0)
 	for id, sub := range next.items {
-		if sub.BatchID != uuid.Nil && sub.BatchContestant == "" {
-			missingBatchSubIDs = append(missingBatchSubIDs, id)
+		if sub.BatchID != uuid.Nil {
+			if _, ok := batchIDSet[sub.BatchID]; !ok {
+				batchIDSet[sub.BatchID] = struct{}{}
+				batchIDs = append(batchIDs, sub.BatchID)
+			}
+			if sub.BatchContestant == "" {
+				missingBatchSubIDs = append(missingBatchSubIDs, id)
+			}
+		}
+	}
+	if len(batchIDs) > 0 {
+		metaRows, err := u.Tx.Query(`SELECT id,contest_id::uuid,owner_id FROM judge.contest_batches WHERE id=ANY($1::uuid[])`, batchIDs)
+		if err != nil {
+			return err
+		}
+		batchMeta := make(map[uuid.UUID][2]uuid.UUID, len(batchIDs))
+		for metaRows.Next() {
+			var bID, cID, oID uuid.UUID
+			if err := metaRows.Scan(&bID, &cID, &oID); err != nil {
+				metaRows.Close()
+				return err
+			}
+			batchMeta[bID] = [2]uuid.UUID{cID, oID}
+		}
+		err = metaRows.Err()
+		metaRows.Close()
+		if err != nil {
+			return err
+		}
+		for _, sub := range next.items {
+			if sub.BatchID != uuid.Nil {
+				if meta, ok := batchMeta[sub.BatchID]; ok {
+					sub.batchContestID = meta[0]
+					sub.batchOwnerID = meta[1]
+				}
+			}
 		}
 	}
 	if len(missingBatchSubIDs) > 0 {
