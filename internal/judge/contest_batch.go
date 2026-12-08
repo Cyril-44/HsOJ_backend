@@ -226,6 +226,7 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 		}
 	}
 	now := time.Now().UTC()
+	sources = orderContestBatchSources(sources, problemLabels)
 	entries := make([]contestBatchEntry, 0, len(sources))
 	jobs := make([]queuedJob, 0, len(sources))
 	prepared := make([]*StoredSubmission, 0, len(sources))
@@ -384,6 +385,33 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 		ActivePrograms:  []ContestBatchActiveProgram{},
 		Entries:         buildInitialEntryResults(entries),
 	}, nil
+}
+
+func orderContestBatchSources(sources []ContestBatchSource, problemLabels []string) []ContestBatchSource {
+	ordered := append([]ContestBatchSource(nil), sources...)
+	labelOrder := buildLabelOrder(problemLabels)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		li := strings.TrimSpace(ordered[i].Label)
+		lj := strings.TrimSpace(ordered[j].Label)
+		ri, okI := labelRank(labelOrder, li)
+		rj, okJ := labelRank(labelOrder, lj)
+		if okI != okJ {
+			return okI
+		}
+		if okI && ri != rj {
+			return ri < rj
+		}
+		if foldCmp := strings.Compare(strings.ToLower(li), strings.ToLower(lj)); foldCmp != 0 {
+			return foldCmp < 0
+		}
+		ci := strings.TrimSpace(ordered[i].Contestant)
+		cj := strings.TrimSpace(ordered[j].Contestant)
+		if cCmp := strings.Compare(strings.ToLower(ci), strings.ToLower(cj)); cCmp != 0 {
+			return cCmp < 0
+		}
+		return ci < cj
+	})
+	return ordered
 }
 
 func buildLabelOrder(labels []string) map[string]int {

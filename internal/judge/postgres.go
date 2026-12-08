@@ -359,7 +359,7 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 64`)
+	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY updated_at,COALESCE(data->'job'->>'problem_id',''),id FOR UPDATE SKIP LOCKED LIMIT 64`)
 	if err != nil {
 		return 0, err
 	}

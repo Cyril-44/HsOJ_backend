@@ -976,3 +976,28 @@ func TestBatchChildViewRespectsContestBatchPolicyAndTestdataPermission(t *testin
 		t.Fatalf("problem editor did not retain protected testdata output: %+v", authorView.CurrentRevision)
 	}
 }
+
+func TestOrderContestBatchSourcesGroupsByProblemForWorkerMicroCache(t *testing.T) {
+	input := []ContestBatchSource{
+		{Contestant: "Bob", Label: "Apple"},
+		{Contestant: "Alice", Label: "Apple"},
+		{Contestant: "Bob", Label: "tree"},
+		{Contestant: "Alice", Label: "TREE"},
+	}
+	got := orderContestBatchSources(input, []string{"tree", "Apple"})
+	type pair struct{ contestant, label string }
+	want := []pair{
+		{"Alice", "TREE"},
+		{"Bob", "tree"},
+		{"Alice", "Apple"},
+		{"Bob", "Apple"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ordered len=%d want=%d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Contestant != want[i].contestant || got[i].Label != want[i].label {
+			t.Fatalf("index %d = (%s,%s), want (%s,%s)", i, got[i].Contestant, got[i].Label, want[i].contestant, want[i].label)
+		}
+	}
+}
