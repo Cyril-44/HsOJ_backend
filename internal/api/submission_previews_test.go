@@ -44,10 +44,7 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outputRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "output", strings.Repeat("o", 4096))
-	stderrRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "stderr", "stderr diagnostic")
-	checkerRef := seedJudgeResultArtifact(t, s, viewer, p.Slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "checkerOutput", "checker diagnostic")
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "runtime_error", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "runtime_error", Message: "stderr diagnostic", CheckerMessage: "checker diagnostic", StderrFile: stderrRef, OutputFile: outputRef, CheckerOutputFile: checkerRef}}}); err != nil {
+	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "runtime_error", CaseCount: 1, CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "runtime_error", Message: "stderr diagnostic", CheckerMessage: "checker diagnostic", OutputPreview: &judge.CaseArtifactPreview{Preview: strings.Repeat("o", 1024), Bytes: 4096, Truncated: true}, StderrPreview: &judge.CaseArtifactPreview{Preview: "stderr diagnostic", Bytes: 17}, CheckerOutputPreview: &judge.CaseArtifactPreview{Preview: "checker diagnostic", Bytes: 18}}}}); err != nil {
 		t.Fatal(err)
 	}
 	path := "/submissions/" + view.ID.String() + "/revisions/" + view.CurrentRevisionID.String() + "/cases/" + job.Tests[0].CaseID + "/previews"
@@ -96,8 +93,8 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	outputID := ownerView.CurrentRevision.CaseResults[0].Artifacts.Output.FileID.String()
 	for _, route := range []string{"/personal/files/" + outputID + "/raw", "/personal/files/" + outputID + "/download-url"} {
 		response := doJSON(t, s, http.MethodGet, route, viewerToken, "")
-		if response.Code != http.StatusForbidden {
-			t.Fatalf("remembered output UUID bypassed policy at %s: %d", route, response.Code)
+		if response.Code == http.StatusOK {
+			t.Fatalf("generated output UUID bypassed download policy at %s: %d", route, response.Code)
 		}
 	}
 	batchBody, _ := json.Marshal(map[string]any{"entries": []map[string]string{{"name": "output.txt", "fileId": outputID}}})
@@ -105,8 +102,8 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	batchRequest.Header.Set("Authorization", "Bearer "+viewerToken)
 	batchResponse := httptest.NewRecorder()
 	s.Router().ServeHTTP(batchResponse, batchRequest)
-	if batchResponse.Code != http.StatusForbidden {
-		t.Fatalf("remembered output UUID bypassed batch policy: %d %s", batchResponse.Code, batchResponse.Body.String())
+	if batchResponse.Code == http.StatusOK {
+		t.Fatalf("generated output UUID bypassed batch policy: %d %s", batchResponse.Code, batchResponse.Body.String())
 	}
 	for _, path := range []string{"/submissions/" + view.ID.String(), "/submissions/" + view.ID.String() + "/result", "/submissions/" + view.ID.String() + "/revisions"} {
 		response := doJSON(t, s, http.MethodGet, path, viewerToken, "")
@@ -135,8 +132,8 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	if enabled["output"].Status != "ready" || enabled["output"].Preview == nil || enabled["stderr"].Status != "ready" || enabled["stderr"].Preview == nil {
 		t.Fatalf("enabled testcase policy did not reveal output channels: %+v", enabled)
 	}
-	if response := doJSON(t, s, http.MethodGet, "/personal/files/"+outputID+"/raw", viewerToken, ""); response.Code != http.StatusOK || response.Body.String() != strings.Repeat("o", 4096) {
-		t.Fatalf("policy-authorized output UUID remained blocked: %d %s", response.Code, response.Body.String())
+	if response := doJSON(t, s, http.MethodGet, "/personal/files/"+outputID+"/raw", viewerToken, ""); response.Code == http.StatusOK {
+		t.Fatalf("testdata download policy exposed full generated output: %d %s", response.Code, response.Body.String())
 	}
 	for kind, want := range map[string]string{"input": input, "answer": answer} {
 		r := doJSON(t, s, http.MethodGet, downloadPath+kind, viewerToken, "")
@@ -154,8 +151,8 @@ func TestSubmissionCasePreviewsAreBoundedAuthorizedAndReadOnly(t *testing.T) {
 	if revoked := read(viewerToken); revoked["output"].Status != "forbidden" || revoked["output"].Preview != nil {
 		t.Fatalf("revoked viewer retained output preview: %+v", revoked["output"])
 	}
-	if response := doJSON(t, s, http.MethodGet, "/personal/files/"+outputID+"/raw", viewerToken, ""); response.Code != http.StatusForbidden {
-		t.Fatalf("revoked submitter retained output UUID access: %d", response.Code)
+	if response := doJSON(t, s, http.MethodGet, "/personal/files/"+outputID+"/raw", viewerToken, ""); response.Code == http.StatusOK {
+		t.Fatalf("revoked submitter downloaded generated output: %d", response.Code)
 	}
 	stored, err := s.judgeService.View(owner, view.ID)
 	if err != nil || stored.CurrentRevision.CaseResults[0].Artifacts.Input.Preview != "" {

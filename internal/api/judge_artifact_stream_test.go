@@ -96,10 +96,9 @@ func TestTemporaryResultArtifactRawUsesJudgeAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	caseID := view.CurrentRevision.ExpectedCaseIDs[0]
-	ref := seedJudgeResultArtifact(t, s, owner, "", jobID, runID, 1, caseID, "output", "temporary result")
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID: jobID, RunID: runID, Attempt: 1, Verdict: "accepted", CaseCount: 1,
-		CaseResults: []judge.CaseResult{{JobID: jobID, RunID: runID, CaseID: caseID, CaseNo: 1, Verdict: "accepted", OutputFile: ref}},
+		CaseResults: []judge.CaseResult{{JobID: jobID, RunID: runID, CaseID: caseID, CaseNo: 1, Verdict: "accepted", OutputPreview: &judge.CaseArtifactPreview{Preview: "temporary result", Bytes: 16}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -107,14 +106,14 @@ func TestTemporaryResultArtifactRawUsesJudgeAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fileID := result.CurrentRevision.CaseResults[0].Artifacts.Output.FileID.String()
-	for _, tc := range []struct {
-		token string
-		want  int
-	}{{ownerToken, http.StatusOK}, {adminToken, http.StatusOK}, {outsiderToken, http.StatusForbidden}} {
-		response := doJSON(t, s, http.MethodGet, "/personal/files/"+fileID+"/raw", tc.token, "")
-		if response.Code != tc.want || tc.want == http.StatusOK && response.Body.String() != "temporary result" {
-			t.Fatalf("temporary raw artifact: status=%d body=%q want=%d", response.Code, response.Body.String(), tc.want)
+	if result.CurrentRevision.CaseResults[0].Artifacts.Output == nil || result.CurrentRevision.CaseResults[0].Artifacts.Output.FileID != uuid.Nil {
+		t.Fatal("generated output should be retained as preview metadata only")
+	}
+	fileID := uuid.NewString()
+	for _, token := range []string{ownerToken, adminToken, outsiderToken} {
+		response := doJSON(t, s, http.MethodGet, "/personal/files/"+fileID+"/raw", token, "")
+		if response.Code == http.StatusOK {
+			t.Fatalf("temporary generated output was downloadable: status=%d body=%q", response.Code, response.Body.String())
 		}
 	}
 }

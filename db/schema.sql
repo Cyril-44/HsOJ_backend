@@ -513,6 +513,18 @@ CREATE TABLE IF NOT EXISTS judge.contest_batch_skips (
 );
 CREATE INDEX IF NOT EXISTS contest_batch_skips_batch_cursor ON judge.contest_batch_skips(batch_id,cursor);
 
+-- Bounded historical outputs remain available after full per-test objects are purged.
+CREATE TABLE IF NOT EXISTS judge.case_output_previews (
+ file_id uuid PRIMARY KEY,
+ preview text NOT NULL CHECK (octet_length(preview)<=1024),
+ bytes bigint NOT NULL CHECK(bytes>=0),
+ truncated boolean NOT NULL
+);
+CREATE OR REPLACE TRIGGER immutable_case_output_previews
+ BEFORE UPDATE OR DELETE ON judge.case_output_previews
+ FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
+REVOKE ALL ON judge.case_output_previews FROM PUBLIC;
+
 CREATE TABLE IF NOT EXISTS contest.invitations (
  id uuid PRIMARY KEY, contest_id text NOT NULL REFERENCES contest.contests(id), current_revision_id uuid NOT NULL,
  created_by uuid NOT NULL REFERENCES auth.users(id), created_at timestamptz NOT NULL

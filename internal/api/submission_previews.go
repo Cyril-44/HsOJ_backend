@@ -133,6 +133,9 @@ func (s *Server) readCaseFilePreview(ctx context.Context, submission judge.Submi
 		value.Status = "forbidden"
 		return value
 	}
+	if file.Unavailable {
+		return value
+	}
 	downloadCandidate := test && !submission.Temporary && submission.ContestID == uuid.Nil
 	var record *storage.FileRecord
 	if test && file.Artifact.FileID != uuid.Nil {

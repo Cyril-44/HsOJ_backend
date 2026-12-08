@@ -12,9 +12,10 @@ import (
 // CaseFile is an internal descriptor for one pinned case file. Inline testdata
 // stays outside submission JSON and is authorized at the preview endpoint.
 type CaseFile struct {
-	Kind     string
-	Artifact Artifact
-	Inline   *string
+	Kind        string
+	Artifact    Artifact
+	Inline      *string
+	Unavailable bool
 }
 
 type CaseFileContext struct {
@@ -75,6 +76,11 @@ func (s *Service) CaseFileContext(ctx context.Context, actor, submissionID, revi
 					continue
 				}
 				file := CaseFile{Kind: item.kind, Artifact: *item.artifact}
+				if item.kind != "input" && item.kind != "answer" && file.Artifact.FileID != uuid.Nil {
+					file.Artifact.FileID = uuid.Nil
+					file.Artifact.Preview = boundedCasePreview(file.Artifact.Preview)
+					file.Unavailable = file.Artifact.Preview == "" && file.Artifact.Bytes > 0
+				}
 				if file.Artifact.FileID == uuid.Nil && revision.scoreMeta != nil {
 					meta := revision.scoreMeta.Cases[caseID]
 					if item.kind == "input" {
@@ -195,32 +201,48 @@ func (s *Service) caseFilesDatabase(ctx context.Context, actor, id, revision uui
 		}
 		stored.revisions[0].scoreMeta = &scoreSnapshot{Cases: map[string]scoreCaseMeta{caseID: value}}
 	}
+	unavailableKinds := map[string]bool{}
 	if record.Artifacts != nil {
-		for _, artifact := range []*Artifact{record.Artifacts.Output, record.Artifacts.StageAOutput, record.Artifacts.Feed, record.Artifacts.Stderr, record.Artifacts.CheckerOutput} {
-			if artifact == nil || artifact.FileID == uuid.Nil || artifact.Preview != "" || artifact.Bytes == 0 {
+		for _, item := range []struct {
+			kind     string
+			artifact *Artifact
+		}{{"output", record.Artifacts.Output}, {"stageAOutput", record.Artifacts.StageAOutput}, {"feed", record.Artifacts.Feed}, {"stderr", record.Artifacts.Stderr}, {"checkerOutput", record.Artifacts.CheckerOutput}} {
+			artifact := item.artifact
+			if artifact == nil || artifact.FileID == uuid.Nil {
 				continue
 			}
-			var text string
-			var size int64
-			err := s.db.QueryRowContext(ctx, `SELECT left(data->>'Content',1028),octet_length(data->>'Content') FROM judge.artifacts WHERE id=$1 AND parent_id=$2 AND deleted_at IS NULL`, artifact.FileID.String(), id.String()).Scan(&text, &size)
-			if errors.Is(err, sql.ErrNoRows) {
+			var preview string
+			var previewBytes int64
+			var truncated bool
+			previewErr := s.db.QueryRowContext(ctx, `SELECT preview,bytes,truncated FROM judge.case_output_previews WHERE file_id=$1`, artifact.FileID.String()).Scan(&preview, &previewBytes, &truncated)
+			if previewErr == nil {
+				artifact.Preview = boundedCasePreview(preview)
+				artifact.Bytes = previewBytes
+				artifact.Truncated = truncated || int64(len(artifact.Preview)) < previewBytes
+				artifact.FileID = uuid.Nil
 				continue
 			}
-			if err != nil {
-				return CaseFileContext{}, err
+			if !errors.Is(previewErr, sql.ErrNoRows) {
+				return CaseFileContext{}, previewErr
 			}
-			// New result refs have a judge.artifacts association row with no
-			// copied object body. Keep their declared size and let the authorized
-			// storage preview endpoint read a bounded prefix from judge_artifact.
-			if size == 0 && artifact.Bytes > 0 {
-				continue
+			// A missing archived preview means the old object has already been
+			// purged or is otherwise unavailable. Never fall back to reading the
+			// original per-case object.
+			artifact.FileID = uuid.Nil
+			artifact.Preview = boundedCasePreview(artifact.Preview)
+			if artifact.Preview == "" {
+				// The public API will render this as unavailable rather than an
+				// empty successful preview.
+				artifact.Truncated = false
+				unavailableKinds[item.kind] = true
 			}
-			artifact.Bytes = size
-			next.artifacts[artifact.FileID] = storedArtifact{Content: text, SubmissionID: id}
 		}
 	}
 	next.items[id] = stored
 	result, err := next.CaseFileContext(ctx, actor, id, revision, caseID)
+	for i := range result.Files {
+		result.Files[i].Unavailable = unavailableKinds[result.Files[i].Kind]
+	}
 	result.CaseFilesAvailable = storedCaseFilesAvailable
 	return result, err
 }

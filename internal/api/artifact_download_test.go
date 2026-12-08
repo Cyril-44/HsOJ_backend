@@ -52,32 +52,31 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outputRef := seedJudgeResultArtifact(t, s, entrant, slug, job.JobID, job.RunID, job.Attempt, job.Tests[0].CaseID, "output", "private output")
 	if err := s.judgeService.ApplyResult(judge.JobResult{
 		JobID: job.JobID, RunID: job.RunID, Attempt: job.Attempt, Verdict: "wrong_answer", CaseCount: 1,
-		CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "wrong_answer", OutputFile: outputRef}},
+		CaseResults: []judge.CaseResult{{JobID: job.JobID, RunID: job.RunID, CaseID: job.Tests[0].CaseID, CaseNo: 1, Verdict: "wrong_answer", OutputPreview: &judge.CaseArtifactPreview{Preview: "private output", Bytes: 13}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := s.judgeService.View(owner, view.ID)
-	if err != nil || stored.CurrentRevision.CaseResults[0].Artifacts.Output == nil {
-		t.Fatalf("fixture output artifact unavailable: %v", err)
+	if err != nil || stored.CurrentRevision.CaseResults[0].Artifacts.Output == nil || stored.CurrentRevision.CaseResults[0].Artifacts.Output.FileID != uuid.Nil {
+		t.Fatalf("generated output retained a downloadable artifact: %v", err)
 	}
-	outputID := stored.CurrentRevision.CaseResults[0].Artifacts.Output.FileID.String()
+	outputID := uuid.NewString()
 	testID := testdata.Groups[0].Cases[0].Input.FileID.String()
 
 	get := func(token, path string) *httptest.ResponseRecorder {
 		t.Helper()
 		return doJSON(t, s, http.MethodGet, path, token, "")
 	}
-	if response := get(ownerToken, "/personal/files/"+outputID+"/raw"); response.Code != http.StatusOK || response.Body.String() != "private output" {
-		t.Fatalf("manager raw artifact download: %d %s", response.Code, response.Body.String())
+	if response := get(ownerToken, "/personal/files/"+outputID+"/raw"); response.Code == http.StatusOK {
+		t.Fatalf("manager downloaded generated output: %d %s", response.Code, response.Body.String())
 	}
-	if response := get(ownerToken, "/personal/files/"+outputID+"/download-url"); response.Code != http.StatusOK {
-		t.Fatalf("manager signed/raw metadata: %d %s", response.Code, response.Body.String())
+	if response := get(ownerToken, "/personal/files/"+outputID+"/download-url"); response.Code == http.StatusOK {
+		t.Fatalf("manager received generated output download metadata: %d %s", response.Code, response.Body.String())
 	}
-	if response := get(entrantToken, "/personal/files/"+outputID+"/raw"); response.Code != http.StatusForbidden {
-		t.Fatalf("entrant raw artifact download: %d %s", response.Code, response.Body.String())
+	if response := get(entrantToken, "/personal/files/"+outputID+"/raw"); response.Code == http.StatusOK {
+		t.Fatalf("entrant downloaded generated output: %d %s", response.Code, response.Body.String())
 	}
 	if response := get(entrantToken, "/personal/files/"+testID+"/raw"); response.Code != http.StatusForbidden {
 		t.Fatalf("entrant downloaded generic testdata: %d %s", response.Code, response.Body.String())
@@ -92,11 +91,11 @@ func TestContestJudgeArtifactRawAndBatchDownloadsRequireManager(t *testing.T) {
 		s.Router().ServeHTTP(recorder, req)
 		return recorder
 	}
-	if response := batch(ownerToken); response.Code != http.StatusOK {
-		t.Fatalf("manager batch artifact download: %d %s", response.Code, response.Body.String())
+	if response := batch(ownerToken); response.Code == http.StatusOK {
+		t.Fatalf("manager batch downloaded generated output: %d %s", response.Code, response.Body.String())
 	}
-	if response := batch(entrantToken); response.Code != http.StatusForbidden {
-		t.Fatalf("entrant batch artifact download: %d %s", response.Code, response.Body.String())
+	if response := batch(entrantToken); response.Code == http.StatusOK {
+		t.Fatalf("entrant batch downloaded generated output: %d %s", response.Code, response.Body.String())
 	}
 	if response := func() *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{"entries": []map[string]string{{"name": "input.txt", "fileId": testID}}})

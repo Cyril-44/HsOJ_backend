@@ -226,10 +226,11 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 		artifacts.Stderr == nil || artifacts.CheckerOutput == nil || artifacts.Output == nil {
 		t.Fatalf("traditional artifacts incomplete: %+v", artifacts)
 	}
-	if artifacts.Output.Bytes != 3000 || string(readTestArtifact(t, service, view.UserID, view.ProblemSlug, artifacts.Output)) != longOutput {
+	outputPreview := testCaseArtifact(t, service, result, caseID, "output")
+	if artifacts.Output.Bytes != 3000 || artifacts.Output.FileID != uuid.Nil || outputPreview == nil || outputPreview.Preview != longOutput[:artifactPreviewLimit] || !outputPreview.Truncated {
 		t.Fatalf("output preview/truncation: %+v", artifacts.Output)
 	}
-	if string(readTestArtifact(t, service, view.UserID, view.ProblemSlug, artifacts.Stderr)) != "boom" {
+	if stderr := testCaseArtifact(t, service, result, caseID, "stderr"); stderr == nil || stderr.Preview != "boom" {
 		t.Fatalf("stderr preview: %+v", artifacts.Stderr)
 	}
 	// Input/answer expose metadata only; their content still requires the original testdata download policy.
@@ -262,7 +263,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 	iresult, _ := interactiveService.View(iview.UserID, iview.ID)
 	iartifacts := iresult.CurrentRevision.CaseResults[0].Artifacts
-	if iartifacts.Feed == nil || string(readTestArtifact(t, interactiveService, iview.UserID, iview.ProblemSlug, iartifacts.Feed)) != "> 3 4" || iartifacts.Output == nil ||
+	if feed := testCaseArtifact(t, interactiveService, iresult, icaseIDs[0][0], "feed"); feed == nil || feed.Preview != "> 3 4" || iartifacts.Output == nil ||
 		iartifacts.Input != nil || iartifacts.Answer != nil {
 		t.Fatalf("interactive artifacts: %+v", iartifacts)
 	}
@@ -286,7 +287,7 @@ func TestCaseArtifactsByProblemType(t *testing.T) {
 	}
 	ooresult, _ := ooService.View(ooview.UserID, ooview.ID)
 	ooartifacts := ooresult.CurrentRevision.CaseResults[0].Artifacts
-	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "" || ooartifacts.Answer.Bytes != 3 || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil ||
+	if ooartifacts.Answer == nil || ooartifacts.Answer.Preview != "" || ooartifacts.Answer.Bytes != 3 || ooartifacts.Answer.FileID == uuid.Nil || ooartifacts.Output == nil || testCaseArtifact(t, ooService, ooresult, oocaseIDs[0][0], "output").Preview != "42\n" ||
 		ooartifacts.Input != nil || ooartifacts.Stderr != nil {
 		t.Fatalf("output-only artifacts: %+v", ooartifacts)
 	}

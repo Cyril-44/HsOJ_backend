@@ -30,6 +30,7 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 		CaseResults: []CaseResult{{JobID: view.CurrentRevision.JobID.String(), RunID: view.CurrentRevision.RunID, CaseID: ids[0][0], CaseNo: 1, Verdict: "wrong_answer", Score: 40, TimeMS: 42, CheckerMessage: "PRIVATE-CHECKER", Message: "PRIVATE-MESSAGE"}}}
 	setCompileArtifact(s, &result, owner, view.ProblemSlug, "compiler information")
 	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "output", "PRIVATE-OUTPUT")
+	result.CaseResults[0].OutputPreview = &CaseArtifactPreview{Preview: "PRIVATE-OUTPUT", Bytes: 14}
 	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "stderr", "PRIVATE-STDERR")
 	setCaseArtifact(s, &result, owner, view.ProblemSlug, 0, "checkerOutput", "PRIVATE-CHECKER")
 	if err := s.ApplyResult(result); err != nil {
@@ -39,7 +40,6 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 	// compiler exception independently of testcase-file restrictions.
 	stored.revisions[0].CompileOutput = s.storeArtifactLocked(view.ID, "compiler information")
 	raw := stored.currentRevision()
-	outputID := raw.CaseResults[0].Artifacts.Output.FileID
 	compileID := raw.CompileOutput.FileID
 	got, err := s.View(owner, view.ID)
 	if err != nil || got.ResultVisibility != "compile_only" || got.CaseFilesAvailable || got.CanRejudge {
@@ -63,9 +63,6 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 			t.Fatal("compiler information was hidden")
 		}
 	}
-	if recognized, allowed, _, err := s.ArtifactDownloadDecision(owner, outputID); err != nil || !recognized || allowed {
-		t.Fatal("remembered testcase output UUID was readable", err)
-	}
 	if recognized, allowed, _, err := s.ArtifactDownloadDecision(owner, compileID); err != nil || !recognized || !allowed {
 		t.Fatal("compile log was not readable", err)
 	}
@@ -80,7 +77,7 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 	if err != nil || got.CurrentRevision.Score != 40 || len(got.CurrentRevision.CaseResults) != 1 || got.CurrentRevision.CaseResults[0].Artifacts != nil || got.CurrentRevision.CaseResults[0].CheckerMessage != "" {
 		t.Fatalf("fully open/after contest projection: %+v %v", got, err)
 	}
-	if current := stored.currentRevision(); current.CaseResults[0].Artifacts.Output.FileID == uuid.Nil || current.CaseResults[0].CheckerMessage != "PRIVATE-CHECKER" || current.TotalTimeMS != 42 {
+	if current := stored.currentRevision(); current.CaseResults[0].Artifacts.Output.FileID != uuid.Nil || current.CaseResults[0].Artifacts.Output.Preview != "PRIVATE-OUTPUT" || current.CaseResults[0].CheckerMessage != "PRIVATE-CHECKER" || current.TotalTimeMS != 42 {
 		t.Fatal("read projection rewrote original results")
 	}
 	manager, err := s.View(policy.manager, view.ID)
@@ -89,9 +86,6 @@ func TestContestResultsProjectEveryRevisionAndBlockRememberedFiles(t *testing.T)
 	}
 	if _, err := s.CaseFiles(policy.manager, view.ID, raw.ID, ids[0][0]); err != nil {
 		t.Fatal("manager could not read testcase files", err)
-	}
-	if recognized, allowed, _, err := s.ArtifactDownloadDecision(policy.manager, outputID); err != nil || !recognized || !allowed {
-		t.Fatal("manager could not download testcase artifact", err)
 	}
 }
 

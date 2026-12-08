@@ -222,31 +222,44 @@ type Job struct {
 // outcome, memory arrives as peak_memory_kb, output_bytes/message are
 // informational.
 type CaseResult struct {
-	OutputFile            *ArtifactRef `json:"output_file,omitempty"`
-	FeedFile              *ArtifactRef `json:"feed_file,omitempty"`
-	StageAOutputFile      *ArtifactRef `json:"stage_a_output_file,omitempty"`
-	StderrFile            *ArtifactRef `json:"stderr_file,omitempty"`
-	CheckerOutputFile     *ArtifactRef `json:"checker_output_file,omitempty"`
-	OutputTruncated       bool         `json:"output_truncated,omitempty"`
-	FeedTruncated         bool         `json:"feed_truncated,omitempty"`
-	StageAOutputTruncated bool         `json:"stage_a_output_truncated,omitempty"`
-	JobID                 string       `json:"job_id"`
-	RunID                 string       `json:"run_id"`
-	CaseID                string       `json:"case_id"`
-	CaseNo                int          `json:"case_no"`
-	CPUId                 int          `json:"cpu_id,omitempty"`
-	Verdict               string       `json:"verdict"`
-	Score                 float64      `json:"score"`
-	StageATimeMS          *int64       `json:"stage_a_time_ms,omitempty"`
-	StageBTimeMS          *int64       `json:"stage_b_time_ms,omitempty"`
-	TimeMS                int64        `json:"time_ms"`
-	WallTimeMS            int64        `json:"wall_time_ms,omitempty"`
-	PeakMemoryKB          int64        `json:"peak_memory_kb,omitempty"`
-	OutputBytes           int64        `json:"output_bytes,omitempty"`
-	ExitCode              int          `json:"exit_code,omitempty"`
-	CheckerMessage        string       `json:"checker_message,omitempty"`
-	Message               string       `json:"message,omitempty"`
-	Sandbox               string       `json:"sandbox,omitempty"`
+	OutputPreview         *CaseArtifactPreview `json:"output_preview,omitempty"`
+	FeedPreview           *CaseArtifactPreview `json:"feed_preview,omitempty"`
+	StageAOutputPreview   *CaseArtifactPreview `json:"stage_a_output_preview,omitempty"`
+	StderrPreview         *CaseArtifactPreview `json:"stderr_preview,omitempty"`
+	CheckerOutputPreview  *CaseArtifactPreview `json:"checker_output_preview,omitempty"`
+	OutputFile            *ArtifactRef         `json:"output_file,omitempty"`
+	FeedFile              *ArtifactRef         `json:"feed_file,omitempty"`
+	StageAOutputFile      *ArtifactRef         `json:"stage_a_output_file,omitempty"`
+	StderrFile            *ArtifactRef         `json:"stderr_file,omitempty"`
+	CheckerOutputFile     *ArtifactRef         `json:"checker_output_file,omitempty"`
+	OutputTruncated       bool                 `json:"output_truncated,omitempty"`
+	FeedTruncated         bool                 `json:"feed_truncated,omitempty"`
+	StageAOutputTruncated bool                 `json:"stage_a_output_truncated,omitempty"`
+	JobID                 string               `json:"job_id"`
+	RunID                 string               `json:"run_id"`
+	CaseID                string               `json:"case_id"`
+	CaseNo                int                  `json:"case_no"`
+	CPUId                 int                  `json:"cpu_id,omitempty"`
+	Verdict               string               `json:"verdict"`
+	Score                 float64              `json:"score"`
+	StageATimeMS          *int64               `json:"stage_a_time_ms,omitempty"`
+	StageBTimeMS          *int64               `json:"stage_b_time_ms,omitempty"`
+	TimeMS                int64                `json:"time_ms"`
+	WallTimeMS            int64                `json:"wall_time_ms,omitempty"`
+	PeakMemoryKB          int64                `json:"peak_memory_kb,omitempty"`
+	OutputBytes           int64                `json:"output_bytes,omitempty"`
+	ExitCode              int                  `json:"exit_code,omitempty"`
+	CheckerMessage        string               `json:"checker_message,omitempty"`
+	Message               string               `json:"message,omitempty"`
+	Sandbox               string               `json:"sandbox,omitempty"`
+}
+
+// CaseArtifactPreview is the bounded inline prefix for a generated per-case
+// artifact. Bytes describes the complete capture, not the preview string.
+type CaseArtifactPreview struct {
+	Preview   string `json:"preview"`
+	Bytes     int64  `json:"bytes"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 // ArtifactRef identifies a worker-uploaded immutable result object. The API

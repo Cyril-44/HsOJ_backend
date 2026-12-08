@@ -1376,13 +1376,6 @@ func (s *Service) linkResultArtifactsLocked(submissionID uuid.UUID, result JobRe
 		}
 	}
 	link(result.CompileFile)
-	for _, item := range result.CaseResults {
-		link(item.OutputFile)
-		link(item.FeedFile)
-		link(item.StageAOutputFile)
-		link(item.StderrFile)
-		link(item.CheckerOutputFile)
-	}
 }
 
 // prepareResultArtifacts verifies every worker reference and pins its storage
@@ -1396,21 +1389,6 @@ func (s *Service) prepareResultArtifacts(ctx context.Context, result JobResult) 
 	var tasks []refTask
 	if result.CompileFile != nil {
 		tasks = append(tasks, refTask{result.CompileFile, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, Kind: "compileOutput", SHA256: result.CompileFile.SHA256}, 64 << 20})
-	}
-	for _, item := range result.CaseResults {
-		for _, entry := range []struct {
-			ref   *ArtifactRef
-			kind  string
-			limit int64
-		}{
-			{item.OutputFile, "output", 512 << 20}, {item.FeedFile, "feed", 512 << 20},
-			{item.StageAOutputFile, "stageAOutput", 512 << 20}, {item.StderrFile, "stderr", 512 << 20},
-			{item.CheckerOutputFile, "checkerOutput", 512 << 20},
-		} {
-			if entry.ref != nil {
-				tasks = append(tasks, refTask{entry.ref, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: item.CaseID, Kind: entry.kind, SHA256: entry.ref.SHA256}, entry.limit})
-			}
-		}
 	}
 	if len(tasks) == 0 {
 		return nil, nil
@@ -1640,6 +1618,11 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 			if record.Artifacts != nil {
 				artifacts := *record.Artifacts
 				record.Artifacts = &artifacts
+				artifacts.Output = caseArtifactMetadata(artifacts.Output)
+				artifacts.StageAOutput = caseArtifactMetadata(artifacts.StageAOutput)
+				artifacts.Feed = caseArtifactMetadata(artifacts.Feed)
+				artifacts.Stderr = caseArtifactMetadata(artifacts.Stderr)
+				artifacts.CheckerOutput = caseArtifactMetadata(artifacts.CheckerOutput)
 				if !canReadOutput {
 					artifacts.Output = nil
 					artifacts.StageAOutput = nil
@@ -1666,6 +1649,19 @@ func (s *Service) viewLocked(actor uuid.UUID, stored *StoredSubmission) (Submiss
 	}
 	s.projectContestView(actor, &view)
 	return view, nil
+}
+
+// caseArtifactMetadata omits preview bodies and object UUIDs from submission
+// detail and progress payloads. The dedicated case-files endpoint is the only
+// result path that returns generated previews.
+func caseArtifactMetadata(artifact *Artifact) *Artifact {
+	if artifact == nil {
+		return nil
+	}
+	projected := *artifact
+	projected.FileID = uuid.Nil
+	projected.Preview = ""
+	return &projected
 }
 
 func (s *Service) canViewSubmission(actor uuid.UUID, stored *StoredSubmission) bool {
@@ -2209,6 +2205,7 @@ func (s *Service) StoreSampleResultContext(ctx context.Context, result JobResult
 	if stored {
 		return nil
 	}
+	sanitizeCaseResultPreviews(&result)
 	records, err := s.prepareSampleResultArtifacts(ctx, result)
 	if err != nil {
 		return err
@@ -2280,7 +2277,7 @@ func (s *Service) prepareSampleResultArtifacts(ctx context.Context, result JobRe
 	if queued.Job.RunID != result.RunID || queued.Job.Attempt != result.Attempt || !validJobResult(result, testCaseIDs(queued.Job.Tests)) || !validArtifactKinds(queued.Job, result) {
 		return nil, fmt.Errorf("%w: sample result identity mismatch", ErrInvalidArtifactReference)
 	}
-	tasks := sampleArtifactTasks(result, queued.Job.Limits.OutputBytes)
+	tasks := sampleArtifactTasks(result)
 	if len(tasks) == 0 {
 		return nil, nil
 	}
@@ -2323,27 +2320,10 @@ type sampleArtifactTask struct {
 	limit int64
 }
 
-func sampleArtifactTasks(result JobResult, outputLimit int64) []sampleArtifactTask {
-	if outputLimit <= 0 || outputLimit > 512<<20 {
-		outputLimit = 512 << 20
-	}
+func sampleArtifactTasks(result JobResult) []sampleArtifactTask {
 	var tasks []sampleArtifactTask
 	if result.CompileFile != nil {
 		tasks = append(tasks, sampleArtifactTask{result.CompileFile, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, Kind: "compileOutput", SHA256: result.CompileFile.SHA256}, 64 << 20})
-	}
-	for _, item := range result.CaseResults {
-		for _, ref := range []struct {
-			file  *ArtifactRef
-			kind  string
-			limit int64
-		}{
-			{item.OutputFile, "output", outputLimit}, {item.FeedFile, "feed", outputLimit}, {item.StageAOutputFile, "stageAOutput", outputLimit},
-			{item.StderrFile, "stderr", 512 << 20}, {item.CheckerOutputFile, "checkerOutput", 512 << 20},
-		} {
-			if ref.file != nil {
-				tasks = append(tasks, sampleArtifactTask{ref.file, JudgeArtifactScope{JobID: result.JobID, RunID: result.RunID, Attempt: result.Attempt, CaseID: item.CaseID, Kind: ref.kind, SHA256: ref.file.SHA256}, ref.limit})
-			}
-		}
 	}
 	return tasks
 }
@@ -2362,23 +2342,26 @@ func (s *Service) ReadSampleArtifact(ctx context.Context, actor uuid.UUID, slug,
 	}
 	var ref *ArtifactRef
 	var caseID string
+	var inlinePreview *CaseArtifactPreview
 	if kind == "compileOutput" {
 		ref = result.CompileFile
 	} else if len(result.CaseResults) > 0 {
 		c := result.CaseResults[0]
 		caseID = c.CaseID
+		var preview *CaseArtifactPreview
 		switch kind {
 		case "output":
-			ref = c.OutputFile
+			preview = c.OutputPreview
 		case "stderr":
-			ref = c.StderrFile
+			preview = c.StderrPreview
 		case "feed":
-			ref = c.FeedFile
+			preview = c.FeedPreview
 		case "stageAOutput":
-			ref = c.StageAOutputFile
+			preview = c.StageAOutputPreview
 		case "checkerOutput":
-			ref = c.CheckerOutputFile
+			preview = c.CheckerOutputPreview
 		}
+		inlinePreview = preview
 	}
 	var queued queuedJob
 	if s.db != nil {
@@ -2407,6 +2390,9 @@ func (s *Service) ReadSampleArtifact(ctx context.Context, actor uuid.UUID, slug,
 	}
 	if owner != actor || strings.ToLower(strings.TrimSpace(slug)) != storedSlug {
 		return nil, ErrSubmissionForbidden
+	}
+	if inlinePreview != nil {
+		return []byte(boundedCasePreview(inlinePreview.Preview)), nil
 	}
 	if ref == nil {
 		return []byte{}, nil

@@ -27,6 +27,10 @@ BEGIN
  END LOOP;
 END $$;
 
+-- Historical per-case previews are populated by database operations only.
+REVOKE ALL ON judge.case_output_previews FROM hsoj_api;
+GRANT SELECT ON judge.case_output_previews TO hsoj_api;
+
 -- Immutable components are insert-only for the API role. The head pointers
 -- and current account/resource rows remain mutable through audited operations.
 REVOKE UPDATE ON problem.content_versions,problem.revisions,problem.testdata,

@@ -32,7 +32,7 @@ func TestArtifactDownloadDecisionIdentifiesArtifactsAndOrdinaryFiles(t *testing.
 	stored := s.items[view.ID]
 	stored.revisions[0].CaseResults = []CaseRecord{{CaseID: "1", Artifacts: &Artifacts{Output: &Artifact{FileID: artifactID}}}}
 	s.mu.Unlock()
-	if recognized, allowed, bypassOwner, err := s.ArtifactDownloadDecision(owner, artifactID); err != nil || !recognized || !allowed || bypassOwner {
+	if recognized, allowed, bypassOwner, err := s.ArtifactDownloadDecision(owner, artifactID); err != nil || !recognized || allowed || bypassOwner {
 		t.Fatalf("non-contest artifact classification: recognized=%v allowed=%v bypassOwner=%v err=%v", recognized, allowed, bypassOwner, err)
 	}
 

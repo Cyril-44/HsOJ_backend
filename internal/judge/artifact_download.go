@@ -11,9 +11,29 @@ import (
 // storage files. A false recognized result means callers must apply the
 // ordinary storage authorization rules.
 func (s *Service) ArtifactDownloadDecision(actor, fileID uuid.UUID) (recognized, allowed, bypassOwner bool, err error) {
+	if s.db != nil {
+		var archived bool
+		if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM judge.case_output_previews WHERE file_id=$1)`, fileID.String()).Scan(&archived); err != nil {
+			return false, false, false, err
+		}
+		if archived {
+			// Archived per-case outputs are preview-only even when their former
+			// storage category was generic userdata.
+			return true, false, false, nil
+		}
+	}
 	submissionID, recognized, err := s.judgeArtifactSubmission(fileID)
 	if err != nil || !recognized {
 		return recognized, false, false, err
+	}
+	_, _, _, _, kind, scopeRecognized, scopeErr := s.ArtifactStorageScope(fileID)
+	if scopeErr != nil {
+		return true, false, false, scopeErr
+	}
+	if !scopeRecognized || kind != "compileOutput" {
+		// Per-case results are permanently preview-only, including temporary
+		// submissions and contest manager views. Compiler logs retain their ACL.
+		return true, false, false, nil
 	}
 	view, err := s.View(actor, submissionID)
 	if err != nil {

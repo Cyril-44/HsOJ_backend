@@ -5539,7 +5539,8 @@ paths:
         inspect pinned contest testcase files, but contest files are not downloadable here.
         Ordinary contest viewers cannot access testcase previews.
         All previews are at most 1024 UTF-8 bytes. Large objects use bounded range reads.
-        Old evaluations read their original file UUIDs; the stored revision is never modified.
+        Historical generated outputs use archived previews after their original objects are purged.
+        Generated per-case outputs are preview-only and cannot be downloaded.
         Empty files return preview=""; denied or missing files return an explicit status.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, action: file_read, minScore: 0.50}
@@ -10697,14 +10698,14 @@ components:
     SubmissionArtifact:
       type: object
       description: |
-        Persisted case artifact: `preview` carries the first 1 KiB of the
-        content (truncated); `fileId` references the persisted full copy and
-        is downloadable via `GET /files/{id}/download-url` subject to file category rules.
+        Case artifact metadata. Generated per-case output, feed, stage-A output,
+        stderr and checker output are preview-only; only the first 1 KiB is retained.
+        Historical UUIDs may be used
+        internally to restore an archived preview but are not returned.
         Ordinary submission responses give only fileId/bytes/truncated for test
         input and expected answers. The separate testcase preview endpoint reads
         up to 1 KiB after checking submission visibility and problem edit permission.
-        Original file/download permissions are preserved. Output/log downloads
-        require the submitting user's credentials.
+        Original testdata download permissions are preserved.
       required: [truncated]
       properties:
         preview: {type: string, description: First 1 KiB of the artifact text.}

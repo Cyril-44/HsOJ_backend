@@ -32,9 +32,9 @@ func (f sqlJudgeArtifactStore) RegisterJudgeArtifacts(ctx context.Context, tx *s
 	return nil
 }
 
-// This test exercises the real result transaction with worker references. It
-// is intentionally restricted to disposable hsoj_ci_* databases.
-func TestSQLResultRegistersScopedArtifactsAtomically(t *testing.T) {
+// This test exercises preview-only result persistence through the real SQL
+// transaction. It is restricted to disposable hsoj_ci_* databases.
+func TestSQLResultPersistsPerCasePreviewsWithoutArtifactLinks(t *testing.T) {
 	dsn := os.Getenv("LIVE_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("isolated LIVE_DATABASE_URL required")
@@ -75,27 +75,12 @@ func TestSQLResultRegistersScopedArtifactsAtomically(t *testing.T) {
 	for index, caseID := range view.CurrentRevision.ExpectedCaseIDs {
 		result.CaseResults = append(result.CaseResults, CaseResult{JobID: result.JobID, RunID: result.RunID, CaseID: caseID, CaseNo: index + 1, Verdict: "accepted", Score: 100})
 	}
-	result.CaseResults[0].OutputFile = objects.artifacts.attach(&result, owner, "judge-task", 0, "output", "worker output bytes\n")
-	fileID := uuid.MustParse(result.CaseResults[0].OutputFile.ID)
+	output := strings.Repeat("o", 1024) + "trailing output\n"
+	result.CaseResults[0].OutputPreview = &CaseArtifactPreview{Preview: output[:1024], Bytes: int64(len(output)), Truncated: true}
 	if err := service.ApplyResultContext(ctx, result); err != nil {
 		t.Fatal(err)
 	}
 
-	var linked string
-	if err := opened.DB.QueryRowContext(ctx, `SELECT parent_id FROM judge.artifacts WHERE id=$1 AND deleted_at IS NULL`, fileID.String()).Scan(&linked); err != nil {
-		t.Fatalf("result artifact link was not committed: %v", err)
-	}
-	if linked != view.ID.String() {
-		t.Fatalf("artifact parent %s, want %s", linked, view.ID)
-	}
-	var category, storedSlug string
-	var storedOwner uuid.UUID
-	if err := opened.DB.QueryRowContext(ctx, `SELECT category,owner_id,problem_slug FROM storage.files WHERE id=$1 AND deleted_at IS NULL`, fileID.String()).Scan(&category, &storedOwner, &storedSlug); err != nil {
-		t.Fatalf("storage registry row was not committed: %v", err)
-	}
-	if category != "judge_artifact" || storedOwner != owner || storedSlug != "judge-task" {
-		t.Fatalf("storage registry scope: category=%q owner=%s slug=%q", category, storedOwner, storedSlug)
-	}
 	var raw []byte
 	if err := opened.DB.QueryRowContext(ctx, `SELECT data FROM judge.revisions WHERE id=$1 AND deleted_at IS NULL`, view.CurrentRevision.ID.String()).Scan(&raw); err != nil {
 		t.Fatal(err)
@@ -105,12 +90,12 @@ func TestSQLResultRegistersScopedArtifactsAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := stored.Revision.CaseResults[0].Artifacts.Output
-	if artifact == nil || artifact.FileID != fileID || artifact.Bytes != result.CaseResults[0].OutputFile.Bytes || artifact.Preview != "" {
-		t.Fatalf("reference projection was not persisted without output bytes: %+v", artifact)
+	if artifact == nil || artifact.FileID != uuid.Nil || artifact.Bytes != int64(len(output)) || artifact.Preview != output[:1024] || !artifact.Truncated {
+		t.Fatalf("preview-only result was not persisted: %+v", artifact)
 	}
-	ownerID, problemID, slug, contestID, kind, recognized, err := service.ArtifactStorageScope(fileID)
-	if err != nil || !recognized || ownerID != owner || problemID != view.ProblemID || slug != "judge-task" || contestID != uuid.Nil || kind != "output" {
-		t.Fatalf("artifact SQL scope: owner=%s problem=%s slug=%q contest=%s kind=%q recognized=%v err=%v", ownerID, problemID, slug, contestID, kind, recognized, err)
+	var artifactCount int
+	if err := opened.DB.QueryRowContext(ctx, `SELECT count(*) FROM judge.artifacts WHERE parent_id=$1 AND deleted_at IS NULL`, view.ID.String()).Scan(&artifactCount); err != nil || artifactCount != 0 {
+		t.Fatalf("per-case artifact links persisted: count=%d err=%v", artifactCount, err)
 	}
 
 	inputFile, err := objects.Put(ctx, owner, "", "1\n", "text/plain")
@@ -133,13 +118,8 @@ func TestSQLResultRegistersScopedArtifactsAtomically(t *testing.T) {
 		Verdict: "accepted", Score: 100, CaseCount: 1,
 		CaseResults: []CaseResult{{JobID: temporary.CurrentRevision.JobID.String(), RunID: temporary.CurrentRevision.RunID, CaseID: temporary.CurrentRevision.ExpectedCaseIDs[0], CaseNo: 1, Verdict: "accepted", Score: 100}},
 	}
-	temporaryResult.CaseResults[0].OutputFile = objects.artifacts.attach(&temporaryResult, owner, "", 0, "output", "temporary output\n")
-	temporaryFileID := uuid.MustParse(temporaryResult.CaseResults[0].OutputFile.ID)
+	temporaryResult.CaseResults[0].OutputPreview = &CaseArtifactPreview{Preview: "temporary output\n", Bytes: int64(len("temporary output\n"))}
 	if err := service.ApplyResultContext(ctx, temporaryResult); err != nil {
 		t.Fatal(err)
-	}
-	ownerID, problemID, slug, contestID, kind, recognized, err = service.ArtifactStorageScope(temporaryFileID)
-	if err != nil || !recognized || ownerID != owner || problemID != uuid.Nil || slug != "" || contestID != uuid.Nil || kind != "output" {
-		t.Fatalf("temporary artifact SQL scope: owner=%s problem=%s slug=%q contest=%s kind=%q recognized=%v err=%v", ownerID, problemID, slug, contestID, kind, recognized, err)
 	}
 }

@@ -47,17 +47,23 @@ func (f *fakeObjectStore) ReadJudgeArtifact(ctx context.Context, id string, owne
 func setCaseArtifact(s *Service, result *JobResult, owner uuid.UUID, slug string, index int, kind, content string) {
 	ref := s.artifactStore.(*fakeObjectStore).artifacts.attach(result, owner, slug, index, kind, content)
 	item := &result.CaseResults[index]
+	preview := &CaseArtifactPreview{Preview: content, Bytes: int64(len(content)), Truncated: len(content) > artifactPreviewLimit}
 	switch kind {
 	case "output":
 		item.OutputFile = ref
+		item.OutputPreview = preview
 	case "feed":
 		item.FeedFile = ref
+		item.FeedPreview = preview
 	case "stageAOutput":
 		item.StageAOutputFile = ref
+		item.StageAOutputPreview = preview
 	case "stderr":
 		item.StderrFile = ref
+		item.StderrPreview = preview
 	case "checkerOutput":
 		item.CheckerOutputFile = ref
+		item.CheckerOutputPreview = preview
 	}
 }
 

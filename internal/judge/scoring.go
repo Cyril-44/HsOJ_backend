@@ -52,7 +52,7 @@ type Artifact struct {
 	Preview          string    `json:"preview,omitempty"`
 	Truncated        bool      `json:"truncated"`
 	Bytes            int64     `json:"bytes,omitempty"`
-	FileID           uuid.UUID `json:"fileId,omitempty"`
+	FileID           uuid.UUID `json:"fileId,omitzero"`
 }
 
 // Artifacts are per-case files, present per problem type: traditional —
@@ -262,11 +262,15 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		return nil
 	}
 	artifacts := &Artifacts{}
-	putRef := func(target **Artifact, ref *ArtifactRef) {
-		if ref != nil {
-			if id, err := uuid.Parse(ref.ID); err == nil {
-				*target = &Artifact{FileID: id, Bytes: ref.Bytes}
+	putPreview := func(target **Artifact, preview *CaseArtifactPreview) {
+		if preview != nil {
+			text := boundedCasePreview(preview.Preview)
+			bounded := text != preview.Preview
+			bytes := preview.Bytes
+			if bytes < int64(len(text)) {
+				bytes = int64(len(text))
 			}
+			*target = &Artifact{Preview: text, Bytes: bytes, Truncated: preview.Truncated || bounded || int64(len(text)) < bytes}
 		}
 	}
 	// Input/answer retain the original testdata policy. Never inline their
@@ -292,29 +296,29 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 	}
 	switch problemType {
 	case "interactive":
-		putRef(&artifacts.Feed, caseReport.FeedFile)
-		putRef(&artifacts.Output, caseReport.OutputFile)
-		putRef(&artifacts.Stderr, caseReport.StderrFile)
-		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
+		putPreview(&artifacts.Feed, caseReport.FeedPreview)
+		putPreview(&artifacts.Output, caseReport.OutputPreview)
+		putPreview(&artifacts.Stderr, caseReport.StderrPreview)
+		putPreview(&artifacts.CheckerOutput, caseReport.CheckerOutputPreview)
 	case "communication":
 		meta := snapshot.Cases[caseReport.CaseID]
 		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText)
 		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
-		putRef(&artifacts.StageAOutput, caseReport.StageAOutputFile)
-		putRef(&artifacts.Output, caseReport.OutputFile)
-		putRef(&artifacts.Stderr, caseReport.StderrFile)
-		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
+		putPreview(&artifacts.StageAOutput, caseReport.StageAOutputPreview)
+		putPreview(&artifacts.Output, caseReport.OutputPreview)
+		putPreview(&artifacts.Stderr, caseReport.StderrPreview)
+		putPreview(&artifacts.CheckerOutput, caseReport.CheckerOutputPreview)
 	case "output_only":
 		putTestData(&artifacts.Answer, snapshot.Cases[caseReport.CaseID].AnswerFileID, snapshot.Cases[caseReport.CaseID].AnswerText)
-		putRef(&artifacts.Output, caseReport.OutputFile)
-		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
+		putPreview(&artifacts.Output, caseReport.OutputPreview)
+		putPreview(&artifacts.CheckerOutput, caseReport.CheckerOutputPreview)
 	default: // traditional
 		meta := snapshot.Cases[caseReport.CaseID]
 		putTestData(&artifacts.Input, meta.InputFileID, meta.InputText)
-		putRef(&artifacts.Output, caseReport.OutputFile)
+		putPreview(&artifacts.Output, caseReport.OutputPreview)
 		putTestData(&artifacts.Answer, meta.AnswerFileID, meta.AnswerText)
-		putRef(&artifacts.Stderr, caseReport.StderrFile)
-		putRef(&artifacts.CheckerOutput, caseReport.CheckerOutputFile)
+		putPreview(&artifacts.Stderr, caseReport.StderrPreview)
+		putPreview(&artifacts.CheckerOutput, caseReport.CheckerOutputPreview)
 	}
 	for _, entry := range []struct {
 		artifact  **Artifact
@@ -328,6 +332,42 @@ func (s *Service) materializeArtifactsLocked(submissionID uuid.UUID, snapshot *s
 		}
 	}
 	return artifacts
+}
+
+func boundedCasePreview(value string) string {
+	value = strings.ToValidUTF8(value, "�")
+	value = strings.ReplaceAll(value, "\x00", "�")
+	if len(value) <= artifactPreviewLimit {
+		return value
+	}
+	end := artifactPreviewLimit
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
+func sanitizeCaseArtifactPreview(preview *CaseArtifactPreview) {
+	if preview == nil {
+		return
+	}
+	original := preview.Preview
+	preview.Preview = boundedCasePreview(original)
+	if preview.Bytes < int64(len(preview.Preview)) {
+		preview.Bytes = int64(len(preview.Preview))
+	}
+	preview.Truncated = preview.Truncated || preview.Preview != original || int64(len(preview.Preview)) < preview.Bytes
+}
+
+func sanitizeCaseResultPreviews(result *JobResult) {
+	for i := range result.CaseResults {
+		caseResult := &result.CaseResults[i]
+		sanitizeCaseArtifactPreview(caseResult.OutputPreview)
+		sanitizeCaseArtifactPreview(caseResult.FeedPreview)
+		sanitizeCaseArtifactPreview(caseResult.StageAOutputPreview)
+		sanitizeCaseArtifactPreview(caseResult.StderrPreview)
+		sanitizeCaseArtifactPreview(caseResult.CheckerOutputPreview)
+	}
 }
 
 // aggregateSubtasks rolls case points up per group.  Worker case scores are
