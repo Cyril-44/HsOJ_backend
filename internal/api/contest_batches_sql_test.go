@@ -18,9 +18,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
+	"hsoj/internal/storage"
 	teamModel "hsoj/internal/team"
 )
 
@@ -31,6 +33,16 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	s := New(config.Config{DatabaseURL: dsn, AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "contest-batch-fixture-a", JWTRefreshSecret: "contest-batch-fixture-r"})
 	closeFixture(t, s)
+	// Request ingress stages the archive before a worker parses it. Keep the
+	// staged bytes in an isolated in-memory store and satisfy the availability
+	// guard without making any Redis calls from this test.
+	batchInputs, err := storage.New("", "", "", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.contestBatchInputs = batchInputs
+	s.redis = redis.NewClient(&redis.Options{Network: "unix", Addr: t.TempDir() + "/unused.sock"})
+	t.Cleanup(func() { _ = s.redis.Close() })
 
 	ownerID, _ := fixUser(t, s, uuid.NewString()+"@example.test")
 	viewerID, viewerToken := fixUser(t, s, uuid.NewString()+"@example.test")
@@ -166,11 +178,16 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := batchEnvelope.Data
-	if batch.ID == uuid.Nil || batch.ContestID != contest.ID || batch.TotalContestants != 2 || batch.RemainingContestants != 2 || batch.TotalSolutions != 2 || batch.RemainingSolutions != 2 || batch.TotalProblems != 2 || batch.RemainingProblems != 2 || batch.SkippedCount != 206 {
-		t.Fatalf("unexpected initial batch progress: %+v", batch)
+	if batch.ID == uuid.Nil || batch.ContestID != contest.ID || batch.Status != "preparing" || batch.Preparation == nil || batch.Preparation.Phase != "waiting" || batch.TotalContestants != 0 || batch.TotalSolutions != 0 || batch.SkippedCount != 0 {
+		t.Fatalf("unexpected durable receipt: %+v", batch)
 	}
-	if len(batch.ProblemLabels) != 2 || batch.ProblemLabels[0] != "A" || batch.ProblemLabels[1] != "B" {
-		t.Fatalf("batch did not retain ordered contest labels: %v", batch.ProblemLabels)
+	var initialSubmissions int
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.submissions WHERE data->'submission'->>'batchId'=$1`, batch.ID.String()).Scan(&initialSubmissions); err != nil || initialSubmissions != 0 {
+		t.Fatalf("receipt created child submissions before preparation (count=%d, err=%v)", initialSubmissions, err)
+	}
+	var initialJobs int
+	if err := s.stateStore.DB.QueryRow(`SELECT count(*) FROM judge.outbox WHERE data->>'batchId'=$1 AND data->'job'->>'submission_id' IS NOT NULL AND deleted_at IS NULL`, batch.ID.String()).Scan(&initialJobs); err != nil || initialJobs != 0 {
+		t.Fatalf("receipt created judge jobs before preparation (count=%d, err=%v)", initialJobs, err)
 	}
 
 	list := doJSON(t, s, http.MethodGet, base+"/batches", viewerToken, "")
@@ -195,6 +212,24 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	managerDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), editorToken, "")
 	if managerDetail.Code != http.StatusOK || strings.Contains(managerDetail.Body.String(), `"submissionId"`) {
 		t.Fatalf("manager could not read another owner's redacted run: %d %s", managerDetail.Code, managerDetail.Body.String())
+	}
+	var persistedReceipt struct {
+		Data judge.ContestBatchView `json:"data"`
+	}
+	if managerDetail.Code != http.StatusOK || json.Unmarshal(managerDetail.Body.Bytes(), &persistedReceipt) != nil || persistedReceipt.Data.ID != batch.ID || persistedReceipt.Data.Status != "preparing" {
+		t.Fatalf("preparing receipt was not immediately persisted and readable: %d %s", managerDetail.Code, managerDetail.Body.String())
+	}
+	prepareNextContestBatch(t, s, batch.ID)
+	prepared := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), viewerToken, "")
+	if prepared.Code != http.StatusOK || json.Unmarshal(prepared.Body.Bytes(), &persistedReceipt) != nil {
+		t.Fatalf("prepared batch detail: %d %s", prepared.Code, prepared.Body.String())
+	}
+	batch = persistedReceipt.Data
+	if batch.Status != "queued" || batch.TotalContestants != 2 || batch.RemainingContestants != 2 || batch.TotalSolutions != 2 || batch.RemainingSolutions != 2 || batch.TotalProblems != 2 || batch.RemainingProblems != 2 || batch.SkippedCount != 206 {
+		t.Fatalf("unexpected post-preparation progress: %+v", batch)
+	}
+	if len(batch.ProblemLabels) != 2 || batch.ProblemLabels[0] != "A" || batch.ProblemLabels[1] != "B" {
+		t.Fatalf("batch did not retain ordered contest labels: %v", batch.ProblemLabels)
 	}
 	if denied := doJSON(t, s, http.MethodPost, base+"/batches", editorToken, "{}"); denied.Code != http.StatusForbidden {
 		t.Fatalf("manager with batch-test deny created a batch: %d %s", denied.Code, denied.Body.String())
@@ -591,11 +626,15 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	var skippedBatch struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
-	if allSkipped.Code != http.StatusAccepted || json.Unmarshal(allSkipped.Body.Bytes(), &skippedBatch) != nil || skippedBatch.Data.Status != "done" || skippedBatch.Data.TotalSolutions != 0 || skippedBatch.Data.SkippedCount != 1 {
-		t.Fatalf("all-skipped archive did not complete with a skip log: %d %s", allSkipped.Code, allSkipped.Body.String())
+	if allSkipped.Code != http.StatusAccepted || json.Unmarshal(allSkipped.Body.Bytes(), &skippedBatch) != nil || skippedBatch.Data.Status != "preparing" || skippedBatch.Data.ID == uuid.Nil {
+		t.Fatalf("all-skipped archive was not durably accepted for preparation: %d %s", allSkipped.Code, allSkipped.Body.String())
 	}
+	prepareNextContestBatch(t, s, skippedBatch.Data.ID)
 	skippedDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, skippedBatch.Data.ID), viewerToken, "")
-	if skippedDetail.Code != http.StatusOK || !strings.Contains(skippedDetail.Body.String(), `"kind":"skipped"`) || !strings.Contains(skippedDetail.Body.String(), `"path":"extras/readme.txt"`) {
+	if skippedDetail.Code != http.StatusOK || json.Unmarshal(skippedDetail.Body.Bytes(), &skippedBatch) != nil || skippedBatch.Data.Status != "done" || skippedBatch.Data.TotalSolutions != 0 || skippedBatch.Data.SkippedCount != 1 {
+		t.Fatalf("all-skipped archive did not complete with a skip log: %d %s", skippedDetail.Code, skippedDetail.Body.String())
+	}
+	if !strings.Contains(skippedDetail.Body.String(), `"kind":"skipped"`) || !strings.Contains(skippedDetail.Body.String(), `"path":"extras/readme.txt"`) {
 		t.Fatalf("all-skipped batch detail omitted its log: %d %s", skippedDetail.Code, skippedDetail.Body.String())
 	}
 	adminSkipped := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=0", skippedBatch.Data.ID), adminToken, "")
@@ -606,6 +645,26 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}
 	if adminSkipped.Code != http.StatusOK || json.Unmarshal(adminSkipped.Body.Bytes(), &adminSkippedPage) != nil || len(adminSkippedPage.Data.Logs) != 1 || adminSkippedPage.Data.Logs[0].Kind != "skipped" || adminSkippedPage.Data.Logs[0].SubmissionID != nil || strings.Contains(adminSkipped.Body.String(), `"submissionId"`) {
 		t.Fatalf("administrator skip log unexpectedly has a submission identity: %d %s", adminSkipped.Code, adminSkipped.Body.String())
+	}
+	providerStub := &importStub{responses: map[string]stubResponse{
+		"https://0x0.st/batch-unavailable.zip": {status: http.StatusServiceUnavailable},
+	}}
+	s.importTransport = providerStub
+	linkRequest := httptest.NewRequest(http.MethodPost, base+"/batches", strings.NewReader(`{"url":"https://0x0.st/batch-unavailable.zip"}`))
+	linkRequest.Header.Set("Authorization", "Bearer "+viewerToken)
+	linkRequest.Header.Set("Content-Type", "application/json")
+	linkResponse := httptest.NewRecorder()
+	s.Router().ServeHTTP(linkResponse, linkRequest)
+	var linkReceipt struct {
+		Data judge.ContestBatchView `json:"data"`
+	}
+	if linkResponse.Code != http.StatusAccepted || json.Unmarshal(linkResponse.Body.Bytes(), &linkReceipt) != nil || linkReceipt.Data.Status != "preparing" || linkReceipt.Data.ID == uuid.Nil || len(providerStub.calls) != 0 {
+		t.Fatalf("link intake did not return before contacting the provider: %d %s calls=%d", linkResponse.Code, linkResponse.Body.String(), len(providerStub.calls))
+	}
+	prepareNextContestBatch(t, s, linkReceipt.Data.ID)
+	linkDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, linkReceipt.Data.ID), viewerToken, "")
+	if linkDetail.Code != http.StatusOK || json.Unmarshal(linkDetail.Body.Bytes(), &linkReceipt) != nil || linkReceipt.Data.Status != "failed" || linkReceipt.Data.Preparation == nil || linkReceipt.Data.Preparation.Error == nil || linkReceipt.Data.Preparation.Error.Code != "import_upstream_error" || len(providerStub.calls) != 1 {
+		t.Fatalf("provider failure was not recorded after deferred fetch: %d %s calls=%d", linkDetail.Code, linkDetail.Body.String(), len(providerStub.calls))
 	}
 
 	if _, err := s.teamService.BatchContestGrants(ownerID, contest.ID, teamModel.ContestACLChange{
@@ -672,4 +731,16 @@ func postContestBatch(t *testing.T, s *Server, path, token string, archive []byt
 	response := httptest.NewRecorder()
 	s.Router().ServeHTTP(response, request)
 	return response
+}
+
+func prepareNextContestBatch(t *testing.T, s *Server, expectedID uuid.UUID) {
+	t.Helper()
+	upload, err := s.judgeService.ClaimContestBatchPreparation(context.Background())
+	if err != nil {
+		t.Fatalf("claim contest batch preparation: %v", err)
+	}
+	if upload == nil || upload.ID != expectedID {
+		t.Fatalf("claimed preparation = %+v, want batch %s", upload, expectedID)
+	}
+	s.prepareClaimedContestBatch(context.Background(), *upload)
 }

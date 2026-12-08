@@ -51,6 +51,24 @@ configured C++ version cannot be included.
 
 ## Progress and limits
 
+The upload endpoint returns `202` with `status: preparing` after the complete
+request body is durably staged as a private MinIO object. The receipt means the
+request is accepted for background preparation; it does not mean ZIP parsing
+or judging has started. Preparation reports queue waiting, parsing, link
+downloads, source building, and committing. Permanent validation failures
+remain visible with `status: failed` and an error code. Successful preparation
+publishes jobs atomically and moves the batch to the ordinary queued/running/done
+judging lifecycle.
+
+Preparation backlog is limited to 20 batches per owner and 100 across the
+site; judging capacity remains limited to two queued/running batches per caller
+and ten across the site. The complete HTTP request is limited to 33 MiB. The
+total selected source code across all archives and loose-file groups is capped
+at 32 MiB, and linked test cases are capped at 50,000. Queue saturation is
+retryable; source and case budget failures are permanent for that upload. An
+upstream import 429 is retried once only when its `Retry-After` value is short;
+a remaining provider limit is recorded as `import_rate_limited`.
+
 The batch view reports total and remaining contestants, source solutions, skipped
 file count, ordered problem labels (preserving the contest's configured casing and
 order), per-problem judging progress, redacted active-program progress, and a
@@ -72,8 +90,8 @@ not count toward that selected-source byte budget. `.cpp` entries larger than
 1 MiB are skipped without reading their contents. The ZIP directory may contain at most
 3,000,001 entries, including directories, ignored files, and skipped sources;
 each accepted source is at most 1 MiB and at most 1,000,000 eligible sources
-are allowed. After parsing, the sum of queued source code is independently
-limited to 32 MiB and linked test cases to 50,000 across the batch. The ZIP,
+are allowed. The sum of queued source code is independently limited to 32 MiB
+and linked test cases to 50,000 across the batch. The ZIP,
 entry-count, expanded-content, source-count, queued-code, and testcase limits
 apply independently, so satisfying one does not imply that a batch fits the
 others. In practice these combined budgets can admit fewer than 1,000,000
@@ -130,6 +148,8 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-skips.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-submissions.sql
 # Run outside a transaction because this index is created concurrently.
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches-contest-read-index.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-preparation.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/storage-contest-batch-input.sql
 ```
 
 Existing installations must apply `contest-batch-skips.sql` as the database
@@ -137,6 +157,11 @@ owner after `contest-batches.sql` and before deploying the API that records
 canonical child submissions. Apply `contest-batch-submissions.sql` after the
 skip migration and before rolling out this API. The additive schema change can
 be applied while workers continue consuming already queued Redis jobs.
+
+Apply `contest-batch-preparation.sql` and
+`storage-contest-batch-input.sql` before deploying the API version that accepts
+preparation receipts. Then roll out API readers together: older instances do
+not understand the `preparing` and `failed` states or staged-input records.
 
 Once any batch has canonical child submissions, an older API version is unsafe:
 its ordinary submission detail paths do not know to redact batch children and

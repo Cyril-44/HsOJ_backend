@@ -41,20 +41,21 @@ import (
 )
 
 type Server struct {
-	cfg             config.Config
-	auth            *auth.Service
-	problemService  *problem.Service
-	judgeService    *judge.Service
-	teamService     *teamModel.Service
-	contentService  *content.Service
-	socialService   *social.Service
-	storageService  *storage.Service
-	translator      *translate.Translator
-	recaptcha       *recaptcha.Service
-	captchaVerifier *recaptchaVerifier
-	redis           *redis.Client
-	ipLocations     *iplocation.Resolver
-	idempotency     *idempotencyCache
+	cfg                config.Config
+	auth               *auth.Service
+	problemService     *problem.Service
+	judgeService       *judge.Service
+	teamService        *teamModel.Service
+	contentService     *content.Service
+	socialService      *social.Service
+	storageService     *storage.Service
+	contestBatchInputs contestBatchInputStore
+	translator         *translate.Translator
+	recaptcha          *recaptcha.Service
+	captchaVerifier    *recaptchaVerifier
+	redis              *redis.Client
+	ipLocations        *iplocation.Resolver
+	idempotency        *idempotencyCache
 	// importTransport overrides the external temp-host fetcher's transport
 	// in tests; the allowlist-enforcing redirect policy always stays.
 	importTransport http.RoundTripper
@@ -384,16 +385,17 @@ func newServer(cfg config.Config) (server *Server, err error) {
 		recaptcha:       captchaSettings,
 		captchaVerifier: newRecaptchaVerifier(),
 		cfg:             cfg, auth: authService, problemService: problemService,
-		judgeService:    judgeService,
-		teamService:     teamService,
-		contentService:  contentService,
-		storageService:  storageService,
-		translator:      translator,
-		redis:           client,
-		ipLocations:     ipLocations,
-		idempotency:     newIdempotencyCache(),
-		stateStore:      stateStore,
-		importTransport: importTransport,
+		judgeService:       judgeService,
+		teamService:        teamService,
+		contentService:     contentService,
+		storageService:     storageService,
+		contestBatchInputs: storageService,
+		translator:         translator,
+		redis:              client,
+		ipLocations:        ipLocations,
+		idempotency:        newIdempotencyCache(),
+		stateStore:         stateStore,
+		importTransport:    importTransport,
 	}
 	if stateStore != nil {
 		service, err := social.New(stateStore.DB, client)
@@ -624,7 +626,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
-			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.withIdempotencyLimit(contestBatchMultipartLimit)).Post("/contests/{contestId}/batches", s.createContestBatch)
+			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.trackContestBatchIngress, s.withIdempotencyLimit(contestBatchMultipartLimit)).Post("/contests/{contestId}/batches", s.createContestBatch)
 			r.With(withMultipartUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/virtual/{virtualId}/submit", s.contestVirtualSubmit)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)
@@ -2160,6 +2162,7 @@ func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
 		go s.socialService.Run(ctx)
 	}
 	go s.dispatchJudgeJobs(ctx)
+	s.runContestBatchPreparation(ctx)
 	for ctx.Err() == nil {
 		err := judge.ConsumeResults(ctx, s.redis, s.cfg.JudgeResultsStream, "backend-results", "api-1", s.handleJudgeResult, s.handleJudgeProgress)
 		if ctx.Err() != nil {

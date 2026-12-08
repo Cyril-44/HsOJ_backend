@@ -228,9 +228,18 @@ func TestContestBatchJSONURLAndFileIDImport(t *testing.T) {
 		t.Fatalf("foreign userdata fileId should be forbidden: ok=%v code=%d", ok, recForbidden.Code)
 	}
 
-	bad := postJSON(t, s, base, ownerToken, `{"url":"https://0x0.st/batch.zip","fileId":"`+stagedID+`"}`)
-	if bad.Code != http.StatusBadRequest {
-		t.Fatalf("url + fileId should fail: %d", bad.Code)
+	bad := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{"url":"https://0x0.st/batch.zip","fileId":"`+stagedID+`"}`))
+	bad.Header.Set("Content-Type", "application/json")
+	badResponse := httptest.NewRecorder()
+	if _, ok := s.readContestBatchArchive(badResponse, bad, ownerID, uuid.Nil, false); ok || badResponse.Code != http.StatusBadRequest {
+		t.Fatalf("url + fileId should fail: ok=%v status=%d body=%s", ok, badResponse.Code, badResponse.Body.String())
+	}
+
+	missing := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{}`))
+	missing.Header.Set("Content-Type", "application/json")
+	missingResponse := httptest.NewRecorder()
+	if _, ok := s.readContestBatchArchive(missingResponse, missing, ownerID, uuid.Nil, false); ok || missingResponse.Code != http.StatusBadRequest {
+		t.Fatalf("missing url/fileId should fail: ok=%v status=%d", ok, missingResponse.Code)
 	}
 }
 

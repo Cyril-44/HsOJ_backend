@@ -50,6 +50,9 @@ func (s *Service) GetPinned(ctx context.Context, id string) (string, error) {
 
 // PreviewRecord reads an already resolved and authorized immutable file record.
 func (s *Service) PreviewRecord(ctx context.Context, record FileRecord) (string, int64, bool, error) {
+	if record.Category == ContestBatchInput {
+		return "", 0, false, ErrForbidden
+	}
 	limit := min(record.Size, int64(PreviewBytes+utf8.UTFMax))
 	var data []byte
 	if limit == 0 {

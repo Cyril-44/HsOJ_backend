@@ -151,7 +151,7 @@ ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS revision_no bigint NOT NULL 
 ALTER TABLE storage.drives ADD COLUMN IF NOT EXISTS tree_format_version smallint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS storage.files (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
- category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file','judge_artifact')),
+ category text NOT NULL CHECK (category IN ('testdata','userdata','assets','problem_file','judge_artifact','contest_batch_input')),
  owner_id uuid REFERENCES auth.users(id) ON DELETE RESTRICT, problem_slug text NOT NULL DEFAULT '',
  path text NOT NULL DEFAULT '', object_key text NOT NULL CHECK(object_key=id::text),
  content_type text NOT NULL DEFAULT 'application/octet-stream',
@@ -460,17 +460,28 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  contest_id text NOT NULL REFERENCES contest.contests(id) ON DELETE RESTRICT,
  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  created_at timestamptz NOT NULL,
- status text NOT NULL CHECK(status IN ('queued','running','done')),
+ status text NOT NULL CHECK(status IN ('preparing','failed','queued','running','done')),
  total_solutions integer NOT NULL CHECK(total_solutions >= 0),
  total_contestants integer NOT NULL CHECK(total_contestants >= 0),
  total_problems integer NOT NULL CHECK(total_problems >= 0),
  skipped_count integer NOT NULL DEFAULT 0 CHECK(skipped_count >= 0),
  problem_labels jsonb NOT NULL DEFAULT '[]'::jsonb CONSTRAINT contest_batches_problem_labels_array CHECK(jsonb_typeof(problem_labels)='array'),
- CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (status='done' AND total_solutions=0 AND total_contestants=0 AND total_problems=0))
+ preparation jsonb NOT NULL DEFAULT '{"phase":"waiting","completed":0,"total":0,"fileIndex":0,"fileCount":0,"bytes":0,"totalBytes":0}'::jsonb CHECK(jsonb_typeof(preparation)='object'),
+ CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (total_solutions=0 AND total_contestants=0 AND total_problems=0 AND status IN ('preparing','failed','done')))
 );
 CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_contest_recent ON judge.contest_batches(contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_active ON judge.contest_batches(created_at) WHERE status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS contest_batches_preparing ON judge.contest_batches(created_at,id) WHERE status='preparing';
+CREATE TABLE IF NOT EXISTS judge.contest_batch_uploads (
+ batch_id uuid PRIMARY KEY REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
+ input_id uuid NOT NULL,
+ content_type text NOT NULL,
+ size bigint NOT NULL CHECK(size > 0),
+ config_revision integer NOT NULL CHECK(config_revision >= 0),
+ lease_id uuid,
+ lease_expires_at timestamptz
+);
 CREATE TABLE IF NOT EXISTS judge.contest_batch_entries (
  id uuid PRIMARY KEY,
  batch_id uuid NOT NULL REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,

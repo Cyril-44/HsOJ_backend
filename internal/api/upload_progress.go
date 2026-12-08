@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -69,6 +70,9 @@ func (b *receivingBody) Read(p []byte) (int, error) {
 		b.emit(b.read, b.total)
 		b.lastSent, b.lastAt, b.sentData = b.read, time.Now(), true
 	}
+	if errors.Is(err, io.EOF) {
+		b.finish()
+	}
 	return n, err
 }
 
@@ -82,6 +86,13 @@ func (b *receivingBody) finish() {
 func (s *Server) trackUploadReceiving(r *http.Request, actorID, uploadID uuid.UUID) *receivingBody {
 	if s.redis == nil || uploadID == uuid.Nil {
 		return nil
+	}
+	// Contest-batch ingress installs this wrapper outside idempotency so its
+	// counters include the actual network body read. Reuse it in the parser
+	// instead of wrapping twice (which would double-count and emit duplicate
+	// progress events).
+	if body, ok := r.Body.(*receivingBody); ok {
+		return body
 	}
 	total := int64(0)
 	if r.ContentLength > 0 {

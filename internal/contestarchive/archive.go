@@ -29,6 +29,7 @@ const (
 
 const (
 	ReasonTooLarge            = "archive_too_large"
+	ReasonBatchSourceLimit    = "contest_batch_source_limit"
 	ReasonUnreadable          = "archive_unreadable"
 	ReasonTooManyEntries      = "archive_too_many_entries"
 	ReasonUnsupportedEntry    = "archive_unsupported_entry"
@@ -49,6 +50,10 @@ const (
 
 var ErrInvalidArchive = errors.New("invalid contest source archive")
 
+// ErrBatchSourceLimit reports that accepted sources exceed the caller's
+// cumulative contest-batch decoding budget.
+var ErrBatchSourceLimit = errors.New(ReasonBatchSourceLimit)
+
 // ParseError describes why a contest source archive failed validation.
 type ParseError struct {
 	Reason   string
@@ -62,6 +67,9 @@ func (e *ParseError) Error() string {
 }
 
 func (e *ParseError) Unwrap() error {
+	if e.Reason == ReasonBatchSourceLimit {
+		return errors.Join(ErrInvalidArchive, ErrBatchSourceLimit)
+	}
 	return ErrInvalidArchive
 }
 
@@ -190,6 +198,21 @@ func Parse(r io.ReaderAt, size int64, labels []string) (Result, error) {
 // ParseProblems reads source files from a ZIP archive using primary problem labels
 // and optional unambiguous aliases without extracting entries to disk.
 func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, error) {
+	return parseProblemsWithBudget(r, size, specs, MaxZIPBytes, false)
+}
+
+// ParseProblemsWithBudget parses one archive while ensuring the selected
+// sources fit in the caller's remaining cumulative source budget. It is useful
+// when a batch contains multiple archives, so the budget is enforced before
+// source contents are materialized.
+func ParseProblemsWithBudget(r io.ReaderAt, size int64, specs []ProblemSpec, budget int64) (Result, error) {
+	return parseProblemsWithBudget(r, size, specs, budget, true)
+}
+
+func parseProblemsWithBudget(r io.ReaderAt, size int64, specs []ProblemSpec, budget int64, batchBudget bool) (Result, error) {
+	if budget < 0 {
+		budget = 0
+	}
 	if size < 0 || size > MaxZIPBytes {
 		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "archive exceeds %d byte limit", MaxZIPBytes)
 	}
@@ -253,7 +276,10 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, erro
 	for _, entry := range parsed {
 		selectedBytes += int64(files[entry.index].UncompressedSize64)
 	}
-	if selectedBytes > MaxZIPBytes {
+	if selectedBytes > budget {
+		if batchBudget {
+			return Result{}, parseBatchSourceLimit(selectedBytes, budget)
+		}
 		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
 	}
 	result.Sources = make([]Source, 0, len(parsed))
@@ -279,6 +305,19 @@ func ParseProblems(r io.ReaderAt, size int64, specs []ProblemSpec) (Result, erro
 // ParseEntries parses a group of loose uploaded files using the same wrapper-peeling,
 // alias resolution, and skip diagnostics as ParseProblems.
 func ParseEntries(entries []LooseEntry, specs []ProblemSpec) (Result, error) {
+	return parseEntriesWithBudget(entries, specs, MaxZIPBytes, false)
+}
+
+// ParseEntriesWithBudget parses loose files while ensuring selected source
+// contents fit in the caller's remaining cumulative source budget.
+func ParseEntriesWithBudget(entries []LooseEntry, specs []ProblemSpec, budget int64) (Result, error) {
+	return parseEntriesWithBudget(entries, specs, budget, true)
+}
+
+func parseEntriesWithBudget(entries []LooseEntry, specs []ProblemSpec, budget int64, batchBudget bool) (Result, error) {
+	if budget < 0 {
+		budget = 0
+	}
 	if len(entries) > maxEntries {
 		return Result{}, parseInvalid(ReasonTooManyEntries, "", nil, "upload has too many entries")
 	}
@@ -325,7 +364,10 @@ func ParseEntries(entries []LooseEntry, specs []ProblemSpec) (Result, error) {
 	for _, entry := range parsed {
 		selectedBytes += int64(len(items[entry.index].data))
 	}
-	if selectedBytes > MaxZIPBytes {
+	if selectedBytes > budget {
+		if batchBudget {
+			return Result{}, parseBatchSourceLimit(selectedBytes, budget)
+		}
 		return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
 	}
 	result.Sources = make([]Source, 0, len(parsed))
@@ -338,13 +380,43 @@ func ParseEntries(entries []LooseEntry, specs []ProblemSpec) (Result, error) {
 	return result, nil
 }
 
+func parseBatchSourceLimit(size, budget int64) error {
+	return parseInvalid(ReasonBatchSourceLimit, "", nil, "selected source data exceeds remaining %d byte budget (requires %d bytes)", budget, size)
+}
+
 // MergeResults stitches multiple parsed archive/loose-file uploads into a single
 // batch result, letting later uploads override earlier (contestant, label) pairs
 // while preserving configured problem ordering and byte/source limits.
 func MergeResults(parts []Result, specs []ProblemSpec) (Result, error) {
+	return mergeResultsWithBudget(parts, specs, MaxZIPBytes, false)
+}
+
+// MergeResultsWithBudget stitches parsed parts together while enforcing the
+// cumulative accepted-source budget across every part, including sources later
+// overridden by another part.
+func MergeResultsWithBudget(parts []Result, specs []ProblemSpec, budget int64) (Result, error) {
+	return mergeResultsWithBudget(parts, specs, budget, true)
+}
+
+func mergeResultsWithBudget(parts []Result, specs []ProblemSpec, budget int64, batchBudget bool) (Result, error) {
+	if budget < 0 {
+		budget = 0
+	}
 	_, labelOrder, expectedLabels, err := buildSpecMaps(specs)
 	if err != nil {
 		return Result{}, err
+	}
+	var decodedBytes int64
+	for _, part := range parts {
+		for _, src := range part.Sources {
+			decodedBytes += int64(len(src.Code))
+			if decodedBytes > budget {
+				if batchBudget {
+					return Result{}, parseBatchSourceLimit(decodedBytes, budget)
+				}
+				return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
+			}
+		}
 	}
 	if len(parts) == 1 {
 		out := parts[0]
@@ -378,7 +450,10 @@ func MergeResults(parts []Result, specs []ProblemSpec) (Result, error) {
 	var totalBytes int64
 	for _, src := range byKey {
 		totalBytes += int64(len(src.Code))
-		if totalBytes > MaxZIPBytes {
+		if totalBytes > budget {
+			if batchBudget {
+				return Result{}, parseBatchSourceLimit(totalBytes, budget)
+			}
 			return Result{}, parseInvalid(ReasonTooLarge, "", nil, "selected source data exceeds %d byte limit", MaxZIPBytes)
 		}
 		sources = append(sources, src)

@@ -109,3 +109,29 @@ func TestMinIOCategoryKeysAndBinaryContent(t *testing.T) {
 		}
 	}
 }
+
+func TestMinIOContestBatchInputStreamingRoundTrip(t *testing.T) {
+	endpoint := s3Fixture(t)
+	s, err := New(endpoint, "fixture-access", "fixture-secret", "fixture-batch-bucket", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uuid.New()
+	raw := strings.Repeat("batch-data-", 128)
+	id, err := s.StoreContestBatchInput(context.Background(), owner, "application/json", strings.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := s.OpenContestBatchInput(context.Background(), owner, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	data, err := io.ReadAll(opened)
+	if err != nil || string(data) != raw {
+		t.Fatalf("stream roundtrip: bytes=%d err=%v", len(data), err)
+	}
+	if _, err := s.OpenContestBatchInput(context.Background(), uuid.New(), id); err != ErrNotFound {
+		t.Fatalf("foreign owner read: %v", err)
+	}
+}

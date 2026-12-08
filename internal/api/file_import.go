@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +24,47 @@ import (
 // catalog. Each fetch takes one snapshot and applies it to all redirects.
 
 const (
-	importUserAgent    = "Mozilla/5.0 (compatible; HsOJ-importer/1.0)"
-	importMaxBytes     = 200 << 20 // 200 MiB
-	importMaxRedirects = 4
-	uploadTimeout      = 24 * time.Hour
+	importUserAgent            = "Mozilla/5.0 (compatible; HsOJ-importer/1.0)"
+	importMaxBytes             = 200 << 20 // 200 MiB
+	importMaxRedirects         = 4
+	uploadTimeout              = 24 * time.Hour
+	maxImportRetryAfterSeconds = 24 * 60 * 60
 )
+
+// parseImportRetryAfter accepts the two HTTP-defined forms and bounds the
+// value exposed to clients so an untrusted header cannot create huge metadata.
+func parseImportRetryAfter(value string, now time.Time) (int, bool) {
+	value = strings.TrimSpace(value)
+	if value != "" && isImportRetryAfterDigits(value) {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || seconds > maxImportRetryAfterSeconds {
+			return maxImportRetryAfterSeconds, true
+		}
+		return int(seconds), true
+	}
+	date, err := http.ParseTime(value)
+	if err != nil {
+		return 0, false
+	}
+	delta := date.Sub(now)
+	seconds := int64(0)
+	if delta > 0 {
+		seconds = int64((delta + time.Second - 1) / time.Second)
+	}
+	if seconds > maxImportRetryAfterSeconds {
+		seconds = maxImportRetryAfterSeconds
+	}
+	return int(seconds), true
+}
+
+func isImportRetryAfterDigits(value string) bool {
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 func hostAllowed(host string, allowedDomains []string) bool {
 	normalized, err := normalizeImportDomain(host)
@@ -126,6 +163,10 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 }
 
 func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
+	return s.fetchImportObservedWithLimit(ctx, rawURL, nameHint, observe, importMaxBytes)
+}
+
+func (s *Server) fetchImportObservedWithLimit(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64), maxBytes int64) (*importFetch, error) {
 	domains, err := s.currentImportDomains(ctx)
 	if err != nil {
 		return nil, &importError{503, "database_error", "unable to load import policy", nil}
@@ -182,14 +223,17 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 	case resp.StatusCode == 401 || resp.StatusCode == 403:
 		return nil, &importError{403, "import_forbidden", "provider refused the download (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	case resp.StatusCode == 429:
+		if wait, ok := parseImportRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			upstream["retryAfterSeconds"] = wait
+		}
 		return nil, &importError{429, "import_rate_limited", "provider rate-limited the download, retry later", upstream}
 	case resp.StatusCode >= 500:
 		return nil, &importError{502, "import_upstream_error", "provider failed (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	case resp.StatusCode != 200:
 		return nil, &importError{502, "import_upstream_error", "unexpected provider response (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	}
-	if resp.ContentLength > importMaxBytes {
-		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes, "size": resp.ContentLength}}
+	if resp.ContentLength > maxBytes {
+		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": maxBytes, "size": resp.ContentLength}}
 	}
 	total := resp.ContentLength
 	if total <= 0 {
@@ -198,7 +242,7 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 	if observe != nil {
 		observe(0, total)
 	}
-	reader := io.Reader(io.LimitReader(resp.Body, importMaxBytes+1))
+	reader := io.Reader(io.LimitReader(resp.Body, maxBytes+1))
 	if observe != nil {
 		reader = &importProgressReader{reader: reader, total: total, observe: observe}
 	}
@@ -206,8 +250,8 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 	if err != nil {
 		return nil, &importError{502, "import_unreachable", "download interrupted", map[string]any{"field": "url"}}
 	}
-	if int64(len(content)) > importMaxBytes {
-		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes}}
+	if int64(len(content)) > maxBytes {
+		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": maxBytes}}
 	}
 	if observe != nil {
 		observe(int64(len(content)), total)

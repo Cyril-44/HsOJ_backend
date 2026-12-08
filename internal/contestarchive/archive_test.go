@@ -397,3 +397,34 @@ func TestParsePreservesConfiguredOrderCasingAndLooseStitching(t *testing.T) {
 		}
 	}
 }
+
+func TestCumulativeSourceBudgetIsEnforcedBeforeMaterialization(t *testing.T) {
+	specs := []ProblemSpec{{Label: "A"}}
+	archive := makeZIP(t, []zipEntry{{"Alice/A.cpp", "12345", 0}})
+	_, err := ParseProblemsWithBudget(archive, archive.Size(), specs, 4)
+	assertBatchSourceLimit(t, err)
+
+	_, err = ParseEntriesWithBudget([]LooseEntry{{Path: "Alice/A.cpp", Data: []byte("12345")}}, specs, 4)
+	assertBatchSourceLimit(t, err)
+
+	parts := []Result{
+		{Sources: []Source{{Contestant: "Alice", Label: "A", Code: "123"}}},
+		// This later value overrides the prior key, but both decoded contents
+		// count against the batch preparation memory budget.
+		{Sources: []Source{{Contestant: "Alice", Label: "A", Code: "456"}}},
+	}
+	_, err = MergeResultsWithBudget(parts, specs, 5)
+	assertBatchSourceLimit(t, err)
+
+	if _, err := MergeResultsWithBudget(parts, specs, 6); err != nil {
+		t.Fatalf("budget equal to cumulative bytes should pass: %v", err)
+	}
+}
+
+func assertBatchSourceLimit(t *testing.T, err error) {
+	t.Helper()
+	var parseErr *ParseError
+	if !errors.Is(err, ErrInvalidArchive) || !errors.Is(err, ErrBatchSourceLimit) || !errors.As(err, &parseErr) || parseErr.Reason != ReasonBatchSourceLimit {
+		t.Fatalf("expected batch source limit parse error, got %v", err)
+	}
+}

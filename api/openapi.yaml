@@ -3242,13 +3242,13 @@ paths:
       x-hsoj-operation:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
-      summary: Queue a source archive for contest batch judging
-      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries; selected mappable source content is limited to 32 MiB uncompressed. Unknown or extra files and malformed or duplicate source mappings are recorded as skipped rows with paths and reasons and do not count toward that byte budget. `.cpp` entries above 1 MiB are skipped without reading their contents. Zero-byte source files are accepted and compiled. A batch containing only skipped files from a valid non-empty ZIP completes immediately. The separate judge workload limit is 50,000 testcase jobs per batch. Requires contest batch-test permission and rechecks permission and linked problem snapshots before queueing.
+      summary: Accept sources for contest batch judging
+      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). A 202 response means the complete request was durably staged and background preparation is pending; check the returned batch view for preparation phase and any failure. The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries; selected mappable source content is limited to 32 MiB uncompressed across all groups. Unknown or extra files and malformed or duplicate source mappings are recorded as skipped rows with paths and reasons and do not count toward that byte budget. `.cpp` entries above 1 MiB are skipped without reading their contents. Zero-byte source files are accepted and compiled. The separate judge workload limit is 50,000 testcase jobs per batch. Requires contest batch-test permission and rechecks permission, contest revision, and linked problem snapshots before publishing jobs.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
-        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient upload progress events (multipart receiving or outbound download).}
+        - {name: uploadId, in: query, required: false, schema: {type: string, format: uuid}, description: Optional identifier for transient multipart receiving progress events. Preparation progress is stored in the batch view.}
       requestBody:
         required: true
         content:
@@ -3270,13 +3270,13 @@ paths:
                 name: {type: string, maxLength: 200}
                 fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
-        "202": {description: Batch queued, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
-        "400": {description: Corrupt or unsafe ZIP/archive, archive limits exceeded, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "202": {description: Batch input durably staged; preparation is pending and the response may have status preparing, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        "400": {description: Corrupt or unsafe ZIP/archive, contest_batch_source_limit, contest_batch_case_limit, unsupported_language, unsupported problem type, judge_config_invalid, or testdata_unpublished, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "403": {description: Contest batch-test permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "404": {description: Contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "429": {description: Judge capacity is limited, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "429": {description: Contest batch preparation backlog is full, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "409": {description: Contest configuration or linked problem permissions changed before queueing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
-        "503": {description: Judge queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "503": {description: Judge queue or contest batch preparation is unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: create_contests_by_contestId_batches
       x-hsoj-family: contests
       x-hsoj-operation:
@@ -12216,7 +12216,10 @@ components:
         totalProblems: {type: integer, minimum: 0}
         skippedCount: {type: integer, minimum: 0}
         remainingProblems: {type: integer, minimum: 0}
-        status: {type: string, enum: [queued, running, done]}
+        status: {type: string, enum: [preparing, failed, queued, running, done]}
+        preparation:
+          allOf:
+            - {$ref: '#/components/schemas/ContestBatchPreparation'}
         logs: {type: array, items: {$ref: '#/components/schemas/ContestBatchLog'}}
         nextCursor: {type: integer, format: int64, minimum: 0}
         hasMore: {type: boolean}
@@ -12257,6 +12260,24 @@ components:
               score: {type: number}
               maxScore: {type: number}
               finishedAt: {type: string, format: date-time, nullable: true}
+    ContestBatchPreparation:
+      type: object
+      required: [phase, completed, total, fileIndex, fileCount, bytes, totalBytes]
+      properties:
+        phase: {type: string, enum: [waiting, parsing, downloading, building, committing]}
+        completed: {type: integer, minimum: 0}
+        total: {type: integer, minimum: 0}
+        fileIndex: {type: integer, minimum: 0}
+        fileCount: {type: integer, minimum: 0}
+        bytes: {type: integer, format: int64, minimum: 0}
+        totalBytes: {type: integer, format: int64, minimum: 0}
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+            details: {}
     ContestBatchEnvelope:
       type: object
       required: [data, meta]

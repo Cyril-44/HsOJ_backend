@@ -28,11 +28,12 @@ const DefaultJudgeArtifactBucket = "hsoj-judge-artifacts"
 type Category string
 
 const (
-	TestData      Category = "testdata"
-	UserData      Category = "userdata"
-	Assets        Category = "assets"
-	ProblemFile   Category = "problem_file"
-	JudgeArtifact Category = "judge_artifact"
+	TestData          Category = "testdata"
+	UserData          Category = "userdata"
+	Assets            Category = "assets"
+	ProblemFile       Category = "problem_file"
+	JudgeArtifact     Category = "judge_artifact"
+	ContestBatchInput Category = "contest_batch_input"
 )
 
 var (
