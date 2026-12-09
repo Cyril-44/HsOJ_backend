@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +15,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"hsoj/internal/judge"
 	"hsoj/internal/platform/config"
+	"hsoj/internal/problem"
 )
 
 func TestAdminJudgeRoutesDenyNonAdmin(t *testing.T) {
@@ -48,6 +51,138 @@ func TestAdminJudgeRoutesDenyNonAdmin(t *testing.T) {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestSQLAdminTerminateHTTPRemovesReadyTicketAfterCommitAndOnReplay(t *testing.T) {
+	dsn := os.Getenv("LIVE_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("disposable LIVE_DATABASE_URL required")
+	}
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := strings.TrimPrefix(parsed.Path, "/")
+	if (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || !strings.HasPrefix(database, "hsoj_ci_") {
+		t.Skipf("refusing non-disposable database %q", database)
+	}
+	binary, err := exec.LookPath("redis-server")
+	if err != nil {
+		t.Skip("redis-server required for ready ticket cleanup test")
+	}
+	socket := filepath.Join(t.TempDir(), "redis.sock")
+	command := exec.Command(binary, "--port", "0", "--unixsocket", socket, "--save", "", "--appendonly", "no")
+	if err = command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = command.Process.Kill(); _ = command.Wait() }()
+	client := redis.NewClient(&redis.Options{Network: "unix", Addr: socket, ContextTimeoutEnabled: true})
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for {
+		if err = client.Ping(ctx).Err(); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("redis did not become ready: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	stream := "oj:judge:jobs:ranked"
+	s := New(config.Config{DatabaseURL: dsn, JudgeJobsStream: stream, AccessTokenTTL: time.Minute, RefreshTokenTTL: time.Hour, JWTAccessSecret: "judge-terminate-a", JWTRefreshSecret: "judge-terminate-r"})
+	closeFixture(t, s)
+	s.redis = client
+	ownerID, token := fixUser(t, s, uuid.NewString()+"@example.test")
+	if err := s.auth.SetRole(ownerID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	slug := "terminate-" + uuid.NewString()[:8]
+	createdProblem, err := s.problemService.CreateProblem(ownerID, problem.ProblemInput{
+		Slug: slug, TypeCode: "traditional", TimeLimitMS: 1000, MemoryLimitKB: 262144,
+		Branches:  []problem.LocalizedContent{{Branch: "en-US", Title: "Termination fixture"}},
+		Languages: []problem.ProblemLanguage{{Language: "python", Version: "3"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishStatement(s.problemService, ownerID, slug, createdProblem.CurrentRevision.ID, "publish termination fixture"); err != nil {
+		t.Fatal(err)
+	}
+	publishTestdataFixture(t, s, ownerID, slug, "traditional", []problem.DraftGroup{{
+		Name: "sample", ScoringType: "sum", Score: 100,
+		Cases: []problem.DraftCase{{Type: "traditional", Input: problem.Asset{Text: "1"}, ExpectedOutput: problem.Asset{Text: "2"}}},
+	}})
+	submission, err := s.judgeService.Create(ctx, judge.SubmissionInput{Actor: ownerID, ProblemSlug: slug, Language: "python/3", SourceText: "print(2)"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID := submission.CurrentRevision.JobID
+	if err := s.judgeService.DispatchJobs(ctx, func(publishCtx context.Context, jobs []judge.Job) error {
+		return judge.PublishJobs(publishCtx, client, stream, jobs)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertCleaned := func() {
+		t.Helper()
+		if score, err := client.ZScore(ctx, stream+":ready", jobID.String()).Result(); err != redis.Nil {
+			t.Fatalf("ready ticket score=%v err=%v", score, err)
+		}
+		if payload, err := client.HGet(ctx, stream+":payloads", jobID.String()).Result(); err != redis.Nil {
+			t.Fatalf("ready payload=%q err=%v", payload, err)
+		}
+	}
+	if score, err := client.ZScore(ctx, stream+":ready", jobID.String()).Result(); err != nil || score == 0 {
+		t.Fatalf("dispatched ready ticket score=%v err=%v", score, err)
+	}
+	terminate := func(key string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/admin/judge/queue/"+jobID.String()+"/terminate", strings.NewReader(`{"reason":"operator requested stop"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Idempotency-Key", key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, req)
+		return rec
+	}
+	first := terminate(uuid.NewString())
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"status":"failed"`) || !strings.Contains(first.Body.String(), `"verdictCode":"system_error"`) {
+		t.Fatalf("termination response=%d %s", first.Code, first.Body.String())
+	}
+	assertCleaned()
+	var terminatedAt string
+	if err := s.stateStore.DB.QueryRowContext(ctx, `SELECT data->>'terminatedAt' FROM judge.outbox WHERE id=$1`, jobID.String()).Scan(&terminatedAt); err != nil || terminatedAt == "" {
+		t.Fatalf("persisted terminatedAt=%q err=%v", terminatedAt, err)
+	}
+	var status, verdict, message string
+	if err := s.stateStore.DB.QueryRowContext(ctx, `SELECT data->'revision'->>'status',data->'revision'->>'verdictCode',data->'revision'->>'message' FROM judge.revisions WHERE id=$1`, submission.CurrentRevision.ID.String()).Scan(&status, &verdict, &message); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || verdict != "system_error" || message != judge.AdminTerminationMessage {
+		t.Fatalf("persisted termination result status=%q verdict=%q message=%q", status, verdict, message)
+	}
+	if n, err := client.SIsMember(ctx, "oj:judge:terminated", jobID.String()).Result(); err != nil || !n {
+		t.Fatalf("termination marker present=%v err=%v", n, err)
+	}
+
+	// Simulate a stale ready ticket left by an earlier cleanup failure. A new
+	// idempotency key allows the replayed route to reach the service again.
+	if err := client.ZAdd(ctx, stream+":ready", redis.Z{Score: 1, Member: jobID.String()}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HSet(ctx, stream+":payloads", jobID.String(), `{"jobId":"`+jobID.String()+`"}`).Err(); err != nil {
+		t.Fatal(err)
+	}
+	replay := terminate(uuid.NewString())
+	if replay.Code != http.StatusOK || !strings.Contains(replay.Body.String(), `"status":"failed"`) {
+		t.Fatalf("replay response=%d %s", replay.Code, replay.Body.String())
+	}
+	assertCleaned()
+	if n, err := client.SIsMember(ctx, "oj:judge:terminated", jobID.String()).Result(); err != nil || !n {
+		t.Fatalf("replay lost termination marker present=%v err=%v", n, err)
 	}
 }
 

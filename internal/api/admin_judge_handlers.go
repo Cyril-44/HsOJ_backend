@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -239,6 +240,10 @@ func (s *Server) adminTerminateJudgeJob(w http.ResponseWriter, r *http.Request) 
 	})
 	switch {
 	case err == nil:
+		// The cancellation marker is durable before this cleanup runs. Removing
+		// an unclaimed ranked ticket is best-effort; replaying this request can
+		// retry cleanup if Redis was unavailable after the transaction committed.
+		s.cleanupTerminatedJudgeReadyTicket(jobID)
 		httpx.Write(w, r, http.StatusOK, result)
 	case errors.Is(err, judge.ErrJudgeJobNotActive):
 		httpx.Fail(w, r, http.StatusConflict, "judge_job_not_active", "job is not queued or running", nil)
@@ -248,6 +253,14 @@ func (s *Server) adminTerminateJudgeJob(w http.ResponseWriter, r *http.Request) 
 		httpx.Fail(w, r, http.StatusNotFound, "not_found", "judge job was not found", nil)
 	default:
 		httpx.Fail(w, r, http.StatusServiceUnavailable, "judge_unavailable", "judge job could not be terminated", nil)
+	}
+}
+
+func (s *Server) cleanupTerminatedJudgeReadyTicket(jobID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := judge.RemoveReadyJudgeJobs(ctx, s.redis, s.cfg.JudgeJobsStream, []uuid.UUID{jobID}); err != nil {
+		slog.Error("terminated judge ready ticket cleanup failed", "jobId", jobID, "error", err)
 	}
 }
 
