@@ -1001,3 +1001,30 @@ func TestOrderContestBatchSourcesGroupsByProblemForWorkerMicroCache(t *testing.T
 		}
 	}
 }
+
+func TestRenameContestBatchValidation(t *testing.T) {
+	got, err := normalizeContestBatchName("  测试批次 Day 1  ")
+	if err != nil || got != "测试批次 Day 1" {
+		t.Fatalf("normalize valid got (%q, %v)", got, err)
+	}
+	if empty, err := normalizeContestBatchName("   "); err != nil || empty != "" {
+		t.Fatalf("normalize blank got (%q, %v)", empty, err)
+	}
+	if _, err := normalizeContestBatchName(strings.Repeat("测", 120)); err != nil {
+		t.Fatalf("120 CJK runes unexpectedly rejected: %v", err)
+	}
+	if _, err := normalizeContestBatchName(strings.Repeat("测", 121)); err != ErrInvalidSubmission {
+		t.Fatalf("121 CJK runes got %v, want ErrInvalidSubmission", err)
+	}
+	if _, err := normalizeContestBatchName("bad\nname"); err != ErrInvalidSubmission {
+		t.Fatalf("control char got %v, want ErrInvalidSubmission", err)
+	}
+	ctx := context.Background()
+	s := NewService(nil, nil)
+	if _, err := s.RenameContestBatch(ctx, uuid.New(), uuid.New(), uuid.New(), "Batch", false); err != ErrInvalidSubmission {
+		t.Fatalf("nil db got %v, want ErrInvalidSubmission", err)
+	}
+	if _, err := s.RenameContestBatch(ctx, uuid.Nil, uuid.New(), uuid.New(), "Batch", false); err != ErrInvalidSubmission {
+		t.Fatalf("nil actor got %v, want ErrInvalidSubmission", err)
+	}
+}

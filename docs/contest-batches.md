@@ -153,6 +153,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-submissio
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batches-contest-read-index.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-preparation.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/storage-contest-batch-input.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/migrations/contest-batch-name.sql
 ```
 
 Existing installations must apply `contest-batch-skips.sql` as the database

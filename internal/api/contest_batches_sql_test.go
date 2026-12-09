@@ -231,6 +231,46 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if len(batch.ProblemLabels) != 2 || batch.ProblemLabels[0] != "A" || batch.ProblemLabels[1] != "B" {
 		t.Fatalf("batch did not retain ordered contest labels: %v", batch.ProblemLabels)
 	}
+	if batch.Name != contest.Name {
+		t.Fatalf("default batch name = %q, want %q", batch.Name, contest.Name)
+	}
+	if listRes := doJSON(t, s, http.MethodGet, base+"/batches", viewerToken, ""); listRes.Code != http.StatusOK || !strings.Contains(listRes.Body.String(), `"name":"`+contest.Name+`"`) {
+		t.Fatalf("batch list missing default contest name: %d %s", listRes.Code, listRes.Body.String())
+	}
+	if renamedBad := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), viewerToken, `{"name":"`+strings.Repeat("x", 121)+`"}`); renamedBad.Code != http.StatusBadRequest {
+		t.Fatalf("overlong batch name accepted: %d %s", renamedBad.Code, renamedBad.Body.String())
+	}
+	if renamedCtrl := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), viewerToken, `{"name":"line1\nline2"}`); renamedCtrl.Code != http.StatusBadRequest {
+		t.Fatalf("control-char batch name accepted: %d %s", renamedCtrl.Code, renamedCtrl.Body.String())
+	}
+	if deniedRename := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), viewOnlyToken, `{"name":"No perm"}`); deniedRename.Code != http.StatusForbidden {
+		t.Fatalf("view-only user renamed batch: %d %s", deniedRename.Code, deniedRename.Body.String())
+	}
+	const ownerBatchName = "Day 1 Preliminary Batch"
+	renamedOwner := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), viewerToken, fmt.Sprintf(`{"name":"  %s  "}`, ownerBatchName))
+	var renamedEnvelope struct {
+		Data judge.ContestBatchView `json:"data"`
+	}
+	if renamedOwner.Code != http.StatusOK || json.Unmarshal(renamedOwner.Body.Bytes(), &renamedEnvelope) != nil || renamedEnvelope.Data.Name != ownerBatchName {
+		t.Fatalf("owner rename batch failed: %d %s", renamedOwner.Code, renamedOwner.Body.String())
+	}
+	adminBatchesFiltered := doJSON(t, s, http.MethodGet, "/admin/submissions/batches?q="+url.QueryEscape(ownerBatchName), adminToken, "")
+	if adminBatchesFiltered.Code != http.StatusOK || !strings.Contains(adminBatchesFiltered.Body.String(), `"name":"`+ownerBatchName+`"`) || !strings.Contains(adminBatchesFiltered.Body.String(), `"contestTitle":"`+contest.Name+`"`) {
+		t.Fatalf("admin batch list did not filter/return renamed batch: %d %s", adminBatchesFiltered.Code, adminBatchesFiltered.Body.String())
+	}
+	adminBatchDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s", batch.ID), adminToken, "")
+	if adminBatchDetail.Code != http.StatusOK || !strings.Contains(adminBatchDetail.Body.String(), `"name":"`+ownerBatchName+`"`) || !strings.Contains(adminBatchDetail.Body.String(), `"contestTitle":"`+contest.Name+`"`) {
+		t.Fatalf("admin batch detail missing renamed batch name: %d %s", adminBatchDetail.Code, adminBatchDetail.Body.String())
+	}
+	const managerBatchName = "Manager Updated Batch"
+	renamedManager := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), editorToken, fmt.Sprintf(`{"name":"%s"}`, managerBatchName))
+	if renamedManager.Code != http.StatusOK || json.Unmarshal(renamedManager.Body.Bytes(), &renamedEnvelope) != nil || renamedEnvelope.Data.Name != managerBatchName {
+		t.Fatalf("manager rename batch failed: %d %s", renamedManager.Code, renamedManager.Body.String())
+	}
+	clearedRename := doJSON(t, s, http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), viewerToken, `{"name":"   "}`)
+	if clearedRename.Code != http.StatusOK || json.Unmarshal(clearedRename.Body.Bytes(), &renamedEnvelope) != nil || renamedEnvelope.Data.Name != contest.Name {
+		t.Fatalf("clearing batch name did not restore contest default %q: %d %s", contest.Name, clearedRename.Code, clearedRename.Body.String())
+	}
 	if denied := doJSON(t, s, http.MethodPost, base+"/batches", editorToken, "{}"); denied.Code != http.StatusForbidden {
 		t.Fatalf("manager with batch-test deny created a batch: %d %s", denied.Code, denied.Body.String())
 	}
@@ -700,9 +740,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, methodPath := range []struct{ method, path string }{
-		{http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID)},
-		{http.MethodPost, base + "/batches"},
+	for _, methodPath := range []struct{ method, path, body string }{
+		{http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, batch.ID), ""},
+		{http.MethodPatch, fmt.Sprintf("%s/batches/%s", base, batch.ID), `{"name":"After revoke"}`},
+		{http.MethodPost, base + "/batches", ""},
 	} {
 		if methodPath.method == http.MethodPost {
 			response := postContestBatch(t, s, methodPath.path, viewerToken, zipBytes)
@@ -710,9 +751,9 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 				t.Fatalf("revoked viewer POST still accepted: %d %s", response.Code, response.Body.String())
 			}
 		} else {
-			response := doJSON(t, s, methodPath.method, methodPath.path, viewerToken, "")
+			response := doJSON(t, s, methodPath.method, methodPath.path, viewerToken, methodPath.body)
 			if response.Code != http.StatusForbidden {
-				t.Fatalf("revoked viewer GET still accepted: %d %s", response.Code, response.Body.String())
+				t.Fatalf("revoked viewer %s still accepted: %d %s", methodPath.method, response.Code, response.Body.String())
 			}
 		}
 	}

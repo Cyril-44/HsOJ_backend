@@ -20,6 +20,7 @@ const (
 type AdminContestBatchSummary struct {
 	ID               uuid.UUID                `json:"id"`
 	ContestID        uuid.UUID                `json:"contestId"`
+	Name             string                   `json:"name"`
 	ContestTitle     string                   `json:"contestTitle"`
 	OwnerID          uuid.UUID                `json:"ownerId"`
 	OwnerName        string                   `json:"ownerName"`
@@ -92,7 +93,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 	if parsed, err := uuid.Parse(user); err == nil {
 		userID = parsed.String()
 	}
-	const filters = `WHERE ($1='' OR b.id::text ILIKE '%'||$1||'%' OR COALESCE(c.data->>'name','') ILIKE '%'||$1||'%')
+	const filters = `WHERE ($1='' OR b.id::text ILIKE '%'||$1||'%' OR COALESCE(c.data->>'name','') ILIKE '%'||$1||'%' OR b.name ILIKE '%'||$1||'%')
  AND ($2='' OR b.status=$2)
 	AND ($4='' OR u.id::text=$3 OR u.display_name ILIKE '%'||$4||'%')
 	AND ($5::timestamptz IS NULL OR b.created_at >= $5)
@@ -108,7 +109,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 		}
 		return []AdminContestBatchSummary{}, total, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.preparation
+	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.preparation
  FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id `+filters+`
 	ORDER BY b.created_at DESC,b.id DESC LIMIT $7 OFFSET $8`, q, status, userID, user, createdFrom, createdBefore, pageSize, offset)
 	if err != nil {
@@ -119,7 +120,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 	for rows.Next() {
 		var item AdminContestBatchSummary
 		var prepRaw []byte
-		if err := rows.Scan(&item.ID, &item.ContestID, &item.ContestTitle, &item.OwnerID, &item.OwnerName, &item.CreatedAt, &item.Status, &item.TotalContestants, &item.TotalSolutions, &item.TotalProblems, &item.SkippedCount, &prepRaw); err != nil {
+		if err := rows.Scan(&item.ID, &item.ContestID, &item.Name, &item.ContestTitle, &item.OwnerID, &item.OwnerName, &item.CreatedAt, &item.Status, &item.TotalContestants, &item.TotalSolutions, &item.TotalProblems, &item.SkippedCount, &prepRaw); err != nil {
 			return nil, 0, err
 		}
 		if item.Status == "preparing" || item.Status == "failed" {
@@ -152,8 +153,8 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	defer tx.Rollback()
 	out := AdminContestBatchDetail{ProblemLabels: []string{}, Contestants: []AdminContestBatchContestant{}}
 	var labelsRaw, contestProblemsRaw, preparationRaw []byte
-	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,COALESCE(c.data->'problems','[]'::jsonb),b.preparation
-	FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw, &contestProblemsRaw, &preparationRaw)
+	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,COALESCE(c.data->'problems','[]'::jsonb),b.preparation
+	FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.Name, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw, &contestProblemsRaw, &preparationRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AdminContestBatchDetail{}, ErrSubmissionNotFound
 	}

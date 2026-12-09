@@ -459,6 +459,7 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  id uuid PRIMARY KEY,
  contest_id text NOT NULL REFERENCES contest.contests(id) ON DELETE RESTRICT,
  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+ name text NOT NULL DEFAULT '' CHECK(char_length(name) <= 120),
  created_at timestamptz NOT NULL,
  status text NOT NULL CHECK(status IN ('preparing','failed','queued','running','done')),
  total_solutions integer NOT NULL CHECK(total_solutions >= 0),

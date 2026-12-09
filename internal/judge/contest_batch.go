@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"hsoj/internal/problem"
@@ -58,6 +59,7 @@ type ContestBatchLog struct {
 type ContestBatchView struct {
 	ID                   uuid.UUID                     `json:"id"`
 	ContestID            uuid.UUID                     `json:"contestId"`
+	Name                 string                        `json:"name"`
 	CreatedAt            time.Time                     `json:"createdAt"`
 	TotalContestants     int                           `json:"totalContestants"`
 	RemainingContestants int                           `json:"remainingContestants"`
@@ -369,13 +371,17 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 	if err := unit.SaveWithinTransaction(canonical.databaseRows()); err != nil {
 		return ContestBatchView{}, err
 	}
+	var contestName string
+	if err := unit.Tx.QueryRowContext(ctx, `SELECT COALESCE(data->>'name','') FROM contest.contests WHERE id=$1`, contestID.String()).Scan(&contestName); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ContestBatchView{}, err
+	}
 	if err := unit.Tx.Commit(); err != nil {
 		return ContestBatchView{}, err
 	}
 	totalContestants := distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Contestant })
 	totalProblems := distinctBatchValues(entries, func(e contestBatchEntry) string { return e.Label })
 	return ContestBatchView{
-		ID: batchID, ContestID: contestID, CreatedAt: now,
+		ID: batchID, ContestID: contestID, Name: contestName, CreatedAt: now,
 		TotalContestants: totalContestants, RemainingContestants: totalContestants,
 		TotalSolutions: len(entries), RemainingSolutions: len(entries),
 		TotalProblems: totalProblems, RemainingProblems: totalProblems,
@@ -558,7 +564,7 @@ func (s *Service) ContestBatches(ctx context.Context, actor, contestID uuid.UUID
 		return []ContestBatchListItem{}, total, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT b.id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,
+SELECT b.id,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,
        e.remaining_solutions,e.remaining_contestants,e.remaining_problems,b.skipped_count,u.display_name,b.preparation
 FROM (
     SELECT id FROM judge.contest_batches
@@ -566,6 +572,7 @@ FROM (
     ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5
 ) pageb
 JOIN judge.contest_batches b ON b.id=pageb.id
+JOIN contest.contests c ON c.id=b.contest_id
 JOIN auth.users u ON u.id=b.owner_id
 CROSS JOIN LATERAL (
     SELECT COUNT(*) FILTER(WHERE status NOT IN ('done','failed')) AS remaining_solutions,
@@ -583,7 +590,7 @@ ORDER BY b.created_at DESC,b.id DESC`, contestID.String(), manage, actor, pageSi
 		var item ContestBatchListItem
 		view := &item.ContestBatchView
 		var prepRaw []byte
-		if err := rows.Scan(&view.ID, &view.CreatedAt, &view.Status, &view.TotalContestants, &view.TotalSolutions, &view.TotalProblems, &view.RemainingSolutions, &view.RemainingContestants, &view.RemainingProblems, &view.SkippedCount, &item.OwnerName, &prepRaw); err != nil {
+		if err := rows.Scan(&view.ID, &view.Name, &view.CreatedAt, &view.Status, &view.TotalContestants, &view.TotalSolutions, &view.TotalProblems, &view.RemainingSolutions, &view.RemainingContestants, &view.RemainingProblems, &view.SkippedCount, &item.OwnerName, &prepRaw); err != nil {
 			return nil, 0, err
 		}
 		if view.Status == "preparing" || view.Status == "failed" {
@@ -607,6 +614,53 @@ ORDER BY b.created_at DESC,b.id DESC`, contestID.String(), manage, actor, pageSi
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+func normalizeContestBatchName(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if utf8.RuneCountInString(trimmed) > 120 {
+		return "", ErrInvalidSubmission
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", ErrInvalidSubmission
+		}
+	}
+	return trimmed, nil
+}
+
+func (s *Service) RenameContestBatch(ctx context.Context, actor, contestID, batchID uuid.UUID, name string, manage bool) (ContestBatchView, error) {
+	if s.db == nil || actor == uuid.Nil || contestID == uuid.Nil || batchID == uuid.Nil {
+		return ContestBatchView{}, ErrInvalidSubmission
+	}
+	trimmed, err := normalizeContestBatchName(name)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	unit, err := store.BeginUnit(s.db, ctx, true, actor, "contest_batch_rename", "")
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	defer unit.Tx.Rollback()
+	result, err := unit.Tx.ExecContext(ctx, `UPDATE judge.contest_batches SET name=$1 WHERE id=$2 AND contest_id=$3 AND ($4::boolean OR owner_id=$5)`, trimmed, batchID, contestID.String(), manage, actor)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	if rows == 0 {
+		return ContestBatchView{}, ErrSubmissionNotFound
+	}
+	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, 0, manage)
+	if err != nil {
+		return ContestBatchView{}, err
+	}
+	if err := unit.Tx.Commit(); err != nil {
+		return ContestBatchView{}, err
+	}
+	return view, nil
 }
 
 func (s *Service) ContestBatch(ctx context.Context, actor, contestID, batchID uuid.UUID, after int64, manage bool) (ContestBatchView, error) {
@@ -646,7 +700,7 @@ func loadContestBatchViewAdmin(ctx context.Context, db contestBatchQueryer, batc
 func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage, globalScope, includeSubmissionIDs bool) (ContestBatchView, error) {
 	var v ContestBatchView
 	var labelsRaw, preparationRaw []byte
-	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count,b.problem_labels,b.preparation FROM judge.contest_batches b LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND ($5::boolean OR (b.contest_id=$2 AND ($4::boolean OR b.owner_id=$3))) GROUP BY b.id,b.contest_id,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,b.preparation`, batchID, contestID.String(), actor, manage, globalScope).Scan(&v.ID, &v.ContestID, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount, &labelsRaw, &preparationRaw)
+	err := db.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,COUNT(e.id) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.contestant) FILTER(WHERE e.status NOT IN ('done','failed')),COUNT(DISTINCT e.label) FILTER(WHERE e.status NOT IN ('done','failed')),b.skipped_count,b.problem_labels,b.preparation FROM judge.contest_batches b LEFT JOIN contest.contests c ON c.id=b.contest_id LEFT JOIN judge.contest_batch_entries e ON e.batch_id=b.id WHERE b.id=$1 AND ($5::boolean OR (b.contest_id=$2 AND ($4::boolean OR b.owner_id=$3))) GROUP BY b.id,b.contest_id,b.name,c.data->>'name',b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,b.preparation`, batchID, contestID.String(), actor, manage, globalScope).Scan(&v.ID, &v.ContestID, &v.Name, &v.CreatedAt, &v.Status, &v.TotalContestants, &v.TotalSolutions, &v.TotalProblems, &v.RemainingSolutions, &v.RemainingContestants, &v.RemainingProblems, &v.SkippedCount, &labelsRaw, &preparationRaw)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return ContestBatchView{}, ErrSubmissionNotFound
@@ -914,10 +968,14 @@ func (s *Service) ReserveContestBatch(ctx context.Context, actor, contestID, inp
 	if _, err := unit.Tx.ExecContext(ctx, `INSERT INTO judge.contest_batch_uploads(batch_id,input_id,content_type,size,config_revision) VALUES($1,$2,$3,$4,$5)`, id, inputID, contentType, size, configRevision); err != nil {
 		return ContestBatchView{}, err
 	}
+	var contestName string
+	if err := unit.Tx.QueryRowContext(ctx, `SELECT COALESCE(data->>'name','') FROM contest.contests WHERE id=$1 AND deleted_at IS NULL`, contestID.String()).Scan(&contestName); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ContestBatchView{}, err
+	}
 	if err := unit.Tx.Commit(); err != nil {
 		return ContestBatchView{}, err
 	}
-	return ContestBatchView{ID: id, ContestID: contestID, CreatedAt: now, Status: "preparing", Preparation: &prep, Logs: []ContestBatchLog{}, ProblemLabels: []string{}, ProblemProgress: []ContestBatchProblemProgress{}, ActivePrograms: []ContestBatchActiveProgram{}, Entries: []ContestBatchEntryResult{}}, nil
+	return ContestBatchView{ID: id, ContestID: contestID, Name: contestName, CreatedAt: now, Status: "preparing", Preparation: &prep, Logs: []ContestBatchLog{}, ProblemLabels: []string{}, ProblemProgress: []ContestBatchProblemProgress{}, ActivePrograms: []ContestBatchActiveProgram{}, Entries: []ContestBatchEntryResult{}}, nil
 }
 
 // CheckContestBatchIntake rejects a body before the API reads or stages it

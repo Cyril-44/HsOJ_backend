@@ -3299,6 +3299,28 @@ paths:
       x-hsoj-family: contests
       x-hsoj-operation:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
+    patch:
+      summary: Rename a contest source batch
+      description: Renames the caller's batch, or any batch in the contest for a manager. Sending an empty string restores the default contest name.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, maxLength: 120}
+      responses:
+        "200": {description: Renamed batch view, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        "400": {description: Invalid batch name payload, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "403": {description: Current batch-test access or contest management permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        "404": {description: Batch or contest not found or not visible, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: update_contests_by_contestId_batches_by_batchId
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: contest_submission, defaultEnabled: true, legacyOperation: contest_manage}
   /contests/{contestId}/scoreboard:
     get:
       summary: Contest scoreboard with format-aware ranking and ACM freeze handling
@@ -11801,38 +11823,6 @@ components:
         authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
     ContentRevisionMeta:
-      type: object
-      required: [id, revisionNo, state, changedBy, createdAt]
-      properties:
-        id: {type: string, format: uuid}
-        revisionNo: {type: integer, minimum: 1}
-        state: {$ref: '#/components/schemas/ContentRevisionState'}
-        changedBy: {type: string, format: uuid}
-        reason: {type: string}
-        createdAt: {type: string, format: date-time}
-        title: {type: string}
-        visibility: {$ref: '#/components/schemas/PostVisibility'}
-    ReplyCreateRequest:
-      type: object
-      required: [body]
-      additionalProperties: false
-      properties:
-        parentId: {type: string, format: uuid}
-        body: {type: string, minLength: 1, maxLength: 65536, description: Markdown}
-    ReplyUpdateRequest:
-      type: object
-      required: [body]
-      additionalProperties: false
-      properties:
-        body: {type: string, minLength: 1, maxLength: 65536}
-        reason: {type: string, maxLength: 2048}
-    Discussion:
-      type: object
-      required: [id, authorId, title, body, isLocked, isPinned, moderationState, revisionNo, floorCount, createdAt, updatedAt]
-      properties:
-        id: {type: string, format: uuid}
-        teamId: {type: string, format: uuid, description: Present only for team-owned discussions.}
-        authorId: {type: string, format: uuid}
         authorDisplayName: {type: string}
         authorRole: {type: string, enum: [user, moderator, admin]}
         authorTags: {type: array, items: {type: string}}
@@ -12205,10 +12195,11 @@ components:
         finishedAt: {type: string, format: date-time, nullable: true, description: Present for result rows.}
     ContestBatchView:
       type: object
-      required: [id, contestId, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore, problemLabels, activePrograms]
+      required: [id, contestId, name, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore, problemLabels, activePrograms]
       properties:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
+        name: {type: string}
         createdAt: {type: string, format: date-time}
         totalContestants: {type: integer, minimum: 0}
         remainingContestants: {type: integer, minimum: 0}
@@ -12312,10 +12303,11 @@ components:
             ownerName: {type: string, description: Display name of the user who started the batch.}
     AdminContestBatchListItem:
       type: object
-      required: [id, contestId, contestTitle, ownerId, ownerName, createdAt, status, totalContestants, totalSolutions, totalProblems, skippedCount]
+      required: [id, contestId, name, contestTitle, ownerId, ownerName, createdAt, status, totalContestants, totalSolutions, totalProblems, skippedCount]
       properties:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
+        name: {type: string}
         contestTitle: {type: string}
         ownerId: {type: string, format: uuid}
         ownerName: {type: string}

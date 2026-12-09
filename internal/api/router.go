@@ -641,6 +641,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/contests/invitations/{invitationId}/accept", s.contestInvitationAccept)
 				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
+				r.Patch("/contests/{contestId}/batches/{batchId}", s.renameContestBatch)
 				r.Post("/contests/{contestId}/submit", s.contestSubmit)
 				r.With(s.requireReason).Delete("/contests/{contestId}", s.deleteContest)
 			})

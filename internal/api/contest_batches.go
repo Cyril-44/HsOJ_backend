@@ -120,6 +120,39 @@ func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, view)
 }
 
+func (s *Server) renameContestBatch(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	contestID, ok := contestBatchPathID(w, r, "contestId")
+	if !ok {
+		return
+	}
+	batchID, ok := contestBatchPathID(w, r, "batchId")
+	if !ok {
+		return
+	}
+	_, access, err := s.teamService.ContestBatchReadTarget(actor.ID, contestID, time.Now().UTC())
+	if err != nil {
+		s.writeContestBatchAccessError(w, r, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	var req struct {
+		Name *string `json:"name"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(new(any)) != io.EOF || req.Name == nil {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest batch rename payload", nil)
+		return
+	}
+	view, err := s.judgeService.RenameContestBatch(r.Context(), actor.ID, contestID, batchID, *req.Name, access.Manage)
+	if err != nil {
+		s.writeContestBatchError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
 func (s *Server) processContestBatchPreparation(w http.ResponseWriter, r *http.Request, upload judge.ContestBatchUpload) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	contestID := upload.ContestID
