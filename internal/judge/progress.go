@@ -75,6 +75,17 @@ func (s *Service) ApplyProgress(version string, event JobProgress) error {
 			if err := rows.ApplyProgress(version, event); err != nil {
 				return err
 			}
+			// Publication means a worker can fetch the job; only an actual worker
+			// progress message makes its batch entry actively running. Keep the
+			// terminal batch guard so late progress cannot resurrect a stop.
+			if stored.BatchID != uuid.Nil {
+				if _, err := rows.tx.Exec(`UPDATE judge.contest_batches SET status='running' WHERE id=$1 AND status='queued'`, stored.BatchID); err != nil {
+					return err
+				}
+				if _, err := rows.tx.Exec(`UPDATE judge.contest_batch_entries e SET status='running' FROM judge.contest_batches b WHERE e.submission_id=$1 AND e.batch_id=$2 AND e.status='queued' AND b.id=e.batch_id AND b.status IN ('queued','running')`, stored.ID, stored.BatchID); err != nil {
+					return err
+				}
+			}
 			submissionID = stored.ID
 			return nil
 		})

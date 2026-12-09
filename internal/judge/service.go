@@ -21,6 +21,7 @@ import (
 
 var (
 	ErrSubmissionNotFound       = errors.New("submission not found")
+	ErrContestBatchNotActive    = errors.New("contest batch is not active")
 	ErrSubmissionForbidden      = errors.New("submission permission denied")
 	ErrInvalidSubmission        = errors.New("invalid submission")
 	ErrJudgeUnavailable         = errors.New("judge is unavailable")

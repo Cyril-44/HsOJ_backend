@@ -53,6 +53,14 @@ BEGIN
   EXECUTE format('CREATE OR REPLACE TRIGGER no_physical_delete BEFORE DELETE ON %I.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',parts[1],parts[2]);
  END LOOP;
 END $$;
+ALTER TABLE judge.outbox
+ ADD COLUMN IF NOT EXISTS queue_priority smallint GENERATED ALWAYS AS (
+  COALESCE(NULLIF(data->>'priority','')::smallint,
+   CASE WHEN NULLIF(data->>'batchId','') IS NOT NULL AND COALESCE((data->>'sample')::boolean,false)=false THEN -10::smallint ELSE 0::smallint END)
+ ) STORED;
+DO $$ BEGIN
+ ALTER TABLE judge.outbox ADD CONSTRAINT judge_outbox_queue_priority_range CHECK (queue_priority BETWEEN -100 AND 100);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE TABLE IF NOT EXISTS site.homepage (
  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
  data jsonb NOT NULL DEFAULT '{}', updated_at timestamptz NOT NULL DEFAULT now()
@@ -461,19 +469,22 @@ CREATE TABLE IF NOT EXISTS judge.contest_batches (
  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  name text NOT NULL DEFAULT '' CHECK(char_length(name) <= 120),
  created_at timestamptz NOT NULL,
- status text NOT NULL CHECK(status IN ('preparing','failed','queued','running','done')),
+ status text NOT NULL CHECK(status IN ('preparing','failed','queued','running','done','terminated')),
+ terminated_at timestamptz,
+ termination_signaled_at timestamptz,
  total_solutions integer NOT NULL CHECK(total_solutions >= 0),
  total_contestants integer NOT NULL CHECK(total_contestants >= 0),
  total_problems integer NOT NULL CHECK(total_problems >= 0),
  skipped_count integer NOT NULL DEFAULT 0 CHECK(skipped_count >= 0),
  problem_labels jsonb NOT NULL DEFAULT '[]'::jsonb CONSTRAINT contest_batches_problem_labels_array CHECK(jsonb_typeof(problem_labels)='array'),
  preparation jsonb NOT NULL DEFAULT '{"phase":"waiting","completed":0,"total":0,"fileIndex":0,"fileCount":0,"bytes":0,"totalBytes":0}'::jsonb CHECK(jsonb_typeof(preparation)='object'),
- CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (total_solutions=0 AND total_contestants=0 AND total_problems=0 AND status IN ('preparing','failed','done')))
+ CONSTRAINT contest_batches_totals_valid CHECK ((total_solutions > 0 AND total_contestants > 0 AND total_problems > 0) OR (total_solutions=0 AND total_contestants=0 AND total_problems=0 AND status IN ('preparing','failed','done','terminated')))
 );
 CREATE INDEX IF NOT EXISTS contest_batches_owner_recent ON judge.contest_batches(owner_id,contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_contest_recent ON judge.contest_batches(contest_id,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS contest_batches_active ON judge.contest_batches(created_at) WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS contest_batches_preparing ON judge.contest_batches(created_at,id) WHERE status='preparing';
+CREATE INDEX IF NOT EXISTS contest_batches_termination_pending ON judge.contest_batches(created_at,id) WHERE status='terminated' AND termination_signaled_at IS NULL;
 CREATE TABLE IF NOT EXISTS judge.contest_batch_uploads (
  batch_id uuid PRIMARY KEY REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
  input_id uuid NOT NULL,

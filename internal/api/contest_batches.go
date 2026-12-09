@@ -153,6 +153,36 @@ func (s *Server) renameContestBatch(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, r, http.StatusOK, view)
 }
 
+func (s *Server) terminateContestBatch(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	contestID, ok := contestBatchPathID(w, r, "contestId")
+	if !ok {
+		return
+	}
+	batchID, ok := contestBatchPathID(w, r, "batchId")
+	if !ok {
+		return
+	}
+	_, access, err := s.teamService.ContestBatchReadTarget(actor.ID, contestID, time.Now().UTC())
+	if err != nil {
+		s.writeContestBatchAccessError(w, r, err)
+		return
+	}
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if decode(r, &input) != nil || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "a non-empty reason is required", nil)
+		return
+	}
+	view, err := s.judgeService.TerminateContestBatch(r.Context(), actor.ID, contestID, batchID, access.Manage, strings.TrimSpace(input.Reason))
+	if err != nil {
+		s.writeContestBatchError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, view)
+}
+
 func (s *Server) processContestBatchPreparation(w http.ResponseWriter, r *http.Request, upload judge.ContestBatchUpload) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	contestID := upload.ContestID
@@ -751,6 +781,8 @@ func (s *Server) writeContestBatchError(w http.ResponseWriter, r *http.Request, 
 		httpx.Fail(w, r, http.StatusForbidden, "forbidden", "contest batch-test permission required", nil)
 	case errors.Is(err, teamModel.ErrContestConfigConflict), errors.Is(err, judge.ErrContestBatchConflict):
 		httpx.Fail(w, r, http.StatusConflict, "revision_conflict", "contest problems changed; reload and retry", nil)
+	case errors.Is(err, judge.ErrContestBatchNotActive):
+		httpx.Fail(w, r, http.StatusConflict, "contest_batch_not_active", "contest batch is not active", nil)
 	case errors.Is(err, judge.ErrContestBatchUnsupported):
 		httpx.Fail(w, r, http.StatusBadRequest, "unsupported_contest_batch", "contest batch does not support one or more linked problems", nil)
 	case errors.Is(err, judge.ErrUnsupportedLanguage):

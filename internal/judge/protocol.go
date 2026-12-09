@@ -196,6 +196,8 @@ type FileIOConfig struct {
 // Job is the judge.job payload (schema_version 3). It marshals to exactly
 // the fields below; schema_version/message_type live in the XADD fields.
 type Job struct {
+	// Priority controls admission order only and is never part of the worker protocol.
+	Priority     int    `json:"-"`
 	JobID        string `json:"job_id"`
 	SubmissionID string `json:"submission_id"`
 	RunID        string `json:"run_id"`
@@ -641,8 +643,7 @@ func jobXAddValues(job Job) (map[string]any, error) {
 	}, nil
 }
 
-// PublishJob XADDs one judge.job message.  The Job object is the payload
-// itself; schema_version/message_type ride as XADD fields.
+// PublishJob admits one judge.job payload to the ranked ready queue.
 func PublishJob(ctx context.Context, client *redis.Client, stream string, job Job) (string, error) {
 	if client == nil {
 		return "", errors.New("redis client is not configured")
@@ -650,11 +651,10 @@ func PublishJob(ctx context.Context, client *redis.Client, stream string, job Jo
 	if err := job.Validate(); err != nil {
 		return "", err
 	}
-	values, err := jobXAddValues(job)
-	if err != nil {
+	if err := admitReadyJobs(ctx, client, stream, []Job{job}); err != nil {
 		return "", err
 	}
-	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: values}).Result()
+	return "0-0", nil
 }
 
 // PublishJobs pipelines complete submission batches in one Redis round trip.
@@ -663,26 +663,95 @@ func PublishJobs(ctx context.Context, client *redis.Client, stream string, jobs 
 	if client == nil {
 		return errors.New("redis client is not configured")
 	}
-	values := make([]map[string]any, len(jobs))
-	for i, job := range jobs {
+	for _, job := range jobs {
 		if err := job.Validate(); err != nil {
 			return err
 		}
-		var err error
-		values[i], err = jobXAddValues(job)
+	}
+	return admitReadyJobs(ctx, client, stream, jobs)
+}
+
+// admitReadyJobs validates and admits complete jobs into the ranked ready queue
+// in one Redis script. Per-job bounded receipts make publication replay safe
+// even if a worker claims a ticket before the database publisher commits.
+func admitReadyJobs(ctx context.Context, client *redis.Client, stream string, jobs []Job) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	keys := []string{stream + ":ready", stream + ":payloads", stream + ":sequence"}
+	args := make([]any, 0, len(jobs)*3)
+	for _, job := range jobs {
+		payload, err := json.Marshal(job)
 		if err != nil {
 			return err
 		}
+		priority := job.Priority
+		if priority < -100 || priority > 100 {
+			return ErrInvalidSubmission
+		}
+		keys = append(keys, stream+":admitted:"+job.JobID)
+		args = append(args, job.JobID, priority, string(payload))
 	}
-	if len(values) == 0 {
+	script := redis.NewScript(`
+local ready, payloads, seq = KEYS[1], KEYS[2], KEYS[3]
+for i=1,#ARGV,3 do
+  local id=ARGV[i]
+  local receipt=KEYS[3+((i+2)/3)]
+  if redis.call('EXISTS',receipt)==0 then
+    if not redis.call('ZSCORE',ready,id) then
+      local sequence=redis.call('INCR', seq)
+      local score=(100-tonumber(ARGV[i+1]))*100000000000+sequence
+      redis.call('HSET', payloads, id, ARGV[i+2])
+      redis.call('ZADD', ready, score, id)
+    end
+    redis.call('SET',receipt,'1','NX','EX',86400)
+  end
+end
+return 1`)
+	return script.Run(ctx, client, keys, args...).Err()
+}
+
+// SetReadyJudgeJobPriority changes the rank of an existing waiting ticket while
+// preserving its UUID and payload. Leased or unknown jobs are not active-ready.
+func SetReadyJudgeJobPriority(ctx context.Context, client *redis.Client, stream string, jobID uuid.UUID, priority int) error {
+	if client == nil || jobID == uuid.Nil || priority < -100 || priority > 100 {
+		return ErrInvalidSubmission
+	}
+	script := redis.NewScript(`
+local score=redis.call('ZSCORE',KEYS[1],ARGV[1])
+if not score then return 0 end
+local sequence=tonumber(score)%100000000000
+redis.call('ZADD',KEYS[1],(100-tonumber(ARGV[2]))*100000000000+sequence,ARGV[1])
+return 1`)
+	n, err := script.Run(ctx, client, []string{stream + ":ready", stream + ":sequence"}, jobID.String(), priority).Int()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrJudgeJobNotActive
+	}
+	return nil
+}
+
+// RemoveReadyJudgeJobs removes only unclaimed tickets. Call after the durable
+// cancellation transaction commits; active stream entries remain untouched.
+func RemoveReadyJudgeJobs(ctx context.Context, client *redis.Client, stream string, ids []uuid.UUID) error {
+	if client == nil {
+		return errors.New("redis client is not configured")
+	}
+	if len(ids) == 0 {
 		return nil
 	}
-	pipe := client.Pipeline()
-	for _, value := range values {
-		pipe.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: value})
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id.String()
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	script := redis.NewScript(`
+for i=1,#ARGV do
+  if redis.call('ZREM',KEYS[1],ARGV[i])==1 then redis.call('HDEL',KEYS[2],ARGV[i]) end
+end
+return 1`)
+	return script.Run(ctx, client, []string{stream + ":ready", stream + ":payloads"}, args...).Err()
 }
 
 // PublishResult XADDs one judge.job_result message (same envelope rules).

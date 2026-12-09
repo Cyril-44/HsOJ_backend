@@ -25,6 +25,7 @@ type AdminContestBatchSummary struct {
 	OwnerID          uuid.UUID                `json:"ownerId"`
 	OwnerName        string                   `json:"ownerName"`
 	CreatedAt        time.Time                `json:"createdAt"`
+	TerminatedAt     *time.Time               `json:"terminatedAt,omitempty"`
 	Status           string                   `json:"status"`
 	TotalContestants int                      `json:"totalContestants"`
 	TotalSolutions   int                      `json:"totalSolutions"`
@@ -109,7 +110,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 		}
 		return []AdminContestBatchSummary{}, total, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.preparation
+	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.preparation,b.terminated_at
  FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id `+filters+`
 	ORDER BY b.created_at DESC,b.id DESC LIMIT $7 OFFSET $8`, q, status, userID, user, createdFrom, createdBefore, pageSize, offset)
 	if err != nil {
@@ -120,7 +121,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 	for rows.Next() {
 		var item AdminContestBatchSummary
 		var prepRaw []byte
-		if err := rows.Scan(&item.ID, &item.ContestID, &item.Name, &item.ContestTitle, &item.OwnerID, &item.OwnerName, &item.CreatedAt, &item.Status, &item.TotalContestants, &item.TotalSolutions, &item.TotalProblems, &item.SkippedCount, &prepRaw); err != nil {
+		if err := rows.Scan(&item.ID, &item.ContestID, &item.Name, &item.ContestTitle, &item.OwnerID, &item.OwnerName, &item.CreatedAt, &item.Status, &item.TotalContestants, &item.TotalSolutions, &item.TotalProblems, &item.SkippedCount, &prepRaw, &item.TerminatedAt); err != nil {
 			return nil, 0, err
 		}
 		if item.Status == "preparing" || item.Status == "failed" {
@@ -153,8 +154,8 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	defer tx.Rollback()
 	out := AdminContestBatchDetail{ProblemLabels: []string{}, Contestants: []AdminContestBatchContestant{}}
 	var labelsRaw, contestProblemsRaw, preparationRaw []byte
-	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,COALESCE(c.data->'problems','[]'::jsonb),b.preparation
-	FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.Name, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw, &contestProblemsRaw, &preparationRaw)
+	err = tx.QueryRowContext(ctx, `SELECT b.id,b.contest_id::uuid,COALESCE(NULLIF(btrim(b.name),''),COALESCE(c.data->>'name','')),COALESCE(c.data->>'name',''),b.owner_id,u.display_name,b.created_at,b.status,b.total_contestants,b.total_solutions,b.total_problems,b.skipped_count,b.problem_labels,COALESCE(c.data->'problems','[]'::jsonb),b.preparation,b.terminated_at
+	FROM judge.contest_batches b JOIN contest.contests c ON c.id=b.contest_id JOIN auth.users u ON u.id=b.owner_id WHERE b.id=$1`, batchID).Scan(&out.Batch.ID, &out.Batch.ContestID, &out.Batch.Name, &out.Batch.ContestTitle, &out.Batch.OwnerID, &out.Batch.OwnerName, &out.Batch.CreatedAt, &out.Batch.Status, &out.Batch.TotalContestants, &out.Batch.TotalSolutions, &out.Batch.TotalProblems, &out.Batch.SkippedCount, &labelsRaw, &contestProblemsRaw, &preparationRaw, &out.Batch.TerminatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AdminContestBatchDetail{}, ErrSubmissionNotFound
 	}

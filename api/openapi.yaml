@@ -174,7 +174,7 @@ paths:
       parameters:
         - {name: q, in: query, schema: {type: string}}
         - {name: user, in: query, schema: {type: string}, description: Batch owner display name or UUID}
-        - {name: status, in: query, schema: {type: string, enum: [queued, running, done]}}
+        - {name: status, in: query, schema: {type: string, enum: [preparing, queued, running, done, failed, terminated]}}
         - {name: createdFrom, in: query, schema: {type: string, format: date-time}}
         - {name: createdBefore, in: query, schema: {type: string, format: date-time}}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
@@ -3278,6 +3278,36 @@ paths:
         "409": {description: Contest configuration or linked problem permissions changed before queueing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         "503": {description: Judge queue or contest batch preparation is unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: create_contests_by_contestId_batches
+      x-hsoj-family: contests
+      x-hsoj-operation:
+        captcha: {version: 3, action: contest_submission, defaultEnabled: true, legacyOperation: contest_manage}
+  /contests/{contestId}/batches/{batchId}/terminate:
+    post:
+      summary: Terminate an active contest source batch
+      description: The batch owner or a contest manager may terminate a preparing, queued, or running batch. Completed entries remain unchanged. Idempotency-Key is supported and the required reason is retained in request audit.
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: contestId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200': {description: Batch marked terminated, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
+        '400': {description: Invalid identifiers or missing reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Contest manager or batch owner required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '404': {description: Contest or batch not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '409': {description: Batch is already terminal, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Durable judge termination signaling unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: create_contests_by_contestId_batches_by_batchId_terminate
       x-hsoj-family: contests
       x-hsoj-operation:
         captcha: {version: 3, action: contest_submission, defaultEnabled: true, legacyOperation: contest_manage}
@@ -8364,6 +8394,34 @@ paths:
       operationId: get_admin_judge_workers
       x-hsoj-family: admin
       x-hsoj-operation: {captcha: {version: 3, action: admin_read, defaultEnabled: false}}
+  /admin/judge/workers/{workerId}/freeze:
+    patch:
+      summary: Freeze or unfreeze a judge worker
+      description: Changes the durable Redis control set for a currently reporting worker. The reason is retained in request audit; Idempotency-Key is supported.
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: workerId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [frozen, reason]
+              properties:
+                frozen: {type: boolean}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200': {description: Current worker control state, content: {application/json: {schema: {$ref: '#/components/schemas/AdminJudgeWorkerFreezeEnvelope'}}}}
+        '400': {description: Invalid worker UUID, frozen state or missing reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Active platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '404': {description: Active worker not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Redis telemetry or control state unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: patch_admin_judge_workers_by_workerId_freeze
+      x-hsoj-family: admin
+      x-hsoj-operation: {captcha: {version: 3, action: admin_write, defaultEnabled: false}}
   /admin/judge/queue:
     get:
       summary: List queued or running judge jobs
@@ -8427,6 +8485,35 @@ paths:
         '409': {description: Job is no longer queued or running, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
         '503': {description: Judge or Redis unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
       operationId: post_admin_judge_queue_job_terminate
+      x-hsoj-family: admin
+      x-hsoj-operation: {captcha: {version: 3, action: admin_write, defaultEnabled: false}}
+  /admin/judge/queue/{jobId}/priority:
+    patch:
+      summary: Set the priority of a queued judge job
+      description: Priority ranges from -100 to 100 and affects queue admission order. The required reason is retained in request audit; Idempotency-Key is supported.
+      security: [{bearerAuth: []}]
+      parameters:
+      - {name: jobId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [priority, reason]
+              properties:
+                priority: {type: integer, minimum: -100, maximum: 100}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200': {description: Updated queue priority, content: {application/json: {schema: {$ref: '#/components/schemas/AdminJudgePriorityEnvelope'}}}}
+        '400': {description: Invalid UUID, priority, or reason, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '401': {description: Authentication required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '403': {description: Active platform administrator required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '404': {description: Job not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '409': {description: Job is not queued, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+        '503': {description: Judge storage or ready queue unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
+      operationId: patch_admin_judge_queue_by_jobId_priority
       x-hsoj-family: admin
       x-hsoj-operation: {captcha: {version: 3, action: admin_write, defaultEnabled: false}}
 
@@ -8496,9 +8583,10 @@ components:
 
     AdminJudgeWorker:
       type: object
-      required: [id, hostname, consumer, cpus, concurrency, logicalCpuCount, jobMemoryLimitBytes, sandbox, startedAt, lastSeenAt]
+      required: [id, frozen, hostname, consumer, cpus, concurrency, logicalCpuCount, jobMemoryLimitBytes, sandbox, startedAt, lastSeenAt]
       properties:
         id: {type: string}
+        frozen: {type: boolean}
         hostname: {type: string}
         consumer: {type: string}
         cpus: {type: array, items: {type: integer, minimum: 0}}
@@ -8511,6 +8599,18 @@ components:
         sandbox: {type: string}
         startedAt: {type: string, format: date-time}
         lastSeenAt: {type: string, format: date-time}
+    AdminJudgeWorkerFreezeEnvelope:
+      type: object
+      required: [data, meta, error]
+      properties:
+        data:
+          type: object
+          required: [id, frozen]
+          properties:
+            id: {type: string, format: uuid}
+            frozen: {type: boolean}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {type: object, nullable: true}
     AdminJudgeQueuePage:
       type: object
       required: [items, total, page, pageSize, queued, running]
@@ -8525,7 +8625,7 @@ components:
         running: {type: integer}
     AdminJudgeQueueItem:
       type: object
-      required: [jobId, submissionId, revisionId, status, problemSlug, problemTitle, language, createdAt]
+      required: [jobId, submissionId, revisionId, status, problemSlug, problemTitle, language, createdAt, priority]
       properties:
         jobId: {type: string, format: uuid}
         submissionId: {type: string, format: uuid}
@@ -8535,6 +8635,7 @@ components:
         problemTitle: {type: string}
         language: {type: string}
         createdAt: {type: string, format: date-time}
+        priority: {type: integer, minimum: -100, maximum: 100}
         publishedAt: {type: string, format: date-time, nullable: true}
         contestId: {type: string, format: uuid, nullable: true}
         batchId: {type: string, format: uuid, nullable: true}
@@ -8550,6 +8651,18 @@ components:
         verdictCode: {type: string, enum: [system_error]}
         message: {type: string, enum: [terminated by admin]}
         finishedAt: {type: string, format: date-time}
+    AdminJudgePriorityEnvelope:
+      type: object
+      required: [data, meta, error]
+      properties:
+        data:
+          type: object
+          required: [jobId, priority]
+          properties:
+            jobId: {type: string, format: uuid}
+            priority: {type: integer, minimum: -100, maximum: 100}
+        meta: {$ref: '#/components/schemas/RequestMeta'}
+        error: {type: object, nullable: true}
 
     SiteHomepage:
       type: object
@@ -12208,7 +12321,7 @@ components:
         totalProblems: {type: integer, minimum: 0}
         skippedCount: {type: integer, minimum: 0}
         remainingProblems: {type: integer, minimum: 0}
-        status: {type: string, enum: [preparing, failed, queued, running, done]}
+        status: {type: string, enum: [preparing, failed, queued, running, done, terminated]}
         preparation:
           allOf:
             - {$ref: '#/components/schemas/ContestBatchPreparation'}

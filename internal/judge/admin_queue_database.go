@@ -50,6 +50,7 @@ type AdminJudgeQueueItem struct {
 	SubmissionID uuid.UUID           `json:"submissionId"`
 	RevisionID   uuid.UUID           `json:"revisionId"`
 	Status       string              `json:"status"`
+	Priority     int                 `json:"priority"`
 	ProblemSlug  string              `json:"problemSlug"`
 	ProblemTitle string              `json:"problemTitle"`
 	Language     string              `json:"language"`
@@ -68,6 +69,11 @@ type AdminJudgeTermination struct {
 	VerdictCode  string    `json:"verdictCode"`
 	Message      string    `json:"message"`
 	FinishedAt   time.Time `json:"finishedAt"`
+}
+
+type AdminJudgePriority struct {
+	JobID    uuid.UUID `json:"jobId"`
+	Priority int       `json:"priority"`
 }
 
 // AdminJudgeQueue reads only active durable submission revisions. It never
@@ -119,16 +125,17 @@ func (s *Service) AdminJudgeQueue(ctx context.Context, page, pageSize int, statu
 	q := fmt.Sprintf(`WITH selected AS (
  SELECT s.id submission_id,r.id revision_id,r.data->'revision'->>'jobId' job_id,
  r.data->'revision'->>'status' status,s.data->'submission' submission,
- r.data->'revision' revision
- FROM judge.revisions r JOIN judge.submissions s ON s.id=r.parent_id
- WHERE %s ORDER BY (r.data->'revision'->>'createdAt')::timestamptz,s.id,r.id
+ r.data->'revision' revision,
+ COALESCE(o.queue_priority,0) priority
+ FROM judge.revisions r JOIN judge.submissions s ON s.id=r.parent_id LEFT JOIN judge.outbox o ON o.id=r.data->'revision'->>'jobId' AND o.deleted_at IS NULL
+ WHERE %s ORDER BY COALESCE(o.queue_priority,0) DESC,(r.data->'revision'->>'createdAt')::timestamptz,s.id,r.id
  LIMIT $%d OFFSET $%d
-) SELECT submission_id,revision_id,job_id,status,
- submission->>'problemSlug',submission->>'problemTitle',submission->>'language',
+) SELECT submission_id,revision_id,job_id,status,selected.priority,
+ COALESCE(submission->>'problemSlug',''),COALESCE(submission->>'problemTitle',''),COALESCE(submission->>'language',''),
  (revision->>'createdAt')::timestamptz,NULLIF(submission->>'contestId','')::uuid,
  NULLIF(submission->>'batchId','')::uuid,revision->'progress',
  (SELECT o.data->>'publishedAt' FROM judge.outbox o WHERE o.id=selected.job_id AND o.deleted_at IS NULL AND o.data->>'terminatedAt' IS NULL)
- FROM selected ORDER BY (selected.revision->>'createdAt')::timestamptz,selected.submission_id,selected.revision_id`, where, len(args)-1, len(args))
+ FROM selected ORDER BY selected.priority DESC,(selected.revision->>'createdAt')::timestamptz,selected.submission_id,selected.revision_id`, where, len(args)-1, len(args))
 	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return AdminJudgeQueuePage{}, err
@@ -141,7 +148,7 @@ func (s *Service) AdminJudgeQueue(ctx context.Context, page, pageSize int, statu
 		var contest, batch sql.NullString
 		var progressRaw []byte
 		var published sql.NullString
-		if err = rows.Scan(&subID, &revID, &jobID, &item.Status, &item.ProblemSlug, &item.ProblemTitle, &item.Language, &item.CreatedAt, &contest, &batch, &progressRaw, &published); err != nil {
+		if err = rows.Scan(&subID, &revID, &jobID, &item.Status, &item.Priority, &item.ProblemSlug, &item.ProblemTitle, &item.Language, &item.CreatedAt, &contest, &batch, &progressRaw, &published); err != nil {
 			return AdminJudgeQueuePage{}, err
 		}
 		if item.JobID, err = uuid.Parse(jobID); err != nil {
@@ -192,6 +199,86 @@ func (s *Service) AdminJudgeQueue(ctx context.Context, page, pageSize int, statu
 		return AdminJudgeQueuePage{}, err
 	}
 	return pageResult, nil
+}
+
+// SetJudgeJobPriority updates the durable override while holding the same
+// advisory transaction lock used by result/progress writes and dispatch.
+func (s *Service) SetJudgeJobPriority(ctx context.Context, actor, jobID uuid.UUID, priority int, reason string, update func(context.Context, uuid.UUID, int, bool) error) (AdminJudgePriority, error) {
+	if s.db == nil || actor == uuid.Nil || jobID == uuid.Nil || update == nil {
+		return AdminJudgePriority{}, ErrJudgeUnavailable
+	}
+	if priority < -100 || priority > 100 {
+		return AdminJudgePriority{}, ErrInvalidSubmission
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return AdminJudgePriority{}, ErrInvalidSubmission
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var response AdminJudgePriority
+	err := s.runDatabaseContext(ctx, jobID.String(), actor, true, "SetJudgeJobPriority", reason, func(rows *Service) error {
+		var raw []byte
+		if err := rows.tx.QueryRowContext(ctx, `SELECT data FROM judge.outbox WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, jobID.String()).Scan(&raw); err == sql.ErrNoRows {
+			return ErrSubmissionNotFound
+		} else if err != nil {
+			return err
+		}
+		var entry queuedJob
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return err
+		}
+		if entry.TerminatedAt != nil {
+			return ErrJudgeJobNotActive
+		}
+		if entry.Sample {
+			var exists bool
+			if err := rows.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM judge.sample_results WHERE id=$1 AND deleted_at IS NULL)`, jobID.String()).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return ErrJudgeJobNotActive
+			}
+		} else {
+			sub := rows.items[rows.byJob[jobID]]
+			if sub == nil {
+				return ErrSubmissionNotFound
+			}
+			var revision *SubmissionRevision
+			for i := range sub.revisions {
+				if sub.revisions[i].JobID == jobID {
+					revision = &sub.revisions[i]
+					break
+				}
+			}
+			if revision == nil {
+				return ErrSubmissionNotFound
+			}
+			if revision.FinishedAt != nil || revision.Status != SubmissionStatusQueued {
+				return ErrJudgeJobNotActive
+			}
+		}
+		published := entry.PublishedAt != nil
+		if published {
+			if err := update(ctx, jobID, priority, true); err != nil {
+				return err
+			}
+		}
+		entry.Priority = &priority
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		if _, err := rows.tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, jobID.String(), encoded); err != nil {
+			return err
+		}
+		response = AdminJudgePriority{JobID: jobID, Priority: priority}
+		return nil
+	})
+	if err != nil {
+		return AdminJudgePriority{}, err
+	}
+	return response, nil
 }
 
 // TerminateJudgeJob stops the exact durable attempt while holding the same

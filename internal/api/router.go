@@ -642,6 +642,7 @@ func (s *Server) Router() http.Handler {
 				r.Post("/contests/{contestId}/register", s.contestRegister)
 				r.Patch("/contests/{contestId}", s.updateContest)
 				r.Patch("/contests/{contestId}/batches/{batchId}", s.renameContestBatch)
+				r.With(s.requireReason).Post("/contests/{contestId}/batches/{batchId}/terminate", s.terminateContestBatch)
 				r.Post("/contests/{contestId}/submit", s.contestSubmit)
 				r.With(s.requireReason).Delete("/contests/{contestId}", s.deleteContest)
 			})
@@ -731,6 +732,8 @@ func (s *Server) Router() http.Handler {
 					r.Group(func(r chi.Router) {
 						r.Use(s.requireReason)
 						r.Post("/admin/judge/queue/{jobId}/terminate", s.adminTerminateJudgeJob)
+						r.Patch("/admin/judge/queue/{jobId}/priority", s.adminSetJudgeJobPriority)
+						r.Patch("/admin/judge/workers/{workerId}/freeze", s.adminSetJudgeWorkerFrozen)
 						r.Put("/admin/file-import-domains", s.updateFileImportDomains)
 						r.Post("/admin/users/permissions", s.siteBatchPermissions)
 						r.Put("/admin/users/{userId}/tags", s.adminSetUserTags)
@@ -2538,6 +2541,23 @@ func (s *Server) dispatchJudgeJobs(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
+		if err := s.judgeService.DispatchContestBatchTerminations(ctx, func(signalCtx context.Context, ids []uuid.UUID) error {
+			if s.redis == nil {
+				return judge.ErrJudgeUnavailable
+			}
+			boundedCtx, cancel := context.WithTimeout(signalCtx, 2*time.Second)
+			defer cancel()
+			members := make([]any, len(ids))
+			for i, id := range ids {
+				members[i] = id.String()
+			}
+			if err := s.redis.SAdd(boundedCtx, "oj:judge:terminated", members...).Err(); err != nil {
+				return err
+			}
+			return judge.RemoveReadyJudgeJobs(boundedCtx, s.redis, s.cfg.JudgeJobsStream, ids)
+		}); err != nil && ctx.Err() == nil {
+			slog.Error("contest batch termination dispatch failed", "error", err)
+		}
 		if err := s.judgeService.DispatchJobs(ctx, func(ctx context.Context, jobs []judge.Job) error {
 			return judge.PublishJobs(ctx, s.redis, s.cfg.JudgeJobsStream, jobs)
 		}); err != nil && ctx.Err() == nil {

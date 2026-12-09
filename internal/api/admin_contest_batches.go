@@ -14,8 +14,8 @@ import (
 func (s *Server) adminContestBatches(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	status := r.URL.Query().Get("status")
-	if status != "" && status != "preparing" && status != "failed" && status != "queued" && status != "running" && status != "done" {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "status must be preparing, failed, queued, running, or done", nil)
+	if status != "" && status != "preparing" && status != "failed" && status != "queued" && status != "running" && status != "done" && status != "terminated" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "status must be preparing, failed, queued, running, done, or terminated", nil)
 		return
 	}
 	page, pageSize := parsePageParams(r, 50, 100)

@@ -36,6 +36,7 @@ type requestRow struct {
 }
 type queuedJob struct {
 	Job          Job        `json:"job"`
+	Priority     *int       `json:"priority,omitempty"`
 	PublishedAt  *time.Time `json:"publishedAt,omitempty"`
 	TerminatedAt *time.Time `json:"terminatedAt,omitempty"`
 	Sample       bool       `json:"sample,omitempty"`
@@ -354,12 +355,12 @@ func (s *Service) DispatchJobs(ctx context.Context, publish func(context.Context
 }
 
 func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Context, []Job) error) (int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	u, err := store.BeginUnit(s.db, ctx, true, uuid.Nil, "dispatch_judge_jobs", "")
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY updated_at,COALESCE(data->'job'->>'problem_id',''),id FOR UPDATE SKIP LOCKED LIMIT 64`)
+	defer u.Tx.Rollback()
+	rows, err := u.Tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY queue_priority DESC,updated_at,COALESCE(data->'job'->>'problem_id',''),id FOR UPDATE SKIP LOCKED LIMIT 64`)
 	if err != nil {
 		return 0, err
 	}
@@ -380,6 +381,7 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		}
 		ids = append(ids, id)
 		entries = append(entries, entry)
+		entry.Job.Priority = effectivePriority(entry)
 		jobs = append(jobs, entry.Job)
 	}
 	err = rows.Err()
@@ -400,24 +402,24 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 		if err != nil {
 			return 0, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
+		if _, err = u.Tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
 			return 0, err
 		}
-		if entry.BatchID != "" && !entry.Sample {
-			if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batches SET status='running' WHERE id=$1 AND status='queued'`, entry.BatchID); err != nil {
-				return 0, err
-			}
-			if entry.Job.SubmissionID != "" {
-				if _, err = tx.ExecContext(ctx, `UPDATE judge.contest_batch_entries SET status='running' WHERE submission_id=$1 AND batch_id=$2 AND status='queued'`, entry.Job.SubmissionID, entry.BatchID); err != nil {
-					return 0, err
-				}
-			}
-		}
 	}
-	if err = tx.Commit(); err != nil {
+	if err = u.Tx.Commit(); err != nil {
 		return 0, err
 	}
 	return len(jobs), nil
+}
+
+func effectivePriority(entry queuedJob) int {
+	if entry.Priority != nil {
+		return *entry.Priority
+	}
+	if entry.BatchID != "" && !entry.Sample {
+		return -10
+	}
+	return 0
 }
 
 func (s *Service) storeSQLSampleResult(ctx context.Context, result JobResult, records []StoredObject) error {

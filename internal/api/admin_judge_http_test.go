@@ -32,6 +32,7 @@ func TestAdminJudgeRoutesDenyNonAdmin(t *testing.T) {
 		{http.MethodGet, "/admin/judge/workers", ""},
 		{http.MethodGet, "/admin/judge/queue", ""},
 		{http.MethodPost, "/admin/judge/queue/" + uuid.NewString() + "/terminate", `{"reason":"test"}`},
+		{http.MethodPatch, "/admin/judge/workers/" + uuid.NewString() + "/freeze", `{"frozen":true,"reason":"test"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
@@ -102,6 +103,7 @@ func TestAdminJudgeWorkersReadsBoundedRedisTelemetry(t *testing.T) {
 	now := time.Now().UnixMilli()
 	if err := client.ZAdd(context.Background(), adminJudgeWorkersKey,
 		redis.Z{Score: float64(now), Member: string(raw)},
+		redis.Z{Score: float64(now - 1000), Member: strings.Replace(string(raw), "judge-a", "judge-old", 1)},
 		redis.Z{Score: float64(now), Member: `{"id":"malformed"}`},
 		redis.Z{Score: float64(now - 46000), Member: string(staleRaw)},
 	).Err(); err != nil {
@@ -123,7 +125,32 @@ func TestAdminJudgeWorkersReadsBoundedRedisTelemetry(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Data.Items) != 1 || response.Data.Items[0].ID != workerID || response.Data.Items[0].LastSeenAt == "" || response.Data.Items[0].WorkerMemoryLimit != 768 || response.Data.AsOf == "" {
+	if len(response.Data.Items) != 1 || response.Data.Items[0].ID != workerID || response.Data.Items[0].Hostname != "judge-a" || response.Data.Items[0].Frozen || response.Data.Items[0].LastSeenAt == "" || response.Data.Items[0].WorkerMemoryLimit != 768 || response.Data.AsOf == "" {
 		t.Fatalf("unexpected telemetry response: %+v", response.Data)
+	}
+	freezeReq := httptest.NewRequest(http.MethodPatch, "/admin/judge/workers/"+workerID+"/freeze", strings.NewReader(`{"frozen":true,"reason":"maintenance"}`))
+	freezeReq.Header.Set("Authorization", "Bearer "+token)
+	freezeReq.Header.Set("Idempotency-Key", uuid.NewString())
+	freezeReq.Header.Set("Content-Type", "application/json")
+	freezeRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(freezeRec, freezeReq)
+	if freezeRec.Code != http.StatusOK || !strings.Contains(freezeRec.Body.String(), `"frozen":true`) {
+		t.Fatalf("freeze status=%d body=%s", freezeRec.Code, freezeRec.Body.String())
+	}
+	getReq := httptest.NewRequest(http.MethodGet, "/admin/judge/workers", nil)
+	getReq.Header.Set("Authorization", "Bearer "+token)
+	getRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), `"frozen":true`) {
+		t.Fatalf("frozen workers status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	priorityReq := httptest.NewRequest(http.MethodPatch, "/admin/judge/queue/"+uuid.NewString()+"/priority", strings.NewReader(`{"priority":101,"reason":"test"}`))
+	priorityReq.Header.Set("Authorization", "Bearer "+token)
+	priorityReq.Header.Set("Idempotency-Key", uuid.NewString())
+	priorityReq.Header.Set("Content-Type", "application/json")
+	priorityRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(priorityRec, priorityReq)
+	if priorityRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid priority status=%d body=%s", priorityRec.Code, priorityRec.Body.String())
 	}
 }
