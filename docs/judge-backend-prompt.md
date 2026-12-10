@@ -32,7 +32,7 @@ Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + �
 
 1. `traditional`
    - 单源码（`sources = [{role:"main"}]`），逐测试点运行。
-   - `config.checker.kind`：`default`（内置比对，忽略行末空白/文末换行）、`token`（忽略全部空白）、`testlib`（编译 `checker.source` 引用的 testlib 兼容 checker.cpp，参数与退出码按 testlib 惯例：inf/ans/out 文件 + `_pc`/`_pe`/pts）。
+   - `config.checker.kind`：`default`（内置比对采用 `LC_ALL=C diff -Z` 的语义，会忽略行末 ASCII 空格、制表符、垂直制表符、换页符和 CR，并允许最后一行省略 LF。额外空行、行首或行内空白及非 ASCII 字符仍计入差异，诊断采用 Testlib 风格，例如 `ok ...` 和 `wrong answer on line …, word …`）、`token`（忽略全部空白）、`testlib`（编译 `checker.source` 引用的 testlib 兼容 checker.cpp，参数与退出码按 testlib 惯例：inf/ans/out 文件 + `_pc`/`_pe`/pts）。
    - 每个测试点通常有 `input` 与 `answer`（均可缺省，缺省即空输入/空答案）。
 2. `interactive`
    - 必有 `config.interactor`（testlib 兼容 interactor.cpp，文件 kind=interactor）。
