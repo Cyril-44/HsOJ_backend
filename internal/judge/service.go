@@ -198,10 +198,11 @@ type idempotencyRecord struct {
 }
 
 type Service struct {
-	db          *sql.DB
-	tx          *sql.Tx
-	pendingJobs []queuedJob
-	mu          sync.RWMutex
+	batchCommitSlots chan struct{}
+	db               *sql.DB
+	tx               *sql.Tx
+	pendingJobs      []queuedJob
+	mu               sync.RWMutex
 
 	problems          ProblemStore
 	identities        IdentityStore
@@ -430,11 +431,8 @@ func (s *Service) prepareSubmission(ctx context.Context, input SubmissionInput, 
 	if err != nil {
 		return nil, Job{}, err
 	}
-	sharing := SubmissionSharing{ID: uuid.New(), Version: 1, IsPublic: isPublic, IsOpenSource: isOpen, ChangedBy: input.Actor, CreatedAt: now, Reason: strings.TrimSpace(input.Reason)}
-	id, jobID := uuid.New(), uuid.New()
-	sourceSum := sha256.Sum256([]byte(input.SourceText))
-	revision := SubmissionRevision{ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID, ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID, SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen, RequestedBy: input.Actor, Reason: strings.TrimSpace(input.Reason), Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now}
-	stored := &StoredSubmission{Submission: Submission{Sharing: sharing, Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, BatchID: batchID, VirtualParticipationID: input.VirtualParticipationID, ProblemID: detail.ID, ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language, CurrentRevisionID: revision.ID, CreatedAt: now, UpdatedAt: now}, sharingHistory: []SubmissionSharing{sharing}, temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id}}
+	stored := newSubmissionRecord(input, detail, testdata, temporary, batchID, isOpen, isPublic, now)
+	revision := stored.revisions[0]
 	if detail.CurrentRevision.TypeCode == "output_only" {
 		if err := storeAnswers(ctx, objects, stored, input.Answers); err != nil {
 			return nil, Job{}, err
@@ -451,6 +449,14 @@ func (s *Service) prepareSubmission(ctx context.Context, input SubmissionInput, 
 	revision.scoreMeta, revision.VerdictCode = problemScoreSnapshot(detail.CurrentRevision, testdata), VerdictCode(revision.Verdict)
 	stored.revisions = []SubmissionRevision{revision}
 	return stored, job, nil
+}
+
+func newSubmissionRecord(input SubmissionInput, detail problem.ProblemDetail, testdata problem.TestDataRevision, temporary *TemporarySnapshot, batchID uuid.UUID, isOpen, isPublic bool, now time.Time) *StoredSubmission {
+	sharing := SubmissionSharing{ID: uuid.New(), Version: 1, IsPublic: isPublic, IsOpenSource: isOpen, ChangedBy: input.Actor, CreatedAt: now, Reason: strings.TrimSpace(input.Reason)}
+	id, jobID := uuid.New(), uuid.New()
+	sourceSum := sha256.Sum256([]byte(input.SourceText))
+	revision := SubmissionRevision{ID: uuid.New(), RevisionNo: 1, Trigger: "submit", JobID: jobID, ProblemRevisionID: detail.CurrentRevision.ID, TestdataRevisionID: testdata.ID, SourceSHA256: hex.EncodeToString(sourceSum[:]), IsOpenSource: isOpen, RequestedBy: input.Actor, Reason: strings.TrimSpace(input.Reason), Status: SubmissionStatusQueued, Verdict: "queued", CreatedAt: now}
+	return &StoredSubmission{Submission: Submission{Sharing: sharing, Temporary: temporary != nil, ID: id, UserID: input.Actor, TeamID: input.TeamID, ContestID: input.ContestID, BatchID: batchID, VirtualParticipationID: input.VirtualParticipationID, ProblemID: detail.ID, ProblemSlug: detail.Slug, ProblemTitle: problemTitle(detail), Language: input.Language, CurrentRevisionID: revision.ID, CreatedAt: now, UpdatedAt: now}, sharingHistory: []SubmissionSharing{sharing}, temporary: temporary, source: input.SourceText, partnerSource: input.PartnerSourceText, revisions: []SubmissionRevision{revision}, jobs: map[uuid.UUID]uuid.UUID{jobID: id}}
 }
 
 func (s *Service) List(actor uuid.UUID) []SubmissionView {
@@ -1332,19 +1338,11 @@ func (s *Service) ApplyResultContext(ctx context.Context, result JobResult) erro
 
 func (s *Service) resultAlreadyFinished(ctx context.Context, result JobResult) (bool, error) {
 	if s.db != nil {
-		var raw []byte
-		err := s.db.QueryRowContext(ctx, `SELECT data->'revision' FROM judge.revisions WHERE data->'revision'->>'jobId'=$1 AND deleted_at IS NULL`, result.JobID).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		var revision SubmissionRevision
-		if err := json.Unmarshal(raw, &revision); err != nil {
-			return false, err
-		}
-		return revision.RunID == result.RunID && revision.FinishedAt != nil, nil
+		var finished bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM judge.jobs j JOIN judge.revisions r ON r.parent_id=j.parent_id
+			WHERE j.id=$1 AND j.deleted_at IS NULL AND r.deleted_at IS NULL AND r.data->'revision'->>'jobId'=j.id
+			AND r.data->'revision'->>'runId'=$2 AND r.data->'revision'->>'finishedAt' IS NOT NULL)`, result.JobID, result.RunID).Scan(&finished)
+		return finished, err
 	}
 	jobID, err := uuid.Parse(result.JobID)
 	if err != nil {

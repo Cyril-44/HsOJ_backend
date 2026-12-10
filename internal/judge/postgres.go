@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"hsoj/internal/store"
 )
 
@@ -51,6 +52,7 @@ func (s *Service) UseDatabase(db *sql.DB) error {
 		return err
 	}
 	s.db = db
+	s.batchCommitSlots = make(chan struct{}, 2)
 	s.items = nil
 	s.byJob = nil
 	s.artifacts = nil
@@ -77,7 +79,23 @@ func (s *Service) runDatabaseContext(ctx context.Context, scope string, actor uu
 	next.contestVisibility = s.contestVisibility
 	next.teamAccess = s.teamAccess
 	load := func(table, scope string, decode func(store.Row) error) error {
-		rows, err := u.Load(table, scope)
+		if table == "judge.submissions" && scope != "" {
+			row, err := u.LoadOne(table, "", scope)
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return decode(row)
+		}
+		var rows []store.Row
+		var err error
+		if scope == "" {
+			rows, err = u.Load(table, scope)
+		} else {
+			rows, err = u.LoadChildren(table, scope)
+		}
 		if err != nil {
 			return err
 		}
@@ -99,7 +117,7 @@ func (s *Service) runDatabaseContext(ctx context.Context, scope string, actor uu
 		}
 	}
 	slugs := map[uuid.UUID]string{}
-	problemRows, err := u.Tx.Query(`SELECT DISTINCT p.id,p.slug FROM problem.problems p JOIN judge.submissions s ON (s.data->'submission'->>'problemId')::uuid=p.id WHERE s.deleted_at IS NULL AND ($1='' OR s.id=$1 OR s.parent_id=$1)`, scope)
+	problemRows, err := u.Tx.Query(`SELECT DISTINCT p.id,p.slug FROM problem.problems p JOIN judge.submissions s ON (s.data->'submission'->>'problemId')::uuid=p.id WHERE s.deleted_at IS NULL AND s.parent_id='' AND ($1='' OR s.id=$1)`, scope)
 	if err != nil {
 		return err
 	}
@@ -340,11 +358,33 @@ func (s *Service) captureSampleJob(_ context.Context, job Job) error {
 // judgement. Every batch contains all subtasks/cases of its submissions.
 // Partial publication can replay on retry; worker results remain idempotent.
 func (s *Service) DispatchJobs(ctx context.Context, publish func(context.Context, []Job) error) error {
+	return s.dispatchJobs(ctx, publish, nil)
+}
+
+// DispatchReadyJobs leaves the bulk backlog in PostgreSQL once Redis has
+// enough work for the workers. Interactive jobs and raised priorities can pass.
+func (s *Service) DispatchReadyJobs(ctx context.Context, client *redis.Client, stream string) error {
+	if client == nil {
+		return ErrJudgeUnavailable
+	}
+	return s.dispatchJobs(ctx, func(ctx context.Context, jobs []Job) error { return PublishJobs(ctx, client, stream, jobs) }, func(ctx context.Context) (bool, error) {
+		items, err := client.ZRange(ctx, stream+":ready", 255, 255).Result()
+		return len(items) > 0, err
+	})
+}
+func (s *Service) dispatchJobs(ctx context.Context, publish func(context.Context, []Job) error, readyFull func(context.Context) (bool, error)) error {
 	if s.db == nil || publish == nil {
 		return nil
 	}
 	for {
-		count, err := s.dispatchJobBatch(ctx, publish)
+		var full bool
+		var err error
+		if readyFull != nil {
+			if full, err = readyFull(ctx); err != nil {
+				return err
+			}
+		}
+		count, err := s.dispatchJobBatch(ctx, publish, full)
 		if err != nil {
 			return err
 		}
@@ -354,18 +394,21 @@ func (s *Service) DispatchJobs(ctx context.Context, publish func(context.Context
 	}
 }
 
-func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Context, []Job) error) (int, error) {
+func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Context, []Job) error, readyFull bool) (int, error) {
 	u, err := store.BeginUnit(s.db, ctx, true, uuid.Nil, "dispatch_judge_jobs", "")
 	if err != nil {
 		return 0, err
 	}
 	defer u.Tx.Rollback()
-	rows, err := u.Tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL ORDER BY queue_priority DESC,updated_at,COALESCE(data->'job'->>'problem_id',''),id FOR UPDATE SKIP LOCKED LIMIT 64`)
+	filter := ""
+	if readyFull {
+		filter = ` AND (queue_priority > -10 OR data->>'batchId' IS NULL)`
+	}
+	rows, err := u.Tx.QueryContext(ctx, `SELECT id,data FROM judge.outbox WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL`+filter+` ORDER BY queue_priority DESC,updated_at,COALESCE(data->'job'->>'problem_id',''),id FOR UPDATE SKIP LOCKED LIMIT 64`)
 	if err != nil {
 		return 0, err
 	}
 	var ids []string
-	var entries []queuedJob
 	var jobs []Job
 	for rows.Next() {
 		var id string
@@ -380,7 +423,6 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 			return 0, err
 		}
 		ids = append(ids, id)
-		entries = append(entries, entry)
 		entry.Job.Priority = effectivePriority(entry)
 		jobs = append(jobs, entry.Job)
 	}
@@ -395,16 +437,10 @@ func (s *Service) dispatchJobBatch(ctx context.Context, publish func(context.Con
 	if err = publish(ctx, jobs); err != nil {
 		return 0, err
 	}
-	now := time.Now().UTC()
-	for i, entry := range entries {
-		entry.PublishedAt = &now
-		raw, err := json.Marshal(entry)
-		if err != nil {
-			return 0, err
-		}
-		if _, err = u.Tx.ExecContext(ctx, `UPDATE judge.outbox SET data=$2,updated_at=now() WHERE id=$1`, ids[i], raw); err != nil {
-			return 0, err
-		}
+	_, err = u.Tx.ExecContext(ctx, `UPDATE judge.outbox SET data=jsonb_set(data,'{publishedAt}',to_jsonb($2::text)),updated_at=now()
+		WHERE parent_id='' AND id=ANY($1::text[])`, ids, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, err
 	}
 	if err = u.Tx.Commit(); err != nil {
 		return 0, err

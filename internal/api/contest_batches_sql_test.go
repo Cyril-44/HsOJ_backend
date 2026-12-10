@@ -291,13 +291,13 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if _, err := s.stateStore.DB.Exec(`INSERT INTO judge.contest_batches(id,contest_id,owner_id,created_at,status,total_solutions,total_contestants,total_problems,skipped_count,problem_labels) VALUES($1,$2,$3,$4,'done',0,0,0,0,'[]'::jsonb)`, otherBatchID, otherContest.ID.String(), viewerID, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.judgeService.ContestBatch(context.Background(), editorID, contest.ID, otherBatchID, 0, true); err != judge.ErrSubmissionNotFound {
+	if _, err := s.judgeService.ContestBatch(context.Background(), editorID, contest.ID, otherBatchID, 0, true, judge.BatchReadOptions{}); err != judge.ErrSubmissionNotFound {
 		t.Fatalf("manager batch SQL scope crossed into another contest: %v", err)
 	}
 	cursor := int64(0)
 	skippedLogs := 0
 	for pageNo := 0; pageNo < 3; pageNo++ {
-		detail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
+		detail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?view=skipped&after=%d", base, batch.ID, cursor), viewerToken, "")
 		var page struct {
 			Data judge.ContestBatchView `json:"data"`
 		}
@@ -520,12 +520,12 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if queuedJob.Job.JobID != jobID || len(queuedJob.Job.Tests) != 1 {
 		t.Fatalf("malformed batch job payload: %s", raw)
 	}
-	if err := s.handleJudgeProgress(context.Background(), "1-0", judge.JobProgress{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Phase: judge.ProgressCompiling}); err != nil {
-		t.Fatal(err)
-	}
+	compiling := judge.JobProgress{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Phase: judge.ProgressCompiling}
+	stale := compiling
+	stale.RunID = "superseded-run"
 	started := judge.JobProgress{JobID: jobID, RunID: queuedJob.Job.RunID, Attempt: queuedJob.Job.Attempt, Phase: judge.ProgressCaseStarted,
 		Case: &judge.CaseProgress{CaseID: queuedJob.Job.Tests[0].CaseID, CaseNo: 1}}
-	if err := s.handleJudgeProgress(context.Background(), "1-1", started); err != nil {
+	if err := s.handleJudgeProgress(context.Background(), []judge.ProgressUpdate{{Version: "1-0", Event: compiling}, {Version: "1-1", Event: stale}, {Version: "1-2", Event: started}}); err != nil {
 		t.Fatal(err)
 	}
 	active := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
@@ -545,8 +545,18 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		_ = s.stateStore.DB.QueryRow(`SELECT id FROM judge.revisions WHERE parent_id=$1 LIMIT 1`, queuedJob.Job.SubmissionID).Scan(&revID)
 		return revID
 	}(), queuedJob.Job.Tests[0].CaseID), viewerToken, "")
-	if previews.Code != http.StatusOK || !strings.Contains(previews.Body.String(), `"forbidden"`) {
-		t.Fatalf("non-editor viewer previews did not enforce testdata permission: %d %s", previews.Code, previews.Body.String())
+	var previewReply struct {
+		Data struct {
+			Artifacts map[string]caseFilePreview `json:"artifacts"`
+		} `json:"data"`
+	}
+	if previews.Code != http.StatusOK || json.Unmarshal(previews.Body.Bytes(), &previewReply) != nil || previewReply.Data.Artifacts == nil {
+		t.Fatalf("invalid batch case preview response: %d %s", previews.Code, previews.Body.String())
+	}
+	for _, file := range previewReply.Data.Artifacts {
+		if file.Status != "forbidden" || file.Preview != nil || file.Downloadable {
+			t.Fatalf("non-editor viewer previews did not enforce testdata permission: %d %s", previews.Code, previews.Body.String())
+		}
 	}
 	resultCursorStart := cursor
 	finished := time.Now().UTC()
@@ -559,10 +569,10 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 	if err := s.handleJudgeResult(context.Background(), result); err != nil {
 		t.Fatalf("terminal result replay was not idempotent: %v", err)
 	}
-	if err := s.handleJudgeProgress(context.Background(), "2-0", started); err != nil {
+	if err := s.handleJudgeProgress(context.Background(), []judge.ProgressUpdate{{Version: "2-0", Event: started}}); err != nil {
 		t.Fatalf("late progress after terminal result was not safely ignored: %v", err)
 	}
-	detail = doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
+	detail = doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?view=results&after=%d", base, batch.ID, cursor), viewerToken, "")
 	var progressed struct {
 		Data judge.ContestBatchView `json:"data"`
 	}
@@ -571,7 +581,7 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("batch log/progress did not advance: %d %s", detail.Code, detail.Body.String())
 	}
 	cursor = progressed.Data.NextCursor
-	page := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=%d", base, batch.ID, cursor), viewerToken, "")
+	page := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?view=results&after=%d", base, batch.ID, cursor), viewerToken, "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `"logs":[]`) {
 		t.Fatalf("after-cursor read repeated the log: %d %s", page.Code, page.Body.String())
 	}
@@ -697,14 +707,14 @@ func TestSQLContestBatchUploadProgressAndIsolatedResults(t *testing.T) {
 		t.Fatalf("all-skipped archive was not durably accepted for preparation: %d %s", allSkipped.Code, allSkipped.Body.String())
 	}
 	prepareNextContestBatch(t, s, skippedBatch.Data.ID)
-	skippedDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?after=0", base, skippedBatch.Data.ID), viewerToken, "")
+	skippedDetail := doJSON(t, s, http.MethodGet, fmt.Sprintf("%s/batches/%s?view=skipped&after=0", base, skippedBatch.Data.ID), viewerToken, "")
 	if skippedDetail.Code != http.StatusOK || json.Unmarshal(skippedDetail.Body.Bytes(), &skippedBatch) != nil || skippedBatch.Data.Status != "done" || skippedBatch.Data.TotalSolutions != 0 || skippedBatch.Data.SkippedCount != 1 {
 		t.Fatalf("all-skipped archive did not complete with a skip log: %d %s", skippedDetail.Code, skippedDetail.Body.String())
 	}
 	if !strings.Contains(skippedDetail.Body.String(), `"kind":"skipped"`) || !strings.Contains(skippedDetail.Body.String(), `"path":"extras/readme.txt"`) {
 		t.Fatalf("all-skipped batch detail omitted its log: %d %s", skippedDetail.Code, skippedDetail.Body.String())
 	}
-	adminSkipped := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?after=0", skippedBatch.Data.ID), adminToken, "")
+	adminSkipped := doJSON(t, s, http.MethodGet, fmt.Sprintf("/admin/submissions/batches/%s/log?view=skipped&after=0", skippedBatch.Data.ID), adminToken, "")
 	var adminSkippedPage struct {
 		Data struct {
 			Logs []judge.ContestBatchLog `json:"logs"`

@@ -44,6 +44,7 @@ type AdminContestBatchProgram struct {
 }
 
 type AdminContestBatchContestant struct {
+	Rank     int                        `json:"rank"`
 	Name     string                     `json:"name"`
 	Programs []AdminContestBatchProgram `json:"programs"`
 }
@@ -143,7 +144,7 @@ func (s *Service) AdminContestBatches(ctx context.Context, actor uuid.UUID, q, s
 
 // AdminContestBatch returns grouped metadata. The HTTP capability guard
 // authorizes access; includeSubmissionIDs is true only for full administrators.
-func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID, includeSubmissionIDs bool) (AdminContestBatchDetail, error) {
+func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUID, includeSubmissionIDs bool, opts BatchReadOptions) (AdminContestBatchDetail, error) {
 	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil {
 		return AdminContestBatchDetail{}, ErrSubmissionForbidden
 	}
@@ -193,27 +194,16 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 	for _, l := range out.ProblemLabels {
 		canonicalByFold[strings.ToLower(l)] = l
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id END,
-	 CASE WHEN e.status IN ('done','failed') THEN e.status WHEN r.data->'revision'->>'status'='running' THEN 'running' ELSE 'queued' END,
-	 CASE WHEN e.status IN ('done','failed') THEN e.verdict WHEN r.data->'revision'->>'status'='running' THEN COALESCE(NULLIF(r.data->'revision'->'progress'->>'phase',''),'running') ELSE 'queued' END,
-	 e.score,e.max_score
-	 FROM judge.contest_batch_entries e
-	 LEFT JOIN judge.submissions s ON s.id=e.submission_id::text AND s.deleted_at IS NULL
-	 LEFT JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
-	 WHERE e.batch_id=$1 ORDER BY lower(e.contestant),e.contestant,e.label`, batchID, includeSubmissionIDs)
+	entries, err := batchStandings(ctx, tx, batchID, includeSubmissionIDs, opts, out.Batch.TotalContestants)
 	if err != nil {
 		return AdminContestBatchDetail{}, err
 	}
 	nameSet := make(map[string]int)
 	var extraLabels []string
 	extraSeen := make(map[string]bool)
-	for rows.Next() {
-		var name string
-		var program AdminContestBatchProgram
-		if err = rows.Scan(&name, &program.Label, &program.SubmissionID, &program.Status, &program.Verdict, &program.Score, &program.MaxScore); err != nil {
-			rows.Close()
-			return AdminContestBatchDetail{}, err
-		}
+	for _, entry := range entries {
+		name := entry.Contestant
+		program := AdminContestBatchProgram{Label: entry.Label, SubmissionID: entry.SubmissionID, Status: entry.Status, Verdict: entry.Verdict, Score: entry.Score, MaxScore: entry.MaxScore}
 		fold := strings.ToLower(program.Label)
 		if canonical, ok := canonicalByFold[fold]; ok {
 			program.Label = canonical
@@ -226,14 +216,9 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 		if !ok {
 			idx = len(out.Contestants)
 			nameSet[name] = idx
-			out.Contestants = append(out.Contestants, AdminContestBatchContestant{Name: name, Programs: []AdminContestBatchProgram{}})
+			out.Contestants = append(out.Contestants, AdminContestBatchContestant{Rank: entry.Rank, Name: name, Programs: []AdminContestBatchProgram{}})
 		}
 		out.Contestants[idx].Programs = append(out.Contestants[idx].Programs, program)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return AdminContestBatchDetail{}, err
 	}
 	if len(extraLabels) > 0 {
 		sort.Strings(extraLabels)
@@ -251,9 +236,9 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 			return progs[a].Label < progs[b].Label
 		})
 	}
-	out.Total = len(out.Contestants)
-	out.Page = 1
-	out.PageSize = max(1, out.Total)
+	out.Total = out.Batch.TotalContestants
+	out.Page = max(1, opts.Page)
+	out.PageSize = ContestBatchPageSize
 	if err = tx.Commit(); err != nil {
 		return AdminContestBatchDetail{}, err
 	}
@@ -262,7 +247,7 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 
 // AdminContestBatchLog returns the global metadata-only audit projection.
 // Callers must authorize admin.submissions.view before calling this method.
-func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, after int64, includeSubmissionIDs bool) (ContestBatchView, error) {
+func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, after int64, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
 	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || after < 0 {
 		return ContestBatchView{}, ErrSubmissionForbidden
 	}
@@ -271,7 +256,7 @@ func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	v, err := loadContestBatchViewAdmin(ctx, tx, batchID, after, includeSubmissionIDs)
+	v, err := loadContestBatchViewScoped(ctx, tx, uuid.Nil, uuid.Nil, batchID, after, false, true, includeSubmissionIDs, opts)
 	if err != nil {
 		return ContestBatchView{}, err
 	}

@@ -85,7 +85,7 @@ func (s *Server) contestBatches(w http.ResponseWriter, r *http.Request) {
 		s.writeContestBatchError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": pageSize})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": pageSize, "maxUploadBytes": contestarchive.MaxZIPBytes})
 }
 
 func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +112,11 @@ func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		after = parsed
 	}
-	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, after, access.Manage)
+	opts, ok := batchReadOptions(w, r, "standings")
+	if !ok {
+		return
+	}
+	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, after, access.Manage, opts)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

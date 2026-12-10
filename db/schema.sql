@@ -516,6 +516,13 @@ CREATE INDEX IF NOT EXISTS contest_batch_entries_batch_cursor ON judge.contest_b
 CREATE INDEX IF NOT EXISTS contest_batch_entries_pending ON judge.contest_batch_entries(batch_id,status);
 CREATE UNIQUE INDEX IF NOT EXISTS contest_batch_entries_submission ON judge.contest_batch_entries(submission_id) WHERE submission_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS contest_batch_entries_active_projection ON judge.contest_batch_entries(batch_id,status,submission_id) WHERE submission_id IS NOT NULL;
+CREATE COLLATION IF NOT EXISTS judge.contestant_name (provider=icu,locale='und-u-kn-true-ks-level1');
+CREATE INDEX IF NOT EXISTS judge_jobs_by_job_id ON judge.jobs(id) INCLUDE(parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS contest_batch_entries_contestant ON judge.contest_batch_entries(batch_id,contestant,label);
+CREATE INDEX IF NOT EXISTS judge_outbox_dispatch_order ON judge.outbox(queue_priority DESC,updated_at,(COALESCE(data->'job'->>'problem_id','')),id)
+ WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL;
+CREATE INDEX IF NOT EXISTS judge_outbox_dispatch_interactive ON judge.outbox(queue_priority DESC,updated_at,(COALESCE(data->'job'->>'problem_id','')),id)
+ WHERE deleted_at IS NULL AND data->>'publishedAt' IS NULL AND data->>'terminatedAt' IS NULL AND (queue_priority > -10 OR data->>'batchId' IS NULL);
 CREATE TABLE IF NOT EXISTS judge.contest_batch_skips (
  batch_id uuid NOT NULL REFERENCES judge.contest_batches(id) ON DELETE RESTRICT,
  path text NOT NULL CHECK(path <> ''),

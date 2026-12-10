@@ -80,7 +80,7 @@ func TestSQLContestBatchTerminationAndSignalReplay(t *testing.T) {
 			now := time.Now().UTC()
 			finishedAt = &now
 		}
-		if _, err = opened.DB.ExecContext(ctx, `INSERT INTO judge.contest_batch_entries(id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status,verdict,score,max_score,submission_id,finished_at) VALUES($1,$2,'Alice',$3,$4,$5,$6,'[]','{}',$7,$8,$9,100,$10,$11)`, uuid.New(), batchID, []string{"A", "B"}[i], item.view.CurrentRevision.JobID, item.view.CurrentRevision.ID, item.view.CurrentRevision.TestdataRevisionID, item.status, map[bool]string{true: "accepted", false: "queued"}[item.status == "done"], map[bool]float64{true: 100, false: 0}[item.status == "done"], item.view.ID, finishedAt); err != nil {
+		if _, err = opened.DB.ExecContext(ctx, `INSERT INTO judge.contest_batch_entries(id,batch_id,contestant,label,job_id,revision_id,testdata_revision_id,expected_case_ids,score_snapshot,status,verdict,score,max_score,submission_id,finished_at) VALUES($1,$2,'Alice',$3,$4,$5,$6,'[]','{}',$7,$8,$9,100,$10,$11)`, uuid.New(), batchID, []string{"A", "B"}[i], item.view.CurrentRevision.JobID, item.view.CurrentRevision.ProblemRevisionID, item.view.CurrentRevision.TestdataRevisionID, item.status, map[bool]string{true: "accepted", false: "queued"}[item.status == "done"], map[bool]float64{true: 100, false: 0}[item.status == "done"], item.view.ID, finishedAt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -94,8 +94,12 @@ func TestSQLContestBatchTerminationAndSignalReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Status != "terminated" || view.TerminatedAt == nil || view.CanTerminate || view.RemainingSolutions != 0 || len(view.Entries) != 2 {
+	if view.Status != "terminated" || view.TerminatedAt == nil || view.CanTerminate || view.RemainingSolutions != 0 || len(view.Entries) != 0 {
 		t.Fatalf("unexpected terminated view: %+v", view)
+	}
+	board, err := service.ContestBatch(ctx, owner, contestID, batchID, 0, false, BatchReadOptions{View: "standings"})
+	if err != nil || len(board.Entries) != 2 {
+		t.Fatalf("terminated standings: %+v, %v", board, err)
 	}
 	var finishedRaw, queuedRaw []byte
 	if err = opened.DB.QueryRowContext(ctx, `SELECT data->'revision' FROM judge.revisions WHERE id=$1`, finished.CurrentRevision.ID.String()).Scan(&finishedRaw); err != nil {

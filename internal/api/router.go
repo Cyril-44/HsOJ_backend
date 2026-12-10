@@ -2182,8 +2182,8 @@ func (s *Server) ConsumeJudgeResults(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *Server) handleJudgeProgress(_ context.Context, version string, event judge.JobProgress) error {
-	err := s.judgeService.ApplyProgress(version, event)
+func (s *Server) handleJudgeProgress(ctx context.Context, updates []judge.ProgressUpdate) error {
+	err := s.judgeService.ApplyProgressBatch(ctx, updates)
 	if errors.Is(err, judge.ErrSubmissionNotFound) || errors.Is(err, judge.ErrInvalidSubmission) {
 		return nil
 	}
@@ -2558,9 +2558,7 @@ func (s *Server) dispatchJudgeJobs(ctx context.Context) {
 		}); err != nil && ctx.Err() == nil {
 			slog.Error("contest batch termination dispatch failed", "error", err)
 		}
-		if err := s.judgeService.DispatchJobs(ctx, func(ctx context.Context, jobs []judge.Job) error {
-			return judge.PublishJobs(ctx, s.redis, s.cfg.JudgeJobsStream, jobs)
-		}); err != nil && ctx.Err() == nil {
+		if err := s.judgeService.DispatchReadyJobs(ctx, s.redis, s.cfg.JudgeJobsStream); err != nil && ctx.Err() == nil {
 			slog.Error("judge dispatch failed", "error", err)
 		}
 		select {

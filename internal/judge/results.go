@@ -15,7 +15,13 @@ import (
 const DefaultDeadStream = "oj:judge:dead"
 
 type ResultHandler func(context.Context, JobResult) error
-type ProgressHandler func(context.Context, string, JobProgress) error
+type ProgressUpdate struct {
+	Version string
+	Event   JobProgress
+}
+
+// Updates in a group belong to the same job and follow Redis stream order.
+type ProgressHandler func(context.Context, []ProgressUpdate) error
 
 func ensureGroup(ctx context.Context, client *redis.Client, stream, group string) error {
 	err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err()
@@ -55,74 +61,106 @@ func ConsumeResults(ctx context.Context, client *redis.Client, stream, group, co
 		return err
 	}
 	deadLetter := redisDeadLetter(client, stream)
-	// Replay this consumer's unacknowledged deliveries after a restart/failure.
-	cursor := "0"
-	for {
-		// Results contain full captures: do not prefetch a hundred large jobs.
-		items, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{
-			Group: group, Consumer: consumer, Streams: []string{stream, cursor}, Count: 1, Block: time.Second,
-		}).Result()
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err == redis.Nil {
-				cursor = ">"
-				continue
-			}
-			return err
+	// Read terminal messages individually to bound memory. Progress is small
+	// (at most 4 KiB per message) and may share a durable write per job.
+	const maxUpdates = 64
+	var buffered []ProgressUpdate
+	var flushAt time.Time
+	flush := func() error {
+		if len(buffered) == 0 {
+			return nil
 		}
-		if cursor != ">" && (len(items) == 0 || len(items[0].Messages) == 0) {
-			cursor = ">"
-			continue
+		byJob := make(map[string][]ProgressUpdate)
+		var order []string
+		for _, u := range buffered {
+			if _, exists := byJob[u.Event.JobID]; !exists {
+				order = append(order, u.Event.JobID)
+			}
+			byJob[u.Event.JobID] = append(byJob[u.Event.JobID], u)
 		}
-		for _, batch := range items {
-			for _, message := range batch.Messages {
-				var deliveryErr error
-				var err error
-				if message.Values["message_type"] == MessageTypeJobProgress {
-					var event JobProgress
-					event, err = DecodeProgress(message.Values)
-					if err == nil && progress != nil {
-						deliveryErr = progress(ctx, message.ID, event)
-					}
-				} else {
-					var result JobResult
-					result, err = DecodeResult(message.Values)
-					if err == nil {
-						deliveryErr = handler(ctx, result)
-					}
-				}
-				if err != nil {
-					// Dead-letter the raw payload, ACK, keep consuming.
-					payload, _ := message.Values["payload"].(string)
-					slog.Error("judge result decode failed; dead-lettering",
-						"messageId", message.ID, "error", err)
-					if err := deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, err), payload); err != nil {
-						return err
-					}
-					if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
-						return err
-					}
-					continue
-				}
-				if deliveryErr != nil {
-					if errors.Is(deliveryErr, ErrInvalidArtifactReference) {
-						payload, _ := message.Values["payload"].(string)
-						if err := deadLetter(ctx, fmt.Errorf("result %s: %w", message.ID, deliveryErr), payload); err != nil {
-							return err
-						}
-						if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
-							return err
-						}
-						continue
-					}
-					return deliveryErr
-				}
-				if err := client.XAck(ctx, stream, group, message.ID).Err(); err != nil {
+		for _, jobID := range order {
+			updates := byJob[jobID]
+			if progress != nil {
+				if err := progress(ctx, updates); err != nil {
 					return err
 				}
 			}
+			ids := make([]string, len(updates))
+			for i, u := range updates {
+				ids[i] = u.Version
+			}
+			if err := client.XAck(ctx, stream, group, ids...).Err(); err != nil {
+				return err
+			}
+		}
+		buffered = buffered[:0]
+		return nil
+	}
+	// Replay pending deliveries before accepting new ones. Advance this cursor
+	// even while buffering so an unacknowledged message is not read twice.
+	cursor := "0"
+	for {
+		block := time.Second
+		if len(buffered) > 0 {
+			block = -1
+		}
+		items, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group: group, Consumer: consumer, Streams: []string{stream, cursor}, Count: 1, Block: block,
+		}).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return err
+		}
+		if len(items) == 0 || len(items[0].Messages) == 0 {
+			if err := flush(); err != nil {
+				return err
+			}
+			cursor = ">"
+			continue
+		}
+		msg := items[0].Messages[0]
+		if cursor != ">" {
+			cursor = msg.ID
+		}
+		if msg.Values["message_type"] == MessageTypeJobProgress {
+			var event JobProgress
+			event, err = DecodeProgress(msg.Values)
+			if err == nil {
+				if len(buffered) == 0 {
+					flushAt = time.Now().Add(40 * time.Millisecond)
+				}
+				buffered = append(buffered, ProgressUpdate{Version: msg.ID, Event: event})
+				if len(buffered) >= maxUpdates || time.Now().After(flushAt) {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		} else {
+			if err := flush(); err != nil {
+				return err
+			}
+			var result JobResult
+			result, err = DecodeResult(msg.Values)
+			if err == nil {
+				err = handler(ctx, result)
+				if err != nil && !errors.Is(err, ErrInvalidArtifactReference) {
+					return err
+				}
+			}
+		}
+		if err != nil {
+			if flushErr := flush(); flushErr != nil {
+				return flushErr
+			}
+			payload, _ := msg.Values["payload"].(string)
+			slog.Error("invalid judge delivery", "messageId", msg.ID, "error", err)
+			if err := deadLetter(ctx, fmt.Errorf("result %s: %w", msg.ID, err), payload); err != nil {
+				return err
+			}
+		}
+		if err := client.XAck(ctx, stream, group, msg.ID).Err(); err != nil {
+			return err
 		}
 	}
 }

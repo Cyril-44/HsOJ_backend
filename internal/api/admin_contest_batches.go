@@ -52,7 +52,15 @@ func (s *Server) adminContestBatch(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
 		return
 	}
-	view, err := s.judgeService.AdminContestBatch(r.Context(), actor.ID, batchID, s.auth.IsAdmin(actor.ID))
+	opts, ok := batchReadOptions(w, r, "standings")
+	if !ok {
+		return
+	}
+	if opts.View != "standings" {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "this endpoint returns standings", nil)
+		return
+	}
+	view, err := s.judgeService.AdminContestBatch(r.Context(), actor.ID, batchID, s.auth.IsAdmin(actor.ID), opts)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return
@@ -75,7 +83,11 @@ func (s *Server) adminContestBatchLog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor.ID, batchID, after, s.auth.IsAdmin(actor.ID))
+	opts, ok := batchReadOptions(w, r, "results")
+	if !ok {
+		return
+	}
+	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor.ID, batchID, after, s.auth.IsAdmin(actor.ID), opts)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

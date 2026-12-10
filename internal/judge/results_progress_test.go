@@ -66,7 +66,7 @@ func TestResultConsumerRecoversPendingProgressBeforeNewMessages(t *testing.T) {
 	publish(MessageTypeJobProgress, progress)
 	unavailable := errors.New("database temporarily unavailable")
 	resultHandler := func(context.Context, JobResult) error { return nil }
-	err := ConsumeResults(ctx, client, "results", "api", "api-1", resultHandler, func(context.Context, string, JobProgress) error { return unavailable })
+	err := ConsumeResults(ctx, client, "results", "api", "api-1", resultHandler, func(context.Context, []ProgressUpdate) error { return unavailable })
 	if !errors.Is(err, unavailable) {
 		t.Fatalf("handler failure was not retained: %v", err)
 	}
@@ -83,8 +83,8 @@ func TestResultConsumerRecoversPendingProgressBeforeNewMessages(t *testing.T) {
 			t.Fatal("terminal result changed")
 		}
 		return stop
-	}, func(_ context.Context, version string, event JobProgress) error {
-		if event.Phase != ProgressCompiling || version == "" {
+	}, func(_ context.Context, updates []ProgressUpdate) error {
+		if len(updates) != 1 || updates[0].Event.Phase != ProgressCompiling || updates[0].Version == "" {
 			t.Fatal("pending progress lost its identity")
 		}
 		sequence = append(sequence, "progress")
@@ -99,5 +99,48 @@ func TestResultConsumerRecoversPendingProgressBeforeNewMessages(t *testing.T) {
 	}
 	if count, err := client.XLen(ctx, DefaultDeadStream).Result(); err != nil || count != 0 {
 		t.Fatal("valid progress was dead-lettered")
+	}
+}
+
+func TestResultConsumerGroupsInterleavedProgressBeforeTerminal(t *testing.T) {
+	client := isolatedRedis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := 0; i < 12; i++ {
+		p := JobProgress{JobID: []string{"one", "two"}[i%2], RunID: "run", Attempt: 1, Phase: ProgressCompiled}
+		raw, _ := json.Marshal(p)
+		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"schema_version": SchemaVersion, "message_type": MessageTypeJobProgress, "payload": string(raw)}}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, _ := json.Marshal(JobResult{JobID: "one", RunID: "run", Attempt: 1, Verdict: "compile_error", Message: "fixture"})
+	if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(raw)}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("end fixture")
+	last := map[string]string{}
+	counts := map[string]int{}
+	err := ConsumeResults(ctx, client, "updates", "api", "fixture", func(context.Context, JobResult) error {
+		if counts["one"] != 6 || counts["two"] != 6 {
+			t.Fatalf("terminal passed progress: %v", counts)
+		}
+		return stop
+	}, func(_ context.Context, updates []ProgressUpdate) error {
+		job := updates[0].Event.JobID
+		for _, u := range updates {
+			if u.Event.JobID != job || !newerProgress(u.Version, last[job]) {
+				t.Fatal("progress order or identity changed")
+			}
+			last[job] = u.Version
+			counts[job]++
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	pending, err := client.XPending(ctx, "updates", "api").Result()
+	if err != nil || pending.Count != 1 {
+		t.Fatalf("uncommitted terminal missing from pending: %v %v", pending, err)
 	}
 }

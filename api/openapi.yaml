@@ -194,6 +194,9 @@ paths:
       security: [{bearerAuth: []}]
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: page, in: query, description: Standings page of 50 contestants, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: sort, in: query, description: 'rank, contestant, total or problem:<contest label>', schema: {type: string, default: rank}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
       responses:
         "200": {description: Grouped batch detail, content: {application/json: {schema: {$ref: '#/components/schemas/AdminContestBatchDetailEnvelope'}}}}
         "403": {description: Active platform administrator or moderator with `admin.submissions.view` required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -210,6 +213,10 @@ paths:
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
         - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: view, in: query, description: 'Each log stream has its own cursor. Standings include only the requested page.', schema: {type: string, enum: [standings, results, skipped, summary], default: results}}
+        - {name: page, in: query, description: Standings page of 50 contestants, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: sort, in: query, description: 'rank, contestant, total or problem:<contest label>', schema: {type: string, default: rank}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
       responses:
         "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
         "403": {description: Active platform administrator or moderator with `admin.submissions.view` required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -3321,6 +3328,10 @@ paths:
       security: [{bearerAuth: []}]
       parameters:
         - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: view, in: query, description: 'Each log stream has its own cursor. Standings include only the requested page.', schema: {type: string, enum: [standings, results, skipped, summary], default: standings}}
+        - {name: page, in: query, description: Standings page of 50 contestants, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: sort, in: query, description: 'rank, contestant, total or problem:<contest label>', schema: {type: string, default: rank}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
       responses:
         "200": {description: Batch status and bounded logs, content: {application/json: {schema: {$ref: '#/components/schemas/ContestBatchEnvelope'}}}}
         "403": {description: Current batch-test access or contest management permission required, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}}}
@@ -12313,6 +12324,10 @@ components:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
         name: {type: string}
+        ownerName: {type: string}
+        contestTitle: {type: string}
+        canTerminate: {type: boolean}
+        terminatedAt: {type: string, format: date-time}
         createdAt: {type: string, format: date-time}
         totalContestants: {type: integer, minimum: 0}
         remainingContestants: {type: integer, minimum: 0}
@@ -12355,11 +12370,12 @@ components:
               startedAt: {type: string, format: date-time, nullable: true}
         entries:
           type: array
-          description: "Per-contestant scoreboard projection; child submission identifiers are included for authorized contest batch viewers."
+          description: Entries for up to 50 contestants. Rank is based on the entire batch.
           items:
             type: object
             required: [contestant, label, status, verdict, score, maxScore]
             properties:
+              rank: {type: integer, minimum: 1}
               contestant: {type: string}
               label: {type: string}
               submissionId: {type: string, format: uuid}
@@ -12399,8 +12415,9 @@ components:
       properties:
         data:
           type: object
-          required: [items, total, page, pageSize]
+          required: [items, total, page, pageSize, maxUploadBytes]
           properties:
+            maxUploadBytes: {type: integer, format: int64, minimum: 1}
             items: {type: array, items: {$ref: '#/components/schemas/ContestBatchListItem'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
@@ -12456,8 +12473,9 @@ components:
         maxScore: {type: number}
     AdminContestBatchContestant:
       type: object
-      required: [name, programs]
+      required: [rank, name, programs]
       properties:
+        rank: {type: integer, minimum: 1}
         name: {type: string}
         programs: {type: array, items: {$ref: '#/components/schemas/AdminContestBatchProgram'}}
     AdminContestBatchDetailEnvelope:

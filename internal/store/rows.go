@@ -44,6 +44,16 @@ func tableName(table string) string {
 }
 func rowKey(r Row) string { return r.Table + "\x00" + r.Parent + "\x00" + r.ID }
 
+// LockWrites joins the same write ordering as BeginUnit after a transaction
+// has staged exclusively new rows. It must be taken before rechecking rights
+// and publishing those rows.
+func LockWrites(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, writeLockID)
+	return err
+}
+
+const writeLockID int64 = 742103
+
 func BeginUnit(db *sql.DB, ctx context.Context, write bool, actor uuid.UUID, action, reason string) (*Unit, error) {
 	isolation := sql.LevelRepeatableRead
 	if write {
@@ -59,7 +69,7 @@ func BeginUnit(db *sql.DB, ctx context.Context, write bool, actor uuid.UUID, act
 		}
 		locked := !write
 		if write {
-			if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(742103)`).Scan(&locked); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, writeLockID).Scan(&locked); err != nil {
 				tx.Rollback()
 				return nil, err
 			}
@@ -80,7 +90,16 @@ func BeginUnit(db *sql.DB, ctx context.Context, write bool, actor uuid.UUID, act
 // Load scopes an aggregate by its parent or ID. Empty scope is a table query
 // for directories; callers do not load unrelated entity histories.
 func (u *Unit) Load(table string, scope string) ([]Row, error) {
-	rows, err := u.Tx.QueryContext(u.ctx, `SELECT parent_id,id,data FROM `+tableName(table)+` WHERE deleted_at IS NULL AND ($1='' OR parent_id=$1 OR id=$1) ORDER BY parent_id,id`, scope)
+	return u.loadRows(table, "($1='' OR parent_id=$1 OR id=$1)", scope)
+}
+
+// LoadChildren uses the parent portion of the aggregate primary key.
+func (u *Unit) LoadChildren(table, parent string) ([]Row, error) {
+	return u.loadRows(table, "parent_id=$1", parent)
+}
+
+func (u *Unit) loadRows(table, predicate, scope string) ([]Row, error) {
+	rows, err := u.Tx.QueryContext(u.ctx, `SELECT parent_id,id,data FROM `+tableName(table)+` WHERE deleted_at IS NULL AND `+predicate+` ORDER BY parent_id,id`, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +185,30 @@ func (u *Unit) SaveWithinTransaction(rows []Row) error {
 			continue
 		}
 		if _, err := u.Tx.ExecContext(u.ctx, `UPDATE `+tableName(r.Table)+` SET deleted_at=now(),updated_at=now() WHERE parent_id=$1 AND id=$2`, r.Parent, r.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InsertNewRows appends new rows in a caller-owned transaction. A duplicate
+// key aborts the transaction; callers retry from the durable batch state.
+func InsertNewRows(ctx context.Context, tx *sql.Tx, rows []Row) error {
+	type columns struct{ parents, ids, data []string }
+	tables := make(map[string]*columns)
+	for _, r := range rows {
+		c := tables[r.Table]
+		if c == nil {
+			c = &columns{}
+			tables[r.Table] = c
+		}
+		c.parents = append(c.parents, r.Parent)
+		c.ids = append(c.ids, r.ID)
+		c.data = append(c.data, string(r.Raw))
+	}
+	for name, c := range tables {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+tableName(name)+` (parent_id,id,data)
+		SELECT parent,id,value::jsonb FROM unnest($1::text[],$2::text[],$3::text[]) v(parent,id,value)`, c.parents, c.ids, c.data); err != nil {
 			return err
 		}
 	}
