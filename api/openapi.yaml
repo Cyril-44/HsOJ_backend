@@ -208,13 +208,14 @@ paths:
   /admin/submissions/batches/{batchId}/log:
     get:
       summary: Read contest test batch logs
-      description: Available to platform administrators and active moderators with `admin.submissions.view`. Uses the same bounded cursor log projection as the owner batch view. Child submission IDs are included only for platform administrators.
+      description: Available to platform administrators and active moderators with `admin.submissions.view`. Uses the same paginated log as the contest view. Child submission IDs are included only for platform administrators.
       security: [{bearerAuth: []}]
       parameters:
         - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
-        - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
-        - {name: view, in: query, description: 'Each log stream has its own cursor. Standings include only the requested page.', schema: {type: string, enum: [standings, results, skipped, summary], default: results}}
-        - {name: page, in: query, description: Standings page of 50 contestants, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: view, in: query, description: 'Logs contain finished programs and skipped files in descending event order.', schema: {type: string, enum: [standings, logs, summary], default: logs}}
+        - {name: pageSize, in: query, description: Records per log page, schema: {type: integer, enum: [20, 50, 100, 200], default: 20}}
+        - {name: snapshot, in: query, description: Upper event number returned by logPage. Supply it when browsing older pages., schema: {type: integer, format: int64, minimum: 0}}
+        - {name: page, in: query, description: One-based page number, schema: {type: integer, minimum: 1, default: 1}}
         - {name: sort, in: query, description: 'rank, contestant, total or problem:<contest label>', schema: {type: string, default: rank}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
       responses:
@@ -3324,12 +3325,13 @@ paths:
       - {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
     get:
       summary: Read a contest source batch
-      description: Polls the caller's batch, or any batch in the contest for a manager, after rechecking current contest access. `after` is a log cursor.
+      description: Polls the caller's batch, or any batch in the contest for a manager, after rechecking current contest access.
       security: [{bearerAuth: []}]
       parameters:
-        - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
-        - {name: view, in: query, description: 'Each log stream has its own cursor. Standings include only the requested page.', schema: {type: string, enum: [standings, results, skipped, summary], default: standings}}
-        - {name: page, in: query, description: Standings page of 50 contestants, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: view, in: query, description: 'Logs contain finished programs and skipped files in descending event order.', schema: {type: string, enum: [standings, logs, summary], default: standings}}
+        - {name: pageSize, in: query, description: Records per log page, schema: {type: integer, enum: [20, 50, 100, 200], default: 20}}
+        - {name: snapshot, in: query, description: Upper event number returned by logPage. Supply it when browsing older pages., schema: {type: integer, format: int64, minimum: 0}}
+        - {name: page, in: query, description: One-based page number, schema: {type: integer, minimum: 1, default: 1}}
         - {name: sort, in: query, description: 'rank, contestant, total or problem:<contest label>', schema: {type: string, default: rank}}
         - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
       responses:
@@ -12308,7 +12310,7 @@ components:
       properties:
         cursor: {type: integer, format: int64, minimum: 1}
         kind: {type: string, enum: [result, skipped]}
-        submissionId: {type: string, format: uuid, description: Present only on administrator result log rows when the canonical submission is not deleted.}
+        submissionId: {type: string, format: uuid, description: Available to authorized contest batch viewers and platform administrators for an existing child submission.}
         path: {type: string, description: Present for skipped files.}
         reason: {type: string, enum: [unsupported_file, source_too_large, unmatched_problem, invalid_layout, invalid_contestant, duplicate_source, ambiguous_contestant], description: Present for skipped files.}
         contestant: {type: string, description: Present for result rows.}
@@ -12316,10 +12318,10 @@ components:
         verdict: {type: string, description: Present for result rows.}
         score: {type: number, description: Present for result rows.}
         maxScore: {type: number, description: Present for result rows.}
-        finishedAt: {type: string, format: date-time, nullable: true, description: Present for result rows.}
+        finishedAt: {type: string, format: date-time, nullable: true, description: Time the result or skip was recorded.}
     ContestBatchView:
       type: object
-      required: [id, contestId, name, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, nextCursor, hasMore, problemLabels, activePrograms]
+      required: [id, contestId, name, createdAt, totalContestants, remainingContestants, totalSolutions, remainingSolutions, totalProblems, skippedCount, remainingProblems, status, logs, problemLabels, activePrograms]
       properties:
         id: {type: string, format: uuid}
         contestId: {type: string, format: uuid}
@@ -12341,8 +12343,15 @@ components:
           allOf:
             - {$ref: '#/components/schemas/ContestBatchPreparation'}
         logs: {type: array, items: {$ref: '#/components/schemas/ContestBatchLog'}}
-        nextCursor: {type: integer, format: int64, minimum: 0}
-        hasMore: {type: boolean}
+        logPage:
+          type: object
+          description: Present on the logs view. Live programs are separate from the numbered log rows.
+          required: [page, pageSize, total, snapshot]
+          properties:
+            page: {type: integer, minimum: 1}
+            pageSize: {type: integer, enum: [20, 50, 100, 200]}
+            total: {type: integer, minimum: 0}
+            snapshot: {type: integer, format: int64, minimum: 0}
         problemLabels: {type: array, items: {type: string}}
         problemProgress:
           type: array

@@ -31,7 +31,6 @@ const (
 	contestBatchActiveGlobal   = 10
 	contestBatchQueuedPerOwner = 20
 	contestBatchQueuedGlobal   = 100
-	contestBatchLogLimit       = 100
 )
 
 type ContestBatchSource struct {
@@ -75,8 +74,7 @@ type ContestBatchView struct {
 	Status               string                        `json:"status"`
 	Preparation          *ContestBatchPreparation      `json:"preparation,omitempty"`
 	Logs                 []ContestBatchLog             `json:"logs"`
-	NextCursor           int64                         `json:"nextCursor"`
-	HasMore              bool                          `json:"hasMore"`
+	LogPage              *ContestBatchLogPage          `json:"logPage,omitempty"`
 	ProblemLabels        []string                      `json:"problemLabels"`
 	ProblemProgress      []ContestBatchProblemProgress `json:"problemProgress"`
 	ActivePrograms       []ContestBatchActiveProgram   `json:"activePrograms"`
@@ -593,7 +591,7 @@ func (s *Service) RenameContestBatch(ctx context.Context, actor, contestID, batc
 	if rows == 0 {
 		return ContestBatchView{}, ErrSubmissionNotFound
 	}
-	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, 0, manage)
+	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -662,7 +660,7 @@ WHERE e.batch_id=$1 AND e.status IN ('queued','running')
 			return ContestBatchView{}, err
 		}
 	}
-	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, 0, manage)
+	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -672,8 +670,8 @@ WHERE e.batch_id=$1 AND e.status IN ('queued','running')
 	return view, nil
 }
 
-func (s *Service) ContestBatch(ctx context.Context, actor, contestID, batchID uuid.UUID, after int64, manage bool, opts BatchReadOptions) (ContestBatchView, error) {
-	if s.db == nil || actor == uuid.Nil || after < 0 {
+func (s *Service) ContestBatch(ctx context.Context, actor, contestID, batchID uuid.UUID, manage bool, opts BatchReadOptions) (ContestBatchView, error) {
+	if s.db == nil || actor == uuid.Nil {
 		return ContestBatchView{}, ErrInvalidSubmission
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -681,7 +679,7 @@ func (s *Service) ContestBatch(ctx context.Context, actor, contestID, batchID uu
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	view, err := loadContestBatchViewScoped(ctx, tx, actor, contestID, batchID, after, manage, false, true, opts)
+	view, err := loadContestBatchViewScoped(ctx, tx, actor, contestID, batchID, manage, false, true, opts)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -696,11 +694,11 @@ type contestBatchQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage bool) (ContestBatchView, error) {
-	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, after, manage, false, true, BatchReadOptions{View: "summary"})
+func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage bool) (ContestBatchView, error) {
+	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, manage, false, true, BatchReadOptions{View: "summary"})
 }
 
-func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, after int64, manage, globalScope, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
+func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage, globalScope, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
 	var v ContestBatchView
 	var labelsRaw, preparationRaw []byte
 	var ownerID uuid.UUID
@@ -803,7 +801,7 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 	}
 
 	v.ActivePrograms = []ContestBatchActiveProgram{}
-	if opts.View != "skipped" && (v.Status == "running" || v.Status == "queued") {
+	if (opts.View != "logs" || opts.Page == 1) && (v.Status == "running" || v.Status == "queued") {
 		active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id::text END,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0),r.updated_at FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.parent_id='' AND s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT $3`, batchID, includeSubmissionIDs, 500)
 		if err != nil {
 			return ContestBatchView{}, err
@@ -852,59 +850,13 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 
 	v.Entries = []ContestBatchEntryResult{}
 	v.Logs = []ContestBatchLog{}
-	v.NextCursor = after
 	switch opts.View {
 	case "standings", "":
 		v.Entries, err = batchStandings(ctx, db, batchID, includeSubmissionIDs, opts, v.TotalContestants)
-		return v, err
-	case "summary":
-		return v, nil
+	case "logs":
+		v.Logs, v.LogPage, err = batchLogPage(ctx, db, batchID, opts, includeSubmissionIDs)
 	}
-	query := `SELECT e.cursor,'result','','',e.contestant,e.label,e.verdict,e.score,e.max_score,e.finished_at,
-			s.id
-		FROM judge.contest_batch_entries e LEFT JOIN judge.submissions s ON $4 AND s.parent_id='' AND s.id=e.submission_id::text AND s.deleted_at IS NULL
-		WHERE e.batch_id=$1 AND e.cursor>$2 ORDER BY e.cursor LIMIT $3`
-	if opts.View == "skipped" {
-		query = `SELECT cursor,'skipped',path,reason,'','','skipped',0,0,finished_at,NULL::uuid
-			FROM judge.contest_batch_skips WHERE batch_id=$1 AND cursor>$2 ORDER BY cursor LIMIT $3`
-	}
-	args := []any{batchID, after, contestBatchLogLimit + 1}
-	if opts.View != "skipped" {
-		args = append(args, includeSubmissionIDs)
-	}
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return ContestBatchView{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var log ContestBatchLog
-		var submissionID sql.NullString
-		if err := rows.Scan(&log.Cursor, &log.Kind, &log.Path, &log.Reason, &log.Contestant, &log.Label, &log.Verdict, &log.Score, &log.MaxScore, &log.FinishedAt, &submissionID); err != nil {
-			return ContestBatchView{}, err
-		}
-		if includeSubmissionIDs && submissionID.Valid {
-			id, err := uuid.Parse(submissionID.String)
-			if err != nil {
-				return ContestBatchView{}, err
-			}
-			log.SubmissionID = &id
-		}
-		v.Logs = append(v.Logs, log)
-	}
-	if err := rows.Err(); err != nil {
-		return ContestBatchView{}, err
-	}
-	if len(v.Logs) > contestBatchLogLimit {
-		v.HasMore = true
-		v.Logs = v.Logs[:contestBatchLogLimit]
-	}
-	if len(v.Logs) > 0 {
-		v.NextCursor = v.Logs[len(v.Logs)-1].Cursor
-	} else {
-		v.NextCursor = after
-	}
-	return v, nil
+	return v, err
 }
 
 // ContestBatchEntriesAll reads the full per-contestant matrix for a single
@@ -1085,7 +1037,7 @@ func (s *Service) ContestBatchEntriesAll(ctx context.Context, actor, contestID, 
 		return ContestBatchView{}, nil, err
 	}
 	defer tx.Rollback()
-	view, err := loadContestBatchView(ctx, tx, actor, contestID, batchID, 0, manage)
+	view, err := loadContestBatchView(ctx, tx, actor, contestID, batchID, manage)
 	if err != nil {
 		return ContestBatchView{}, nil, err
 	}

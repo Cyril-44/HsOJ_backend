@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -75,19 +74,11 @@ func (s *Server) adminContestBatchLog(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid batch id", nil)
 		return
 	}
-	after := int64(0)
-	if raw := r.URL.Query().Get("after"); raw != "" {
-		after, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || after < 0 {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "after must be a non-negative cursor", nil)
-			return
-		}
-	}
-	opts, ok := batchReadOptions(w, r, "results")
+	opts, ok := batchReadOptions(w, r, "logs")
 	if !ok {
 		return
 	}
-	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor.ID, batchID, after, s.auth.IsAdmin(actor.ID), opts)
+	view, err := s.judgeService.AdminContestBatchLog(r.Context(), actor.ID, batchID, s.auth.IsAdmin(actor.ID), opts)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return

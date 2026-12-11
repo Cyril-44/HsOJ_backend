@@ -73,12 +73,20 @@ a remaining provider limit is recorded as `import_rate_limited`.
 The batch view reports total and remaining contestants, source solutions, skipped
 file count, ordered problem labels (preserving the contest's configured casing and
 order), per-problem judging progress, redacted active-program progress, and a
-redacted per-contestant scoreboard projection. Completed
-solutions and skipped files appear in one cursor-ordered log. Result rows contain
-contestant, label, verdict, score, maximum score, and finish time; skipped rows
-contain `kind: skipped`, path, and reason. Poll the batch detail endpoint with its
-`after` cursor to fetch subsequent log entries (100 per page). The batch list is
-paginated (20 by default, up to 100 per page) in stable newest-first order.
+redacted per-contestant scoreboard projection.
+
+Request `view=logs&page=1&pageSize=20` on the contest batch detail or admin batch
+log endpoint. Results and skipped files share one newest-first sequence. A result
+includes the contestant, problem label, verdict, score and completion time. A
+skipped file includes its path, reason and timestamp. Choose 20 (default), 50,
+100 or 200 rows per page. Poll page one during judging. When opening another
+page, pass the first response’s `logPage.snapshot` so that incoming records
+leave previously numbered pages stable. Return to page one without `snapshot`
+to see the newest records. Active program progress is returned separately on
+the live page and does not count towards its page size.
+
+The batch list is paginated (20 by default, up to 100 per page) in stable
+newest-first order.
 Users with effective batch-test access see their own runs; contest managers see
 every run in that contest, with the owner's display name shown on each list
 item. Managers can inspect runs even when a batch-test deny prevents them from

@@ -97,7 +97,7 @@ func TestSQLContestBatchTerminationAndSignalReplay(t *testing.T) {
 	if view.Status != "terminated" || view.TerminatedAt == nil || view.CanTerminate || view.RemainingSolutions != 0 || len(view.Entries) != 0 {
 		t.Fatalf("unexpected terminated view: %+v", view)
 	}
-	board, err := service.ContestBatch(ctx, owner, contestID, batchID, 0, false, BatchReadOptions{View: "standings"})
+	board, err := service.ContestBatch(ctx, owner, contestID, batchID, false, BatchReadOptions{View: "standings"})
 	if err != nil || len(board.Entries) != 2 {
 		t.Fatalf("terminated standings: %+v, %v", board, err)
 	}

@@ -10,10 +10,12 @@ import (
 const ContestBatchPageSize = 50
 
 type BatchReadOptions struct {
-	View string
-	Page int
-	Sort string
-	Desc bool
+	View     string
+	Page     int
+	PageSize int
+	Snapshot *int64
+	Sort     string
+	Desc     bool
 }
 
 // Rank uses every contestant's total regardless of the selected sort column.

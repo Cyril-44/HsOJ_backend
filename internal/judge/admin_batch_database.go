@@ -247,8 +247,8 @@ func (s *Service) AdminContestBatch(ctx context.Context, actor, batchID uuid.UUI
 
 // AdminContestBatchLog returns the global metadata-only audit projection.
 // Callers must authorize admin.submissions.view before calling this method.
-func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, after int64, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
-	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil || after < 0 {
+func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.UUID, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
+	if s.db == nil || actor == uuid.Nil || batchID == uuid.Nil {
 		return ContestBatchView{}, ErrSubmissionForbidden
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -256,7 +256,7 @@ func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	v, err := loadContestBatchViewScoped(ctx, tx, uuid.Nil, uuid.Nil, batchID, after, false, true, includeSubmissionIDs, opts)
+	v, err := loadContestBatchViewScoped(ctx, tx, uuid.Nil, uuid.Nil, batchID, false, true, includeSubmissionIDs, opts)
 	if err != nil {
 		return ContestBatchView{}, err
 	}

@@ -24,7 +24,25 @@ func batchReadOptions(w http.ResponseWriter, r *http.Request, defaultView string
 		opts.Page = page
 	}
 	switch opts.View {
-	case "standings", "results", "skipped", "summary":
+	case "logs":
+		opts.PageSize = judge.DefaultBatchLogPageSize
+		if q.Has("pageSize") {
+			size, e := strconv.Atoi(q.Get("pageSize"))
+			if e != nil || (size != 20 && size != 50 && size != 100 && size != 200) {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "pageSize must be 20, 50, 100 or 200", nil)
+				return opts, false
+			}
+			opts.PageSize = size
+		}
+		if q.Has("snapshot") {
+			n, e := strconv.ParseInt(q.Get("snapshot"), 10, 64)
+			if e != nil || n < 0 {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid log snapshot", nil)
+				return opts, false
+			}
+			opts.Snapshot = &n
+		}
+	case "standings", "summary":
 	default:
 		httpx.Fail(w, r, 400, "invalid_input", "invalid batch view", nil)
 		return opts, false

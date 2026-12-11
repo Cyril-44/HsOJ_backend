@@ -9,7 +9,6 @@ import (
 	"mime"
 	"net/http"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
@@ -103,20 +102,11 @@ func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
 		s.writeContestBatchAccessError(w, r, err)
 		return
 	}
-	after := int64(0)
-	if raw := r.URL.Query().Get("after"); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "after must be a non-negative cursor", nil)
-			return
-		}
-		after = parsed
-	}
 	opts, ok := batchReadOptions(w, r, "standings")
 	if !ok {
 		return
 	}
-	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, after, access.Manage, opts)
+	view, err := s.judgeService.ContestBatch(r.Context(), actor.ID, contestID, batchID, access.Manage, opts)
 	if err != nil {
 		s.writeContestBatchError(w, r, err)
 		return
