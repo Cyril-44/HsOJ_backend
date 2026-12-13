@@ -14,14 +14,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
+	"hsoj/internal/platform/config"
 )
 
-const MaxContestBatchInputBytes int64 = 33 << 20
+var defaultBatchInputBytes = config.DefaultContestBatchConfig().MultipartLimitBytes()
 
 // StoreContestBatchInput writes private request bytes as an immutable object
 // and registers them only after the complete stream has been validated.
 func (s *Service) StoreContestBatchInput(ctx context.Context, actor uuid.UUID, contentType string, body io.Reader, size int64) (uuid.UUID, error) {
-	if actor == uuid.Nil || body == nil || size < -1 || size > MaxContestBatchInputBytes || ctx.Err() != nil {
+	maxBytes := s.maxBatchInputBytes()
+	if actor == uuid.Nil || body == nil || size < -1 || size > maxBytes || ctx.Err() != nil {
 		return uuid.Nil, ErrInvalid
 	}
 	contentType, err := safeBatchContentType(contentType)
@@ -31,7 +33,7 @@ func (s *Service) StoreContestBatchInput(ctx context.Context, actor uuid.UUID, c
 	id := uuid.New()
 	key := id.String()
 	hash := sha256.New()
-	limited := &batchInputReader{ctx: ctx, source: body, hash: hash}
+	limited := &batchInputReader{ctx: ctx, source: body, hash: hash, maxBytes: maxBytes}
 	var memory []byte
 	if s.client == nil {
 		if s.db != nil {
@@ -54,7 +56,7 @@ func (s *Service) StoreContestBatchInput(ctx context.Context, actor uuid.UUID, c
 		}
 		return uuid.Nil, err
 	}
-	if size >= 0 && limited.count != size || limited.count > MaxContestBatchInputBytes {
+	if size >= 0 && limited.count != size || limited.count > maxBytes {
 		return uuid.Nil, ErrInvalid
 	}
 	if ctx.Err() != nil {
@@ -100,7 +102,7 @@ func (s *Service) OpenContestBatchInput(ctx context.Context, actor, id uuid.UUID
 	if err != nil {
 		return nil, err
 	}
-	if record.Category != ContestBatchInput || record.OwnerID != actor || record.ObjectKey != id.String() || record.Size > MaxContestBatchInputBytes {
+	if record.Category != ContestBatchInput || record.OwnerID != actor || record.ObjectKey != id.String() || record.Size > s.maxBatchInputBytes() {
 		return nil, ErrNotFound
 	}
 	return s.OpenRecord(ctx, record, -1, -1)
@@ -121,17 +123,22 @@ func safeBatchContentType(value string) (string, error) {
 }
 
 type batchInputReader struct {
-	ctx    context.Context
-	source io.Reader
-	hash   io.Writer
-	count  int64
+	ctx      context.Context
+	source   io.Reader
+	hash     io.Writer
+	count    int64
+	maxBytes int64
 }
 
 func (r *batchInputReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	remaining := MaxContestBatchInputBytes + 1 - r.count
+	maxBytes := r.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultBatchInputBytes
+	}
+	remaining := maxBytes + 1 - r.count
 	if remaining <= 0 {
 		return 0, ErrInvalid
 	}
@@ -142,7 +149,7 @@ func (r *batchInputReader) Read(p []byte) (int, error) {
 	if n > 0 {
 		r.count += int64(n)
 		_, _ = r.hash.Write(p[:n])
-		if r.count > MaxContestBatchInputBytes {
+		if r.count > maxBytes {
 			return n, ErrInvalid
 		}
 	}

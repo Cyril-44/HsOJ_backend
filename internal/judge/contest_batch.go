@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
 	"hsoj/internal/store"
 )
@@ -25,13 +26,10 @@ var (
 	ErrContestBatchConflict    = errors.New("contest changed while batch jobs were being prepared")
 )
 
-const (
-	contestBatchMaxSourceBytes = 32 << 20
-	contestBatchActivePerOwner = 2
-	contestBatchActiveGlobal   = 10
-	contestBatchQueuedPerOwner = 20
-	contestBatchQueuedGlobal   = 100
-)
+// SetContestBatchLimits configures the service before its workers start.
+func (s *Service) SetContestBatchLimits(limits config.ContestBatchConfig) {
+	s.contestBatchLimits = limits
+}
 
 type ContestBatchSource struct {
 	Contestant string
@@ -204,14 +202,19 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 	if s.db == nil || actor == uuid.Nil || contestID == uuid.Nil || revalidate == nil || (len(sources) == 0 && len(skipped) == 0) {
 		return ContestBatchView{}, ErrInvalidSubmission
 	}
-	bytes, cases := 0, 0
+	limits := s.contestBatchLimits
+	if len(sources) > limits.MaxSources {
+		return ContestBatchView{}, ErrContestBatchSourceLimit
+	}
+	var totalBytes, cases int64
 	for _, source := range sources {
-		bytes += len(source.Code)
-		cases += countCases(source.Testdata)
-		if bytes > contestBatchMaxSourceBytes {
+		size := int64(len(source.Code))
+		if size > limits.MaxSingleSourceBytes || size > limits.MaxSourceBytes-totalBytes {
 			return ContestBatchView{}, ErrContestBatchSourceLimit
 		}
-		if cases > 1_000_000_000 {
+		totalBytes += size
+		cases += int64(countCases(source.Testdata))
+		if cases > limits.MaxCases {
 			return ContestBatchView{}, ErrContestBatchCaseLimit
 		}
 	}
@@ -220,7 +223,7 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE owner_id=$1),count(*) FROM judge.contest_batches WHERE status IN ('queued','running')`, actor).Scan(&owned, &global); err != nil {
 			return ContestBatchView{}, err
 		}
-		if owned >= contestBatchActivePerOwner || global >= contestBatchActiveGlobal {
+		if owned >= limits.ActivePerOwner || global >= limits.ActiveGlobal {
 			return ContestBatchView{}, ErrContestBatchLimit
 		}
 	}
@@ -283,7 +286,7 @@ func (s *Service) createContestBatch(ctx context.Context, actor, contestID, batc
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE owner_id=$1),count(*) FROM judge.contest_batches WHERE status IN ('queued','running')`, actor).Scan(&owned, &global); err != nil {
 			return ContestBatchView{}, err
 		}
-		if owned >= contestBatchActivePerOwner || global >= contestBatchActiveGlobal {
+		if owned >= limits.ActivePerOwner || global >= limits.ActiveGlobal {
 			return ContestBatchView{}, ErrContestBatchLimit
 		}
 	}
@@ -591,7 +594,7 @@ func (s *Service) RenameContestBatch(ctx context.Context, actor, contestID, batc
 	if rows == 0 {
 		return ContestBatchView{}, ErrSubmissionNotFound
 	}
-	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage)
+	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage, s.contestBatchLimits)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -660,7 +663,7 @@ WHERE e.batch_id=$1 AND e.status IN ('queued','running')
 			return ContestBatchView{}, err
 		}
 	}
-	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage)
+	view, err := loadContestBatchView(ctx, unit.Tx, actor, contestID, batchID, manage, s.contestBatchLimits)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -679,7 +682,7 @@ func (s *Service) ContestBatch(ctx context.Context, actor, contestID, batchID uu
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	view, err := loadContestBatchViewScoped(ctx, tx, actor, contestID, batchID, manage, false, true, opts)
+	view, err := loadContestBatchViewScoped(ctx, tx, actor, contestID, batchID, manage, false, true, opts, s.contestBatchLimits)
 	if err != nil {
 		return ContestBatchView{}, err
 	}
@@ -694,11 +697,11 @@ type contestBatchQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage bool) (ContestBatchView, error) {
-	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, manage, false, true, BatchReadOptions{View: "summary"})
+func loadContestBatchView(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage bool, limits config.ContestBatchConfig) (ContestBatchView, error) {
+	return loadContestBatchViewScoped(ctx, db, actor, contestID, batchID, manage, false, true, BatchReadOptions{View: "summary"}, limits)
 }
 
-func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage, globalScope, includeSubmissionIDs bool, opts BatchReadOptions) (ContestBatchView, error) {
+func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, actor, contestID, batchID uuid.UUID, manage, globalScope, includeSubmissionIDs bool, opts BatchReadOptions, limits config.ContestBatchConfig) (ContestBatchView, error) {
 	var v ContestBatchView
 	var labelsRaw, preparationRaw []byte
 	var ownerID uuid.UUID
@@ -802,7 +805,7 @@ func loadContestBatchViewScoped(ctx context.Context, db contestBatchQueryer, act
 
 	v.ActivePrograms = []ContestBatchActiveProgram{}
 	if (opts.View != "logs" || opts.Page == 1) && (v.Status == "running" || v.Status == "queued") {
-		active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id::text END,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0),r.updated_at FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.parent_id='' AND s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT $3`, batchID, includeSubmissionIDs, 500)
+		active, err := db.QueryContext(ctx, `SELECT e.contestant,e.label,CASE WHEN $2::boolean THEN e.submission_id::text END,CASE WHEN r.data->'revision'->'progress'->>'phase'='compiling' THEN 'compiling' WHEN r.data->'revision'->'progress'->>'phase'='judging' THEN 'judging' ELSE 'running' END,COALESCE((r.data->'revision'->'progress'->>'completed')::int,0),COALESCE((r.data->'revision'->'progress'->>'total')::int,0),r.updated_at FROM judge.contest_batch_entries e JOIN judge.submissions s ON s.parent_id='' AND s.id=e.submission_id::text AND s.deleted_at IS NULL JOIN judge.revisions r ON r.parent_id=e.submission_id::text AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL WHERE e.batch_id=$1 AND e.status='running' AND r.data->'revision'->>'status'='running' ORDER BY lower(e.contestant),e.contestant,e.label LIMIT $3`, batchID, includeSubmissionIDs, limits.ActiveProgramLimit)
 		if err != nil {
 			return ContestBatchView{}, err
 		}
@@ -874,11 +877,12 @@ func (s *Service) ReserveContestBatch(ctx context.Context, actor, contestID, inp
 		return ContestBatchView{}, err
 	}
 	defer unit.Tx.Rollback()
+	limits := s.contestBatchLimits
 	var own, all int
 	if err := unit.Tx.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE owner_id=$1),count(*) FROM judge.contest_batches WHERE status='preparing'`, actor).Scan(&own, &all); err != nil {
 		return ContestBatchView{}, err
 	}
-	if own >= contestBatchQueuedPerOwner || all >= contestBatchQueuedGlobal {
+	if own >= limits.QueuedPerOwner || all >= limits.QueuedGlobal {
 		return ContestBatchView{}, ErrContestBatchQueueFull
 	}
 	id, now := uuid.New(), time.Now().UTC()
@@ -907,11 +911,12 @@ func (s *Service) CheckContestBatchIntake(ctx context.Context, actor uuid.UUID) 
 	if s.db == nil || actor == uuid.Nil {
 		return ErrInvalidSubmission
 	}
+	limits := s.contestBatchLimits
 	var own, all int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE owner_id=$1),count(*) FROM judge.contest_batches WHERE status='preparing'`, actor).Scan(&own, &all); err != nil {
 		return err
 	}
-	if own >= contestBatchQueuedPerOwner || all >= contestBatchQueuedGlobal {
+	if own >= limits.QueuedPerOwner || all >= limits.QueuedGlobal {
 		return ErrContestBatchQueueFull
 	}
 	return nil
@@ -921,6 +926,7 @@ func (s *Service) ClaimContestBatchPreparation(ctx context.Context) (*ContestBat
 	if s.db == nil {
 		return nil, ErrJudgeUnavailable
 	}
+	limits := s.contestBatchLimits
 	unit, err := store.BeginUnit(s.db, ctx, true, uuid.Nil, "contest_batch_claim", "")
 	if err != nil {
 		return nil, err
@@ -928,7 +934,7 @@ func (s *Service) ClaimContestBatchPreparation(ctx context.Context) (*ContestBat
 	defer unit.Tx.Rollback()
 	var out ContestBatchUpload
 	out.LeaseID = uuid.New()
-	err = unit.Tx.QueryRowContext(ctx, `SELECT b.id,b.owner_id,b.contest_id::uuid,u.input_id,u.content_type,u.size,u.config_revision FROM judge.contest_batches b JOIN judge.contest_batch_uploads u ON u.batch_id=b.id WHERE b.status='preparing' AND (u.lease_id IS NULL OR u.lease_expires_at<=now()) AND (SELECT count(*) FROM judge.contest_batches x LEFT JOIN judge.contest_batch_uploads xu ON xu.batch_id=x.id WHERE x.owner_id=b.owner_id AND (x.status IN ('queued','running') OR (x.status='preparing' AND xu.lease_expires_at>now()))) < $1 AND (SELECT count(*) FROM judge.contest_batches x LEFT JOIN judge.contest_batch_uploads xu ON xu.batch_id=x.id WHERE x.status IN ('queued','running') OR (x.status='preparing' AND xu.lease_expires_at>now())) < $2 ORDER BY b.created_at,b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED`, contestBatchActivePerOwner, contestBatchActiveGlobal).Scan(&out.ID, &out.OwnerID, &out.ContestID, &out.InputID, &out.ContentType, &out.Size, &out.ConfigRevision)
+	err = unit.Tx.QueryRowContext(ctx, `SELECT b.id,b.owner_id,b.contest_id::uuid,u.input_id,u.content_type,u.size,u.config_revision FROM judge.contest_batches b JOIN judge.contest_batch_uploads u ON u.batch_id=b.id WHERE b.status='preparing' AND (u.lease_id IS NULL OR u.lease_expires_at<=now()) AND (SELECT count(*) FROM judge.contest_batches x LEFT JOIN judge.contest_batch_uploads xu ON xu.batch_id=x.id WHERE x.owner_id=b.owner_id AND (x.status IN ('queued','running') OR (x.status='preparing' AND xu.lease_expires_at>now()))) < $1 AND (SELECT count(*) FROM judge.contest_batches x LEFT JOIN judge.contest_batch_uploads xu ON xu.batch_id=x.id WHERE x.status IN ('queued','running') OR (x.status='preparing' AND xu.lease_expires_at>now())) < $2 ORDER BY b.created_at,b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED`, limits.ActivePerOwner, limits.ActiveGlobal).Scan(&out.ID, &out.OwnerID, &out.ContestID, &out.InputID, &out.ContentType, &out.Size, &out.ConfigRevision)
 	if err == sql.ErrNoRows {
 		if e := unit.Tx.Commit(); e != nil {
 			return nil, e
@@ -1037,7 +1043,7 @@ func (s *Service) ContestBatchEntriesAll(ctx context.Context, actor, contestID, 
 		return ContestBatchView{}, nil, err
 	}
 	defer tx.Rollback()
-	view, err := loadContestBatchView(ctx, tx, actor, contestID, batchID, manage)
+	view, err := loadContestBatchView(ctx, tx, actor, contestID, batchID, manage, s.contestBatchLimits)
 	if err != nil {
 		return ContestBatchView{}, nil, err
 	}

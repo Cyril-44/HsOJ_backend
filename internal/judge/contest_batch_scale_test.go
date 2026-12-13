@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"hsoj/internal/platform/config"
 	"hsoj/internal/store"
 )
 
@@ -28,6 +29,45 @@ func batchFixtureDB(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() { db.DB.Close() })
 	return db
+}
+
+func TestSQLContestBatchChecksConfiguredLimitsBeforePreparingJobs(t *testing.T) {
+	db := batchFixtureDB(t)
+	s, problems, _, owner, _, _, _ := newJudgeFixture(t)
+	detail, data, err := problems.SystemPublishedInputs("judge-task")
+	if err != nil || countCases(data) == 0 {
+		t.Fatalf("missing fixture: %v", err)
+	}
+	if err := s.UseDatabase(db.DB); err != nil {
+		t.Fatal(err)
+	}
+	sources := []ContestBatchSource{
+		{Contestant: "Alice", Label: "A", Code: "abc", Problem: detail, Testdata: data},
+		{Contestant: "Bob", Label: "A", Code: "def", Problem: detail, Testdata: data},
+	}
+	check := func(limits config.ContestBatchConfig, want error) {
+		t.Helper()
+		s.SetContestBatchLimits(limits)
+		_, err := s.CreateContestBatch(context.Background(), owner, uuid.New(), sources, nil, []string{"A"}, func() error {
+			t.Fatal("oversized batch reached commit")
+			return nil
+		})
+		if err != want {
+			t.Fatalf("unexpected batch limit error: got %v, want %v", err, want)
+		}
+	}
+	limits := config.DefaultContestBatchConfig()
+	limits.MaxSources = 1
+	check(limits, ErrContestBatchSourceLimit)
+	limits.MaxSources = 2
+	limits.MaxSingleSourceBytes = 2
+	check(limits, ErrContestBatchSourceLimit)
+	limits.MaxSingleSourceBytes = 3
+	limits.MaxSourceBytes = 5
+	check(limits, ErrContestBatchSourceLimit)
+	limits.MaxSourceBytes = 6
+	limits.MaxCases = int64(countCases(data))*2 - 1
+	check(limits, ErrContestBatchCaseLimit)
 }
 
 func TestSQLContestBatchScaleAndStandings(t *testing.T) {

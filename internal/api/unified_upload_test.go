@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -203,9 +204,14 @@ func TestContestBatchJSONURLAndFileIDImport(t *testing.T) {
 
 	reqURL := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{"url":"https://0x0.st/batch.zip","name":"batch.zip"}`))
 	reqURL.Header.Set("Content-Type", "application/json")
-	archiveURL, ok := s.readContestBatchArchive(httptest.NewRecorder(), reqURL, ownerID, uuid.Nil, false)
-	if !ok || !bytes.Equal(archiveURL, zipPayload) {
-		t.Fatalf("readContestBatchArchive(url) mismatch: ok=%v len=%d", ok, len(archiveURL))
+	archiveURL, ok := s.readContestBatchArchiveFile(httptest.NewRecorder(), reqURL, ownerID, uuid.Nil, false)
+	if !ok {
+		t.Fatal("missing archiveURL")
+	}
+	defer archiveURL.Close()
+	archiveURLBytes, err := io.ReadAll(archiveURL.File)
+	if err != nil || !bytes.Equal(archiveURLBytes, zipPayload) {
+		t.Fatalf("readContestBatchArchive(url) mismatch: ok=%v len=%d", ok, len(archiveURLBytes))
 	}
 
 	staged := importRequest(t, s, ownerToken, "", `{"category":"userdata","url":"https://0x0.st/batch.zip","name":"batch.zip"}`)
@@ -215,30 +221,35 @@ func TestContestBatchJSONURLAndFileIDImport(t *testing.T) {
 	stagedID := importEnvelope(t, staged)["id"].(string)
 	reqFile := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{"fileId":"`+stagedID+`"}`))
 	reqFile.Header.Set("Content-Type", "application/json")
-	archiveFile, ok := s.readContestBatchArchive(httptest.NewRecorder(), reqFile, ownerID, uuid.Nil, false)
-	if !ok || !bytes.Equal(archiveFile, zipPayload) {
-		t.Fatalf("readContestBatchArchive(fileId) mismatch: ok=%v len=%d", ok, len(archiveFile))
+	archiveFile, ok := s.readContestBatchArchiveFile(httptest.NewRecorder(), reqFile, ownerID, uuid.Nil, false)
+	if !ok {
+		t.Fatal("missing archiveFile")
+	}
+	defer archiveFile.Close()
+	archiveFileBytes, err := io.ReadAll(archiveFile.File)
+	if err != nil || !bytes.Equal(archiveFileBytes, zipPayload) {
+		t.Fatalf("readContestBatchArchive(fileId) mismatch: ok=%v len=%d", ok, len(archiveFileBytes))
 	}
 
 	outsiderID, _ := fixUser(t, s, "batch-outsider@example.com")
 	reqForbidden := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{"fileId":"`+stagedID+`"}`))
 	reqForbidden.Header.Set("Content-Type", "application/json")
 	recForbidden := httptest.NewRecorder()
-	if _, ok := s.readContestBatchArchive(recForbidden, reqForbidden, outsiderID, uuid.Nil, false); ok || recForbidden.Code != http.StatusForbidden {
+	if _, ok := s.readContestBatchArchiveFile(recForbidden, reqForbidden, outsiderID, uuid.Nil, false); ok || recForbidden.Code != http.StatusForbidden {
 		t.Fatalf("foreign userdata fileId should be forbidden: ok=%v code=%d", ok, recForbidden.Code)
 	}
 
 	bad := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{"url":"https://0x0.st/batch.zip","fileId":"`+stagedID+`"}`))
 	bad.Header.Set("Content-Type", "application/json")
 	badResponse := httptest.NewRecorder()
-	if _, ok := s.readContestBatchArchive(badResponse, bad, ownerID, uuid.Nil, false); ok || badResponse.Code != http.StatusBadRequest {
+	if _, ok := s.readContestBatchArchiveFile(badResponse, bad, ownerID, uuid.Nil, false); ok || badResponse.Code != http.StatusBadRequest {
 		t.Fatalf("url + fileId should fail: ok=%v status=%d body=%s", ok, badResponse.Code, badResponse.Body.String())
 	}
 
 	missing := httptest.NewRequest(http.MethodPost, base, bytes.NewBufferString(`{}`))
 	missing.Header.Set("Content-Type", "application/json")
 	missingResponse := httptest.NewRecorder()
-	if _, ok := s.readContestBatchArchive(missingResponse, missing, ownerID, uuid.Nil, false); ok || missingResponse.Code != http.StatusBadRequest {
+	if _, ok := s.readContestBatchArchiveFile(missingResponse, missing, ownerID, uuid.Nil, false); ok || missingResponse.Code != http.StatusBadRequest {
 		t.Fatalf("missing url/fileId should fail: ok=%v status=%d", ok, missingResponse.Code)
 	}
 }

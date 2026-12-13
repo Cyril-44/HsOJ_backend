@@ -405,3 +405,123 @@ func TestFileImportProxyURLValidation(t *testing.T) {
 		t.Fatal("invalid proxy error exposed credentials")
 	}
 }
+
+func TestContestBatchConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`contest_batch:
+  max_upload_bytes: 536870912
+  multipart_overhead_bytes: 8388608
+  max_source_bytes: 268435456
+  max_single_source_bytes: 2097152
+  max_sources: 250000
+  max_cases: 5000000
+  active_per_owner: 4
+  active_global: 12
+  queued_per_owner: 40
+  queued_global: 120
+  max_archive_urls: 24
+  max_manifest_groups: 96
+  max_manifest_bytes: 2097152
+  preparation_workers: 4
+  max_metadata_bytes: 20000
+  active_program_limit: 800
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", path)
+	for _, key := range []string{
+		"CONTEST_BATCH_MAX_UPLOAD_BYTES",
+		"CONTEST_BATCH_MULTIPART_OVERHEAD_BYTES",
+		"CONTEST_BATCH_MAX_SOURCE_BYTES",
+		"CONTEST_BATCH_MAX_SINGLE_SOURCE_BYTES",
+		"CONTEST_BATCH_MAX_SOURCES",
+		"CONTEST_BATCH_MAX_CASES",
+		"CONTEST_BATCH_ACTIVE_PER_OWNER",
+		"CONTEST_BATCH_ACTIVE_GLOBAL",
+		"CONTEST_BATCH_QUEUED_PER_OWNER",
+		"CONTEST_BATCH_QUEUED_GLOBAL",
+		"CONTEST_BATCH_MAX_ARCHIVE_URLS",
+		"CONTEST_BATCH_MAX_MANIFEST_GROUPS",
+		"CONTEST_BATCH_MAX_MANIFEST_BYTES",
+		"CONTEST_BATCH_PREPARATION_WORKERS",
+		"CONTEST_BATCH_MAX_METADATA_BYTES",
+		"CONTEST_BATCH_ACTIVE_PROGRAM_LIMIT",
+	} {
+		unsetEnvForTest(t, key)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantYAML := ContestBatchConfig{
+		MaxUploadBytes:         536870912,
+		MultipartOverheadBytes: 8388608,
+		MaxSourceBytes:         268435456,
+		MaxSingleSourceBytes:   2097152,
+		MaxSources:             250000,
+		MaxCases:               5000000,
+		ActivePerOwner:         4,
+		ActiveGlobal:           12,
+		QueuedPerOwner:         40,
+		QueuedGlobal:           120,
+		MaxArchiveURLs:         24,
+		MaxManifestGroups:      96,
+		MaxManifestBytes:       2097152,
+		PreparationWorkers:     4,
+		MaxMetadataBytes:       20000,
+		ActiveProgramLimit:     800,
+	}
+	if cfg.ContestBatch != wantYAML {
+		t.Fatalf("YAML contest_batch mismatch:\ngot:  %+v\nwant: %+v", cfg.ContestBatch, wantYAML)
+	}
+
+	t.Setenv("CONTEST_BATCH_MAX_UPLOAD_BYTES", "1073741824")
+	t.Setenv("CONTEST_BATCH_MAX_SOURCES", "1000000")
+	t.Setenv("CONTEST_BATCH_MAX_CASES", "1000000000")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ContestBatch.MaxUploadBytes != 1<<30 || cfg.ContestBatch.MaxSources != 1_000_000 || cfg.ContestBatch.MaxCases != 1_000_000_000 {
+		t.Fatalf("env override mismatch: %+v", cfg.ContestBatch)
+	}
+	if cfg.ContestBatch.MultipartLimitBytes() != (1<<30)+8388608 {
+		t.Fatalf("MultipartLimitBytes = %d", cfg.ContestBatch.MultipartLimitBytes())
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badPath, []byte("contest_batch:\n  max_upload_bytes: -1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", badPath)
+	if _, err := Load(); err == nil {
+		t.Fatal("negative contest_batch limit must fail to load")
+	}
+}
+
+func TestContestBatchPartialDefaultsAndOverflow(t *testing.T) {
+	cfg := defaults()
+	path := filepath.Join(t.TempDir(), "batch.yaml")
+	load := func(field string) error {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("contest_batch:\n  "+field+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return applyFile(&cfg, path)
+	}
+	if err := load("max_cases: 42"); err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultContestBatchConfig()
+	want.MaxCases = 42
+	if cfg.ContestBatch != want || want.MaxUploadBytes != 1<<30 || want.MaxSourceBytes != 1<<30 {
+		t.Fatalf("unexpected batch defaults: %+v", cfg.ContestBatch)
+	}
+	for _, field := range []string{"max_upload_bytes: 9223372036854775807", "preparation_workers: 0"} {
+		cfg = defaults()
+		if err := load(field); err == nil {
+			t.Fatalf("invalid field accepted: %s", field)
+		}
+	}
+}

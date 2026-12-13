@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"hash"
 	"io"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -50,19 +52,56 @@ func (s *Server) withIdempotencyLimit(limit int64) func(http.Handler) http.Handl
 				httpx.Fail(w, r, http.StatusPreconditionFailed, "invalid_idempotency_key", "Idempotency-Key must contain 1 to 255 characters", nil)
 				return
 			}
-			body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-			_ = r.Body.Close()
-			if err != nil || int64(len(body)) > limit {
-				httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "idempotent request body exceeds the limit", nil)
-				return
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
 			user, _ := s.auth.ContextUser(r.Context())
 			actor := user.ID.String()
 			if user.ID == uuid.Nil {
 				actor = "anonymous:" + clientIP(r)
 			}
-			fingerprint := idempotencyFingerprint(actor, r.Method, r.URL.RequestURI(), body)
+			probeLimit := min(limit, maxIdempotentRequestBody)
+			if probeLimit < 0 {
+				probeLimit = 0
+			}
+			head, err := io.ReadAll(io.LimitReader(r.Body, probeLimit+1))
+			if err != nil || int64(len(head)) > limit {
+				_ = r.Body.Close()
+				httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "idempotent request body exceeds the limit", nil)
+				return
+			}
+			var fingerprint string
+			if int64(len(head)) <= maxIdempotentRequestBody {
+				_ = r.Body.Close()
+				r.Body = io.NopCloser(bytes.NewReader(head))
+				fingerprint = idempotencyFingerprint(actor, r.Method, r.URL.RequestURI(), head)
+			} else {
+				tmp, tmpErr := os.CreateTemp("", "hsoj-idemp-*")
+				if tmpErr != nil {
+					_ = r.Body.Close()
+					httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "unable to stage idempotent request body", nil)
+					return
+				}
+				defer os.Remove(tmp.Name())
+				defer tmp.Close()
+
+				sum := newIdempotencyHasher(actor, r.Method, r.URL.RequestURI())
+				if _, wErr := io.MultiWriter(tmp, sum).Write(head); wErr != nil {
+					_ = r.Body.Close()
+					httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "unable to stage idempotent request body", nil)
+					return
+				}
+				remaining := limit - int64(len(head))
+				copied, copyErr := io.Copy(io.MultiWriter(tmp, sum), io.LimitReader(r.Body, remaining+1))
+				_ = r.Body.Close()
+				if copyErr != nil || copied > remaining {
+					httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "idempotent request body exceeds the limit", nil)
+					return
+				}
+				if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+					httpx.Fail(w, r, http.StatusInternalServerError, "internal_error", "unable to stage idempotent request body", nil)
+					return
+				}
+				r.Body = tmp
+				fingerprint = hex.EncodeToString(sum.Sum(nil))
+			}
 
 			s.idempotency.mu.Lock()
 			s.idempotency.pruneIdempotencyLocked(time.Now().UTC())
@@ -125,7 +164,7 @@ func (c *idempotencyCache) pruneIdempotencyLocked(now time.Time) {
 	}
 }
 
-func idempotencyFingerprint(actor string, method, path string, body []byte) string {
+func newIdempotencyHasher(actor, method, path string) hash.Hash {
 	sum := sha256.New()
 	_, _ = sum.Write([]byte(actor))
 	_, _ = sum.Write([]byte{0})
@@ -133,6 +172,11 @@ func idempotencyFingerprint(actor string, method, path string, body []byte) stri
 	_, _ = sum.Write([]byte{0})
 	_, _ = sum.Write([]byte(path))
 	_, _ = sum.Write([]byte{0})
+	return sum
+}
+
+func idempotencyFingerprint(actor string, method, path string, body []byte) string {
+	sum := newIdempotencyHasher(actor, method, path)
 	_, _ = sum.Write(body)
 	return hex.EncodeToString(sum.Sum(nil))
 }

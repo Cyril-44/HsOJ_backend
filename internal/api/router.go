@@ -160,6 +160,9 @@ func NewWithError(cfg config.Config) (*Server, error) {
 }
 
 func newServer(cfg config.Config) (server *Server, err error) {
+	if cfg.ContestBatch == (config.ContestBatchConfig{}) {
+		cfg.ContestBatch = config.DefaultContestBatchConfig()
+	}
 	if err := contract.Validate(); err != nil {
 		return nil, fmt.Errorf("initialize API operation catalog: %w", err)
 	}
@@ -284,7 +287,9 @@ func newServer(cfg config.Config) (server *Server, err error) {
 	teamService.SetSubmissionSource(contestSubmissionSource{judge: judgeService})
 	judgeService.SetContestVisibilitySource(teamService)
 	judgeService.SetTeamAccessSource(teamService)
+	judgeService.SetContestBatchLimits(cfg.ContestBatch)
 	if storageService != nil {
+		storageService.SetMaxContestBatchInputBytes(cfg.ContestBatch.MultipartLimitBytes())
 		judgeService.SetObjectStore(objectStoreAdapter{service: storageService})
 		judgeService.SetArtifactStore(objectStoreAdapter{service: storageService})
 		// Jobs reference the object store by endpoint/bucket; the worker
@@ -626,7 +631,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/contests/{contestId}/submissions", s.contestSubmissions)
 			r.Get("/contests/{contestId}/problems/{problemLabel}", s.contestProblem)
 			r.With(withUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/problems/{problemLabel}/attachments", s.contestProblemStatementAttachments)
-			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.trackContestBatchIngress, s.withIdempotencyLimit(contestBatchMultipartLimit)).Post("/contests/{contestId}/batches", s.createContestBatch)
+			r.With(withMultipartUploadTimeout(uploadTimeout), s.requireContestBatchTarget, s.trackContestBatchIngress, s.withIdempotencyLimit(s.contestBatchMultipartLimit())).Post("/contests/{contestId}/batches", s.createContestBatch)
 			r.With(withMultipartUploadTimeout(uploadTimeout), s.withIdempotency).Post("/contests/{contestId}/virtual/{virtualId}/submit", s.contestVirtualSubmit)
 			r.Group(func(r chi.Router) {
 				r.Use(s.withIdempotency)

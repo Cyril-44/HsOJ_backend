@@ -96,7 +96,7 @@ func TestContestBatchIngressReportsOriginBytesBeforeRequestCompletes(t *testing.
 		response *httptest.ResponseRecorder
 		err      error
 	}, 1)
-	handler := s.trackContestBatchIngress(s.withIdempotencyLimit(contestBatchMultipartLimit)(terminal))
+	handler := s.trackContestBatchIngress(s.withIdempotencyLimit(s.contestBatchMultipartLimit())(terminal))
 	go func() {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)

@@ -60,15 +60,13 @@ remain visible with `status: failed` and an error code. Successful preparation
 publishes jobs atomically and moves the batch to the ordinary queued/running/done
 judging lifecycle.
 
-Preparation backlog is limited to 20 batches per owner and 100 across the
-site; judging capacity remains limited to two queued/running batches per caller
-and ten across the site. The complete HTTP request is limited to 33 MiB. The
-total selected source code across all archives and loose-file groups is capped
-at 32 MiB, and cumulative planned testcase executions are capped at
-1,000,000,000. Queue saturation is retryable; source and case budget failures
-are permanent for that upload. An
-upstream import 429 is retried once only when its `Retry-After` value is short;
-a remaining provider limit is recorded as `import_rate_limited`.
+Configure these limits under `contest_batch` in `config.yaml` and restart the API.
+By default the preparation backlog allows 100 batches per owner and 500 sitewide.
+Up to 10 batches per owner and 50 sitewide may be actively preparing, queued or
+running. Each API instance runs two preparation workers. Queue saturation is
+retryable. Source and testcase budget failures are permanent for that upload.
+An upstream import 429 is retried once only when its `Retry-After` value is short.
+A remaining provider limit is recorded as `import_rate_limited`.
 
 The batch view reports total and remaining contestants, source solutions, skipped
 file count, ordered problem labels (preserving the contest's configured casing and
@@ -92,21 +90,15 @@ every run in that contest, with the owner's display name shown on each list
 item. Managers can inspect runs even when a batch-test deny prevents them from
 creating a new run. Per-batch statistics use the same owner-or-manager scope.
 
-The uploaded archive must be a non-empty real ZIP. The compressed ZIP is
-limited to 32 MiB, and the total uncompressed bytes of selected, mappable
-sources are independently limited to 32 MiB. Unrelated and skipped entries do
-not count toward that selected-source byte budget. `.cpp` entries larger than
-1 MiB are skipped without reading their contents. The ZIP directory may contain at most
-3,000,001 entries, including directories, ignored files, and skipped sources;
-each accepted source is at most 1 MiB and at most 1,000,000 eligible sources
-are allowed. The sum of queued source code is independently limited to 32 MiB
-and cumulative planned testcase executions to 1,000,000,000 across the batch.
-The ZIP, entry-count, expanded-content, source-count, queued-code, and testcase limits
-apply independently, so satisfying one does not imply that a batch fits the
-others. In practice these combined budgets can admit fewer than 1,000,000
-sources. A caller may have at most two queued/running
-batches; the site may have at most ten. These limits protect the shared judge
-queue and apply independently of the contest's ordinary submission limits.
+The list response includes `maxUploadBytes`. By default all files and remote
+downloads share a 1 GiB upload budget. Multipart requests allow an additional
+16 MiB for framing and metadata. JSON requests are limited to 64 KiB.
+Each ZIP must be nonempty. A separate 1 GiB budget applies to selected source
+bytes after extraction, including loose files. Skipped files consume upload
+bytes but do not count toward that source budget. The default ZIP directory
+limit is 3,000,001 entries, including directories and ignored files. The judge
+checks the selected source budget again and allows up to 1,000,000,000 planned
+testcase executions across the batch.
 
 See [Judge and contest upload limits](./judge-upload-limits.md) for the
 multipart, URL and `fileId` transports, request-body limits, skip/reject

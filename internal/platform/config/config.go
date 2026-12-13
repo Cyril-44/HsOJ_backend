@@ -31,6 +31,7 @@ type Config struct {
 	RecaptchaProxy                                                                  string
 	FileImportProxy                                                                 string
 	RecaptchaV3MinScore                                                             float64
+	ContestBatch                                                                    ContestBatchConfig
 }
 
 // Load applies defaults, optional YAML configuration, then environment
@@ -44,6 +45,9 @@ func Load() (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
+	if err := cfg.ContestBatch.applyEnv(); err != nil {
+		return Config{}, err
+	}
 	for _, raw := range cfg.AuthTrustedProxyCIDRs {
 		if _, err := netip.ParsePrefix(raw); err != nil {
 			return Config{}, fmt.Errorf("auth.trusted_proxy_cidrs must contain valid IP CIDRs")
@@ -76,6 +80,7 @@ func defaults() Config {
 		RecaptchaVerifyURL: "https://www.google.com/recaptcha/api/siteverify", RecaptchaV3MinScore: 0.5,
 		MinIOBucket:         "hsoj-files",
 		JudgeArtifactBucket: "hsoj-judge-artifacts",
+		ContestBatch:        DefaultContestBatchConfig(),
 	}
 }
 
@@ -124,6 +129,7 @@ type fileConfig struct {
 	FileImport struct {
 		Proxy string `yaml:"proxy"`
 	} `yaml:"file_import"`
+	ContestBatch ContestBatchConfig `yaml:"contest_batch"`
 }
 
 func applyFile(cfg *Config, path string) error {
@@ -131,7 +137,7 @@ func applyFile(cfg *Config, path string) error {
 	if err != nil {
 		return err
 	}
-	var f fileConfig
+	f := fileConfig{ContestBatch: cfg.ContestBatch}
 	if err := yaml.Unmarshal(b, &f); err != nil {
 		return err
 	}
@@ -219,7 +225,8 @@ func applyFile(cfg *Config, path string) error {
 	if f.Recaptcha.V3MinScore != 0 {
 		cfg.RecaptchaV3MinScore = f.Recaptcha.V3MinScore
 	}
-	return nil
+	cfg.ContestBatch = f.ContestBatch
+	return cfg.ContestBatch.validate()
 }
 
 func applyEnv(cfg *Config) {
@@ -279,6 +286,7 @@ func applyEnv(cfg *Config) {
 		cfg.HTTPAddr = fmt.Sprintf(":%d", cfg.HTTPPort)
 	}
 }
+
 func envInt(k string, d int) int {
 	v := os.Getenv(k)
 	if v == "" {

@@ -181,13 +181,14 @@ func TestParseAcceptsMoreThanPreviousSourceAndEntryLimits(t *testing.T) {
 func TestParseSkipsOversizedSourcesBeforeLayoutResolution(t *testing.T) {
 	// Exceed both the per-source and expanded-archive limits while remaining
 	// highly compressible, proving skipped sources are never expanded/budgeted.
-	oversized := strings.Repeat("x", int(MaxZIPBytes+1))
+	limits := Limits{MaxZIPBytes: 4 << 20, MaxSourceBytes: MaxSourceBytes, MaxSources: MaxSources}
+	oversized := strings.Repeat("x", int(limits.MaxZIPBytes+1))
 	r := makeZIP(t, []zipEntry{
 		{"outer/Ada/A.cpp", "", 0},
 		{"different/Bob/not-a-problem.cpp", oversized, 0},
 		{"outer/Bea/A.cpp", "int main(){}", 0},
 	})
-	parsed, err := Parse(r, r.Size(), []string{"A"})
+	parsed, err := ParseProblemsWithLimits(r, r.Size(), []ProblemSpec{{Label: "A"}}, limits.MaxZIPBytes, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +198,7 @@ func TestParseSkipsOversizedSourcesBeforeLayoutResolution(t *testing.T) {
 	}
 
 	noSources := makeZIP(t, []zipEntry{{"Ada/A.cpp", oversized, 0}})
-	parsed, err = Parse(noSources, noSources.Size(), []string{"A"})
+	parsed, err = ParseProblemsWithLimits(noSources, noSources.Size(), []ProblemSpec{{Label: "A"}}, limits.MaxZIPBytes, limits)
 	if err != nil || len(parsed.Skipped) != 1 || parsed.Skipped[0].Reason != SkipSourceTooLarge {
 		t.Fatalf("oversized-only archive should report skip, got %+v, %v", parsed, err)
 	}
@@ -228,19 +229,40 @@ func TestParseToleratesInterleavedBadFilesAndWrapperStrays(t *testing.T) {
 }
 
 func TestParseSelectedExpandedBudgetAndTrulyEmpty(t *testing.T) {
+	limits := Limits{MaxZIPBytes: 32 << 20, MaxSourceBytes: MaxSourceBytes, MaxSources: MaxSources}
 	body := strings.Repeat("x", int(MaxSourceBytes))
 	entries := make([]zipEntry, 33)
 	for i := range entries {
 		entries[i] = zipEntry{fmt.Sprintf("u%d/A.cpp", i), body, 0}
 	}
 	r := makeZIP(t, entries)
-	result, err := parseFull(t, r, "A")
+	result, err := ParseProblemsWithLimits(r, r.Size(), []ProblemSpec{{Label: "A"}}, limits.MaxZIPBytes, limits)
 	if !errors.Is(err, ErrInvalidArchive) || result.Sources != nil {
 		t.Fatalf("selected aggregate budget should reject atomically: %+v, %v", result, err)
 	}
 	dirs := makeZIP(t, []zipEntry{{"folder/", "", fs.ModeDir | 0o755}})
 	if _, err = Parse(dirs, dirs.Size(), []string{"A"}); !errors.Is(err, ErrInvalidArchive) {
 		t.Fatalf("directory-only archive must fail: %v", err)
+	}
+}
+
+func TestParseWithCustomLimits(t *testing.T) {
+	custom := Limits{MaxZIPBytes: 2048, MaxSourceBytes: 64, MaxSources: 2}
+	small := makeZIP(t, []zipEntry{
+		{"u1/A.cpp", "int main(){}", 0},
+		{"u2/A.cpp", strings.Repeat("x", 65), 0},
+	})
+	res, err := ParseProblemsWithLimits(small, small.Size(), []ProblemSpec{{Label: "A"}}, 2048, custom)
+	if err != nil || len(res.Sources) != 1 || len(res.Skipped) != 1 || res.Skipped[0].Reason != SkipSourceTooLarge {
+		t.Fatalf("custom per-source limit unexpected: res=%+v err=%v", res, err)
+	}
+	tooMany := makeZIP(t, []zipEntry{
+		{"u1/A.cpp", "a", 0},
+		{"u2/A.cpp", "b", 0},
+		{"u3/A.cpp", "c", 0},
+	})
+	if _, err := ParseProblemsWithLimits(tooMany, tooMany.Size(), []ProblemSpec{{Label: "A"}}, 2048, custom); !errors.Is(err, ErrInvalidArchive) {
+		t.Fatalf("custom MaxSources should reject >2 sources: %v", err)
 	}
 }
 

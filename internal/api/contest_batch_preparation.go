@@ -19,8 +19,6 @@ import (
 	teamModel "hsoj/internal/team"
 )
 
-const contestBatchPreparationWorkers = 2
-
 type contestBatchInputStore interface {
 	StoreContestBatchInput(context.Context, uuid.UUID, string, io.Reader, int64) (uuid.UUID, error)
 	OpenContestBatchInput(context.Context, uuid.UUID, uuid.UUID) (io.ReadCloser, error)
@@ -122,7 +120,6 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, contestBatchMultipartLimit)
 	counted := &contestBatchCountingReader{r: r.Body}
 	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
 	mediaType, _, mediaErr := mime.ParseMediaType(contentType)
@@ -137,7 +134,8 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	inputID, err := s.contestBatchInputs.StoreContestBatchInput(r.Context(), actor.ID, contentType, counted, size)
 	if err != nil {
-		if errors.Is(err, storage.ErrInvalid) {
+		var tooLarge *http.MaxBytesError
+		if errors.Is(err, storage.ErrInvalid) || errors.As(err, &tooLarge) {
 			httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "contest batch upload exceeds the size limit", nil)
 		} else {
 			s.writeStorageError(w, r, err)
@@ -160,7 +158,7 @@ func (s *Server) createContestBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runContestBatchPreparation(ctx context.Context) {
-	for i := 0; i < contestBatchPreparationWorkers; i++ {
+	for range s.contestBatchLimits().PreparationWorkers {
 		go s.contestBatchPreparationWorker(ctx)
 	}
 }

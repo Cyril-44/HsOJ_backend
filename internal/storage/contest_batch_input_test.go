@@ -43,14 +43,23 @@ func TestContestBatchInputIsPrivateAndOwnerScoped(t *testing.T) {
 
 func TestContestBatchInputRejectsOversizeAndSizeMismatch(t *testing.T) {
 	s, _ := New("", "", "", "", false, nil)
+	s.SetMaxContestBatchInputBytes(1024)
 	owner := uuid.New()
 	if _, err := s.StoreContestBatchInput(context.Background(), owner, "application/json", strings.NewReader("abc"), 2); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("mismatched size accepted: %v", err)
 	}
-	if _, err := s.StoreContestBatchInput(context.Background(), owner, "application/json", strings.NewReader(strings.Repeat("x", int(MaxContestBatchInputBytes+1))), -1); !errors.Is(err, ErrInvalid) {
+	if _, err := s.StoreContestBatchInput(context.Background(), owner, "application/json", strings.NewReader(strings.Repeat("x", 1025)), -1); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("oversize input accepted: %v", err)
 	}
 	if _, err := s.StoreContestBatchInput(context.Background(), owner, "application/json\r\nX-Evil: yes", strings.NewReader("{}"), 2); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unsafe content type accepted: %v", err)
+	}
+	id, err := s.StoreContestBatchInput(context.Background(), owner, "application/json", strings.NewReader(strings.Repeat("x", 1024)), 1024)
+	if err != nil {
+		t.Fatalf("within custom limit failed: %v", err)
+	}
+	s.SetMaxContestBatchInputBytes(512)
+	if _, err := s.OpenContestBatchInput(context.Background(), owner, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("open should enforce lowered custom limit, got %v", err)
 	}
 }

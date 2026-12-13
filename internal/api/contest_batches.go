@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -16,12 +18,72 @@ import (
 	"github.com/google/uuid"
 	"hsoj/internal/contestarchive"
 	"hsoj/internal/judge"
+	"hsoj/internal/platform/config"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/problem"
 	teamModel "hsoj/internal/team"
 )
 
-const contestBatchMultipartLimit = contestarchive.MaxZIPBytes + (1 << 20)
+func (s *Server) contestBatchLimits() config.ContestBatchConfig {
+	return s.cfg.ContestBatch
+}
+
+func (s *Server) contestBatchMultipartLimit() int64 {
+	return s.contestBatchLimits().MultipartLimitBytes()
+}
+
+func (s *Server) contestArchiveLimits() contestarchive.Limits {
+	limits := s.contestBatchLimits()
+	return contestarchive.Limits{
+		MaxZIPBytes:    limits.MaxUploadBytes,
+		MaxSourceBytes: limits.MaxSingleSourceBytes,
+		MaxSources:     limits.MaxSources,
+	}
+}
+
+func formatByteLimit(n int64) string {
+	switch {
+	case n >= 1<<30 && n%(1<<30) == 0:
+		return fmt.Sprintf("%d GiB", n>>30)
+	case n >= 1<<20 && n%(1<<20) == 0:
+		return fmt.Sprintf("%d MiB", n>>20)
+	case n >= 1<<10 && n%(1<<10) == 0:
+		return fmt.Sprintf("%d KiB", n>>10)
+	default:
+		return fmt.Sprintf("%d bytes", n)
+	}
+}
+
+func closeTempImportFiles(files []*tempImportFile) {
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+}
+
+func spoolContestBatchTempFile(src io.Reader, limit int64) (*tempImportFile, bool, error) {
+	tmp, err := os.CreateTemp("", "hsoj-batch-*")
+	if err != nil {
+		return nil, false, err
+	}
+	out := &tempImportFile{File: tmp}
+	n, copyErr := io.Copy(tmp, io.LimitReader(src, limit+1))
+	if copyErr != nil {
+		_ = out.Close()
+		return nil, false, copyErr
+	}
+	if n > limit {
+		_ = out.Close()
+		return nil, true, nil
+	}
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		_ = out.Close()
+		return nil, false, seekErr
+	}
+	out.Bytes = n
+	return out, false, nil
+}
 
 // requireContestBatchTarget runs ahead of idempotency's bounded body read so
 // callers without the current contest capability cannot upload a large body.
@@ -47,6 +109,16 @@ func (s *Server) trackContestBatchIngress(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := s.auth.ContextUser(r.Context())
 		if ok {
+			mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			limit := s.contestBatchMultipartLimit()
+			if mediaType == "application/json" {
+				limit = min(limit, s.cfg.ContestBatch.MaxMetadataBytes)
+			}
+			if r.ContentLength > limit {
+				httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "contest batch upload exceeds the size limit", nil)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			uploadID, progress := uploadProgressID(w, r)
 			if r.URL.Query().Has("uploadId") && !progress {
 				return
@@ -56,11 +128,8 @@ func (s *Server) trackContestBatchIngress(next http.Handler) http.Handler {
 				return
 			}
 			defer release()
-			if progress {
-				mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-				if mediaType != "application/json" {
-					s.trackUploadReceiving(r, actor.ID, uploadID)
-				}
+			if progress && mediaType != "application/json" {
+				s.trackUploadReceiving(r, actor.ID, uploadID)
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -84,7 +153,7 @@ func (s *Server) contestBatches(w http.ResponseWriter, r *http.Request) {
 		s.writeContestBatchError(w, r, err)
 		return
 	}
-	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": pageSize, "maxUploadBytes": contestarchive.MaxZIPBytes})
+	httpx.Write(w, r, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "pageSize": pageSize, "maxUploadBytes": s.contestBatchLimits().MaxUploadBytes})
 }
 
 func (s *Server) contestBatch(w http.ResponseWriter, r *http.Request) {
@@ -346,9 +415,13 @@ type contestBatchManifest struct {
 }
 
 func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request, actorID, contestID, uploadID uuid.UUID, progress bool, specs []contestarchive.ProblemSpec) (contestarchive.Result, int64, bool) {
+	limits := s.contestBatchLimits()
+	archiveLimits := s.contestArchiveLimits()
+	limitLabel := formatByteLimit(limits.MaxUploadBytes)
+
 	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if kind == "application/json" {
-		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limits.MaxMetadataBytes))
 		if err != nil {
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a valid url or fileId for contest ZIP import", nil)
 			return contestarchive.Result{}, 0, false
@@ -357,12 +430,12 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 			URLs []string `json:"urls"`
 		}
 		if json.Unmarshal(rawBody, &multi) == nil && len(multi.URLs) > 0 {
-			if len(multi.URLs) > 16 {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "at most 16 archive URLs may be combined", nil)
+			if len(multi.URLs) > limits.MaxArchiveURLs {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("at most %d archive URLs may be combined", limits.MaxArchiveURLs), nil)
 				return contestarchive.Result{}, 0, false
 			}
 			results := make([]contestarchive.Result, 0, len(multi.URLs))
-			remainingSourceBytes := contestarchive.MaxZIPBytes
+			remainingSourceBytes := limits.MaxSourceBytes
 			var totalSize int64
 			for idx, rawURL := range multi.URLs {
 				trimmed := strings.TrimSpace(rawURL)
@@ -371,7 +444,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 					return contestarchive.Result{}, 0, false
 				}
 				publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "downloading", FileIndex: idx + 1, FileCount: len(multi.URLs)})
-				fetched, fetchErr := s.fetchContestBatchImport(r.Context(), trimmed, "", s.contestBatchImportObserver(r, actorID, uploadID, progress, idx+1, len(multi.URLs)))
+				fetched, fetchErr := s.fetchContestBatchImport(r.Context(), trimmed, "", limits.MaxUploadBytes-totalSize, s.contestBatchImportObserver(r, actorID, uploadID, progress, idx+1, len(multi.URLs)))
 				if fetchErr != nil {
 					var imp *importError
 					if errors.As(fetchErr, &imp) {
@@ -382,16 +455,19 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 					return contestarchive.Result{}, 0, false
 				}
 				publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "parsing"})
-				if len(fetched.Content) == 0 || int64(len(fetched.Content)) > contestarchive.MaxZIPBytes {
-					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive must be non-empty and within 32 MiB", nil)
+				if fetched.Bytes == 0 || fetched.Bytes > limits.MaxUploadBytes {
+					_ = fetched.Close()
+					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest ZIP archive must be non-empty and within %s", limitLabel), nil)
 					return contestarchive.Result{}, 0, false
 				}
-				totalSize += int64(len(fetched.Content))
-				if totalSize > contestarchive.MaxZIPBytes {
-					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "combined contest archives exceed the 32 MiB limit", nil)
+				totalSize += fetched.Bytes
+				if totalSize > limits.MaxUploadBytes {
+					_ = fetched.Close()
+					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("combined contest archives exceed the %s limit", limitLabel), nil)
 					return contestarchive.Result{}, 0, false
 				}
-				partResult, parseErr := contestarchive.ParseProblemsWithBudget(strings.NewReader(fetched.Content), int64(len(fetched.Content)), specs, remainingSourceBytes)
+				partResult, parseErr := contestarchive.ParseProblemsWithLimits(fetched.File, fetched.Bytes, specs, remainingSourceBytes, archiveLimits)
+				_ = fetched.Close()
 				if parseErr != nil {
 					writeArchiveParseRejection(w, r, contestID, actorID, parseErr)
 					return contestarchive.Result{}, 0, false
@@ -400,7 +476,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 				results = append(results, partResult)
 			}
 			s.publishUploadPhase(r, actorID, uploadID, progress, "saving", 1, 1, totalSize, totalSize)
-			merged, mergeErr := contestarchive.MergeResultsWithBudget(results, specs, contestarchive.MaxZIPBytes)
+			merged, mergeErr := contestarchive.MergeResultsWithLimits(results, specs, limits.MaxSourceBytes, archiveLimits)
 			if mergeErr != nil {
 				writeArchiveParseRejection(w, r, contestID, actorID, mergeErr)
 				return contestarchive.Result{}, 0, false
@@ -408,13 +484,14 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 			return merged, totalSize, true
 		}
 		r.Body = io.NopCloser(bytes.NewReader(rawBody))
-		archive, ok := s.readContestBatchArchive(w, r, actorID, uploadID, progress)
+		archive, ok := s.readContestBatchArchiveFile(w, r, actorID, uploadID, progress)
 		if !ok {
 			return contestarchive.Result{}, 0, false
 		}
-		size := int64(len(archive))
+		defer archive.Close()
+		size := archive.Bytes
 		s.publishUploadPhase(r, actorID, uploadID, progress, "saving", 1, 1, size, size)
-		parsed, err := contestarchive.ParseProblemsWithBudget(bytes.NewReader(archive), size, specs, contestarchive.MaxZIPBytes)
+		parsed, err := contestarchive.ParseProblemsWithLimits(archive.File, size, specs, limits.MaxSourceBytes, archiveLimits)
 		if err != nil {
 			writeArchiveParseRejection(w, r, contestID, actorID, err)
 			return contestarchive.Result{}, 0, false
@@ -422,7 +499,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 		return parsed, size, true
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, contestBatchMultipartLimit)
+	r.Body = http.MaxBytesReader(w, r.Body, s.contestBatchMultipartLimit())
 	var progressBody *receivingBody
 	if progress {
 		progressBody = s.trackUploadReceiving(r, actorID, uploadID)
@@ -435,8 +512,14 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 	}
 
 	var manifest *contestBatchManifest
-	var legacyFiles [][]byte
-	var archives [][]byte
+	var single *tempImportFile
+	var archives []*tempImportFile
+	defer func() {
+		if single != nil {
+			_ = single.Close()
+		}
+		closeTempImportFiles(archives)
+	}()
 	var looseFiles [][]byte
 	var totalBytes int64
 	for {
@@ -460,40 +543,66 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide at most one manifest field", nil)
 				return contestarchive.Result{}, 0, false
 			}
-			rawManifest, readErr := io.ReadAll(io.LimitReader(part, (1<<20)+1))
+			rawManifest, readErr := io.ReadAll(io.LimitReader(part, limits.MaxManifestBytes+1))
 			_ = part.Close()
-			if readErr != nil || len(rawManifest) == 0 || len(rawManifest) > (1<<20) {
+			if readErr != nil || len(rawManifest) == 0 || int64(len(rawManifest)) > limits.MaxManifestBytes {
 				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest batch manifest", nil)
 				return contestarchive.Result{}, 0, false
 			}
 			var decoded contestBatchManifest
 			dec := json.NewDecoder(bytes.NewReader(rawManifest))
 			dec.DisallowUnknownFields()
-			if dec.Decode(&decoded) != nil || dec.Decode(new(any)) != io.EOF || len(decoded.Groups) == 0 || len(decoded.Groups) > 64 {
+			if dec.Decode(&decoded) != nil || dec.Decode(new(any)) != io.EOF || len(decoded.Groups) == 0 || len(decoded.Groups) > limits.MaxManifestGroups {
 				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest batch manifest", nil)
 				return contestarchive.Result{}, 0, false
 			}
 			manifest = &decoded
-		case "file", "archive", "loose":
-			limit := contestarchive.MaxZIPBytes
-			data, readErr := io.ReadAll(io.LimitReader(part, limit+1))
+		case "file", "archive":
+			if formName == "archive" && len(archives) >= limits.MaxManifestGroups {
+				_ = part.Close()
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "too many contest archive parts", nil)
+				return contestarchive.Result{}, 0, false
+			}
+			remainingUpload := limits.MaxUploadBytes - totalBytes
+			tmp, overflow, spoolErr := spoolContestBatchTempFile(part, remainingUpload)
 			_ = part.Close()
-			if readErr != nil || int64(len(data)) > limit {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest upload exceeds the 32 MiB limit", nil)
+			if spoolErr != nil {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest source upload", nil)
 				return contestarchive.Result{}, 0, false
 			}
-			totalBytes += int64(len(data))
-			if totalBytes > contestarchive.MaxZIPBytes {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest upload exceeds the 32 MiB limit", nil)
+			if overflow {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest upload exceeds the %s limit", limitLabel), nil)
 				return contestarchive.Result{}, 0, false
 			}
+			totalBytes += tmp.Bytes
 			if formName == "file" {
-				legacyFiles = append(legacyFiles, data)
-			} else if formName == "archive" {
-				archives = append(archives, data)
+				if single != nil {
+					_ = tmp.Close()
+					httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide exactly one file field", nil)
+					return contestarchive.Result{}, 0, false
+				}
+				single = tmp
 			} else {
-				looseFiles = append(looseFiles, data)
+				archives = append(archives, tmp)
 			}
+		case "loose":
+			remainingUpload := limits.MaxUploadBytes - totalBytes
+			// Keep only the length sentinel for an oversized loose source. The
+			// parser will log its path as skipped, but every byte still counts.
+			data, readErr := io.ReadAll(io.LimitReader(part, min(remainingUpload, limits.MaxSingleSourceBytes)+1))
+			n := int64(len(data))
+			if readErr == nil && n > limits.MaxSingleSourceBytes {
+				var extra int64
+				extra, readErr = io.Copy(io.Discard, io.LimitReader(part, remainingUpload-n+1))
+				n += extra
+			}
+			_ = part.Close()
+			if readErr != nil || n > remainingUpload {
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest upload exceeds the %s limit", limitLabel), nil)
+				return contestarchive.Result{}, 0, false
+			}
+			totalBytes += n
+			looseFiles = append(looseFiles, data)
 		default:
 			_ = part.Close()
 			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "unexpected multipart field", nil)
@@ -502,18 +611,14 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 	}
 
 	if manifest == nil {
-		if len(archives) > 0 || len(looseFiles) > 0 || len(legacyFiles) != 1 || len(legacyFiles[0]) == 0 {
-			if len(legacyFiles) > 1 {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide exactly one file field", nil)
-			} else {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a non-empty ZIP archive in multipart field file", nil)
-			}
+		if len(archives) > 0 || len(looseFiles) > 0 || single == nil || single.Bytes == 0 {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a non-empty ZIP archive in multipart field file", nil)
 			return contestarchive.Result{}, 0, false
 		}
-		archive := legacyFiles[0]
-		size := int64(len(archive))
+		archive := single
+		size := archive.Bytes
 		s.publishUploadPhase(r, actorID, uploadID, progress, "saving", 1, 1, size, size)
-		parsed, parseErr := contestarchive.ParseProblemsWithBudget(bytes.NewReader(archive), size, specs, contestarchive.MaxZIPBytes)
+		parsed, parseErr := contestarchive.ParseProblemsWithLimits(archive.File, size, specs, limits.MaxSourceBytes, archiveLimits)
 		if parseErr != nil {
 			writeArchiveParseRejection(w, r, contestID, actorID, parseErr)
 			return contestarchive.Result{}, 0, false
@@ -521,33 +626,33 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 		return parsed, size, true
 	}
 
-	if len(legacyFiles) > 0 {
+	if single != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "do not mix legacy file field with manifest", nil)
 		return contestarchive.Result{}, 0, false
 	}
 	results := make([]contestarchive.Result, 0, len(manifest.Groups))
-	remainingSourceBytes := contestarchive.MaxZIPBytes
+	remainingSourceBytes := limits.MaxSourceBytes
 	archiveIdx, looseIdx, linkCount := 0, 0, 0
 	for _, g := range manifest.Groups {
 		if g.Kind == "link" {
 			linkCount++
 		}
 	}
-	if linkCount > 16 {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "at most 16 archive URLs may be combined", nil)
+	if linkCount > limits.MaxArchiveURLs {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("at most %d archive URLs may be combined", limits.MaxArchiveURLs), nil)
 		return contestarchive.Result{}, 0, false
 	}
 	seenLinks := 0
 	for _, group := range manifest.Groups {
 		switch group.Kind {
 		case "zip":
-			if archiveIdx >= len(archives) || len(archives[archiveIdx]) == 0 {
+			if archiveIdx >= len(archives) || archives[archiveIdx].Bytes == 0 {
 				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "missing or empty archive part in batch upload", nil)
 				return contestarchive.Result{}, 0, false
 			}
 			raw := archives[archiveIdx]
 			archiveIdx++
-			partResult, parseErr := contestarchive.ParseProblemsWithBudget(bytes.NewReader(raw), int64(len(raw)), specs, remainingSourceBytes)
+			partResult, parseErr := contestarchive.ParseProblemsWithLimits(raw.File, raw.Bytes, specs, remainingSourceBytes, archiveLimits)
 			if parseErr != nil {
 				writeArchiveParseRejection(w, r, contestID, actorID, parseErr)
 				return contestarchive.Result{}, 0, false
@@ -564,7 +669,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 				entries[i] = contestarchive.LooseEntry{Path: relPath, Data: looseFiles[looseIdx+i]}
 			}
 			looseIdx += len(group.Paths)
-			partResult, parseErr := contestarchive.ParseEntriesWithBudget(entries, specs, remainingSourceBytes)
+			partResult, parseErr := contestarchive.ParseEntriesWithLimits(entries, specs, remainingSourceBytes, archiveLimits)
 			if parseErr != nil {
 				writeArchiveParseRejection(w, r, contestID, actorID, parseErr)
 				return contestarchive.Result{}, 0, false
@@ -579,7 +684,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 				return contestarchive.Result{}, 0, false
 			}
 			publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "downloading", FileIndex: seenLinks, FileCount: linkCount})
-			fetched, fetchErr := s.fetchContestBatchImport(r.Context(), rawURL, group.Name, s.contestBatchImportObserver(r, actorID, uploadID, progress, seenLinks, linkCount))
+			fetched, fetchErr := s.fetchContestBatchImport(r.Context(), rawURL, group.Name, limits.MaxUploadBytes-totalBytes, s.contestBatchImportObserver(r, actorID, uploadID, progress, seenLinks, linkCount))
 			if fetchErr != nil {
 				var imp *importError
 				if errors.As(fetchErr, &imp) {
@@ -590,16 +695,19 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 				return contestarchive.Result{}, 0, false
 			}
 			publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "parsing"})
-			if len(fetched.Content) == 0 || int64(len(fetched.Content)) > contestarchive.MaxZIPBytes {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive must be non-empty and within 32 MiB", nil)
+			if fetched.Bytes == 0 || fetched.Bytes > limits.MaxUploadBytes {
+				_ = fetched.Close()
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest ZIP archive must be non-empty and within %s", limitLabel), nil)
 				return contestarchive.Result{}, 0, false
 			}
-			totalBytes += int64(len(fetched.Content))
-			if totalBytes > contestarchive.MaxZIPBytes {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "combined contest uploads exceed the 32 MiB limit", nil)
+			totalBytes += fetched.Bytes
+			if totalBytes > limits.MaxUploadBytes {
+				_ = fetched.Close()
+				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("combined contest uploads exceed the %s limit", limitLabel), nil)
 				return contestarchive.Result{}, 0, false
 			}
-			partResult, parseErr := contestarchive.ParseProblemsWithBudget(strings.NewReader(fetched.Content), int64(len(fetched.Content)), specs, remainingSourceBytes)
+			partResult, parseErr := contestarchive.ParseProblemsWithLimits(fetched.File, fetched.Bytes, specs, remainingSourceBytes, archiveLimits)
+			_ = fetched.Close()
 			if parseErr != nil {
 				writeArchiveParseRejection(w, r, contestID, actorID, parseErr)
 				return contestarchive.Result{}, 0, false
@@ -616,7 +724,7 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 		return contestarchive.Result{}, 0, false
 	}
 	s.publishUploadPhase(r, actorID, uploadID, progress, "saving", 1, 1, totalBytes, totalBytes)
-	merged, mergeErr := contestarchive.MergeResultsWithBudget(results, specs, contestarchive.MaxZIPBytes)
+	merged, mergeErr := contestarchive.MergeResultsWithLimits(results, specs, limits.MaxSourceBytes, archiveLimits)
 	if mergeErr != nil {
 		writeArchiveParseRejection(w, r, contestID, actorID, mergeErr)
 		return contestarchive.Result{}, 0, false
@@ -624,116 +732,79 @@ func (s *Server) parseContestBatchRequest(w http.ResponseWriter, r *http.Request
 	return merged, totalBytes, true
 }
 
-func (s *Server) readContestBatchArchive(w http.ResponseWriter, r *http.Request, actorID, uploadID uuid.UUID, progress bool) ([]byte, bool) {
-	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if kind == "application/json" {
-		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		var input struct {
-			URL    string `json:"url"`
-			Name   string `json:"name"`
-			FileID string `json:"fileId"`
-		}
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a valid url or fileId for contest ZIP import", nil)
-			return nil, false
-		}
-		rawURL := strings.TrimSpace(input.URL)
-		rawFileID := strings.TrimSpace(input.FileID)
-		if (rawURL == "") == (rawFileID == "") {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide either url or fileId", nil)
-			return nil, false
-		}
-		if rawFileID != "" {
-			fid, err := uuid.Parse(rawFileID)
-			if err != nil || fid == uuid.Nil {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid fileId", nil)
-				return nil, false
-			}
-			record, err := s.downloadableFile(actorID, fid.String())
-			if err != nil {
-				s.writeStorageError(w, r, err)
-				return nil, false
-			}
-			if record.Size > contestarchive.MaxZIPBytes {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive exceeds the 32 MiB limit", nil)
-				return nil, false
-			}
-			content, err := s.storageService.Get(r.Context(), record.ID)
-			if err != nil {
-				s.writeStorageError(w, r, err)
-				return nil, false
-			}
-			if len(content) == 0 || int64(len(content)) > contestarchive.MaxZIPBytes {
-				httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive must be non-empty and within 32 MiB", nil)
-				return nil, false
-			}
-			return []byte(content), true
-		}
-		publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "downloading", FileIndex: 1, FileCount: 1})
-		fetched, err := s.fetchContestBatchImport(r.Context(), rawURL, input.Name, s.contestBatchImportObserver(r, actorID, uploadID, progress, 1, 1))
-		if err != nil {
-			var imp *importError
-			if errors.As(err, &imp) {
-				httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
-			} else {
-				httpx.Fail(w, r, http.StatusBadGateway, "import_failed", "contest ZIP import failed", nil)
-			}
-			return nil, false
-		}
-		publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "parsing"})
-		if len(fetched.Content) == 0 || int64(len(fetched.Content)) > contestarchive.MaxZIPBytes {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive must be non-empty and within 32 MiB", nil)
-			return nil, false
-		}
-		return []byte(fetched.Content), true
-	}
+func (s *Server) readContestBatchArchiveFile(w http.ResponseWriter, r *http.Request, actorID, uploadID uuid.UUID, progress bool) (*tempImportFile, bool) {
+	limits := s.contestBatchLimits()
+	limitLabel := formatByteLimit(limits.MaxUploadBytes)
 
-	r.Body = http.MaxBytesReader(w, r.Body, contestBatchMultipartLimit)
-	var progressBody *receivingBody
-	if progress {
-		progressBody = s.trackUploadReceiving(r, actorID, uploadID)
+	r.Body = http.MaxBytesReader(w, r.Body, limits.MaxMetadataBytes)
+	var input struct {
+		URL    string `json:"url"`
+		Name   string `json:"name"`
+		FileID string `json:"fileId"`
 	}
-	reader, err := r.MultipartReader()
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a valid url or fileId for contest ZIP import", nil)
+		return nil, false
+	}
+	rawURL := strings.TrimSpace(input.URL)
+	rawFileID := strings.TrimSpace(input.FileID)
+	if (rawURL == "") == (rawFileID == "") {
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide either url or fileId", nil)
+		return nil, false
+	}
+	if rawFileID != "" {
+		fid, err := uuid.Parse(rawFileID)
+		if err != nil || fid == uuid.Nil {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid fileId", nil)
+			return nil, false
+		}
+		record, err := s.downloadableFile(actorID, fid.String())
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return nil, false
+		}
+		if record.Size > limits.MaxUploadBytes {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest ZIP archive exceeds the %s limit", limitLabel), nil)
+			return nil, false
+		}
+		reader, err := s.storageService.OpenRecord(r.Context(), record, -1, -1)
+		if err != nil {
+			s.writeStorageError(w, r, err)
+			return nil, false
+		}
+		tmp, overflow, spoolErr := spoolContestBatchTempFile(reader, limits.MaxUploadBytes)
+		_ = reader.Close()
+		if spoolErr != nil {
+			s.writeStorageError(w, r, spoolErr)
+			return nil, false
+		}
+		if overflow || tmp.Bytes == 0 {
+			_ = tmp.Close()
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest ZIP archive must be non-empty and within %s", limitLabel), nil)
+			return nil, false
+		}
+		return tmp, true
+	}
+	publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "downloading", FileIndex: 1, FileCount: 1})
+	fetched, err := s.fetchContestBatchImport(r.Context(), rawURL, input.Name, limits.MaxUploadBytes, s.contestBatchImportObserver(r, actorID, uploadID, progress, 1, 1))
 	if err != nil {
-		slog.Warn("contest batch multipart reader failed", "userId", actorID, "contentType", r.Header.Get("Content-Type"), "error", err)
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a ZIP archive in multipart field file", nil)
+		var imp *importError
+		if errors.As(err, &imp) {
+			httpx.Fail(w, r, imp.status, imp.code, imp.message, imp.details)
+		} else {
+			httpx.Fail(w, r, http.StatusBadGateway, "import_failed", "contest ZIP import failed", nil)
+		}
 		return nil, false
 	}
-	var archive []byte
-	seenFile := false
-	for {
-		part, nextErr := reader.NextPart()
-		if errors.Is(nextErr, io.EOF) {
-			if progressBody != nil {
-				progressBody.finish()
-			}
-			break
-		}
-		if nextErr != nil {
-			slog.Warn("contest batch multipart part failed", "userId", actorID, "error", nextErr)
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "invalid contest source upload", nil)
-			return nil, false
-		}
-		if part.FormName() != "file" || seenFile {
-			_ = part.Close()
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide exactly one file field", nil)
-			return nil, false
-		}
-		seenFile = true
-		archive, err = io.ReadAll(io.LimitReader(part, contestarchive.MaxZIPBytes+1))
-		_ = part.Close()
-		if err != nil || int64(len(archive)) > contestarchive.MaxZIPBytes {
-			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "contest ZIP archive exceeds the 32 MiB limit", nil)
-			return nil, false
-		}
-	}
-	if !seenFile || len(archive) == 0 {
-		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "provide a non-empty ZIP archive in multipart field file", nil)
+	publishContestBatchProgress(r, judge.ContestBatchPreparation{Phase: "parsing"})
+	if fetched.Bytes == 0 || fetched.Bytes > limits.MaxUploadBytes {
+		_ = fetched.Close()
+		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("contest ZIP archive must be non-empty and within %s", limitLabel), nil)
 		return nil, false
 	}
-	return archive, true
+	return fetched, true
 }
 
 func sameContestProblemLabels(before, after []teamModel.ContestProblem, sources []contestarchive.Source) bool {

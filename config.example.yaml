@@ -92,3 +92,24 @@ recaptcha:
 file_import:
   proxy: ""
   # proxy: http://127.0.0.1:7890 # 示例；凭据请放在环境变量/Secret 中
+
+# ---------------------------------------------------------------------------
+# 竞赛批量测试（Batch Test）限制 —— 默认上传与源码预算均为 1 GiB
+# ---------------------------------------------------------------------------
+contest_batch:
+  max_upload_bytes: 1073741824        # 单次批测上传/外链下载原始包总上限（默认 1 GiB）
+  multipart_overhead_bytes: 16777216  # multipart 表单与 manifest 封装余量（默认 16 MiB）
+  max_source_bytes: 1073741824        # 批测选中源码解压后总字节上限（默认 1 GiB）
+  max_single_source_bytes: 1048576    # 单个 .cpp 源文件上限，超出则记入跳过日志（默认 1 MiB）
+  max_sources: 1000000                # 单批最多接收的可判题源文件数
+  max_cases: 1000000000               # 单批累计计划测试点执行次数上限
+  active_per_owner: 10                # 单用户同时允许的准备/排队/运行批次数
+  active_global: 50                   # 全站同时允许的准备/排队/运行批次数
+  queued_per_owner: 100               # 单用户等待准备（preparing）批次数上限
+  queued_global: 500                  # 全站等待准备（preparing）批次数上限
+  max_archive_urls: 64                # 单批最多合并的外链 ZIP 数量
+  max_manifest_groups: 256            # 拼接批测清单最多分组数
+  max_manifest_bytes: 4194304         # 拼接批测 manifest JSON 上限（默认 4 MiB）
+  preparation_workers: 2              # 后台批测解析并发 worker 数
+  max_metadata_bytes: 65536           # 外链和云盘文件引用的 JSON 请求体上限（默认 64 KiB）
+  active_program_limit: 2000          # 批测详情接口返回的正在评测程序数上限

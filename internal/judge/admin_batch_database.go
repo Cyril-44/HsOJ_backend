@@ -256,7 +256,7 @@ func (s *Service) AdminContestBatchLog(ctx context.Context, actor, batchID uuid.
 		return ContestBatchView{}, err
 	}
 	defer tx.Rollback()
-	v, err := loadContestBatchViewScoped(ctx, tx, uuid.Nil, uuid.Nil, batchID, false, true, includeSubmissionIDs, opts)
+	v, err := loadContestBatchViewScoped(ctx, tx, uuid.Nil, uuid.Nil, batchID, false, true, includeSubmissionIDs, opts, s.contestBatchLimits)
 	if err != nil {
 		return ContestBatchView{}, err
 	}

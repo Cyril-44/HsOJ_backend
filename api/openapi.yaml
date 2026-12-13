@@ -3251,7 +3251,7 @@ paths:
         captcha: {version: 3, action: read, defaultEnabled: false, legacyOperation: contest_read}
     post:
       summary: Accept sources for contest batch judging
-      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 32 MiB). A 202 response means the complete request was durably staged and background preparation is pending; check the returned batch view for preparation phase and any failure. The archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries; selected mappable source content is limited to 32 MiB uncompressed across all groups. Unknown or extra files and malformed or duplicate source mappings are recorded as skipped rows with paths and reasons and do not count toward that byte budget. `.cpp` entries above 1 MiB are skipped without reading their contents. Zero-byte source files are accepted and compiled. The separate judge workload limit is 50,000 testcase jobs per batch. Requires contest batch-test permission and rechecks permission, contest revision, and linked problem snapshots before publishing jobs.
+      description: Upload a real ZIP in multipart field `file`, import a ZIP URL via `application/json`, or reference an uploaded `userdata` `fileId` (archive at most 1 GiB by default; configurable via `contest_batch.max_upload_bytes`). A 202 response means the complete request was durably staged and background preparation is pending; check the returned batch view for preparation phase and any failure. By default the archive may contain at most 1,000,000 eligible `.cpp` sources and 3,000,001 ZIP entries; selected mappable source content is limited to 1 GiB uncompressed across all groups by default (`contest_batch.max_source_bytes`). Unknown or extra files and malformed or duplicate source mappings are recorded as skipped rows with paths and reasons and do not count toward that byte budget. `.cpp` entries above 1 MiB are skipped without reading their contents. Zero-byte source files are accepted and compiled. The separate judge workload limit defaults to 1,000,000,000 planned testcase executions per batch (`contest_batch.max_cases`). Requires contest batch-test permission and rechecks permission, contest revision, and linked problem snapshots before publishing jobs.
       security: [{bearerAuth: [], recaptchaToken: []}, {bearerAuth: []}]
       x-hsoj-recaptcha: {version: v3_score, policy: /contests, action: contest_submission, minScore: 0.50}
       parameters:
@@ -3264,8 +3264,8 @@ paths:
             schema:
               type: object
               properties:
-                file: {type: string, format: binary, description: "Single-archive upload up to 32 MiB; extra/unmapped files are logged as skipped, zero-byte source entries are accepted, and source entries over 1 MiB are skipped."}
-                manifest: {type: string, description: "Optional JSON manifest describing stitched zip, loose, and link upload groups."}
+                file: {type: string, format: binary, description: "Single-archive upload up to 1 GiB by default; extra/unmapped files are logged as skipped, zero-byte source entries are accepted, and source entries over 1 MiB are skipped."}
+                manifest: {type: string, description: "Optional JSON manifest describing stitched zip, loose, and link upload groups (defaults to 256 groups and 4 MiB)."}
                 archive: {type: array, items: {type: string, format: binary}, description: "Stitched ZIP archives referenced by manifest.groups."}
                 loose: {type: array, items: {type: string, format: binary}, description: "Loose source or extra files referenced in order by manifest.groups[].paths."}
           application/json:
@@ -3273,8 +3273,8 @@ paths:
               type: object
               additionalProperties: false
               properties:
-                url: {type: string, format: uri, description: HTTPS URL to a contest ZIP archive on an allowed import host (max 32 MiB).}
-                urls: {type: array, maxItems: 16, items: {type: string, format: uri}, description: Multiple HTTPS ZIP archive URLs to stitch in order.}
+                url: {type: string, format: uri, description: HTTPS URL to a contest ZIP archive on an allowed import host (max 1 GiB by default).}
+                urls: {type: array, items: {type: string, format: uri}, description: "Up to contest_batch.max_archive_urls HTTPS ZIP URLs (default 64) sharing the upload budget. The JSON body is limited by contest_batch.max_metadata_bytes (default 64 KiB)."}
                 name: {type: string, maxLength: 200}
                 fileId: {type: string, format: uuid, description: Actor-owned uploaded ZIP file ID (mutually exclusive with url).}
       responses:
@@ -12426,7 +12426,7 @@ components:
           type: object
           required: [items, total, page, pageSize, maxUploadBytes]
           properties:
-            maxUploadBytes: {type: integer, format: int64, minimum: 1}
+            maxUploadBytes: {type: integer, format: int64, minimum: 1, description: "Combined file and download budget per batch in bytes, excluding multipart framing."}
             items: {type: array, items: {$ref: '#/components/schemas/ContestBatchListItem'}}
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}

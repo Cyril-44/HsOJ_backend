@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -155,6 +156,32 @@ type importFetch struct {
 	Bytes       int64
 }
 
+type importStream struct {
+	io.Reader
+	io.Closer
+	total       int64
+	contentType string
+	name        string
+}
+
+type tempImportFile struct {
+	File  *os.File
+	Bytes int64
+}
+
+func (f *tempImportFile) Close() error {
+	if f == nil || f.File == nil {
+		return nil
+	}
+	name := f.File.Name()
+	err := f.File.Close()
+	if rmErr := os.Remove(name); err == nil && rmErr != nil && !os.IsNotExist(rmErr) {
+		err = rmErr
+	}
+	f.File = nil
+	return err
+}
+
 // fetchImport downloads one allowlisted link, translating every failure
 // mode (bad URL, network, provider status, size, HTML page) into an
 // importError with a code the frontend can localize.
@@ -162,11 +189,7 @@ func (s *Server) fetchImport(ctx context.Context, rawURL, nameHint string) (*imp
 	return s.fetchImportObserved(ctx, rawURL, nameHint, nil)
 }
 
-func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
-	return s.fetchImportObservedWithLimit(ctx, rawURL, nameHint, observe, importMaxBytes)
-}
-
-func (s *Server) fetchImportObservedWithLimit(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64), maxBytes int64) (*importFetch, error) {
+func (s *Server) openImportResponse(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64), maxBytes int64) (*importStream, error) {
 	domains, err := s.currentImportDomains(ctx)
 	if err != nil {
 		return nil, &importError{503, "database_error", "unable to load import policy", nil}
@@ -211,7 +234,6 @@ func (s *Server) fetchImportObservedWithLimit(ctx context.Context, rawURL, nameH
 		}
 		return nil, &importError{502, "import_unreachable", "provider unreachable", map[string]any{"field": "url"}}
 	}
-	defer resp.Body.Close()
 	if resp.Request != nil && resp.Request.URL != nil {
 		target = resp.Request.URL
 	}
@@ -219,42 +241,27 @@ func (s *Server) fetchImportObservedWithLimit(ctx context.Context, rawURL, nameH
 	upstream := map[string]any{"field": "url", "host": host, "status": resp.StatusCode}
 	switch {
 	case resp.StatusCode == 404 || resp.StatusCode == 410:
+		_ = resp.Body.Close()
 		return nil, &importError{404, "import_not_found", "provider link expired or does not exist (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	case resp.StatusCode == 401 || resp.StatusCode == 403:
+		_ = resp.Body.Close()
 		return nil, &importError{403, "import_forbidden", "provider refused the download (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	case resp.StatusCode == 429:
 		if wait, ok := parseImportRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 			upstream["retryAfterSeconds"] = wait
 		}
+		_ = resp.Body.Close()
 		return nil, &importError{429, "import_rate_limited", "provider rate-limited the download, retry later", upstream}
 	case resp.StatusCode >= 500:
+		_ = resp.Body.Close()
 		return nil, &importError{502, "import_upstream_error", "provider failed (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	case resp.StatusCode != 200:
+		_ = resp.Body.Close()
 		return nil, &importError{502, "import_upstream_error", "unexpected provider response (HTTP " + fmt.Sprint(resp.StatusCode) + ")", upstream}
 	}
 	if resp.ContentLength > maxBytes {
+		_ = resp.Body.Close()
 		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": maxBytes, "size": resp.ContentLength}}
-	}
-	total := resp.ContentLength
-	if total <= 0 {
-		total = 0
-	}
-	if observe != nil {
-		observe(0, total)
-	}
-	reader := io.Reader(io.LimitReader(resp.Body, maxBytes+1))
-	if observe != nil {
-		reader = &importProgressReader{reader: reader, total: total, observe: observe}
-	}
-	content, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, &importError{502, "import_unreachable", "download interrupted", map[string]any{"field": "url"}}
-	}
-	if int64(len(content)) > maxBytes {
-		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": maxBytes}}
-	}
-	if observe != nil {
-		observe(int64(len(content)), total)
 	}
 	contentType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
 	name := importFileName(resp, target, nameHint)
@@ -267,11 +274,42 @@ func (s *Server) fetchImportObservedWithLimit(ctx context.Context, rawURL, nameH
 		contentType = "application/octet-stream"
 	}
 	if strings.ToLower(contentType) == "text/html" || strings.ToLower(contentType) == "application/xhtml+xml" {
+		_ = resp.Body.Close()
 		return nil, &importError{400, "import_html_page",
 			"the link returned a web page, not a file — paste the provider's direct download link",
 			map[string]any{"field": "url", "contentType": contentType}}
 	}
-	return &importFetch{Content: string(content), ContentType: contentType, Name: importFileName(resp, target, nameHint), Bytes: int64(len(content))}, nil
+	total := resp.ContentLength
+	if total <= 0 {
+		total = 0
+	}
+	if observe != nil {
+		observe(0, total)
+	}
+	reader := io.Reader(io.LimitReader(resp.Body, maxBytes+1))
+	if observe != nil {
+		reader = &importProgressReader{reader: reader, total: total, observe: observe}
+	}
+	return &importStream{Reader: reader, Closer: resp.Body, total: total, contentType: contentType, name: name}, nil
+}
+
+func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
+	stream, err := s.openImportResponse(ctx, rawURL, nameHint, observe, importMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	content, err := io.ReadAll(stream)
+	if err != nil {
+		return nil, &importError{502, "import_unreachable", "download interrupted", map[string]any{"field": "url"}}
+	}
+	if int64(len(content)) > importMaxBytes {
+		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes}}
+	}
+	if observe != nil {
+		observe(int64(len(content)), stream.total)
+	}
+	return &importFetch{Content: string(content), ContentType: stream.contentType, Name: stream.name, Bytes: int64(len(content))}, nil
 }
 
 type importProgressReader struct {

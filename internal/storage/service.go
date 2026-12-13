@@ -88,16 +88,41 @@ type Service struct {
 	// durableFallback keeps registry rows when no database is attached.
 	durableFallback bool
 
-	files                map[string]*FileRecord
-	drives               map[string]*Drive
-	ownerDrives          map[string]string                // ownerID -> driveID
-	driveSnapshots       map[string]map[int64][]TreeEntry // driveID -> revision -> snapshot (isolated fixtures only)
-	driveHistory         map[string][]DriveHistoryItem    // driveID -> operations (isolated fixtures only)
-	driveShares          map[string]*driveShareState
-	drivePendingUploads  map[string]pendingDriveUpload    // isolated fixture fallback; production metadata lives in PostgreSQL
-	problemHistory       map[string][]problemFileSnapshot // isolated fixtures only
-	statementAttachments map[string]map[string]bool       // isolated fixtures only; problem slug -> file id
-	judgeArtifactScopes  map[string]JudgeArtifactScope
+	files                     map[string]*FileRecord
+	drives                    map[string]*Drive
+	ownerDrives               map[string]string                // ownerID -> driveID
+	driveSnapshots            map[string]map[int64][]TreeEntry // driveID -> revision -> snapshot (isolated fixtures only)
+	driveHistory              map[string][]DriveHistoryItem    // driveID -> operations (isolated fixtures only)
+	driveShares               map[string]*driveShareState
+	drivePendingUploads       map[string]pendingDriveUpload    // isolated fixture fallback; production metadata lives in PostgreSQL
+	problemHistory            map[string][]problemFileSnapshot // isolated fixtures only
+	statementAttachments      map[string]map[string]bool       // isolated fixtures only; problem slug -> file id
+	judgeArtifactScopes       map[string]JudgeArtifactScope
+	maxContestBatchInputBytes int64
+}
+
+// SetMaxContestBatchInputBytes overrides the maximum accepted staged request
+// size for contest batch uploads. Non-positive values keep the package default.
+func (s *Service) SetMaxContestBatchInputBytes(limit int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxContestBatchInputBytes = limit
+}
+
+func (s *Service) maxBatchInputBytes() int64 {
+	if s == nil {
+		return defaultBatchInputBytes
+	}
+	s.mu.RLock()
+	limit := s.maxContestBatchInputBytes
+	s.mu.RUnlock()
+	if limit <= 0 {
+		return defaultBatchInputBytes
+	}
+	return limit
 }
 
 // New builds the storage service.  endpoint/access/secret may be empty for

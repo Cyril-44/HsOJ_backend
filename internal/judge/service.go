@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"hsoj/internal/platform/config"
 	"hsoj/internal/problem"
 )
 
@@ -215,17 +216,19 @@ type Service struct {
 	contestVisibility ContestVisibilitySource
 	teamAccess        TeamAccessSource
 
-	subscribers   map[uuid.UUID]map[int64]subscriber
-	sampleResults map[uuid.UUID]JobResult
-	sampleJobs    map[uuid.UUID]queuedJob
-	idempotency   map[string]idempotencyRecord
-	nextSubID     int64
+	subscribers        map[uuid.UUID]map[int64]subscriber
+	sampleResults      map[uuid.UUID]JobResult
+	sampleJobs         map[uuid.UUID]queuedJob
+	idempotency        map[string]idempotencyRecord
+	nextSubID          int64
+	contestBatchLimits config.ContestBatchConfig
 }
 
 func NewService(problems ProblemStore, identities IdentityStore) *Service {
 	return &Service{
 		problems: problems, identities: identities,
-		items: map[uuid.UUID]*StoredSubmission{}, byJob: map[uuid.UUID]uuid.UUID{},
+		contestBatchLimits: config.DefaultContestBatchConfig(),
+		items:              map[uuid.UUID]*StoredSubmission{}, byJob: map[uuid.UUID]uuid.UUID{},
 		artifacts:   map[uuid.UUID]storedArtifact{},
 		subscribers: map[uuid.UUID]map[int64]subscriber{},
 		idempotency: map[string]idempotencyRecord{},
