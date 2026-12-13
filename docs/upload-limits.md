@@ -21,7 +21,7 @@
 | `POST /personal/drive/operations`（`action=extract`） | 最多选择 500 个归档文件，输入内容累计最多 200 MiB。展开最多 5,000 个归档成员、每个普通文件最多 200 MiB、全部展开内容最多 1 GiB。 | 这是已有个人盘归档的解压操作，不是上传路由。多个选中归档共用同一展开预算。拒绝路径穿越，冲突需显式选择替换。 |
 | `POST /problems/{slug}/files/{fileId}/extract` | 已上传归档的展开最多 5,000 个成员、单文件 200 MiB、展开总量 1 GiB。 | 已有题目文件归档的解压。处理完成后才提交文件快照。 |
 
-个人盘树操作与文件导入的稳定业务限制也记录在[开发约束](./development-constraints.md)中。默认幂等中间件只在请求带 `Idempotency-Key` 时读取/缓存请求体，默认最多 2 MiB；这是带键请求的额外限制，不是全局 HTTP body 上限。题目文件批量 multipart 上传不经该中间件；Drive JSON/multipart 上传无论是否带键都由 handler 强制执行自己的限制。其他表中标明“带键”的 JSON 路由若不带键，handler 当前没有额外 body 字节上限；外部代理仍可能限制请求。
+默认幂等中间件只在请求带 `Idempotency-Key` 时读取/缓存请求体，默认最多 2 MiB；这是带键请求的额外限制，不是全局 HTTP body 上限。题目文件批量 multipart 上传不经该中间件；Drive JSON/multipart 上传无论是否带键都由 handler 强制执行自己的限制。其他表中标明“带键”的 JSON 路由若不带键，handler 当前没有额外 body 字节上限；外部代理仍可能限制请求。
 
 ### 其他写入中的附件或资源
 
