@@ -507,7 +507,7 @@ func TestOpenSourceSubmissionVisibility(t *testing.T) {
 	}
 }
 
-func TestBuildJobMatchesProtocolV3(t *testing.T) {
+func TestBuildJobMatchesProtocol(t *testing.T) {
 	_, _, _, _, _, caseIDs, _ := newJudgeFixture(t)
 	caseID := uuid.MustParse(caseIDs[0])
 	objects := newFakeObjectStore()
@@ -533,7 +533,7 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 	}
 
 	// Identity linkage: submission/problem ids; revision_no must be absent
-	// from the v3 wire shape entirely.
+	// from the wire shape entirely.
 	if job.SubmissionID != stored.ID.String() || job.Attempt != 1 {
 		t.Fatalf("identity linkage: %+v", job)
 	}
@@ -567,7 +567,7 @@ func TestBuildJobMatchesProtocolV3(t *testing.T) {
 	strict.DisallowUnknownFields()
 	var roundTrip Job
 	if err := strict.Decode(&roundTrip); err != nil {
-		t.Fatalf("built job fails strict v3 parsing: %v", err)
+		t.Fatalf("built job fails strict parsing: %v", err)
 	}
 	if roundTrip.Tests[0].CaseID != caseID.String() || roundTrip.Tests[0].Input == "" || roundTrip.Tests[0].Answer == "" {
 		t.Fatalf("case wiring lost: %+v", roundTrip.Tests[0])

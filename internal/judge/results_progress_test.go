@@ -53,12 +53,7 @@ func TestResultConsumerRecoversPendingProgressBeforeNewMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "results", Values: map[string]any{"schema_version": func() string {
-			if kind == MessageTypeJobResult {
-				return ResultSchemaVersion
-			}
-			return SchemaVersion
-		}(), "message_type": kind, "payload": string(body)}}).Err(); err != nil {
+		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "results", Values: map[string]any{"message_type": kind, "payload": string(body)}}).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -109,12 +104,12 @@ func TestResultConsumerGroupsInterleavedProgressBeforeTerminal(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		p := JobProgress{JobID: []string{"one", "two"}[i%2], RunID: "run", Attempt: 1, Phase: ProgressCompiled}
 		raw, _ := json.Marshal(p)
-		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"schema_version": SchemaVersion, "message_type": MessageTypeJobProgress, "payload": string(raw)}}).Err(); err != nil {
+		if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"message_type": MessageTypeJobProgress, "payload": string(raw)}}).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	raw, _ := json.Marshal(JobResult{JobID: "one", RunID: "run", Attempt: 1, Verdict: "compile_error", Message: "fixture"})
-	if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(raw)}}).Err(); err != nil {
+	if err := client.XAdd(ctx, &redis.XAddArgs{Stream: "updates", Values: map[string]any{"message_type": MessageTypeJobResult, "payload": string(raw)}}).Err(); err != nil {
 		t.Fatal(err)
 	}
 	stop := errors.New("end fixture")

@@ -1,4 +1,4 @@
-# Judge worker implementation prompt (protocol v3)
+# Judge worker implementation prompt
 
 Use this prompt when asking a separate evaluator/judge-backend agent to
 implement the external judge worker against the API contract in this
@@ -6,22 +6,18 @@ repository. 仓库内的旧桩 worker（`cmd/judge-worker`）已删除；评测�
 
 ---
 
-你是 HsOJ 的评测后端实现者。请只实现 Worker 侧文件拉取、编译、执行、评测和结果发布，不连接业务数据库，不暴露 HTTP 业务接口，不接受用户 shell 命令，也不直接修改任何 API 内存/数据库状态。严格遵循 `docs/development-constraints.md`、`docs/structure.md`、`internal/judge/protocol.go` 和 Redis Stream 消息格式。权威 JSON Schema：`api/judge-protocol.schema.json`（v3）。
+你是 HsOJ 的评测后端实现者。请只实现 Worker 侧文件拉取、编译、执行、评测和结果发布，不连接业务数据库，不暴露 HTTP 业务接口，不接受用户 shell 命令，也不直接修改任何 API 内存/数据库状态。严格遵循 `docs/development-constraints.md`、`docs/structure.md`、`internal/judge/protocol.go` 和 Redis Stream 消息格式。API 与 Worker 共用 [JSON Schema](../api/judge-protocol.schema.json)。每种 `message_type` 仅使用当前定义，变更时同步更新两端和回归测试。
 
 ## 输入队列
 
-- Redis stream：`JUDGE_JOBS_STREAM`（默认 `oj:judge:jobs`），consumer group 自定（API 不再消费该流）。
-- XADD 字段：`schema_version=3`、`message_type=judge.job`、`payload`。payload 就是
-  `internal/judge.Job` 对象本身的 JSON——绝不允许再包一层信封（严格解析
-  DisallowUnknownFields，未知字段直接进死信）。
-- 当前协议 `schema_version` 为 `3`；与 v2 完全不兼容（v2 的 `transfer` 块、`source`/`tests[].input` 资产引用已全部移除）。
-- 畸形消息进死信流 `oj:judge:dead`（保留原始 payload 与原因）。
-- 只有成功把 `judge.job_result` 写入 `JUDGE_RESULTS_STREAM`（默认 `oj:judge:results`）之后才能 ACK 输入消息。
-- 校验失败、无法恢复的沙箱错误也要发布终态 `system_error` 结果，避免 API 永久等待；对确认 malformed 的消息可进入死信/告警路径，不得无限重试。
+- API 按优先级将任务放入 `JUDGE_JOBS_STREAM` 对应的 `:ready` 和 `:payloads`。Worker 领取时写入任务流并通过消费者组读取。
+- 消息使用 `message_type=judge.job` 和 `payload`。后者是 `judge.Job` 对象的 JSON，严格检查未知字段。队列回执 `admission_id` 只用于恢复中断的投递。
+- 无法解析的任务以 `judge.job_dead_letter` 写入死信流，附带原因和最多 64 KiB 原文。能识别任务时还会发出 `uke` 终态。
+- 可识别的任务只有在终态结果成功写入 `JUDGE_RESULTS_STREAM` 后才能 ACK。
 
-## 文件传输（v3：对象存储文件表）
+## 文件传输
 
-Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + 对象存储指针交付：
+Job 不携带任何服务器本地路径。所有文件以 uuid 文件表 + 对象存储指针交付：
 
 - `storage = {kind:"minio", endpoint, bucket, use_ssl}`：非机密指针。Worker 用**自己的** MinIO 凭据（环境变量/配置注入，绝不在 job 里）通过 S3 API `GetObject(bucket, object_key)` 拉取。
 - `files[] = {id, kind, object_key, sha256, bytes}`：文件表。`id` 即 storage 文件 uuid；`kind ∈ source|input|answer|checker|interactor|harness|header|wrap`；`object_key` 形如 `<uuid>`，与文件 ID 相等。
@@ -61,23 +57,18 @@ Job 不再携带任何服务器本地路径。所有文件以 uuid 文件表 + �
 - 禁止外网；文件系统只挂载当前 object 所需内容且只读。
 - 限制 CPU、wall time、memory、输出、进程数和并发测试点（`limits` 单位：ms/bytes）。
 - 用户源码不能影响其他测试点；每个 case 或逻辑 run 使用干净沙箱。
-- 捕获 stdout/stderr/exit code/checker message，但不能把大文件无限制放入结果消息（API 侧只留 4KB 级消息与预览）。
+- 捕获 stdout/stderr/exit code/checker message，但不能把大文件无限制放入结果消息。诊断消息最多 4 KiB，每个文件预览最多 1 KiB。
 - 编译产物必须按 job/run 隔离并在终态后清理。
 
 ## 结果消息
 
-发布到 `JUDGE_RESULTS_STREAM`：
+进度与终态共用 `JUDGE_RESULTS_STREAM`。两者均携带原任务的 `job_id`、`run_id` 和 `attempt`。
 
-- envelope message type：`judge.job_result`；payload 即 `judge.JobResult` 对象本身。
-- 结果字段以已部署 worker 为准：case 级只带 `verdict`（无 `status`，API 落库时按 verdict 推导）、
-  内存字段为 `peak_memory_kb`（`memory_kb` 为兼容别名），可附 `output_bytes`/`message`；
-  顶层可附 `problem_id`/`started_at`/`finished_at`/`sandbox`/`message`/`compile_error`。API 侧宽容解码，worker
-  新增字段不会被拒绝。
-- `job_id`、`run_id`、`attempt` 必须与输入完全一致。
-- `case_count == len(case_results)`；`case_results[i].case_no == i+1`；`tests` 顺序即 `case_id` 顺序。
-- verdict 使用小写规范：`accepted`、`wrong_answer`、`time_limit`、`memory_limit`、`output_limit_exceeded`、`runtime_error`、`compile_error`、`system_error`。
-- score 为 0..100；`total_time_ms` 与 `peak_memory_kb` 由 case 结果汇总。
-- 终态后发布，不能提前发布再改写同一结果。
+- `judge.job_progress` 携带编译或单点进度，阶段为 `compiling`、`compiled`、`case_started` 或 `case_finished`。
+- `judge.job_result` 携带最终判定、分数、总时间和峰值内存。API 按 `verdict` 生成状态。正常结果的 `case_count` 与 `case_results` 长度一致，测试点按任务顺序从 1 编号。`uke` 与管理员终止的结果不含测试点。
+- 测试点生成的文件只返回 `output_preview`、`feed_preview`、`stage_a_output_preview`、`stderr_preview` 和 `checker_output_preview` 中适用的项。每项包含 `preview`、捕获总字节数 `bytes` 和可选的 `truncated`。预览按 UTF-8 字节截断，最多 1 KiB。
+- 编译错误的日志通过 `compile_file` 引用私有对象，包含 UUID、字节数及 SHA-256。诊断文字使用 `message`，比较器诊断使用 `checker_message`。
+- 终态分数范围为 0 到 100。API 按题目快照汇总总分，终态写入须幂等。
 
 API 是唯一权限边界。Worker 不能根据 open-source、团队或 admin 做任何授权判断，也不能把源码发给未授权客户端。
 

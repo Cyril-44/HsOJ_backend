@@ -59,7 +59,7 @@ func jobValues(t *testing.T, job Job) map[string]any {
 		t.Fatal(err)
 	}
 	return map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
+		"message_type": MessageTypeJob, "payload": string(payload),
 	}
 }
 
@@ -72,10 +72,7 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	if err := json.Unmarshal([]byte(values["payload"].(string)), &raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, nested := raw["schema_version"]; nested {
-		t.Fatal("payload must not nest schema_version (worker rejects unknown fields)")
-	}
-	// Exact v3 key set — additions or leftovers both break the strict worker.
+	// The worker strictly validates the job's JSON keys.
 	wantKeys := []string{
 		"job_id", "submission_id", "run_id", "attempt", "problem_id",
 		"problem_type", "language", "sources", "tests", "limits", "config", "files", "storage",
@@ -86,13 +83,6 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	for _, key := range wantKeys {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("payload missing key %q: %v", key, raw)
-		}
-	}
-	// No v2 leftovers: the transfer block, per-asset refs and revision_no
-	// (API-internal submission versioning) are gone.
-	for _, forbidden := range []string{"transfer", "source", "revision_no"} {
-		if _, exists := raw[forbidden]; exists {
-			t.Fatalf("payload still carries v2 key %q", forbidden)
 		}
 	}
 	files := raw["files"].([]any)
@@ -112,7 +102,7 @@ func TestJobWireFormatIsProtocolClean(t *testing.T) {
 	}
 }
 
-// TestAllProblemTypesRoundTrip covers the v3 contracts for all four problem
+// TestAllProblemTypesRoundTrip covers the contracts for all four problem
 // types, including both communication layouts.
 func TestAllProblemTypesRoundTrip(t *testing.T) {
 	newID := func() string { return uuid.NewString() }
@@ -191,7 +181,7 @@ func TestJobValidationRejectsProtocolViolations(t *testing.T) {
 		name string
 		mut  func(*Job)
 	}{
-		{"v1 language slug", func(j *Job) { j.Language = "python3" }},
+		{"invalid language slug", func(j *Job) { j.Language = "python3" }},
 		{"unknown language", func(j *Job) { j.Language = "rust" }},
 		{"unknown problem type", func(j *Job) { j.ProblemType = "submittive" }},
 		{"non-uuid submission id", func(j *Job) { j.SubmissionID = "job-submission-1" }},
@@ -269,16 +259,16 @@ func TestDecodeJobRejectsUnknownFieldsAndBadHeaders(t *testing.T) {
 	annotated["transfer"] = map[string]any{"root_path": "/tmp/problem/x"}
 	strict, _ := json.Marshal(annotated)
 	if _, err := DecodeJob(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(strict),
+		"message_type": MessageTypeJob, "payload": string(strict),
 	}); err == nil {
 		t.Fatal("unknown payload field must be rejected")
 	}
 
 	// Wrong XADD headers are rejected before the payload is parsed.
-	if _, err := DecodeJob(map[string]any{"schema_version": "2", "message_type": MessageTypeJob, "payload": payload}); err == nil {
-		t.Fatal("wrong schema_version must be rejected")
+	if _, err := DecodeJob(map[string]any{"extra": "field", "message_type": MessageTypeJob, "payload": payload}); err == nil {
+		t.Fatal("unexpected envelope fields must be rejected")
 	}
-	if _, err := DecodeJob(map[string]any{"schema_version": SchemaVersion, "message_type": "judge.other", "payload": payload}); err == nil {
+	if _, err := DecodeJob(map[string]any{"message_type": "judge.other", "payload": payload}); err == nil {
 		t.Fatal("wrong message_type must be rejected")
 	}
 }
@@ -290,20 +280,20 @@ func TestResultMessageDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoded, err := DecodeResult(map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+		"message_type": MessageTypeJobResult, "payload": string(payload),
 	})
 	if err != nil || decoded.JobID != result.JobID {
 		t.Fatalf("result decode: %#v %v", decoded, err)
 	}
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
+		"message_type": MessageTypeJob, "payload": string(payload),
 	}); err == nil {
 		t.Fatal("result decode must require judge.job_result headers")
 	}
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+		"extra": "field", "message_type": MessageTypeJobResult, "payload": string(payload),
 	}); err == nil {
-		t.Fatal("v3 terminal results must be rejected; artifact refs require schema v4")
+		t.Fatal("unexpected result envelope fields must be rejected")
 	}
 }
 
@@ -320,7 +310,7 @@ func TestResultDecodeToleratesWorkerExtensions(t *testing.T) {
 		`"run_id":"5aade971-dd7c-4f5e-97d6-25bc35874fa3","case_id":"case-1","case_no":1,` +
 		`"status":"done","verdict":"accepted","score":100,"sandbox":"isolate"}]}`
 	result, err := DecodeResult(map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
+		"message_type": MessageTypeJobResult, "payload": payload,
 	})
 	if err != nil {
 		t.Fatalf("worker extension fields must not break result decoding: %v", err)
@@ -333,13 +323,13 @@ func TestResultDecodeToleratesWorkerExtensions(t *testing.T) {
 	}
 	// Structurally broken payloads still fail loudly (and get dead-lettered).
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": "{not-json",
+		"message_type": MessageTypeJobResult, "payload": "{not-json",
 	}); err == nil {
 		t.Fatal("malformed JSON must still fail")
 	}
 	if _, err := DecodeResult(map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult,
-		"payload": `{"job_id":"j","run_id":"r","attempt":0}`,
+		"message_type": MessageTypeJobResult,
+		"payload":      `{"job_id":"j","run_id":"r","attempt":0}`,
 	}); err == nil {
 		t.Fatal("invalid identity must still fail")
 	}
@@ -365,7 +355,7 @@ func TestResultFromDeployedWorkerApplies(t *testing.T) {
 		`"started_at":"2026-09-11T14:27:36.694967276Z",` +
 		`"finished_at":"2026-09-11T14:27:36.710442996Z","sandbox":"isolate"}`
 	result, err := DecodeResult(map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": payload,
+		"message_type": MessageTypeJobResult, "payload": payload,
 	})
 	if err != nil {
 		t.Fatalf("deployed payload must decode: %v", err)

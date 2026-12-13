@@ -49,7 +49,7 @@ func redisDeadLetter(client *redis.Client, sourceStream string) deadLetterWriter
 // ConsumeResults ACKs only after the API has durably handled a result
 // message.  Persistence and authorization remain API responsibilities; this
 // package only owns the Redis delivery contract. Payload is the JobResult
-// object itself (terminal schema v4; no nested envelope). Progress messages share
+// object itself (no nested envelope). Progress messages share
 // the stream and commit before ACK. A malformed message is
 // dead-lettered and skipped so one bad message can never stop the consumer;
 // only a handler (persistence) failure stops the loop for operator action.

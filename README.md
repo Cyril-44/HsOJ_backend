@@ -31,9 +31,9 @@ OnlineJudge 后端，采用 Go 模块化单体 API 与独立 Judge Worker。Post
    curl http://127.0.0.1:8080/healthz
    ```
 
-实际评测需接入独立评测机（协议 v3：任务携带对象存储文件表 + 题型配置，
-评测机自带 MinIO 凭据拉取文件），协议与接入说明见
-[`api/judge-protocol.schema.json`](./api/judge-protocol.schema.json)。
+评测由独立 Worker 执行。API 和 Worker 按 `message_type` 解析 `payload`，
+共同遵循[评测消息契约](./api/judge-protocol.schema.json)。任务携带文件表和题型配置，
+Worker 使用自己的 MinIO 凭据拉取文件。
 
 ## 开发
 
@@ -70,7 +70,7 @@ API 使用 `hsoj_api` 专用账户；管理员建表后执行 `db/api-permission
 - [OpenAPI](./api/openapi.yaml)
 - [前端文件模块更新提示词](./docs/frontend-file-storage-prompt.md)
 - [前端题面编辑更新提示词](./docs/frontend-problem-statement-prompt.md)
-- [前端评测配置与提交更新提示词](./docs/frontend-judge-v3-prompt.md)
+- [前端评测配置与提交更新提示词](./docs/frontend-judge-prompt.md)
 - [数据库结构](./db/schema.sql)
 - [评测消息协议](./api/judge-protocol.schema.json)
 - [评测机实现提示词](./docs/judge-backend-prompt.md)

@@ -13,18 +13,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// SchemaVersion is the job/progress schema. Terminal results have their own
-// version because v4 replaces inline captures with private object references.
-// The Redis message carries schema_version/message_type as XADD fields and
-// payload is the domain object itself — never a nested envelope.
-//
-// Protocol v3 replaced the /tmp bootstrap-directory transfer with an object
-// store exchange: the job carries a table of file uuids (with object keys and
-// integrity digests) plus a storage endpoint pointer, and the worker pulls
-// the bytes itself using its own credentials.
-const SchemaVersion = "3"
-const ResultSchemaVersion = "4"
-
+// Redis messages carry a message_type and the domain object as a JSON payload.
+// The worker fetches the job's UUID file table with its own storage credentials.
 const (
 	MessageTypeJob       = "judge.job"
 	MessageTypeJobResult = "judge.job_result"
@@ -34,7 +24,7 @@ const (
 var WireLanguages = map[string]bool{"go": true, "cpp": true, "c": true, "python": true, "java": true, "pascal": true}
 
 // WireLanguage resolves a "lang/version" reference to the worker's executor
-// slug; the version rides in job_language_version.
+// slug; the version rides in language_version.
 func WireLanguage(internal string) (string, bool) {
 	ref := strings.ToLower(strings.TrimSpace(internal))
 	if i := strings.IndexByte(ref, '/'); i >= 0 {
@@ -193,8 +183,7 @@ type FileIOConfig struct {
 	Output string `json:"output"`
 }
 
-// Job is the judge.job payload (schema_version 3). It marshals to exactly
-// the fields below; schema_version/message_type live in the XADD fields.
+// Job is the judge.job payload. Only scheduling uses Priority.
 type Job struct {
 	// Priority controls admission order only and is never part of the worker protocol.
 	Priority     int    `json:"-"`
@@ -567,14 +556,14 @@ func decodeStrict(raw string, target any) error {
 }
 
 func streamHeaders(values map[string]any, messageType string) error {
-	version, _ := values["schema_version"].(string)
 	kind, _ := values["message_type"].(string)
-	wantVersion := SchemaVersion
-	if messageType == MessageTypeJobResult {
-		wantVersion = ResultSchemaVersion
+	if kind != messageType {
+		return fmt.Errorf("unexpected judge message type %q, want %q", kind, messageType)
 	}
-	if version != wantVersion || kind != messageType {
-		return fmt.Errorf("unsupported judge stream headers (want schema_version=%s message_type=%s)", wantVersion, messageType)
+	// Ranked jobs also carry a queue receipt for interrupted deliveries.
+	_, ranked := values["admission_id"]
+	if len(values) != 2 && !(messageType == MessageTypeJob && ranked && len(values) == 3) {
+		return errors.New("invalid judge stream fields")
 	}
 	return nil
 }
@@ -623,24 +612,6 @@ func DecodeResult(values map[string]any) (JobResult, error) {
 		return JobResult{}, errors.New("result submission_id is invalid")
 	}
 	return result, nil
-}
-
-// jobXAddValues builds the exact XADD field set for one judge.job: the
-// three stream fields are the envelope and the payload is the Job object
-// itself — never a nested envelope.
-func jobXAddValues(job Job) (map[string]any, error) {
-	payload, err := json.Marshal(job)
-	if err != nil {
-		return nil, err
-	}
-	// Self-check: the payload must survive the worker's strict parser.
-	var roundTrip Job
-	if err := decodeStrict(string(payload), &roundTrip); err != nil {
-		return nil, fmt.Errorf("job payload is not protocol-clean: %w", err)
-	}
-	return map[string]any{
-		"schema_version": SchemaVersion, "message_type": MessageTypeJob, "payload": string(payload),
-	}, nil
 }
 
 // PublishJob admits one judge.job payload to the ranked ready queue.
@@ -764,6 +735,6 @@ func PublishResult(ctx context.Context, client *redis.Client, stream string, res
 		return "", err
 	}
 	return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{
-		"schema_version": ResultSchemaVersion, "message_type": MessageTypeJobResult, "payload": string(payload),
+		"message_type": MessageTypeJobResult, "payload": string(payload),
 	}}).Result()
 }

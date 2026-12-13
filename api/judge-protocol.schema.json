@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://hsoj.local/api/judge-protocol.schema.json",
-  "title": "HsOJ judge transport protocol v3",
-  "description": "Redis Stream message contract between the API and the external judge worker. XADD fields: schema_version=3, message_type (judge.job | judge.job_progress | judge.job_result), payload (the domain object itself as JSON — never a nested envelope; the worker parses payloads with DisallowUnknownFields and rejects unknown fields). v3 replaces the /tmp bootstrap-directory transfer with an object-store exchange: the job carries a file table (uuid + object key + sha256/bytes) plus a storage endpoint pointer, and the worker downloads the bytes itself using its own MinIO credentials. Progress shares the result stream: compiling, compiled, case_started and case_finished. It carries identity and bounded metrics only; terminal results remain authoritative.",
+  "title": "HsOJ judge transport protocol",
+  "description": "The Redis Stream message_type selects the contract. The payload field holds the corresponding JSON object. Queue receipts such as admission_id are transport metadata and are stripped before decoding.",
   "definitions": {
     "safe_id": {
       "type": "string",
@@ -286,7 +286,7 @@
         "record_interaction": {
           "type": "boolean",
           "default": true,
-          "description": "Record complete bidirectional streams. False forwards directly without capture buffers/files."
+          "description": "Capture a 1 KiB preview in each direction. False forwards directly without transcript buffers or files."
         },
         "submission": {
           "$ref": "#/definitions/uuid",
@@ -385,10 +385,6 @@
           "type": "integer",
           "minimum": 1
         },
-        "run_only": {
-          "type": "boolean",
-          "description": "Execution-only traditional job; valid only with exactly one test and no answer reference."
-        },
         "problem_id": {
           "$ref": "#/definitions/safe_id"
         },
@@ -400,6 +396,10 @@
             "communication",
             "output_only"
           ]
+        },
+        "run_only": {
+          "type": "boolean",
+          "description": "Traditional IDE run without answer checking; requires exactly one test with no answer file."
         },
         "language": {
           "type": "string",
@@ -448,6 +448,7 @@
           "description": "Problem-pinned compile flags; the worker appends them split on whitespace to its compile argv."
         },
         "language_version": {
+          "description": "Catalog standard/toolchain: cpp 11/14/17/20/23, c 11/17, java 8/11/17/21/25, python 3, pascal fpc; omitted for Go.",
           "type": "string",
           "maxLength": 64
         }
@@ -503,8 +504,8 @@
     },
     "case_result": {
       "type": "object",
-      "description": "Per-test report. verdict carries the outcome (the API derives status when persisting); memory is reported as peak_memory_kb.",
-      "additionalProperties": true,
+      "description": "Per-test report. Generated outputs use inline previews. The API does not persist per-test output objects.",
+      "additionalProperties": false,
       "required": [
         "job_id",
         "run_id",
@@ -526,10 +527,6 @@
         "case_no": {
           "type": "integer",
           "minimum": 1
-        },
-        "cpu_id": {
-          "type": "integer",
-          "minimum": 0
         },
         "verdict": {
           "type": "string"
@@ -558,44 +555,26 @@
         "exit_code": {
           "type": "integer"
         },
-        "input": {
-          "type": "string"
-        },
-        "output": {
-          "type": "string"
-        },
-        "stderr": {
-          "type": "string"
-        },
-        "feed": {
-          "type": "string",
-          "description": "Complete recorded interactor-to-contestant stream."
-        },
         "checker_message": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 4096
         },
         "message": {
           "type": "string",
-          "description": "Direct execution/compilation/system diagnostic, never aliased into checker_message."
-        },
-        "sandbox": {
-          "type": "string"
-        },
-        "stage_a_output": {
-          "type": "string",
-          "description": "Complete communication A transfer file supplied to B. output is the complete B final file."
+          "maxLength": 4096,
+          "description": "Bounded execution or system diagnostic."
         },
         "output_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "feed_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "stage_a_output_truncated": {
           "type": "boolean",
-          "description": "Whether this report contains only a captured prefix; current workers capture complete output."
+          "description": "Indicates truncation during capture, independently of preview length."
         },
         "stage_a_time_ms": {
           "type": "integer",
@@ -606,6 +585,43 @@
           "type": "integer",
           "minimum": 0,
           "description": "Contestant CPU time for the individual communication participant; time_ms is A+B. Omitted on ordinary single-process and historical results."
+        },
+        "output_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "feed_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "stage_a_output_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "stderr_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "checker_output_file": {
+          "$ref": "#/definitions/artifact_ref"
+        },
+        "cpu_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "feed_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "stage_a_output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "stderr_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
+        },
+        "checker_output_preview": {
+          "$ref": "#/definitions/case_artifact_preview"
         }
       },
       "dependencies": {
@@ -616,8 +632,8 @@
     },
     "job_result": {
       "type": "object",
-      "description": "The API decodes results tolerantly: fields emitted by newer workers are ignored, not rejected.",
-      "additionalProperties": true,
+      "description": "Authoritative terminal result. The optional compile_file references a private compiler log in MinIO.",
+      "additionalProperties": false,
       "required": [
         "job_id",
         "run_id",
@@ -625,7 +641,9 @@
         "verdict",
         "score",
         "case_count",
-        "case_results"
+        "case_results",
+        "started_at",
+        "finished_at"
       ],
       "properties": {
         "job_id": {
@@ -638,10 +656,6 @@
             }
           ],
           "description": "Optional linkage echoed from the job."
-        },
-        "revision_no": {
-          "type": "integer",
-          "minimum": 1
         },
         "run_id": {
           "$ref": "#/definitions/safe_id"
@@ -674,11 +688,8 @@
           "$ref": "#/definitions/safe_id"
         },
         "message": {
-          "type": "string"
-        },
-        "compile_error": {
           "type": "string",
-          "description": "Full compiler log on compile_error verdicts; the API persists it as the revision's compileOutput artifact (case-level messages are the fallback)."
+          "maxLength": 4096
         },
         "sandbox": {
           "type": "string"
@@ -691,42 +702,108 @@
           "type": "string",
           "format": "date-time"
         },
+        "case_results": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/case_result"
+          }
+        },
+        "compile_file": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/artifact_ref"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "maximum": 67108864
+                }
+              }
+            }
+          ],
+          "description": "Compiler output artifact, capped at 64 MiB by the compiler sandbox."
+        },
+        "revision_no": {
+          "type": "integer",
+          "minimum": 1
+        },
         "compiler_version": {
           "type": "string"
         },
         "isolate_version": {
           "type": "string"
-        },
-        "case_results": {
-          "type": "array",
-          "minItems": 0,
-          "items": {
-            "$ref": "#/definitions/case_result"
-          }
         }
       },
       "allOf": [
         {
           "if": {
-            "properties": {
-              "verdict": { "const": "system_error" },
-              "message": { "const": "terminated by admin" }
-            },
-            "required": ["verdict", "message"]
+            "anyOf": [
+              {
+                "properties": {
+                  "verdict": {
+                    "const": "system_error"
+                  },
+                  "message": {
+                    "const": "terminated by admin"
+                  }
+                },
+                "required": [
+                  "verdict",
+                  "message"
+                ]
+              },
+              {
+                "properties": {
+                  "verdict": {
+                    "const": "uke"
+                  }
+                }
+              }
+            ]
           },
           "then": {
             "properties": {
-              "case_count": { "type": "integer", "const": 0 },
-              "score": { "type": "number", "const": 0 },
-              "total_time_ms": { "type": "integer", "const": 0 },
-              "peak_memory_kb": { "type": "integer", "const": 0 },
-              "case_results": { "type": "array", "maxItems": 0 }
-            }
+              "case_count": {
+                "type": "integer",
+                "const": 0
+              },
+              "score": {
+                "type": "number",
+                "const": 0
+              },
+              "total_time_ms": {
+                "type": "integer",
+                "const": 0
+              },
+              "peak_memory_kb": {
+                "type": "integer",
+                "const": 0
+              },
+              "case_results": {
+                "maxItems": 0
+              },
+              "message": {
+                "minLength": 1
+              }
+            },
+            "required": [
+              "message"
+            ]
           },
           "else": {
             "properties": {
-              "case_count": { "type": "integer", "minimum": 1 },
-              "case_results": { "type": "array", "minItems": 1 }
+              "case_count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "case_results": {
+                "type": "array",
+                "minItems": 1
+              }
             }
           }
         }
@@ -836,7 +913,10 @@
           "if": {
             "properties": {
               "phase": {
-                "enum": ["compiling", "compiled"]
+                "enum": [
+                  "compiling",
+                  "compiled"
+                ]
               }
             }
           },
@@ -908,15 +988,80 @@
           }
         }
       ]
+    },
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/uuid",
+          "description": "Plain UUID key in the private judge-artifact bucket."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "sha256": {
+          "$ref": "#/definitions/sha256"
+        }
+      },
+      "description": "Private artifact pointer. The API resolves and authorizes downloads; this is never a public URL."
+    },
+    "case_artifact_preview": {
+      "type": "object",
+      "description": "The worker retains up to 1024 UTF-8 bytes per generated file. The byte limit is enforced in code because JSON Schema counts characters.",
+      "additionalProperties": false,
+      "required": [
+        "preview",
+        "bytes"
+      ],
+      "properties": {
+        "preview": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total captured bytes before preview truncation."
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "job_dead_letter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message_id",
+        "reason"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string",
+          "description": "Rejected message prefix, limited to 64 KiB before JSON encoding."
+        }
+      }
     }
   },
   "oneOf": [
     {
       "type": "object",
       "properties": {
-        "schema_version": {
-          "const": "3"
-        },
         "message_type": {
           "const": "judge.job"
         },
@@ -925,7 +1070,6 @@
         }
       },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
@@ -934,9 +1078,22 @@
     {
       "type": "object",
       "properties": {
-        "schema_version": {
-          "const": "3"
+        "message_type": {
+          "const": "judge.job_progress"
         },
+        "payload": {
+          "$ref": "#/definitions/job_progress"
+        }
+      },
+      "required": [
+        "message_type",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
         "message_type": {
           "const": "judge.job_result"
         },
@@ -945,7 +1102,6 @@
         }
       },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
@@ -953,23 +1109,19 @@
     },
     {
       "type": "object",
-      "additionalProperties": false,
+      "properties": {
+        "message_type": {
+          "const": "judge.job_dead_letter"
+        },
+        "payload": {
+          "$ref": "#/definitions/job_dead_letter"
+        }
+      },
       "required": [
-        "schema_version",
         "message_type",
         "payload"
       ],
-      "properties": {
-        "schema_version": {
-          "const": "3"
-        },
-        "message_type": {
-          "const": "judge.job_progress"
-        },
-        "payload": {
-          "$ref": "#/definitions/job_progress"
-        }
-      }
+      "additionalProperties": false
     }
   ]
 }

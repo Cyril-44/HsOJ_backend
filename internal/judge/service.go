@@ -1108,7 +1108,7 @@ type StoredObject struct {
 // ObjectStore is the private storage adapter used by the judge.  Every job
 // payload — user sources, test data, checker/interactor/harness sources,
 // headers and wrap fragments — is materialized here and referenced by uuid
-// in the protocol v3 file table.  Public file downloads use the storage
+// in the job file table.  Public file downloads use the storage
 // category policy at the API boundary.
 type ObjectStore interface {
 	Put(ctx context.Context, owner uuid.UUID, problemSlug string, content, contentType string) (StoredObject, error)
@@ -1820,7 +1820,7 @@ func (m *materializer) asset(ctx context.Context, asset problem.Asset, kind, con
 	return m.text(ctx, asset.Text, kind, contentType)
 }
 
-// buildJob assembles the protocol v3 job for one submission revision.  Every
+// buildJob assembles the job for one submission revision.  Every
 // payload — user source(s), per-case input/answer, checker.cpp,
 // interactor.cpp, harness, headers and wrap fragments — is materialized into
 // the object store and referenced by uuid in the file table; nothing is

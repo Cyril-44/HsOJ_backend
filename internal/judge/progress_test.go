@@ -110,7 +110,7 @@ func TestProgressSnapshotsOrderingIdentityAndRejudge(t *testing.T) {
 func TestProgressDecodeRejectsUnknownFieldsAndInvalidMetrics(t *testing.T) {
 	event := JobProgress{JobID: "job", RunID: "run", Attempt: 1, Phase: ProgressCaseFinished, Case: &CaseProgress{CaseID: "case", CaseNo: 1, Verdict: "accepted", Score: 100}}
 	raw, _ := json.Marshal(event)
-	values := map[string]any{"schema_version": "3", "message_type": MessageTypeJobProgress, "payload": string(raw)}
+	values := map[string]any{"message_type": MessageTypeJobProgress, "payload": string(raw)}
 	if _, err := DecodeProgress(values); err != nil {
 		t.Fatal(err)
 	}
