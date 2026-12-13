@@ -119,8 +119,10 @@ func TestTemporaryMultipartPrivacyResultsAndIdempotency(t *testing.T) {
 	}
 	result := judge.JobResult{JobID: pinned.JobID, RunID: pinned.RunID, Attempt: 2, Verdict: "accepted", CaseCount: 2, CaseResults: []judge.CaseResult{}}
 	for i, item := range pinned.Tests {
-		ref := seedJudgeResultArtifact(t, server, owner, "", pinned.JobID, pinned.RunID, 2, item.CaseID, "output", "2\n")
-		result.CaseResults = append(result.CaseResults, judge.CaseResult{JobID: pinned.JobID, RunID: pinned.RunID, CaseID: item.CaseID, CaseNo: i + 1, Verdict: "accepted", OutputFile: ref})
+		result.CaseResults = append(result.CaseResults, judge.CaseResult{
+			JobID: pinned.JobID, RunID: pinned.RunID, CaseID: item.CaseID, CaseNo: i + 1, Verdict: "accepted",
+			OutputPreview: &judge.CaseArtifactPreview{Preview: "2\n", Bytes: 2},
+		})
 	}
 	if err := server.judgeService.ApplyResult(result); err != nil {
 		t.Fatal(err)

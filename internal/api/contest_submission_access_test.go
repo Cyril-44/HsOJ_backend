@@ -69,8 +69,16 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if err = s.judgeService.ApplyProgress("800-1", event); err != nil {
 		t.Fatalf("compilation checkpoint: %v", err)
 	}
-	outputRef := seedJudgeResultArtifact(t, s, reader, slug, event.JobID, event.RunID, 1, tests.Groups[0].Cases[0].ID.String(), "output", "PRIVATE-OUTPUT")
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: event.JobID, RunID: event.RunID, Attempt: 1, Verdict: "wrong_answer", CaseCount: 1, Score: 20, TotalTimeMS: 987, CaseResults: []judge.CaseResult{{JobID: event.JobID, RunID: event.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "wrong_answer", Score: 20, TimeMS: 987, OutputFile: outputRef}}}); err != nil {
+	const output = "PRIVATE-OUTPUT"
+	if err = s.judgeService.ApplyResult(judge.JobResult{
+		JobID: event.JobID, RunID: event.RunID, Attempt: 1,
+		Verdict: "wrong_answer", CaseCount: 1, Score: 20, TotalTimeMS: 987,
+		CaseResults: []judge.CaseResult{{
+			JobID: event.JobID, RunID: event.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1,
+			Verdict: "wrong_answer", Score: 20, TimeMS: 987,
+			OutputPreview: &judge.CaseArtifactPreview{Preview: output, Bytes: int64(len(output))},
+		}},
+	}); err != nil {
 		t.Fatalf("initial judgment: %v", err)
 	}
 	// Preserve a past evaluation and create a compilation failure in the next.
@@ -78,8 +86,15 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	if err != nil {
 		t.Fatalf("prepare past revision: %v", err)
 	}
-	compileRef := seedJudgeResultArtifact(t, s, reader, slug, next.CurrentRevision.JobID.String(), next.CurrentRevision.RunID, next.CurrentRevision.RevisionNo, "", "compileOutput", "fixture compiler error")
-	if err = s.judgeService.ApplyResult(judge.JobResult{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, Attempt: next.CurrentRevision.RevisionNo, Verdict: "compile_error", CaseCount: 1, CompileFile: compileRef, CaseResults: []judge.CaseResult{{JobID: next.CurrentRevision.JobID.String(), RunID: next.CurrentRevision.RunID, CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error"}}}); err != nil {
+	revision := next.CurrentRevision
+	if err = s.judgeService.ApplyResult(judge.JobResult{
+		JobID: revision.JobID.String(), RunID: revision.RunID, Attempt: revision.RevisionNo,
+		Verdict: "compile_error", CaseCount: 1, Message: "fixture compiler error",
+		CaseResults: []judge.CaseResult{{
+			JobID: revision.JobID.String(), RunID: revision.RunID,
+			CaseID: tests.Groups[0].Cases[0].ID.String(), CaseNo: 1, Verdict: "compile_error",
+		}},
+	}); err != nil {
 		t.Fatalf("failed rejudge: %v", err)
 	}
 	list := func(token string, want int) []judge.SubmissionView {
@@ -138,6 +153,9 @@ func contestSubmissionHistoryAccess(t *testing.T, s *Server) {
 	}
 	if err := json.Unmarshal(previewResponse.Body.Bytes(), &previewData); err != nil {
 		t.Fatal(err)
+	}
+	if item := previewData.Data.Artifacts["output"]; item.Preview == nil || *item.Preview != output || item.Downloadable {
+		t.Fatal("contest editor should see the original preview without an output download")
 	}
 	if previewData.Data.Artifacts["input"].Downloadable || previewData.Data.Artifacts["answer"].Downloadable {
 		t.Fatal("contest testcase preview advertised ordinary submission downloads")
