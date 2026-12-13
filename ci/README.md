@@ -1,5 +1,7 @@
 # 持续验证
 
+`ci/postgres.py` 分别为集成测试组、`internal/judge` 和 `internal/api` 创建临时数据库，避免消费其他测试组的评测任务。后两个包以 `TestSQL` 开头的测试自动加入数据库回归。包内测试保留在源码旁，跨模块场景放入 `ci/integration/`。
+
 Redis 流测试与聊天 ACL 测试依赖 Redis 8.0.5；本地运行 `ci/run.sh` 前请确保
 `redis-server` 为该版本。GitHub Actions 从官方发布包构建并校验 SHA-256。
 
