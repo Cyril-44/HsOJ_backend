@@ -483,10 +483,11 @@ func (s *Service) ContestLanguageStats(contestID uuid.UUID) ([]ProblemLanguageSt
  JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  WHERE s.deleted_at IS NULL
    AND COALESCE(s.data->'submission'->>'contestId','')=$1
-   AND COALESCE(s.data->'submission'->>'virtualParticipationId','')=''
+   AND s.data->'submission'->>'batchId' IS NULL
+   AND s.data->'submission'->>'virtualParticipationId'=$2
    AND r.data->'revision'->>'status' IN ('done','failed')
  GROUP BY 1`,
-			contestID.String(),
+			contestID.String(), uuid.Nil.String(),
 		)
 		if err != nil {
 			return nil, err

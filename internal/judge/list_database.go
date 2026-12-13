@@ -159,10 +159,8 @@ func (s *Service) listDatabase(actor uuid.UUID, query SubmissionQuery) ([]Submis
 	if query.ContestID != uuid.Nil {
 		where = append(where, "s.data->'submission'->>'contestId'="+param(query.ContestID.String()))
 	}
-	if query.VirtualParticipationID != uuid.Nil {
+	if query.ContestID != uuid.Nil || query.VirtualParticipationID != uuid.Nil {
 		where = append(where, "s.data->'submission'->>'virtualParticipationId'="+param(query.VirtualParticipationID.String()))
-	} else if query.ContestID != uuid.Nil {
-		where = append(where, "COALESCE(s.data->'submission'->>'virtualParticipationId','')=''")
 	}
 	if query.TeamID != uuid.Nil && query.Scope != "team" {
 		where = append(where, "s.data->'submission'->>'teamId'="+param(query.TeamID.String()))
@@ -245,17 +243,12 @@ func (s *Service) VirtualContestSubmissionsInTransaction(tx *sql.Tx, contestID, 
 func contestSubmissionsQuery(query interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, id, virtualID uuid.UUID) ([]ContestSubmission, error) {
-	args := []any{id.String()}
-	virtualClause := " AND COALESCE(s.data->'submission'->>'virtualParticipationId','')=''"
-	if virtualID != uuid.Nil {
-		args = append(args, virtualID.String())
-		virtualClause = " AND s.data->'submission'->>'virtualParticipationId'=$2"
-	}
 	rows, err := query.Query(`SELECT s.id, s.data->'submission'->>'userId', COALESCE(p.slug,s.data->'submission'->>'problemSlug'), s.data->'submission'->>'createdAt',
  r.data->'revision'->>'status', r.data->'revision'->>'verdict', COALESCE((r.data->'revision'->>'score')::float8,0), COALESCE((r.data->'revision'->>'totalTimeMs')::bigint,0), r.data->'revision'->>'finishedAt'
  FROM judge.submissions s JOIN judge.revisions r ON r.parent_id=s.id AND r.id=s.data->'submission'->>'currentRevisionId' AND r.deleted_at IS NULL
  LEFT JOIN problem.problems p ON p.id=(s.data->'submission'->>'problemId')::uuid
- WHERE s.deleted_at IS NULL AND s.data->'submission'->>'batchId' IS NULL AND s.data->'submission'->>'contestId'=$1`+virtualClause+` ORDER BY s.data->'submission'->>'createdAt',s.id`, args...)
+ WHERE s.deleted_at IS NULL AND s.data->'submission'->>'batchId' IS NULL AND s.data->'submission'->>'contestId'=$1
+ AND s.data->'submission'->>'virtualParticipationId'=$2 ORDER BY s.data->'submission'->>'createdAt',s.id`, id.String(), virtualID.String())
 	if err != nil {
 		return nil, err
 	}
