@@ -33,6 +33,7 @@ type User struct {
 	Role            string    `json:"role"`
 	Tags            []string  `json:"tags"`
 	IsActive        bool      `json:"isActive"`
+	IsSiteOwner     bool      `json:"isSiteOwner"`
 	DefaultCodeOpen bool      `json:"defaultCodeOpen"`
 }
 type PublicProfile struct {
@@ -155,7 +156,7 @@ func (s *Service) Register(email, password, name string) (User, string, error) {
 		// fresh deployment is operable without manual SQL.
 		role = "admin"
 	}
-	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, Tags: []string{}, IsActive: true}
+	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: role, Tags: []string{}, IsActive: true, IsSiteOwner: role == "admin"}
 	p := PublicProfile{UserID: u.ID, DisplayName: name, Role: role, Tags: []string{}, UpdatedAt: time.Now().UTC()}
 	now := time.Now().UTC()
 	s.users[email] = &account{user: u, hash: h, profile: p, revisions: []ProfileRevision{{
@@ -435,6 +436,11 @@ func (s *Service) SetRole(id uuid.UUID, role string) error {
 	x.user.Role = role
 	return nil
 }
+func (s *Service) IsSiteOwner(id uuid.UUID) bool {
+	u, ok := s.UserByID(id)
+	return ok && u.IsSiteOwner && u.IsActive && u.Role == "admin"
+}
+
 func (s *Service) IsAdmin(id uuid.UUID) bool {
 	if s.db != nil {
 		u, ok := s.sqlUser(id)

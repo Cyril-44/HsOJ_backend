@@ -22,7 +22,7 @@ import (
 // is restored into service maps: every lookup sees committed PostgreSQL rows.
 func (s *Service) UseDatabase(db *sql.DB) error {
 	s.db = db
-	check, err := db.Query(`SELECT registration_enabled FROM auth.login_settings LIMIT 0`)
+	check, err := db.Query(`SELECT registration_enabled,is_site_owner FROM auth.login_settings CROSS JOIN auth.users LIMIT 0`)
 	if err != nil {
 		return err
 	}
@@ -36,13 +36,13 @@ type accountQuery interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-const accountColumns = `id,email,display_name,role::text,is_active,preferred_locale,default_code_open,to_json(tags),password_hash,profile`
+const accountColumns = `id,email,display_name,role::text,is_active,is_site_owner,preferred_locale,default_code_open,to_json(tags),password_hash,profile`
 
 func scanAccount(row interface{ Scan(...any) error }) (*account, error) {
 	x := &account{}
 	var hash string
 	var tagsRaw, profile []byte
-	err := row.Scan(&x.user.ID, &x.user.Email, &x.user.DisplayName, &x.user.Role, &x.user.IsActive, &x.user.PreferredLocale, &x.user.DefaultCodeOpen, &tagsRaw, &hash, &profile)
+	err := row.Scan(&x.user.ID, &x.user.Email, &x.user.DisplayName, &x.user.Role, &x.user.IsActive, &x.user.IsSiteOwner, &x.user.PreferredLocale, &x.user.DefaultCodeOpen, &tagsRaw, &hash, &profile)
 	if err != nil {
 		return nil, err
 	}

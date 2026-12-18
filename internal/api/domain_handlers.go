@@ -366,6 +366,7 @@ func (s *Server) contestScoreboard(w http.ResponseWriter, r *http.Request) {
 type teamIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
+		IsSiteOwner(id uuid.UUID) bool
 		IsActiveUser(id uuid.UUID) bool
 	}
 	teams *teamModel.Service
@@ -381,12 +382,14 @@ func (i teamIdentities) IsTeamMember(teamID, userID uuid.UUID) bool {
 type problemIdentities struct {
 	accounts interface {
 		IsAdmin(id uuid.UUID) bool
+		IsSiteOwner(id uuid.UUID) bool
 		IsActiveUser(id uuid.UUID) bool
 	}
 	teams *teamModel.Service
 }
 
-func (i problemIdentities) IsAdmin(id uuid.UUID) bool { return i.accounts.IsAdmin(id) }
+func (i problemIdentities) IsSiteOwner(id uuid.UUID) bool { return i.accounts.IsSiteOwner(id) }
+func (i problemIdentities) IsAdmin(id uuid.UUID) bool     { return i.accounts.IsAdmin(id) }
 func (i problemIdentities) CanManageSiteResource(id uuid.UUID, permission teamModel.Permission) bool {
 	return i.teams.CanManageSiteResource(id, permission)
 }

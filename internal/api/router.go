@@ -546,6 +546,7 @@ func (s *Server) Router() http.Handler {
 					r.Post("/problems/{slug}/restore", s.restoreProblem)
 					r.Post("/problems/{slug}/acl", s.batchProblemGrants)
 					r.Patch("/problems/{slug}/acl/settings", s.updateProblemACLSettings)
+					r.Patch("/problems/{slug}/owner", s.transferProblemOwnership)
 				})
 			})
 			r.Get("/problem-sets", s.problemSets)

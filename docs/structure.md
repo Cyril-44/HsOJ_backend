@@ -31,7 +31,7 @@ flowchart LR
 
 ## Problems
 
-The canonical [problem workspace contract](problem-workspace.md) defines immutable ownership, ACL subjects, deny precedence, current memberships, SQL list scopes, whole-problem component snapshots, atomic publication and the unified editor queue. There is no problem visibility/expose flag, home domain or independent statement/testdata publication.
+The canonical [problem workspace contract](problem-workspace.md) defines Site Owner transfers, ACL subjects, deny precedence, current memberships, SQL list scopes, whole-problem component snapshots, atomic publication and the unified editor queue. There is no problem visibility/expose flag, home domain or independent statement/testdata publication.
 
 Editor bootstrap reads only the selected current snapshot. Histories, testcase groups and file-operation views load on demand. List filters, ordering, counts, permissions and pagination run in SQL before page summaries are decoded. Statistics aggregate the requested page's current judgments only. No business cache or service checkpoint is used.
 

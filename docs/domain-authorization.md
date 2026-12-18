@@ -20,7 +20,7 @@ The backend catalog in `internal/domain/service.go` is authoritative. The browse
 
 Root individual actions use the documented default-allow consumer/creation rule after effective-account, blacklist and explicit-deny gates. Team actions require the applicable team role. Domain-specific overrides precede global overrides and role baselines. Override masks may not contain intersecting allow/deny bits. Batch updates validate every target and permission before committing any row, and record one immutable operation.
 
-Problem viewing, editing and permission administration are **not domain capability bits**. Each problem has an immutable individual owner and its own ACL; see [problem-workspace.md](problem-workspace.md). A team role contributes to a problem decision only when that problem explicitly grants or denies the role set.
+Problem viewing, editing and permission administration are **not domain capability bits**. Each problem has an individual owner and its own ACL. Only the Site Owner may reassign authorship, as described in [the problem workspace contract](problem-workspace.md). A team role contributes to a problem decision only when that problem explicitly grants or denies the role set.
 
 ## Other resources
 

@@ -47,7 +47,7 @@ func nullableID(id uuid.UUID) any {
 const zeroID = "00000000-0000-0000-0000-000000000000"
 
 func (s *Service) UseDatabase(db *sql.DB) error {
-	check, err := db.Query(`SELECT current_revision_id,published_revision_id,acl_revision_id FROM problem.problems LIMIT 0`)
+	check, err := db.Query(`SELECT current_revision_id,published_revision_id,acl_revision_id,previous_owner_id,new_owner_id FROM problem.problems CROSS JOIN problem.acl_revisions LIMIT 0`)
 	if err != nil {
 		return err
 	}
@@ -465,10 +465,17 @@ func scanRevision(row interface{ Scan(...any) error }) (Revision, uuid.UUID, err
 	doc.apply(&r)
 	return r, cid, nil
 }
+
+const aclColumns = `a.id,a.revision_no,COALESCE(a.created_by,'` + zeroID + `'),a.reason,a.created_at,a.testdata_downloads_enabled,a.previous_owner_id,a.new_owner_id`
+
+func (a *ACLRevision) scan(row interface{ Scan(...any) error }) error {
+	return row.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled, &a.PreviousOwnerID, &a.NewOwnerID)
+}
+
 func readACL(tx *sql.Tx, problemID, id uuid.UUID) (ACLRevision, error) {
 	var a ACLRevision
 	a.Items = []Grant{}
-	if err := tx.QueryRow(`SELECT id,revision_no,COALESCE(created_by,'`+zeroID+`'),reason,created_at,testdata_downloads_enabled FROM problem.acl_revisions WHERE problem_id=$1 AND id=$2`, problemID, id).Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
+	if err := a.scan(tx.QueryRow(`SELECT `+aclColumns+` FROM problem.acl_revisions a WHERE problem_id=$1 AND id=$2`, problemID, id)); err != nil {
 		return a, err
 	}
 	rows, err := tx.Query(`SELECT id,CASE WHEN sitewide THEN 'sitewide' WHEN team_id IS NOT NULL THEN 'team' ELSE 'user' END,COALESCE(user_id::text,team_id),to_json(team_roles),permission,effect,expires_at,COALESCE(created_by,'`+zeroID+`'),created_at FROM problem.acl_entries WHERE revision_id=$1 ORDER BY created_at,id`, id)
@@ -600,7 +607,7 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			if before.acls[a.ID] {
 				continue
 			}
-			if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at,testdata_downloads_enabled) VALUES($1,$2,$3,$4,$5,$6,$7)`, a.ID, p.ID, a.RevisionNo, nullableID(a.ChangedBy), a.Reason, a.CreatedAt, a.TestdataDownloadsEnabled); err != nil {
+			if _, err := tx.Exec(`INSERT INTO problem.acl_revisions(id,problem_id,revision_no,created_by,reason,created_at,testdata_downloads_enabled,previous_owner_id,new_owner_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, a.ID, p.ID, a.RevisionNo, nullableID(a.ChangedBy), a.Reason, a.CreatedAt, a.TestdataDownloadsEnabled, a.PreviousOwnerID, a.NewOwnerID); err != nil {
 				return err
 			}
 			for _, g := range a.Items {
@@ -622,7 +629,7 @@ func saveRequest(tx *sql.Tx, next *Service, before *requestSnapshot, actor uuid.
 			}
 			p.aclRevisionID = a.ID
 		}
-		if _, err := tx.Exec(`UPDATE problem.problems SET slug=$2,current_revision_id=$3,published_revision_id=$4,acl_revision_id=$5,updated_at=$6,deleted_at=$7 WHERE id=$1`, p.ID, p.Slug, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt); err != nil {
+		if _, err := tx.Exec(`UPDATE problem.problems SET slug=$2,current_revision_id=$3,published_revision_id=$4,acl_revision_id=$5,updated_at=$6,deleted_at=$7,owner_id=$8 WHERE id=$1`, p.ID, p.Slug, nullableID(p.CurrentRevisionID), nullableID(p.PublishedRevisionID), nullableID(p.aclRevisionID), p.UpdatedAt, p.DeletedAt, p.OwnerID); err != nil {
 			return err
 		}
 	}

@@ -7027,6 +7027,51 @@ paths:
           action: problem_write
           defaultEnabled: true
           legacyOperation: problem_grants
+  /problems/{slug}/owner:
+    patch:
+      summary: Transfer problem ownership (Site Owner only)
+      description: Reassign the current author to an active account. Append an ACL revision without changing grants, download settings, content or historical authorship. Restoring an ACL never reassigns ownership.
+      security:
+      - bearerAuth: []
+        recaptchaToken: []
+      - bearerAuth: []
+      parameters:
+      - name: slug
+        in: path
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedProblemId, expectedOwnerId, expectedRevision, newOwnerId, reason]
+              properties:
+                expectedProblemId: {type: string, format: uuid}
+                expectedOwnerId: {type: string, format: uuid}
+                expectedRevision: {type: integer, minimum: 0, description: Current ACL revision number}
+                newOwnerId: {type: string, format: uuid}
+                reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        '200':
+          description: New ACL revision with previous and new owner IDs
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProblemACLEnvelope'}
+        '400': {description: 'Invalid request or inactive, missing or unchanged owner'}
+        '401': {description: Login required}
+        '403': {description: Site Owner required}
+        '404': {description: Problem missing or deleted}
+        '409': {description: 'Problem ID, current owner or ACL revision changed'}
+      operationId: update_problems_by_slug_owner
+      x-hsoj-family: problems
+      x-hsoj-operation:
+        captcha:
+          version: 3
+          action: problem_write
+          defaultEnabled: true
   /problems/{slug}/acl/settings:
     patch:
       summary: Change the problem testdata download policy
@@ -9398,7 +9443,7 @@ components:
           $ref: '#/components/schemas/Error'
     User:
       type: object
-      required: [id, email, displayName, preferredLocale, role, isActive, defaultCodeOpen]
+      required: [id, email, displayName, preferredLocale, role, isActive, isSiteOwner, defaultCodeOpen]
       properties:
         id: {type: string, format: uuid}
         email: {type: string, format: email}
@@ -9407,6 +9452,7 @@ components:
         role: {type: string, enum: [user, moderator, admin]}
         tags: {type: array, items: {type: string}}
         isActive: {type: boolean}
+        isSiteOwner: {type: boolean, readOnly: true, description: Unique site owner designated at bootstrap or migration.}
         defaultCodeOpen: {type: boolean, description: Default open-source choice for new submissions.}
     AuthMe:
       allOf:
@@ -13074,6 +13120,9 @@ components:
     ProblemACLRevision:
       type: object
       properties:
+        currentOwnerId: {type: string, format: uuid, description: 'Current author returned by GET /problems/{slug}/acl.'}
+        previousOwnerId: {type: string, format: uuid, description: Present on transfer revisions only.}
+        newOwnerId: {type: string, format: uuid, description: Present on transfer revisions only.}
         id:
           type: string
           format: uuid

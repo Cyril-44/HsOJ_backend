@@ -152,13 +152,13 @@ func (s *Service) SectionHistory(actor uuid.UUID, slug, section string, page, si
 			if err := tx.QueryRow(`SELECT count(*) FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1`, slug).Scan(&out.Total); err != nil {
 				return out, err
 			}
-			rows, err := tx.Query(`SELECT a.id,a.revision_no,COALESCE(a.created_by,'`+zeroID+`'),a.reason,a.created_at,a.testdata_downloads_enabled FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
+			rows, err := tx.Query(`SELECT `+aclColumns+` FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
 			if err != nil {
 				return out, err
 			}
 			for rows.Next() {
 				var a ACLRevision
-				if err := rows.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
+				if err := a.scan(rows); err != nil {
 					rows.Close()
 					return out, err
 				}

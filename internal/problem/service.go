@@ -681,7 +681,7 @@ func (s *Service) IntegrityIssues() []IntegrityIssue {
 }
 
 // ListFilter selects ACL-visible problems. TeamID filters ACL recipients;
-// OwnerID filters the immutable individual author.
+// OwnerID filters the current individual author.
 type ListFilter struct {
 	ProblemIDs []uuid.UUID
 	Scope      string

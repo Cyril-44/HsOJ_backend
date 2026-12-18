@@ -8,6 +8,25 @@ import (
 	"hsoj/internal/problem"
 )
 
+func (s *Server) transferProblemOwnership(w http.ResponseWriter, r *http.Request) {
+	actor, _ := s.auth.ContextUser(r.Context())
+	if !actor.IsSiteOwner || !actor.IsActive || actor.Role != "admin" {
+		s.writeProblemError(w, r, problem.ErrUnauthorized)
+		return
+	}
+	var input problem.TransferOwnershipInput
+	if decode(r, &input) != nil {
+		s.writeProblemError(w, r, problem.ErrInvalidInput)
+		return
+	}
+	result, err := s.problemService.TransferOwnership(actor.ID, chi.URLParam(r, "slug"), input)
+	if err != nil {
+		s.writeProblemError(w, r, err)
+		return
+	}
+	httpx.Write(w, r, http.StatusOK, result)
+}
+
 func (s *Server) batchProblemGrants(w http.ResponseWriter, r *http.Request) {
 	actor, _ := s.auth.ContextUser(r.Context())
 	var input problem.BatchGrantInput

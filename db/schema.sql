@@ -90,10 +90,15 @@ CREATE TABLE IF NOT EXISTS auth.users (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL UNIQUE,
  display_name text NOT NULL DEFAULT '', password_hash text NOT NULL,
  role auth.user_role NOT NULL DEFAULT 'user', is_active boolean NOT NULL DEFAULT true,
+ is_site_owner boolean NOT NULL DEFAULT false,
  preferred_locale text NOT NULL DEFAULT 'en-US', default_code_open boolean NOT NULL DEFAULT false,
  tags text[] NOT NULL DEFAULT '{}' CONSTRAINT users_tags_limit CHECK (cardinality(tags) <= 10),
  profile jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX one_site_owner ON auth.users(is_site_owner) WHERE is_site_owner;
+CREATE TRIGGER immutable_site_owner BEFORE UPDATE OF is_site_owner ON auth.users
+ FOR EACH ROW WHEN (OLD.is_site_owner IS DISTINCT FROM NEW.is_site_owner)
+ EXECUTE FUNCTION audit.reject_history_change();
 CREATE TABLE IF NOT EXISTS auth.profile_revisions (
  id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
  revision_no integer NOT NULL, data jsonb NOT NULL, UNIQUE(user_id,revision_no)
@@ -334,6 +339,11 @@ CREATE TABLE problem.acl_revisions (
  id uuid PRIMARY KEY, problem_id uuid NOT NULL REFERENCES problem.problems(id), revision_no integer NOT NULL CHECK(revision_no>0),
  created_by uuid REFERENCES auth.users(id), reason text NOT NULL, created_at timestamptz NOT NULL,
  testdata_downloads_enabled boolean NOT NULL DEFAULT false,
+ previous_owner_id uuid REFERENCES auth.users(id), new_owner_id uuid REFERENCES auth.users(id),
+ CONSTRAINT owner_transfer_pair CHECK (
+  (previous_owner_id IS NULL AND new_owner_id IS NULL) OR
+  (previous_owner_id IS NOT NULL AND new_owner_id IS NOT NULL AND previous_owner_id <> new_owner_id)
+ ),
  UNIQUE(problem_id,revision_no), UNIQUE(problem_id,id)
 );
 CREATE TABLE problem.acl_entries (
@@ -357,9 +367,21 @@ CREATE TABLE storage.problem_statement_attachments (
 CREATE INDEX problem_statement_attachments_file ON storage.problem_statement_attachments(file_id);
 CREATE OR REPLACE TRIGGER immutable_problem_statement_attachments BEFORE UPDATE OR DELETE ON storage.problem_statement_attachments
  FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change();
-CREATE FUNCTION problem.reject_owner_change() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN IF NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN RAISE EXCEPTION 'problem owner is immutable'; END IF; RETURN NEW; END $$;
-CREATE TRIGGER immutable_problem_owner BEFORE UPDATE ON problem.problems FOR EACH ROW EXECUTE FUNCTION problem.reject_owner_change();
+CREATE FUNCTION problem.guard_owner_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF OLD.deleted_at IS NOT NULL OR NEW.deleted_at IS NOT NULL OR NOT EXISTS (
+  SELECT 1 FROM problem.acl_revisions a
+  JOIN auth.users actor ON actor.id=a.created_by AND actor.is_site_owner AND actor.is_active AND actor.role='admin'
+  JOIN auth.users recipient ON recipient.id=a.new_owner_id AND recipient.is_active
+  WHERE a.id=NEW.acl_revision_id AND a.problem_id=OLD.id
+   AND a.previous_owner_id=OLD.owner_id AND a.new_owner_id=NEW.owner_id
+   AND a.revision_no=1+COALESCE((SELECT revision_no FROM problem.acl_revisions WHERE id=OLD.acl_revision_id),0)
+ ) THEN RAISE EXCEPTION 'owner change requires a new Site Owner transfer revision'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER guard_problem_owner BEFORE UPDATE OF owner_id ON problem.problems
+ FOR EACH ROW WHEN (OLD.owner_id IS DISTINCT FROM NEW.owner_id)
+ EXECUTE FUNCTION problem.guard_owner_transfer();
 DO $$ DECLARE name text; BEGIN
  FOREACH name IN ARRAY ARRAY['content_versions','testdata','revisions','acl_revisions','acl_entries'] LOOP
   EXECUTE format('CREATE TRIGGER immutable_problem_history BEFORE UPDATE OR DELETE ON problem.%I FOR EACH ROW EXECUTE FUNCTION audit.reject_history_change()',name);

@@ -70,13 +70,14 @@ func (s *Service) sqlRegisterRequest(ctx context.Context, req AuthRequest, email
 	u := User{ID: uuid.New(), Email: email, DisplayName: name, PreferredLocale: "zh-CN", Role: "user", Tags: []string{}, IsActive: true}
 	if !exists {
 		u.Role = "admin"
+		u.IsSiteOwner = true
 	}
 	profile := PublicProfile{UserID: u.ID, DisplayName: name, Role: u.Role, Tags: []string{}, UpdatedAt: time.Now().UTC()}
 	raw, err := json.Marshal(profile)
 	if err != nil {
 		return IssuedSession{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.users(id,email,display_name,password_hash,role,preferred_locale,profile) VALUES($1,$2,$3,$4,$5,$6,$7)`, u.ID, email, name, string(hash), u.Role, u.PreferredLocale, raw); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth.users(id,email,display_name,password_hash,role,preferred_locale,profile,is_site_owner) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, u.ID, email, name, string(hash), u.Role, u.PreferredLocale, raw, u.IsSiteOwner); err != nil {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "23505" {
 			return IssuedSession{}, ErrEmailExists

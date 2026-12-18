@@ -28,7 +28,7 @@ func (s *Service) AdminSetPassword(actor, target uuid.UUID, password, reason str
 	}
 	if s.db != nil {
 		_, err = s.sqlMutateAccount(target, func(x *account, tx *sql.Tx) error {
-			if err := authorizeAccountMutationTx(tx, actor, target, x.user.Role, true); err != nil {
+			if err := authorizeAccountMutationTx(tx, actor, x.user, true); err != nil {
 				return err
 			}
 			x.hash = hash
@@ -44,6 +44,9 @@ func (s *Service) AdminSetPassword(actor, target uuid.UUID, password, reason str
 	x := s.accountByIDLocked(target)
 	if x == nil {
 		return ErrUnauthorized
+	}
+	if x.user.IsSiteOwner {
+		return ErrForbidden
 	}
 	x.hash = hash
 	s.revokeRefreshLocked(target)
@@ -63,10 +66,13 @@ func (s *Service) AdminSetRole(actor, target uuid.UUID, role, reason string) err
 		return ErrInvalidProfile
 	}
 	if s.db == nil {
+		if s.IsSiteOwner(target) {
+			return ErrForbidden
+		}
 		return s.SetRole(target, role)
 	}
 	_, err := s.sqlMutateAccount(target, func(x *account, tx *sql.Tx) error {
-		if err := authorizeAccountMutationTx(tx, actor, target, x.user.Role, false); err != nil {
+		if err := authorizeAccountMutationTx(tx, actor, x.user, false); err != nil {
 			return err
 		}
 		x.user.Role = role
@@ -85,10 +91,13 @@ func (s *Service) AdminSetActive(actor, target uuid.UUID, active bool, reason st
 		if !s.IsAdmin(actor) {
 			return ErrUnauthorized
 		}
+		if s.IsSiteOwner(target) {
+			return ErrForbidden
+		}
 		return s.SetActive(target, active)
 	}
 	_, err := s.sqlMutateAccount(target, func(x *account, tx *sql.Tx) error {
-		if err := authorizeAccountMutationTx(tx, actor, target, x.user.Role, true); err != nil {
+		if err := authorizeAccountMutationTx(tx, actor, x.user, true); err != nil {
 			return err
 		}
 		x.user.IsActive = active
@@ -102,7 +111,7 @@ func (s *Service) AdminSetActive(actor, target uuid.UUID, active bool, reason st
 
 // authorizeAccountMutationTx rechecks the actor and target in the account
 // mutation transaction. Moderators can affect only ordinary user accounts.
-func authorizeAccountMutationTx(tx *sql.Tx, actor, target uuid.UUID, targetRole string, allowModerator bool) error {
+func authorizeAccountMutationTx(tx *sql.Tx, actor uuid.UUID, target User, allowModerator bool) error {
 	role, active, mask, err := team.ResolveAdminPermissionState(context.Background(), tx, actor)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -110,13 +119,13 @@ func authorizeAccountMutationTx(tx *sql.Tx, actor, target uuid.UUID, targetRole 
 		}
 		return err
 	}
-	if !active || actor == target {
+	if !active || actor == target.ID || target.IsSiteOwner {
 		return ErrForbidden
 	}
 	if role == "admin" {
 		return nil
 	}
-	if !allowModerator || role != "moderator" || targetRole != "user" {
+	if !allowModerator || role != "moderator" || target.Role != "user" {
 		return ErrForbidden
 	}
 	if mask&team.PermAdminUsersManage == 0 {

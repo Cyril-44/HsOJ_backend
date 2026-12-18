@@ -61,13 +61,16 @@ type BatchGrantInput struct {
 }
 
 type ACLRevision struct {
-	ID                       uuid.UUID `json:"id"`
-	RevisionNo               int       `json:"revision"`
-	Items                    []Grant   `json:"items"`
-	ChangedBy                uuid.UUID `json:"changedBy"`
-	Reason                   string    `json:"reason"`
-	CreatedAt                time.Time `json:"createdAt"`
-	TestdataDownloadsEnabled bool      `json:"testdataDownloadsEnabled"`
+	CurrentOwnerID           *uuid.UUID `json:"currentOwnerId,omitempty"`
+	PreviousOwnerID          *uuid.UUID `json:"previousOwnerId,omitempty"`
+	NewOwnerID               *uuid.UUID `json:"newOwnerId,omitempty"`
+	ID                       uuid.UUID  `json:"id"`
+	RevisionNo               int        `json:"revision"`
+	Items                    []Grant    `json:"items"`
+	ChangedBy                uuid.UUID  `json:"changedBy"`
+	Reason                   string     `json:"reason"`
+	CreatedAt                time.Time  `json:"createdAt"`
+	TestdataDownloadsEnabled bool       `json:"testdataDownloadsEnabled"`
 }
 
 func cloneGrants(in []Grant) []Grant {
@@ -224,25 +227,26 @@ func (s *Service) BatchGrants(actor uuid.UUID, slug string, input BatchGrantInpu
 
 func (s *Service) ACL(actor uuid.UUID, slug string) (ACLRevision, error) {
 	if s.db != nil {
-		if !s.Can(actor, slug, PermissionManage) {
-			return ACLRevision{}, ErrNotFound
-		}
 		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 		if err != nil {
 			return ACLRevision{}, err
 		}
 		defer tx.Rollback()
-		var id, problemID uuid.UUID
-		if err := tx.QueryRow(`SELECT id,COALESCE(acl_revision_id,'`+zeroID+`') FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&problemID, &id); err != nil {
+		if !s.CanInTransaction(tx, actor, slug, PermissionManage) {
+			return ACLRevision{}, ErrNotFound
+		}
+		var id, problemID, ownerID uuid.UUID
+		if err := tx.QueryRow(`SELECT id,owner_id,COALESCE(acl_revision_id,'`+zeroID+`') FROM problem.problems WHERE slug=$1 AND deleted_at IS NULL`, slug).Scan(&problemID, &ownerID, &id); err != nil {
 			return ACLRevision{}, err
 		}
 		if id == uuid.Nil {
-			return ACLRevision{Items: []Grant{}}, nil
+			return ACLRevision{Items: []Grant{}, CurrentOwnerID: &ownerID}, nil
 		}
 		out, err := readACL(tx, problemID, id)
 		if err != nil {
 			return out, err
 		}
+		out.CurrentOwnerID = &ownerID
 		return out, tx.Commit()
 	}
 	s.mu.RLock()
@@ -251,10 +255,12 @@ func (s *Service) ACL(actor uuid.UUID, slug string) (ACLRevision, error) {
 	if p == nil || p.DeletedAt != nil || !s.canLocked(actor, p, PermissionManage) {
 		return ACLRevision{}, ErrNotFound
 	}
+	ownerID := p.OwnerID
 	if len(p.aclHistory) == 0 {
-		return ACLRevision{Items: []Grant{}}, nil
+		return ACLRevision{Items: []Grant{}, CurrentOwnerID: &ownerID}, nil
 	}
 	out := p.aclHistory[len(p.aclHistory)-1]
+	out.CurrentOwnerID = &ownerID
 	out.Items = cloneGrants(out.Items)
 	return out, nil
 }
@@ -267,7 +273,7 @@ func (s *Service) ACLHistory(actor uuid.UUID, slug string, page, size int) ([]AC
 		if err := s.db.QueryRow(`SELECT count(*) FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1`, slug).Scan(&total); err != nil {
 			return nil, 0, err
 		}
-		rows, err := s.db.Query(`SELECT a.id,a.revision_no,a.created_by,a.reason,a.created_at,a.testdata_downloads_enabled FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
+		rows, err := s.db.Query(`SELECT `+aclColumns+` FROM problem.acl_revisions a JOIN problem.problems p ON p.id=a.problem_id WHERE p.slug=$1 ORDER BY a.revision_no DESC LIMIT $2 OFFSET $3`, slug, size, (page-1)*size)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -275,7 +281,7 @@ func (s *Service) ACLHistory(actor uuid.UUID, slug string, page, size int) ([]AC
 		out := []ACLRevision{}
 		for rows.Next() {
 			var a ACLRevision
-			if err := rows.Scan(&a.ID, &a.RevisionNo, &a.ChangedBy, &a.Reason, &a.CreatedAt, &a.TestdataDownloadsEnabled); err != nil {
+			if err := a.scan(rows); err != nil {
 				return nil, 0, err
 			}
 			out = append(out, a)
