@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,36 @@ func TestSQLSocialModules(t *testing.T) {
 		}
 		return result.Data
 	}
+	t.Run("chat presence is scoped and tracks distinct connections", func(t *testing.T) {
+		ctx := t.Context()
+		first, second := uuid.New(), uuid.New()
+		check := func(selected uuid.UUID, expected ...uuid.UUID) {
+			t.Helper()
+			got, err := s.socialService.OnlinePeers(ctx, viewer, selected)
+			if err != nil || !slices.Equal(got, expected) {
+				t.Fatalf("online peers %v, want %v: %v", got, expected, err)
+			}
+		}
+		for _, tab := range []uuid.UUID{first, second, first} {
+			if err := s.socialService.RenewChatConnection(ctx, tab, owner); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(uuid.Nil)
+		check(third)
+		check(owner, owner)
+		if err := s.socialService.CloseChatConnection(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		check(owner, owner)
+		if _, err := s.stateStore.DB.Exec("UPDATE community.chat_connections SET expires_at=now() WHERE id=$1", second); err != nil {
+			t.Fatal(err)
+		}
+		check(owner)
+		if err := s.socialService.CloseChatConnection(ctx, second); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("paste ownership publication history conflict and restore", func(t *testing.T) {
 		req("POST", "/pastes", token, social.PasteInput{Body: "\x00"}, 400)
 		var p social.Paste
@@ -286,8 +317,32 @@ func liveChatTest(t *testing.T, s *Server, owner, peer uuid.UUID, token, peerTok
 	s.socialService.Redis = client
 	server := httptest.NewServer(s.Router())
 	defer server.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
+	for _, invalid := range []string{"invalid", peer.String()} {
+		req, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/chat/events?peerId="+invalid, nil)
+		req.Header.Set("Authorization", "Bearer "+peerToken)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid peer accepted: %d", res.StatusCode)
+		}
+	}
+	ownerCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	ownerReq, _ := http.NewRequestWithContext(ownerCtx, "GET", server.URL+"/chat/events", nil)
+	ownerReq.Header.Set("Authorization", "Bearer "+token)
+	ownerRes, err := http.DefaultClient.Do(ownerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ownerRes.Body.Close()
+	if ownerRes.StatusCode != http.StatusOK {
+		t.Fatal("owner SSE unavailable", ownerRes.StatusCode)
+	}
 	request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/chat/events", nil)
 	request.Header.Set("Authorization", "Bearer "+peerToken)
 	response, err := http.DefaultClient.Do(request)
@@ -304,6 +359,21 @@ func liveChatTest(t *testing.T, s *Server, owner, peer uuid.UUID, token, peerTok
 	if response.StatusCode != 200 {
 		t.Fatal("SSE unavailable", response.StatusCode)
 	}
+	expectPresence := func(scanner *bufio.Scanner, want string) {
+		t.Helper()
+		for scanner.Scan() {
+			if strings.Contains(scanner.Text(), "onlinePeerIds") {
+				if !strings.Contains(scanner.Text(), want) {
+					t.Fatalf("unexpected presence %s, want %s", scanner.Text(), want)
+				}
+				return
+			}
+		}
+		t.Fatal("no presence snapshot", scanner.Err())
+	}
+	expectPresence(scanner, owner.String())
+	disconnect()
+	expectPresence(scanner, `"onlinePeerIds":[]`)
 	if _, err = s.socialService.Send(ctx, owner, peer, uuid.New(), "**live**"); err != nil {
 		t.Fatal(err)
 	}
@@ -354,6 +424,7 @@ func liveChatTest(t *testing.T, s *Server, owner, peer uuid.UUID, token, peerTok
 			break
 		}
 	}
+	expectPresence(fallbackScan, `"onlinePeerIds":[]`)
 	if _, err = s.socialService.Send(fallbackCtx, owner, peer, uuid.New(), "**fallback live**"); err != nil {
 		t.Fatal(err)
 	}

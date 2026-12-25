@@ -7523,9 +7523,21 @@ paths:
           legacyOperation: chat_write
   /chat/events:
     "get":
-      "summary": "Authenticated SSE invalidations via Redis; SQL owns history"
+      "summary": "Authenticated Chat notifications and peer presence"
       "security": [{"bearerAuth":[]}]
-      "description": "Subscribe only to this user's channel. Events chat.sync/chat.changed request SQL reconciliation; chat.ping is a heartbeat. Every connection is bounded to five minutes and reauthenticates on reconnect. Notifications may repeat; immutable sequence numbers deduplicate history. No query-string access tokens."
+      parameters:
+        - name: peerId
+          in: query
+          description: Additional selected recipient before the first message. Must be another user's ID.
+          schema: {type: string, format: uuid}
+      description: |
+        Subscribe only to the signed-in user's channel. chat.sync and chat.changed request
+        SQL reconciliation. Notifications may repeat. Immutable sequence numbers deduplicate history.
+        chat.presence carries a complete {"onlinePeerIds": ["uuid", ...]} snapshot for
+        existing contacts and the optional selected recipient. An empty array clears all indicators.
+        A peer is online while at least one Chat stream is connected. Presence is checked every
+        5 seconds and sent initially, on changes and as a heartbeat every 20 seconds.
+        Connections reauthenticate after five minutes. No query-string access tokens.
       "responses":
         "200":
           "description": "Live notification stream"
@@ -7533,6 +7545,8 @@ paths:
             "text/event-stream":
               "schema":
                 "type": "string"
+        "400":
+          "description": "Invalid or self-referencing peerId"
         "401":
           "description": "Authentication required"
         "503":

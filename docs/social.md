@@ -43,6 +43,15 @@ PostgreSQL 保存不可变消息、会话序号和客户端消息 UUID，支持�
 不会依赖 Pub/Sub 保存离线内容。连接最长 5 分钟，重连重新认证，慢连接有写入期限。
 实时同步不会覆盖正在输入的草稿；发送失败保留内容和同一消息 UUID以供重试。
 
+聊天在线状态以用户至少有一个已认证的 Chat 事件流为准。切到后台不会主动断开。
+`GET /chat/events` 可带一个 `peerId`，让尚未发送首条消息的当前联系人也能显示状态。
+`chat.presence` 的 `onlinePeerIds` 是已有会话对方和该联系人中在线用户的完整列表，
+不含本人。首次连接、状态变化和每 20 秒心跳都会推送，客户端直接替换名单，无需拉取消息。
+服务端每 5 秒检查一次。多个标签页和设备各有一条临时连接记录，断开时单独释放，
+异常退出未释放的记录 50 秒后失效。升级现有数据库时先执行
+`db/migrations/chat-presence.sql`，为 API 角色授予 `community.chat_connections` 的
+`SELECT, INSERT, UPDATE, DELETE` 权限。此非日志表仅跟踪短期连接，不存储聊天内容或上线历史。
+
 现有受限 Redis API 用户需额外获得 Chat 频道的 `publish/subscribe/unsubscribe`。
 部署包只追加 `hsoj:chat:<当前数据库名>:*` 的选择器，保留原凭据与队列规则，
 同时保存原 ACL 并持久化 Redis 当前规则；无需重启 Redis 或 Worker。

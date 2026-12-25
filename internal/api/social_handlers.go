@@ -6,11 +6,13 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"hsoj/internal/platform/httpx"
 	"hsoj/internal/social"
 )
@@ -264,94 +266,121 @@ func (s *Server) chatEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := s.auth.ContextUser(r.Context())
-	subscription := s.redis.Subscribe(r.Context(), s.socialService.Prefix+actor.ID.String())
-	defer subscription.Close()
-	ready, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	_, err := subscription.Receive(ready)
-	cancel()
-	if err != nil {
-		if social.IsChannelPermissionError(err) {
-			_ = subscription.Close()
-			s.chatEventsSQLFallback(w, r, actor.ID)
+	ctx := r.Context()
+	var selected uuid.UUID
+	if value := r.URL.Query().Get("peerId"); value != "" {
+		var err error
+		selected, err = uuid.Parse(value)
+		if err != nil || selected == uuid.Nil || selected == actor.ID {
+			s.socialError(w, r, social.ErrInvalid)
 			return
 		}
-		httpx.Fail(w, r, 503, "live_unavailable", "live notifications are unavailable", nil)
-		return
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("X-Accel-Buffering", "no")
-	writeEvent(w, flusher, "chat.sync", map[string]bool{"sync": true})
-	heartbeat := time.NewTicker(20 * time.Second)
-	defer heartbeat.Stop()
+
+	// Redis notifications and the SQL poller share the same stream lifetime,
+	// authorization checks and per-tab presence lease.
+	var messages <-chan *redis.Message
+	var poll <-chan time.Time
+	var known map[uuid.UUID]int64
+	subscription := s.redis.Subscribe(ctx, s.socialService.Prefix+actor.ID.String())
+	defer subscription.Close()
+	ready, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err := subscription.Receive(ready)
+	cancel()
+	switch {
+	case err == nil:
+		messages = subscription.Channel()
+	case social.IsChannelPermissionError(err):
+		_ = subscription.Close()
+		initCtx, initCancel := context.WithTimeout(ctx, 3*time.Second)
+		known, err = s.socialService.ConversationSequences(initCtx, actor.ID)
+		initCancel()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		poll = ticker.C
+	}
+	if err != nil {
+		httpx.Fail(w, r, 503, "live_unavailable", "live notifications are unavailable", nil)
+		return
+	}
+
+	id := uuid.New()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := s.socialService.CloseChatConnection(cleanup, id); err != nil {
+			slog.Warn("chat connection will expire automatically", "error", err)
+		}
+	}()
+	controller := http.NewResponseController(w)
+	send := func(name string, data any) {
+		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		writeEvent(w, flusher, name, data)
+		_ = controller.SetWriteDeadline(time.Time{})
+	}
+	var online []uuid.UUID
+	presence := func(heartbeat bool) error {
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if heartbeat {
+			if err := s.socialService.RenewChatConnection(query, id, actor.ID); err != nil {
+				return err
+			}
+		}
+		peers, err := s.socialService.OnlinePeers(query, actor.ID, selected)
+		if err != nil {
+			return err
+		}
+		if online == nil {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache, no-transform")
+			w.Header().Set("X-Accel-Buffering", "no")
+			send("chat.sync", map[string]bool{"sync": true})
+		}
+		if heartbeat || !slices.Equal(online, peers) {
+			send("chat.presence", map[string]any{"onlinePeerIds": peers})
+			online = peers
+		}
+		return nil
+	}
+	if err := presence(true); err != nil {
+		s.socialError(w, r, err)
+		return
+	}
+	nextHeartbeat := time.Now().Add(20 * time.Second)
+	ticks := time.NewTicker(5 * time.Second)
+	defer ticks.Stop()
 	lifetime := time.NewTimer(5 * time.Minute)
 	defer lifetime.Stop()
-	messages := subscription.Channel()
-	controller := http.NewResponseController(w)
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-lifetime.C:
 			return // Fresh authentication on the next connection.
-		case <-heartbeat.C:
-			if !s.auth.IsActiveUser(actor.ID) {
+		case now := <-ticks.C:
+			renew := !now.Before(nextHeartbeat)
+			if renew {
+				if !s.auth.IsActiveUser(actor.ID) {
+					return
+				}
+				nextHeartbeat = now.Add(20 * time.Second)
+			}
+			if err := presence(renew); err != nil {
 				return
 			}
-			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			writeEvent(w, flusher, "chat.ping", map[string]bool{"ping": true})
 		case message, ok := <-messages:
 			if !ok {
 				return
 			}
-			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			writeEvent(w, flusher, "chat.changed", map[string]string{"notice": message.Payload})
-		}
-	}
-}
-
-func (s *Server) chatEventsSQLFallback(w http.ResponseWriter, r *http.Request, actorID uuid.UUID) {
-	initCtx, initCancel := context.WithTimeout(r.Context(), 3*time.Second)
-	known, err := s.socialService.ConversationSequences(initCtx, actorID)
-	initCancel()
-	if err != nil {
-		httpx.Fail(w, r, 503, "live_unavailable", "live notifications are unavailable", nil)
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("X-Accel-Buffering", "no")
-	writeEvent(w, flusher, "chat.sync", map[string]bool{"sync": true})
-	poll := time.NewTicker(time.Second)
-	defer poll.Stop()
-	heartbeat := time.NewTicker(20 * time.Second)
-	defer heartbeat.Stop()
-	lifetime := time.NewTimer(5 * time.Minute)
-	defer lifetime.Stop()
-	controller := http.NewResponseController(w)
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-lifetime.C:
-			return
-		case <-heartbeat.C:
-			if !s.auth.IsActiveUser(actorID) {
-				return
-			}
-			_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			writeEvent(w, flusher, "chat.ping", map[string]bool{"ping": true})
-		case <-poll.C:
-			pollCtx, pollCancel := context.WithTimeout(r.Context(), 2*time.Second)
-			current, pollErr := s.socialService.ConversationSequences(pollCtx, actorID)
+			send("chat.changed", map[string]string{"notice": message.Payload})
+		case <-poll:
+			pollCtx, pollCancel := context.WithTimeout(ctx, 2*time.Second)
+			current, pollErr := s.socialService.ConversationSequences(pollCtx, actor.ID)
 			pollCancel()
 			if pollErr != nil {
 				continue
@@ -362,8 +391,7 @@ func (s *Server) chatEventsSQLFallback(w http.ResponseWriter, r *http.Request, a
 				}
 				known[convID] = seq
 				payload, _ := json.Marshal(map[string]any{"conversationId": convID, "sequence": seq})
-				_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				writeEvent(w, flusher, "chat.changed", map[string]string{"notice": string(payload)})
+				send("chat.changed", map[string]string{"notice": string(payload)})
 			}
 		}
 	}

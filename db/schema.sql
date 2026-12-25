@@ -697,6 +697,12 @@ CREATE OR REPLACE TRIGGER retain_team_invitations BEFORE DELETE ON team.invitati
 CREATE INDEX IF NOT EXISTS pending_team_requests ON team.join_requests(parent_id,(data->>'status'),(data->>'createdAt') DESC)
  WHERE deleted_at IS NULL;
 
+-- A lease represents one open Chat event stream, never a login or a message.
+CREATE UNLOGGED TABLE IF NOT EXISTS community.chat_connections (
+ id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id), expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_connections_user ON community.chat_connections(user_id);
+CREATE INDEX IF NOT EXISTS chat_connections_expiry ON community.chat_connections(expires_at);
 CREATE TABLE IF NOT EXISTS community.chat_conversations (
  id uuid PRIMARY KEY, low_user_id uuid NOT NULL REFERENCES auth.users(id), high_user_id uuid NOT NULL REFERENCES auth.users(id),
  last_sequence bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now(),
