@@ -15,7 +15,7 @@
 | `POST /personal/files/import` | 带 `Idempotency-Key` 时 JSON 请求体最多 2 MiB；每次拉取一个文件，下载内容最多 200 MiB。 | URL 导入；不带幂等键时 handler 未设置独立 JSON body 上限。允许的站点和出站安全约束见下节。 |
 | `POST /problems/{slug}/files` | multipart，1–500 个 `file` 部分。所有文件内容合计最多 200 MiB，请求体最多 204 MiB。 | 可用 `path` 字段设置后续文件的目录前缀。路径须安全且批内唯一。整个批次校验并作为一次题目文件操作提交。 |
 | `POST /problems/{slug}/files/import` | 带 `Idempotency-Key` 时 JSON 请求体最多 2 MiB；一次导入一个 URL，文件最多 200 MiB。 | 内容进入题目文件树；不带幂等键时 handler 未设置独立 JSON body 上限。支持名称和目录字段。 |
-| `POST /problems/{slug}/attachments`、`POST /contests/{contestId}/problems/{problemLabel}/attachments` | multipart 单文件。handler 内容/请求体最多 20 MiB。若带 `Idempotency-Key`，外层幂等中间件会先把完整请求体收紧至 2 MiB。 | 题面附件上传，文件字段名为 `file`。Contest 路由作用于关联题目的题面附件。Problem 路由没有 `uploadTimeout` 中间件，Contest 路由有。 |
+| `POST /problems/{slug}/attachments`、`POST /contests/{contestId}/problems/{problemLabel}/attachments` | 直传为 multipart 单文件，字段名为 `file`，请求体最多 20 MiB。链接导入为 JSON（最多 64 KiB），必填 `url`，可选 `name` 和 `contentType`。远端文件最多 20 MiB。带幂等键时请求体还受 2 MiB 限制。 | 两种方式都绑定到对应题目并返回 `/assets/{uuid}`。外链使用站点域名列表、重定向校验和下载代理。 |
 | `POST /personal/drive/entries`（JSON） | 完整 JSON 请求体最多 2 MiB；文件与 URL 项合计最多 500；文件内容和所有下载内容合计最多 200 MiB。 | JSON 的 `contentBase64` 本身计入请求体，故大文件批次应使用 multipart。链接项也计入文件数和内容总额。 |
 | `POST /personal/drive/entries`（multipart） | 最多 500 个 `files`。文件内容累计最多 200 MiB，完整请求体最多 204 MiB。 | 每个 `relativePath` 字段最多 4,096 字节且须紧邻对应 `files` 部分。字段封装也受整体请求体限制。 |
 | `POST /personal/drive/operations`（`action=extract`） | 最多选择 500 个归档文件，输入内容累计最多 200 MiB。展开最多 5,000 个归档成员、每个普通文件最多 200 MiB、全部展开内容最多 1 GiB。 | 这是已有个人盘归档的解压操作，不是上传路由。多个选中归档共用同一展开预算。拒绝路径穿越，冲突需显式选择替换。 |
@@ -26,7 +26,7 @@
 ### 其他写入中的附件或资源
 
 - `PATCH /problems/{slug}/editor` 等 JSON 编辑载荷走公共 JSON 解码；带 `Idempotency-Key` 时最多 2 MiB，不带键时此 handler 路径没有独立 body 字节上限。题面分支中的文字/Markdown 属于该载荷，不是文件上传。
-- 题面附件可先经个人文件 assets 上传，再由题面引用；上述专用 `/attachments` multipart 路由仍是 20 MiB 单文件入口。
+- 新建题目时可先经个人文件 assets 上传，再由题面引用。已保存的题目使用专用 `/attachments` 路由。
 - 用户头像和队伍图标字段接受外部 HTTP(S) URL 或精确的 origin-relative `/files/{uuid}/raw` 引用。URL 字段最多 2,048 字节；引用必须是小写标准 UUID，且不能带 query 或 fragment。它们不上传图片字节，也没有独立的头像文件尺寸限制。实际文件若经 assets 接口上传，仍按该接口上限。注意这里的资产引用形式 `/files/{uuid}/raw` 与 API 原始字节路由 `GET /personal/files/{id}/raw` 不同。
 - OpenAPI 中提到的 `/assets/{uuid}` 是资源引用形式，不是独立上传 API。上传走 `POST /personal/files`、`POST /personal/files/upload` 或前述题面附件路由。
 
@@ -44,7 +44,7 @@
 ## 请求体、时间与部署入口
 
 - API 幂等中间件仅对带 `Idempotency-Key` 的请求执行默认 2 MiB 请求体上限；特定上传路由无论幂等键与否都显式限制 body。共享 JSON 解码器本身不截断 body，故未带键的普通 JSON 写路由不应被描述为具有 2 MiB 服务端上限。
-- 安装了 `withUploadTimeout(uploadTimeout)` 的上传路由有最长 24 小时的处理上下文；题面 Problem 附件上传是一个没有该 middleware 的例外。因此该数值不是所有上传 API、更不是全部 API 的统一时限。外部反向代理、负载均衡器和浏览器还可施加更短的连接或请求超时。
+- 安装了 `withUploadTimeout(uploadTimeout)` 的上传路由（包括题面附件）有最长 24 小时的处理上下文。外部反向代理、负载均衡器和浏览器还可施加更短的连接或请求超时。
 - 仓库生产 Nginx 站点文件 `web/deploy/hsoj-production.nginx` 配置 `client_max_body_size 204m`、`client_body_timeout 120s`、`proxy_send_timeout 600s`。部分上传路径的读取响应超时设为 `86400s`。Nginx 入口可能在 API 收到请求前先返回 413，缓慢发送 body 也可能触发 120 秒 body 超时。反代配置是部署策略，不是 API 的 per-file 业务上限。运维若使用其他入口，应协调其 body size / timeout 设置与目标路由。仅放宽代理不会改变 API 限制。
 - Nginx 的 `m` 单位与 API 使用的 MiB 均为 1,048,576 字节，因此 `204m` 与 API multipart 上限的名义总量一致；各层仍可能因请求封装、路由或外部代理配置而呈现不同的有效限制。
 

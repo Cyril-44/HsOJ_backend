@@ -7957,9 +7957,17 @@ paths:
           legacyOperation: contest_read
     post:
       summary: POST /contests/{contestId}/problems/{problemLabel}/attachments
+      requestBody:
+        $ref: '#/components/requestBodies/StatementAttachment'
       responses:
-        '200':
-          description: Successful response
+        '201':
+          description: Created attachment with file metadata, fileId and an /assets/{uuid} reference
+        '400':
+          description: Invalid attachment, disallowed link or HTML response
+        '403':
+          description: Insufficient editing permissions or download refused
+        '413':
+          description: Attachment exceeds the size limit
       operationId: create_contests_by_contestId_problems_by_problemLabel_attachments
       x-hsoj-family: contests
       x-hsoj-operation:
@@ -8047,9 +8055,17 @@ paths:
           legacyOperation: problem_read
     post:
       summary: POST /problems/{slug}/attachments
+      requestBody:
+        $ref: '#/components/requestBodies/StatementAttachment'
       responses:
-        '200':
-          description: Successful response
+        '201':
+          description: Created attachment with file metadata, fileId and an /assets/{uuid} reference
+        '400':
+          description: Invalid attachment, disallowed link or HTML response
+        '403':
+          description: Insufficient editing permissions or download refused
+        '413':
+          description: Attachment exceeds the size limit
       operationId: create_problems_by_slug_attachments
       x-hsoj-family: problems
       x-hsoj-operation:
@@ -8590,6 +8606,26 @@ paths:
       x-hsoj-operation: {captcha: {version: 3, action: admin_write, defaultEnabled: false}}
 
 components:
+  requestBodies:
+    StatementAttachment:
+      required: true
+      description: One file or an HTTPS download from an enabled host. Remote content is limited to 20 MiB.
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required: [file]
+            properties:
+              file: {type: string, format: binary}
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [url]
+            properties:
+              url: {type: string, format: uri}
+              name: {type: string}
+              contentType: {type: string, description: Fallback for unknown media types}
   parameters:
     DirectoryPage:
       name: page

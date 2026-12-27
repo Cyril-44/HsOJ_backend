@@ -382,3 +382,46 @@ func TestImportVerifiesBeforeConsumingProviderLink(t *testing.T) {
 		t.Fatalf("verified import: %d calls=%d: %s", w.Code, len(stub.calls), w.Body.String())
 	}
 }
+
+func TestStatementAttachmentLinkImport(t *testing.T) {
+	stub := &importStub{responses: map[string]stubResponse{
+		"https://pixeldrain.com/api/file/img": {status: 200, headers: map[string]string{"Content-Type": "image/png", "Content-Disposition": "attachment; filename=diagram.png"}, body: "image data"},
+		"https://file.io/page":                {status: 200, headers: map[string]string{"Content-Type": "text/html"}, body: "<html>expired</html>"},
+		"https://file.io/big":                 {status: 200, headers: map[string]string{"Content-Length": "20971521"}},
+	}}
+	s, _ := importFixture(t, stub, false)
+	_, viewer := fixUser(t, s, "attachment-viewer@example.com")
+	owner, editor := fixUser(t, s, "attachment-editor@example.com")
+	contestProblemFixture(t, s, owner.String(), "diagram", true)
+	post := func(token, payload string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/problems/diagram/attachments", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Idempotency-Key", uuid.NewString())
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("attachment import returned %d, want %d: %s", w.Code, status, w.Body.String())
+		}
+		return w
+	}
+	const payload = `{"url":"https://pixeldrain.com/u/img","name":"","contentType":""}`
+	post(viewer, payload, http.StatusForbidden)
+	post(editor, `{"url":"https://example.invalid/file"}`, http.StatusBadRequest)
+	post(editor, `{"url":""}`, http.StatusBadRequest)
+	if len(stub.calls) != 0 {
+		t.Fatal("invalid or unauthorized import reached provider")
+	}
+	post(editor, `{"url":"https://file.io/page"}`, http.StatusBadRequest)
+	post(editor, `{"url":"https://file.io/big"}`, http.StatusRequestEntityTooLarge)
+	result := importEnvelope(t, post(editor, payload, http.StatusCreated))
+	id, ok := result["fileId"].(string)
+	if !ok || result["reference"] != "/assets/"+id || !s.storageService.IsStatementAttachment(t.Context(), "diagram", id) {
+		t.Fatalf("missing scoped attachment: %v", result)
+	}
+	file, err := s.storageService.Record(id)
+	if err != nil || file.Name != "diagram.png" || file.ContentType != "image/png" {
+		t.Fatalf("unexpected attachment metadata: %+v, %v", file, err)
+	}
+}

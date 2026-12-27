@@ -539,7 +539,7 @@ func (s *Server) Router() http.Handler {
 				r.With(s.requireReason).Patch("/problems/{slug}/slug", s.renameProblem)
 				r.Post("/problems/{slug}/publish", s.publishProblemEditor)
 				r.Post("/problems/{slug}/history/{section}/{revisionId}/restore", s.restoreProblemSection)
-				r.Post("/problems/{slug}/attachments", s.problemStatementAttachments)
+				r.With(withUploadTimeout(uploadTimeout)).Post("/problems/{slug}/attachments", s.problemStatementAttachments)
 				r.Group(func(r chi.Router) {
 					r.Use(s.requireReason)
 					r.Delete("/problems/{slug}", s.deleteProblem)

@@ -294,7 +294,11 @@ func (s *Server) openImportResponse(ctx context.Context, rawURL, nameHint string
 }
 
 func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64)) (*importFetch, error) {
-	stream, err := s.openImportResponse(ctx, rawURL, nameHint, observe, importMaxBytes)
+	return s.fetchImportLimited(ctx, rawURL, nameHint, observe, importMaxBytes)
+}
+
+func (s *Server) fetchImportLimited(ctx context.Context, rawURL, nameHint string, observe func(bytes, total int64), maxBytes int64) (*importFetch, error) {
+	stream, err := s.openImportResponse(ctx, rawURL, nameHint, observe, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -303,8 +307,8 @@ func (s *Server) fetchImportObserved(ctx context.Context, rawURL, nameHint strin
 	if err != nil {
 		return nil, &importError{502, "import_unreachable", "download interrupted", map[string]any{"field": "url"}}
 	}
-	if int64(len(content)) > importMaxBytes {
-		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": importMaxBytes}}
+	if int64(len(content)) > maxBytes {
+		return nil, &importError{413, "import_too_large", "file exceeds the import limit", map[string]any{"field": "url", "limit": maxBytes}}
 	}
 	if observe != nil {
 		observe(int64(len(content)), stream.total)

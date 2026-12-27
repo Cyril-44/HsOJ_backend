@@ -29,9 +29,34 @@ func referencedStatementAttachment(branches []problem.LocalizedContent, fileID u
 	return false
 }
 
+const statementAttachmentLimit = 20 << 20
+
 func (s *Server) statementAttachmentUpload(w http.ResponseWriter, r *http.Request, slug string, actor uuid.UUID) {
-	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
-	if err := r.ParseMultipartForm(20 << 20); err != nil {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType == "application/json" {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		var input struct {
+			URL         string `json:"url"`
+			Name        string `json:"name"`
+			ContentType string `json:"contentType"`
+		}
+		if decode(r, &input) != nil || strings.TrimSpace(input.URL) == "" {
+			httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "a download URL is required", nil)
+			return
+		}
+		fetched, err := s.fetchImportLimited(r.Context(), input.URL, input.Name, nil, statementAttachmentLimit)
+		if err != nil {
+			s.writeImportError(w, r, err)
+			return
+		}
+		if fetched.ContentType == "application/octet-stream" && input.ContentType != "" {
+			fetched.ContentType = input.ContentType
+		}
+		s.saveStatementAttachment(w, r, slug, actor, fetched.Name, fetched.Content, fetched.ContentType)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, statementAttachmentLimit)
+	if err := r.ParseMultipartForm(statementAttachmentLimit); err != nil {
 		httpx.Fail(w, r, http.StatusBadRequest, "invalid_input", "expected multipart/form-data with one file", nil)
 		return
 	}
@@ -41,14 +66,17 @@ func (s *Server) statementAttachmentUpload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer file.Close()
-	content, err := io.ReadAll(io.LimitReader(file, (20<<20)+1))
-	if err != nil || len(content) > 20<<20 {
+	content, err := io.ReadAll(io.LimitReader(file, statementAttachmentLimit+1))
+	if err != nil || len(content) > statementAttachmentLimit {
 		httpx.Fail(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "attachment exceeds 20 MiB", nil)
 		return
 	}
-	contentType := header.Header.Get("Content-Type")
+	s.saveStatementAttachment(w, r, slug, actor, header.Filename, string(content), header.Header.Get("Content-Type"))
+}
+
+func (s *Server) saveStatementAttachment(w http.ResponseWriter, r *http.Request, slug string, actor uuid.UUID, name, content, contentType string) {
 	if contentType == "" {
-		contentType = mime.TypeByExtension(strings.ToLower(pathExt(header.Filename)))
+		contentType = mime.TypeByExtension(strings.ToLower(pathExt(name)))
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -57,7 +85,7 @@ func (s *Server) statementAttachmentUpload(w http.ResponseWriter, r *http.Reques
 	} else if len(params) == 0 {
 		contentType = mediaType
 	}
-	record, err := s.storageService.PutStatementAttachment(r.Context(), actor, slug, header.Filename, string(content), contentType)
+	record, err := s.storageService.PutStatementAttachment(r.Context(), actor, slug, name, content, contentType)
 	if err != nil {
 		s.writeStorageError(w, r, err)
 		return
