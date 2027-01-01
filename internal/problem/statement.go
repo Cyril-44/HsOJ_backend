@@ -9,7 +9,11 @@ import (
 	"github.com/google/uuid"
 )
 
-var statementAssetURI = regexp.MustCompile(`/assets/([^\s()<>"']*)`)
+// Only a local Markdown destination (inline or reference definition) can
+// bind an asset. Example paths in prose and paths in remote URLs are inert.
+const statementLinkPrefix = `(?m)(?:\]\(\s*|^[ \t]{0,3}\[[^\]\r\n]+\]:[ \t]*)<?`
+
+var statementAssetURI = regexp.MustCompile(statementLinkPrefix + `/assets/([^\s()<>"']*)`)
 
 // StatementSample keeps input/output verbatim, including empty strings and
 // trailing newlines. Pointers distinguish an empty value from a missing field.
@@ -97,31 +101,11 @@ func statementAttachmentIDs(branches []LocalizedContent) ([]uuid.UUID, error) {
 			}
 		}
 		for _, source := range texts {
-			for _, match := range statementAssetURI.FindAllStringSubmatchIndex(source, -1) {
-				start, end := match[0], match[1]
-				// A path occurring inside an absolute URL is ordinary external
-				// Markdown. It must not establish a binding to this problem.
-				tokenStart := start
-				for tokenStart > 0 && !strings.ContainsRune(" \t\r\n([\"'<>", rune(source[tokenStart-1])) {
-					tokenStart--
-				}
-				urlPrefix := source[tokenStart:start]
-				if strings.Contains(urlPrefix, "://") || strings.HasPrefix(urlPrefix, "//") {
-					continue
-				}
-				if start > 0 && !strings.ContainsRune(" \t\r\n([=\"'<>", rune(source[start-1])) {
-					return nil, ErrInvalidInput
-				}
-				rawID := source[match[2]:match[3]]
+			for _, match := range statementAssetURI.FindAllStringSubmatch(source, -1) {
+				rawID := match[1]
 				id, err := uuid.Parse(rawID)
 				if err != nil || id.String() != strings.ToLower(rawID) {
 					return nil, ErrInvalidInput
-				}
-				if end < len(source) {
-					after := source[end]
-					if after == '-' || after == '_' || after == '.' || after >= '0' && after <= '9' || after >= 'a' && after <= 'z' || after >= 'A' && after <= 'Z' {
-						return nil, ErrInvalidInput
-					}
 				}
 				if err := add(id); err != nil {
 					return nil, err

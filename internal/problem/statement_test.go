@@ -116,6 +116,12 @@ func TestStatementAssetsRequireExactProblemBinding(t *testing.T) {
 			t.Fatalf("remote image URL path was treated as a local attachment: %q %v %v", remote, ids, err)
 		}
 	}
+	for _, text := range []string{"example /assets/logo.png", "(/assets/logo.png)", "path=/assets/foo", "src/assets/logo.png"} {
+		ids, err := statementAttachmentIDs([]LocalizedContent{{Statement: text + "\n[diagram]: /assets/" + owned.String()}})
+		if err != nil || len(ids) != 1 || ids[0] != owned {
+			t.Fatalf("paths in prose affected attachments: %s, %v %v", text, ids, err)
+		}
+	}
 	if _, err := statementAttachmentIDs([]LocalizedContent{{Statement: "![bad](/assets/not-a-uuid)"}}); err == nil {
 		t.Fatal("malformed local reference accepted")
 	}

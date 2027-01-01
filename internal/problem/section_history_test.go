@@ -180,3 +180,53 @@ func TestEditorDefaultBranchOrderHistoryAndPublication(t *testing.T) {
 		t.Fatalf("statement restore lost original order: %+v err=%v", restored.CurrentRevision.Branches, err)
 	}
 }
+
+func TestRestoredStatementConvertsOnlyLocalMarkdownLinks(t *testing.T) {
+	s, _, owner, _, slug := workspaceFixture(t)
+	asset := uuid.New()
+	path := "/files/" + asset.String() + "/raw"
+	old := "![old](" + path + ")"
+	current := "![old](/assets/" + asset.String() + ")"
+	remote := "[elsewhere](https://example.org" + path + ")"
+	branches := []LocalizedContent{{Branch: "Default", Title: "Original", StatementMode: "custom", Sections: []StatementSection{
+		{Type: "markdown", Markdown: old + " " + remote},
+		{Type: "sample", Sample: &StatementSample{Input: pointer(old), Output: pointer(old), Explanation: old}},
+	}}}
+	initial, err := s.Editor(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.PatchEditor(owner, slug, EditorPatch{ExpectedRevisions: initial.SectionVersions, ProblemUpdate: ProblemUpdate{Reason: "fixture", Branches: &branches}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.SectionHistory(owner, slug, "statement", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := page.Items[0]
+	checked := false
+	s.SetStatementAttachmentValidator(func(_ uuid.UUID, _ string, id uuid.UUID, allowOwned bool) error {
+		checked = id == asset && !allowOwned
+		if !checked {
+			return ErrInvalidInput
+		}
+		return nil
+	})
+	if _, err := s.RestoreSection(owner, slug, "statement", original.ID, saved.SectionVersions.Statement, "restore"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.Editor(owner, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections := view.CurrentRevision.Branches[0].Sections
+	sample := sections[1].Sample
+	if !checked || sections[0].Markdown != current+" "+remote || sample.Explanation != current || *sample.Input != old || *sample.Output != old {
+		t.Fatalf("unexpected restored statement: %+v", sections)
+	}
+	after, err := s.SectionHistory(owner, slug, "statement", 1, 20)
+	if err != nil || after.Items[1].ID != original.ID || string(after.Items[1].Data) != string(original.Data) {
+		t.Fatal("original history changed")
+	}
+}

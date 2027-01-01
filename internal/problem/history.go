@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -466,6 +467,33 @@ func (s *Service) TestdataSectionManifests(actor uuid.UUID, slug string, id uuid
 	return out, nil
 }
 
+// Convert only the detached copy being restored. Historical evidence and
+// verbatim sample input/output must never be rewritten.
+var historicalAssetLink = regexp.MustCompile(`(` + statementLinkPrefix + `)/files/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/raw([\s)>]|$)`)
+
+func upgradeRestoredLinks(branches []LocalizedContent) {
+	rewrite := func(text string) string {
+		return historicalAssetLink.ReplaceAllString(text, "${1}/assets/${2}${3}")
+	}
+	for i := range branches {
+		b := &branches[i]
+		b.Statement = rewrite(b.Statement)
+		b.InputSpec = rewrite(b.InputSpec)
+		b.OutputSpec = rewrite(b.OutputSpec)
+		b.Constraints = rewrite(b.Constraints)
+		for j := range b.Samples {
+			b.Samples[j].Explanation = rewrite(b.Samples[j].Explanation)
+		}
+		for j := range b.Sections {
+			section := &b.Sections[j]
+			section.Markdown = rewrite(section.Markdown)
+			if section.Sample != nil {
+				section.Sample.Explanation = rewrite(section.Sample.Explanation)
+			}
+		}
+	}
+}
+
 func (s *Service) RestoreSection(actor uuid.UUID, slug, section string, id uuid.UUID, expected int, reason string) (EditorAcknowledgement, error) {
 	if !validDraftSection(section) || expected < 0 || !validRevisionReason(reason) {
 		return EditorAcknowledgement{}, ErrInvalidInput
@@ -546,6 +574,7 @@ func (s *Service) RestoreSection(actor uuid.UUID, slug, section string, id uuid.
 		if err := json.Unmarshal(target.Data, &data); err != nil {
 			return EditorAcknowledgement{}, ErrInvalidInput
 		}
+		upgradeRestoredLinks(data.Branches)
 		branches, err := s.normalizeBranches(data.Branches)
 		if err != nil {
 			return EditorAcknowledgement{}, ErrInvalidInput
@@ -851,6 +880,7 @@ func (s *Service) RestoreEditor(actor uuid.UUID, slug string, id uuid.UUID, expe
 		r.FileManifestID = target.FileManifestID
 	}
 	if selected["statement"] {
+		upgradeRestoredLinks(r.Branches)
 		branches, err := s.normalizeBranches(r.Branches)
 		if err != nil {
 			return EditorAcknowledgement{}, err
