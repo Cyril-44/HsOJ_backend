@@ -5,6 +5,21 @@ import import_topcoder as tc
 
 
 class TopCoderImporterTests(unittest.TestCase):
+    def test_editor_contract_reloads_section_versions_before_publish(self):
+        client = tc.HsOJClient("http://fixture.invalid", "")
+        versions = dict(statement=1, config=2, testdata=3, acl=4)
+        updated = dict(versions, testdata=4)
+        with patch.object(client, "request", side_effect=[
+            {"data": {"sectionVersions": versions}}, {"data": {}},
+            {"data": {"sectionVersions": updated}}, {"data": {}},
+        ]) as request:
+            tc.write_testdata(client, "tc1", {"statement_id": "1"}, [], "int")
+            tc.editor_publish(client, "tc1", "publish", "import")
+        for index, expected in [(1, versions), (3, updated)]:
+            payload = request.call_args_list[index].args[2]
+            self.assertEqual(payload["expectedRevisions"], expected)
+            self.assertNotIn("expectedRevision", payload)
+
     def test_index_requires_complete_archive_range(self):
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             tc.parse_bgcoder_index('print.php?id=1 print.php?id=3')
@@ -40,15 +55,14 @@ class TopCoderImporterTests(unittest.TestCase):
         examples = tc.sample_sections([{"input": ["1"], "expected": "1", "explanation": ""}], "int")
         self.assertEqual(examples[0]["title"], "Example #1")
 
-    def test_new_problem_receives_root_view_grant(self):
+    def test_new_problem_receives_sitewide_view_grant(self):
         entry = {"statement_id": "10", "categories": [], "name": "Example",
                  "round": "SRM 1", "div1_level": "", "div2_level": ""}
         parsed = {"definition": {}, "examples": [], "statement": "Statement",
                   "notes": [], "constraints": []}
         payload = tc.create_payload(entry, "bank-id", "tc10", parsed, [], "int")
         self.assertEqual(payload["grants"], [{
-            "subjectKind": "domain",
-            "subjectId": "00000000-0000-0000-0000-000000000000",
+            "subjectKind": "sitewide",
             "permission": "view", "effect": "allow",
             "reason": "TopCoder problems are visible site-wide",
         }])

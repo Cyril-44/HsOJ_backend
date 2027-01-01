@@ -20,7 +20,7 @@ tc_grader.py for the grammar.
 
 API flow (current editor contract): problems are created with one en-US
 branch of custom sections; the test-data set and any refreshes go through
-PATCH /problems/{slug}/editor with expectedRevision optimistic concurrency
+PATCH /problems/{slug}/editor with expectedRevisions optimistic concurrency
 (testdata module; large case sets use immutable UUID file assets) and are then published via POST
 /problems/{slug}/publish.  Problems land in the script-created TopCoder
 bank.
@@ -539,7 +539,7 @@ class HsOJClient:
                            value.encode("utf-8"), b"\r\n"])
         chunks.extend([f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n".encode(),
                        content.encode("utf-8"), b"\r\n", f"--{boundary}--\r\n".encode()])
-        req = urllib.request.Request(self.base + "/files/upload", data=b"".join(chunks), method="POST")
+        req = urllib.request.Request(self.base + "/personal/files/upload", data=b"".join(chunks), method="POST")
         req.add_header("Authorization", "Bearer " + self.token)
         req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
         captcha = os.environ.get("HSOJ_IMPORT_RECAPTCHA_TOKEN", "")
@@ -550,7 +550,7 @@ class HsOJClient:
                 result = json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:500]
-            raise RuntimeError(f"POST /files/upload -> HTTP {exc.code}: {detail}") from None
+            raise RuntimeError(f"POST /personal/files/upload -> HTTP {exc.code}: {detail}") from None
         return result["data"]["id"]
 
     def create_problem(self, payload, key):
@@ -559,9 +559,9 @@ class HsOJClient:
             raise RuntimeError(f"create problem: {result['error']}")
         return result["data"]
 
-    def editor_version(self, slug):
+    def editor_versions(self, slug):
         result = self.request("GET", f"/problems/{slug}/editor")
-        return result["data"]["version"]
+        return result["data"]["sectionVersions"]
 
     def patch_editor(self, slug, payload, key):
         result = self.request("PATCH", f"/problems/{slug}/editor", payload,
@@ -570,13 +570,17 @@ class HsOJClient:
             raise RuntimeError(f"patch editor: {result['error']}")
         return result["data"]
 
-    def publish(self, slug, expected_revision, reason, key):
+    def publish(self, slug, expected_revisions, reason, key):
         result = self.request("POST", f"/problems/{slug}/publish",
-                              {"expectedRevision": expected_revision, "reason": reason},
+                              {"expectedRevisions": expected_revisions, "reason": reason},
                               idempotency_key=key)
         if result.get("error"):
             raise RuntimeError(f"publish: {result['error']}")
         return result["data"]
+
+
+def revision_key(prefix, versions):
+    return prefix + "-" + "-".join(str(versions[k]) for k in ("statement", "config", "testdata", "acl"))
 
 
 def editor_write(client, slug, key_prefix, build_payload, attempts=3):
@@ -584,10 +588,10 @@ def editor_write(client, slug, key_prefix, build_payload, attempts=3):
     current revision is read, the payload built against it, and a 409
     revision_conflict (a concurrent edit) simply retries."""
     for attempt in range(attempts):
-        version = client.editor_version(slug)
+        version = client.editor_versions(slug)
         try:
             return client.patch_editor(slug, build_payload(version),
-                                       key=f"{key_prefix}-v{version}")
+                                       key=revision_key(key_prefix, version))
         except RuntimeError as exc:
             if "revision_conflict" not in str(exc) or attempt == attempts - 1:
                 raise
@@ -597,9 +601,9 @@ def editor_write(client, slug, key_prefix, build_payload, attempts=3):
 def editor_publish(client, slug, key_prefix, reason, attempts=3):
     """Publish the current editor revision, retrying on conflicts."""
     for attempt in range(attempts):
-        version = client.editor_version(slug)
+        version = client.editor_versions(slug)
         try:
-            return client.publish(slug, version, reason, key=f"{key_prefix}-v{version}")
+            return client.publish(slug, version, reason, key=revision_key(key_prefix, version))
         except RuntimeError as exc:
             if "revision_conflict" not in str(exc) or attempt == attempts - 1:
                 raise
@@ -845,7 +849,7 @@ def create_payload(entry, bank_id, slug, parsed, samples, ret_type):
         "tags": entry["categories"][:MAX_TAGS],
         "difficulty": difficulty_of(entry),
         "languages": tc_grader.build_languages(parsed) if entry.get("_grader_enabled", True) else [],
-        "grants": [{"subjectKind": "domain", "subjectId": "00000000-0000-0000-0000-000000000000",
+        "grants": [{"subjectKind": "sitewide",
                     "permission": "view", "effect": "allow",
                     "reason": "TopCoder problems are visible site-wide"}],
         "reason": f"TopCoder import ({problem_title(entry)}, {entry['statement_id']})",
@@ -885,7 +889,7 @@ def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, exist
 
     def build(version):
         return {
-            "expectedRevision": version,
+            "expectedRevisions": version,
             "reason": reason,
             "typeConfig": (tc_grader.build_grader_wrap(parsed) or {}) if entry.get("_grader_enabled", True) else {},
             "branches": [build_branch(entry, parsed, samples, ret_type)],
@@ -905,7 +909,7 @@ def refresh_problem(client, entry, slug, parsed, samples, cases, ret_type, exist
         outcome["status"] = "recreated"
         return outcome
     write_testdata(client, slug, entry, cases, ret_type)
-    ensure_root_view(client, slug)
+    ensure_sitewide_view(client, slug)
     editor_publish(client, slug, f"tc-publish-{statement_id}",
                    f"TopCoder re-import ({slug})")
     return {"slug": slug, "status": "updated",
@@ -931,7 +935,7 @@ def write_testdata(client, slug, entry, cases, ret_type):
             file_assets.append((input_id, output_id))
     payload = testdata_payload(cases, ret_type, file_assets)
     editor_write(client, slug, f"tc-testdata-{statement_id}",
-                 lambda v: {"expectedRevision": v, "reason": reason, "testdata": payload})
+                 lambda v: {"expectedRevisions": v, "reason": reason, "testdata": payload})
 
 
 def publish_full_testdata(client, slug, entry, cases, ret_type):
@@ -966,12 +970,11 @@ def save_import_state(path, state):
             pass
 
 
-def ensure_root_view(client, slug):
+def ensure_sitewide_view(client, slug):
     """Add the required sitewide View grant to an existing imported problem."""
     acl = client.request("GET", f"/problems/{slug}/acl").get("data", {})
     grants = acl.get("items", [])
-    root_id = "00000000-0000-0000-0000-000000000000"
-    if any(g.get("subjectKind") == "domain" and g.get("subjectId") == root_id
+    if any(g.get("subjectKind") == "sitewide"
            and g.get("permission") == "view" and g.get("effect") == "allow"
            and (not g.get("expiresAt") or g["expiresAt"] > time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
            for g in grants):
@@ -979,7 +982,7 @@ def ensure_root_view(client, slug):
     revision = acl.get("revision", 0)
     client.request("POST", f"/problems/{slug}/acl", {
         "expectedRevision": revision,
-        "subjects": [{"kind": "domain", "id": root_id}],
+        "subjects": [{"kind": "sitewide"}],
         "permissions": ["view"], "effect": "allow",
         "reason": "TopCoder import sitewide visibility",
     })
@@ -988,11 +991,11 @@ def ensure_root_view(client, slug):
 def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
     """Create (or reuse) the TopCoder problem bank; imported problems land
     there instead of the default main bank."""
-    result = client.request("GET", "/problem-banks")
+    result = client.request("GET", "/problems/catalog/banks")
     for bank in result.get("data", {}).get("items", []):
         if bank.get("slug") == slug:
             return bank["id"]
-    created = client.request("POST", "/problem-banks", {
+    created = client.request("POST", "/admin/problem-banks", {
         "slug": slug, "displayName": display_name,
         "kind": "local", "adapter": "builtin",
     })
@@ -1005,7 +1008,7 @@ def ensure_topcoder_bank(client, slug="topcoder", display_name="TopCoder"):
 def preflight(client):
     """Fail fast when the backend is unreachable or broken."""
     try:
-        client.request("GET", "/problem-types")
+        client.request("GET", "/problems/catalog/types")
     except RuntimeError as exc:
         raise SystemExit(f"preflight failed: {exc}")
     print("preflight ok")
