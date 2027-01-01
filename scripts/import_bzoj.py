@@ -7,6 +7,7 @@ JSONL output and never fetches or interprets source HTML itself.
 
 import argparse
 import hashlib
+import html
 import json
 import mimetypes
 import tempfile
@@ -19,7 +20,7 @@ import threading
 import copy
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -39,7 +40,6 @@ MIN_ID, MAX_ID = 1000, 5999
 MAX_FILE = 200 * 1024 * 1024
 MAX_FILES = 500
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024
-ROOT_DOMAIN = "00000000-0000-0000-0000-000000000000"
 LARGE_UPLOAD_LOCK = threading.Lock()
 
 
@@ -145,9 +145,9 @@ class ApiClient:
     def get_files(self, slug):
         return self.data("GET", f"/problems/{slug}/files")
 
-    def verify_download_hash(self, file_id, expected_hash, expected_size):
+    def verify_download_hash(self, slug, file_id, expected_hash, expected_size):
         try:
-            response = self.session.get(self.base + f"/files/{file_id}/raw", stream=True, timeout=180)
+            response = self.session.get(self.base + f"/problems/{slug}/editor/attachments/{file_id}", stream=True, timeout=180)
             if not response.ok:
                 raise ImportErrorSafe(f"existing asset cannot be verified (HTTP {response.status_code})",
                                       status_code=response.status_code)
@@ -164,7 +164,7 @@ class ApiClient:
 
     def upload_batch(self, slug, paths, files):
         editor = self.get_editor(slug)
-        version = editor["version"]
+        version = editor["sectionVersions"]["testdata"]
         body = [("operationId", (None, str(uuid.uuid4())))]
         handles = []
         try:
@@ -188,7 +188,11 @@ class ApiClient:
 
     def create_asset(self, slug, name, path, content_type):
         with open(path, "rb") as source:
-            result = self.data("POST", "/files/upload", files={
+            if slug:
+                result = self.data("POST", f"/problems/{slug}/attachments",
+                                   files={"file": (name, source, content_type)}, timeout=900)
+                return result["file"]
+            result = self.data("POST", "/personal/files/upload", files={
                 "category": (None, "assets"),
                 "name": (None, name), "contentType": (None, content_type),
                 "file": (name, source, content_type),
@@ -400,23 +404,49 @@ def download_source_object(s3, bucket, item, target):
         raise ImportErrorSafe(f"source object unavailable for {item['path']} ({type(exc).__name__})") from None
 
 
+LOCAL_MEDIA = re.compile(
+    r"""<(?P<tag>img|a)\b[^>]*?\s(?:src|href)\s*=\s*(?:"\.\./file/([^"]+)"|'\.\./file/([^']+)'|\.\./file/([^\s>]+))[^>]*>""",
+    re.I,
+)
+
+
+def media_name(match, available):
+    raw = next(value for value in match.groups()[1:] if value).removesuffix("/")
+    raw = raw.split("#", 1)[0]
+    name = html.unescape(raw)
+    for candidate in (raw, name, unquote(name), unquote(name.split("?", 1)[0])):
+        filename = Path(candidate).name
+        if filename in available:
+            return filename
+    raise ImportErrorSafe(f"unmatched local statement media: {name}")
+
+
 def html_to_markdown_assets(body, uploaded):
-    """Keep canonical HTML layout inert and add authenticated local media links."""
+    """Keep repeated image occurrences in reading order using one asset per file."""
     body = re.sub(r"(?m)^[\t ]+", "", body)
-    appendix = []
-    for name, file_id in sorted(uploaded.items()):
-        display_name = safe_display_name(name)
+    used = set()
+    images = {media_name(match, uploaded) for match in LOCAL_MEDIA.finditer(body)
+              if match["tag"].lower() == "img"}
+
+    def render(name):
+        label = markdown_label(safe_display_name(name))
+        link = f"/assets/{uploaded[name]}"
         suffix = Path(safe_upload_name(name)).suffix.lower()
-        safe_raster = suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
-        link = f"/assets/{file_id}"
-        label = markdown_label(display_name)
-        appendix.append(f"\n\n![{label}]({link})" if safe_raster else
-                        f"\n\n[Original attachment: {label}]({link})")
-    local_file_attribute = re.compile(
-        r"\s+(?:src|href)\s*=\s*(?:\"\.\./file/[^\"]*\"|'\.\./file/[^']*'|\.\./file/[^\s>]+)",
-        re.I)
-    inert = local_file_attribute.sub("", body)
-    return inert + "".join(appendix)
+        if suffix in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif"):
+            return f"![{label}]({link})"
+        return f"[Original attachment: {label}]({link})"
+
+    def replace(match):
+        name = media_name(match, uploaded)
+        anchor = match["tag"].lower() == "a"
+        if anchor and name in images:
+            return "<a>"  # the nested image supplies the actual placement
+        used.add(name)
+        # Blank lines exit Markdown's raw HTML block so the renderer sees the image.
+        return "\n\n" + render(name) + "\n\n" + ("<a>" if anchor else "")
+
+    body = LOCAL_MEDIA.sub(replace, body)
+    return body + "".join("\n\n" + render(name) for name in sorted(uploaded.keys() - used))
 
 
 def markdown_label(value):
@@ -434,10 +464,10 @@ def build_testdata(pairs, uploaded):
             "scoringType": "sum", "score": 100, "cases": cases}]}
 
 
-def editor_payload(record, editor, uploaded):
+def editor_payload(record, editor, test_files, assets):
     pairs = testcase_pairs(record)
-    branch = statement_branch(record, uploaded)
-    payload = {"expectedRevision": editor["version"],
+    branch = statement_branch(record, assets)
+    payload = {"expectedRevisions": editor["sectionVersions"],
                "reason": f"BZOJ archive import ({record['displayId']})",
                "typeCode": "traditional", "branches": [branch]}
     current_config = copy.deepcopy(revision_of(editor).get("typeConfig") or {})
@@ -446,7 +476,7 @@ def editor_payload(record, editor, uploaded):
         payload["typeConfig"] = current_config
     # No source cases means an intentionally statement-only, non-submittable problem.
     if pairs:
-        payload["testdata"] = build_testdata(pairs, uploaded)
+        payload["testdata"] = build_testdata(pairs, test_files)
     else:
         payload["metadata"] = {"languages": []}
     return payload
@@ -514,11 +544,9 @@ def preflight_records(records, source_root, inventory):
                 path = source_path(source_root, attachment["sourcePath"])
                 if path.stat().st_size != attachment["size"] or file_sha256(path) != attachment["sha256"]:
                     raise ImportErrorSafe(f"displayId {record['displayId']}: statement attachment checksum mismatch")
-            refs = {Path(ref).name for ref in re.findall(
-                r"(?:src|href)=[\"']\.\./file/([^\"'#]+)", record["bodyHtml"], re.I)}
             attachment_names = {entry["filename"] for entry in record["statementAttachments"]}
-            if refs - attachment_names:
-                raise ImportErrorSafe(f"displayId {record['displayId']}: source HTML references unmatched attachments")
+            for match in LOCAL_MEDIA.finditer(record["bodyHtml"]):
+                media_name(match, attachment_names)
             config = record.get("typeConfig") or {}
             limit = config.get("timeLimitMs") if isinstance(config, dict) else None
             if not isinstance(limit, int) or limit < 0:
@@ -540,7 +568,7 @@ def list_items(data):
 
 
 def ensure_bzoj_bank(client):
-    banks = list_items(client.data("GET", "/problem-banks"))
+    banks = list_items(client.data("GET", "/problems/catalog/banks"))
     for bank in banks:
         if bank.get("slug") == "bzoj":
             if bank.get("kind") != "local" or bank.get("adapter") not in (None, "builtin"):
@@ -548,7 +576,7 @@ def ensure_bzoj_bank(client):
             if not bank.get("isEnabled", True):
                 raise ImportErrorSafe("existing bzoj bank is disabled")
             return bank["id"]
-    result = client.data("POST", "/problem-banks", payload={
+    result = client.data("POST", "/admin/problem-banks", payload={
         "slug": "bzoj", "displayName": "BZOJ", "kind": "local", "adapter": "builtin", "isEnabled": True
     }, headers={"Idempotency-Key": "bzoj-import-bank-create"})
     return result["id"]
@@ -580,6 +608,7 @@ def revision_of(editor):
 
 def upload_source_assets(client, record, source_root, existing_editor):
     uploaded = {}
+    slug = str(record["displayId"]) if existing_editor is not None else None
     old_parts = []
     for branch in revision_of(existing_editor).get("branches", []):
         for section in branch.get("sections", []):
@@ -589,7 +618,7 @@ def upload_source_assets(client, record, source_root, existing_editor):
     for attachment in record["statementAttachments"]:
         existing_id = existing_attachment_id(old_statement, safe_display_name(attachment["filename"]))
         if existing_id:
-            client.verify_download_hash(existing_id, attachment["sha256"], attachment["size"])
+            client.verify_download_hash(slug, existing_id, attachment["sha256"], attachment["size"])
             uploaded[attachment["filename"]] = existing_id
             continue
         local = source_path(source_root, attachment["sourcePath"])
@@ -598,7 +627,7 @@ def upload_source_assets(client, record, source_root, existing_editor):
         mime = ({".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                  ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
                  ".avif": "image/avif"}.get(suffix, "application/octet-stream"))
-        result = stream_local_asset(client, str(record["displayId"]), upload_name, local,
+        result = stream_local_asset(client, slug, upload_name, local,
                                     mime, attachment["size"], attachment["sha256"])
         uploaded[attachment["filename"]] = result["id"]
     return uploaded
@@ -721,7 +750,7 @@ def import_one(record, bank_id, base, token, s3, bucket, source_root):
     if not existing:
         create = {"bankId": bank_id, "slug": slug, "typeCode": "traditional",
                   "branches": [initial_branch],
-                  "grants": [{"subjectKind": "domain", "subjectId": ROOT_DOMAIN,
+                  "grants": [{"subjectKind": "sitewide",
                               "permission": "view", "effect": "allow",
                               "reason": "BZOJ imported archive problems are viewable sitewide"}],
                   "reason": f"BZOJ archive import ({display_id})"}
@@ -758,7 +787,7 @@ def import_one(record, bank_id, base, token, s3, bucket, source_root):
     # Refresh the editor revision after file-tree operations, then write the
     # ordered testcase snapshot with the built-in default comparison.
     editor = client.get_editor(slug)
-    payload = editor_payload(record, editor, present)
+    payload = editor_payload(record, editor, present, uploaded)
     config = record.get("typeConfig") or {}
     if isinstance(config.get("timeLimitMs"), int):
         payload["timeLimitMs"] = 1000 if config["timeLimitMs"] == 0 else config["timeLimitMs"]
@@ -773,7 +802,7 @@ def import_one(record, bank_id, base, token, s3, bucket, source_root):
                 headers={"Idempotency-Key": f"bzoj-editor-{display_id}-v{editor['version']}"})
     editor = client.get_editor(slug)
     client.data("POST", f"/problems/{slug}/publish",
-                payload={"expectedRevision": editor["version"],
+                payload={"expectedRevisions": editor["sectionVersions"],
                          "reason": f"BZOJ archive import ({display_id})"},
                 headers={"Idempotency-Key": f"bzoj-publish-{display_id}-v{editor['version']}"})
     return {"displayId": display_id, "slug": slug, "status": "published",
@@ -797,10 +826,10 @@ def is_complete(client, problem, editor, desired_patch, uploaded):
         return False
     if not testcase_pairs_from_patch_match(client, problem["slug"], desired_patch):
         return False
-    root_grant = any(g.get("subjectKind") == "domain" and g.get("subjectId") == ROOT_DOMAIN and
+    sitewide_grant = any(g.get("subjectKind") == "sitewide" and
                      g.get("permission") == "view" and g.get("effect") == "allow"
                      for g in problem.get("grants", []))
-    return root_grant
+    return sitewide_grant
 
 
 def testcase_pairs_from_patch_match(client, slug, desired_patch):
@@ -853,6 +882,13 @@ def selftest(manifest_records=None):
             "![a.png](/assets/00000000-0000-0000-0000-000000000002)" not in markdown or
             "![diagram.jpg](/assets/00000000-0000-0000-0000-000000000004)" not in markdown):
         raise ImportErrorSafe("statement attachment fixture failed")
+    linked = html_to_markdown_assets('<a href="../file/a.png"><img src="../file/a.png"></a>', uploaded)
+    if linked.count("![a.png]") != 1:
+        raise ImportErrorSafe("linked thumbnail duplicated")
+    repeated = html_to_markdown_assets(
+        'first<img src="../file/a.png">middle<img src=../file/a.png?tid=1>last', uploaded)
+    if not re.search(r"first\s+!\[a.png\].*?middle\s+!\[a.png\].*?last", repeated, re.S):
+        raise ImportErrorSafe("repeated image position fixture failed")
     if existing_attachment_id(
             "math $x^2$ ![plot\\[1\\].png](/assets/00000000-0000-0000-0000-000000000007)",
             "plot[1].png") != "00000000-0000-0000-0000-000000000007":
@@ -863,10 +899,13 @@ def selftest(manifest_records=None):
     default_record["testGroups"] = []
     default_record["samples"] = []
     default_record.pop("checkerPath", None)
-    editor = {"version": 7, "currentRevision": {"id": "00000000-0000-0000-0000-000000000005",
+    editor = {"sectionVersions": {"statement": 7, "config": 1, "testdata": 3, "acl": 1}, "currentRevision": {"id": "00000000-0000-0000-0000-000000000005",
               "typeConfig": {"checker": {"kind": "testlib", "source": {"fileId": "checker"}},
                              "fileIO": {"input": "task.in"}}}}
-    payload = editor_payload(default_record, editor, uploaded)
+    patch = editor_payload(sample, editor, {"10.in": "input", "10.out": "answer"}, uploaded)
+    if patch["branches"] != [branch] or patch["expectedRevisions"] != editor["sectionVersions"]:
+        raise ImportErrorSafe("editor lost statement assets or section versions")
+    payload = editor_payload(default_record, editor, {}, uploaded)
     if ("checker" in payload.get("typeConfig", {}) or
             payload["typeConfig"].get("fileIO") != {"input": "task.in"} or
             "testdata" in payload):
@@ -879,7 +918,7 @@ def selftest(manifest_records=None):
             return
 
         def do_GET(self):
-            data = json.dumps({"data": {"version": 9}}).encode()
+            data = json.dumps({"data": {"sectionVersions": {"testdata": 9}}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -928,7 +967,7 @@ def selftest(manifest_records=None):
                       for item in record["statementAttachments"]}
             statement = html_to_markdown_assets(record["bodyHtml"], mapped)
             for file_id in mapped.values():
-                if statement.count(f"/assets/{file_id}") != 1:
+                if f"/assets/{file_id}" not in statement:
                     raise ImportErrorSafe(f"displayId {record['displayId']}: manifest media fixture failed")
             media_count += len(mapped)
     print(f"selftest ok: media={media_count} attachments, default comparison, multipart upload")
