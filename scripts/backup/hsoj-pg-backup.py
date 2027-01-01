@@ -473,6 +473,7 @@ def main() -> int:
                 base_file = Path(tmpdir) / "base.tar.zst"
                 LOG.info("Running pg_basebackup for generation %s...", gen_id)
                 run_pg_basebackup(base_file, host=pg_host, port=pg_port, user=pg_user, run_as=pg_run_as, pg_env=pg_env)
+                completed_at = utc_now().isoformat()
                 base_sha = sha256_file(base_file)
                 base_size = base_file.stat().st_size
                 post_info = inspect_pg_state(db=pg_db, host=pg_host, port=pg_port, user=pg_user, run_as=pg_run_as, pg_env=pg_env)
@@ -488,6 +489,7 @@ def main() -> int:
                             {
                                 "id": gen_id,
                                 "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "completed_at": completed_at,
                                 "timeline_id": int(post_info["timeline_id"]),
                                 "server_version_num": int(post_info["server_version_num"]),
                                 "start_wal_lsn": pg_info["wal_lsn"],

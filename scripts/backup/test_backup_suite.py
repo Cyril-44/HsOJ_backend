@@ -431,6 +431,18 @@ def test_postgres_multi_target_lifecycle(base_url: str, state: MockAlistState, t
         assert any(p.startswith("/pg-target-a/postgres/") and p.endswith("/base.tar.zst") for p in run1_puts)
         assert any(p.startswith("/pg-target-b/postgres/") and p.endswith("/base.tar.zst") for p in run1_puts)
 
+        restore = runpy.run_path(str(SCRIPT_DIR / "hsoj-pg-restore.py"))
+        for name in ("a", "b"):
+            index = json.loads(state.fs_path(f"/pg-target-{name}/postgres/index.json").read_text(encoding="utf-8"))
+            base = index["generations"][-1]
+            assert restore["parse_iso_utc"](base["completed_at"]) > restore["parse_iso_utc"](base["created_at"])
+            try:
+                restore["select_generation_and_wals"](index, generation_id="", target=base["created_at"])
+            except RuntimeError as exc:
+                assert "verified completion" in str(exc)
+            else:
+                raise AssertionError("PITR accepted an unfinished base")
+
         assert raced_segments, "base upload callback did not archive a WAL segment"
         assert all((wal_spool / name).exists() for name in raced_segments), "base backup must not acknowledge WAL"
 

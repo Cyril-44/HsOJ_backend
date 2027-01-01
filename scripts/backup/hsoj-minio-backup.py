@@ -13,8 +13,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Tuple
 
 import boto3
 from botocore.config import Config
@@ -134,6 +135,7 @@ def init_db(conn: sqlite3.Connection, fallback_base_path: str, bucket: str, name
         );
         """
     )
+    conn.execute("CREATE TABLE IF NOT EXISTS published_targets (target TEXT PRIMARY KEY)")
     conn.execute("CREATE TABLE IF NOT EXISTS backup_identity (bucket TEXT NOT NULL);")
     identity_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(backup_identity)")}
     if "namespace" not in identity_columns:
@@ -336,16 +338,6 @@ def sync_manifest_to_client(
     ver_db_remote = client.remote(*ns_parts, "manifests", ver_db_name)
     client.put_file(db_zst, ver_db_remote)
 
-    # Prune older versioned manifest DB snapshots beyond KEEP_MANIFEST_SNAPSHOTS
-    existing_items = client.list_dir(manifests_dir)
-    ver_names = sorted(
-        item["name"]
-        for item in existing_items
-        if item["name"].startswith("manifest_") and item["name"].endswith(".db.zst")
-    )
-    if len(ver_names) > KEEP_MANIFEST_SNAPSHOTS:
-        client.remove(manifests_dir, ver_names[:-KEEP_MANIFEST_SNAPSHOTS])
-
     remote_db_zst = client.remote(*ns_parts, "manifest.db.zst")
     client.put_file(db_zst, remote_db_zst)
 
@@ -364,6 +356,16 @@ def sync_manifest_to_client(
         "runs": runs_summary,
     }
     client.put_json(index, client.remote(*ns_parts, "index.json"))
+
+    # Prune older versioned manifest DB snapshots beyond KEEP_MANIFEST_SNAPSHOTS
+    existing_items = client.list_dir(manifests_dir)
+    ver_names = sorted(
+        item["name"]
+        for item in existing_items
+        if item["name"].startswith("manifest_") and item["name"].endswith(".db.zst")
+    )
+    if len(ver_names) > KEEP_MANIFEST_SNAPSHOTS:
+        client.remove(manifests_dir, ver_names[:-KEEP_MANIFEST_SNAPSHOTS])
 
 
 def parse_args() -> argparse.Namespace:
@@ -461,7 +463,11 @@ def main() -> int:
         }
         any_backfill = any(backfill_by_target.values())
 
-        if not to_pack and not deleted_keys and not any_backfill:
+        # Only index publication acknowledges a target. Reopening an unacknowledged
+        # manifest retries publication even when all object packs are present.
+        published = {row[0] for row in conn.execute("SELECT target FROM published_targets")}
+        dirty_targets = {c.base_path for c in clients if c.base_path not in published}
+        if not to_pack and not deleted_keys and not any_backfill and not dirty_targets:
             LOG.info("No MinIO changes detected across all %d target(s) (%d live objects match manifest); skipping upload.", len(clients), len(live))
             conn.close()
             return 0
@@ -484,7 +490,6 @@ def main() -> int:
         date_dir = now.strftime("%Y-%m-%d")
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        dirty_targets: Set[str] = set()
         uploaded_packs_primary: List[Dict[str, Any]] = []
 
         if to_pack or deleted_keys:
@@ -508,7 +513,6 @@ def main() -> int:
                             LOG.info("[%s] Uploading %s (%d bytes, raw=%d) -> %s", client.base_path, pack_id, comp_size, raw_bytes, remote_pack)
                             client.put_file(pack_file, remote_pack)
                             ok_targets.append((client.base_path, remote_pack))
-                            dirty_targets.add(client.base_path)
                         except Exception as exc:  # noqa: BLE001
                             LOG.error("[%s] Failed uploading %s: %s", client.base_path, pack_id, exc)
                             target_errors[client.base_path] = str(exc)
@@ -531,6 +535,7 @@ def main() -> int:
                     )
 
                     with conn:
+                        conn.execute("DELETE FROM published_targets")
                         conn.execute(
                             """
                             INSERT INTO packs (pack_id, run_id, remote_path, object_count, raw_bytes, compressed_bytes, sha256, created_at)
@@ -578,12 +583,12 @@ def main() -> int:
 
             if deleted_keys:
                 with conn:
+                    conn.execute("DELETE FROM published_targets")
                     conn.executemany(
                         "UPDATE objects SET deleted_at = ?, updated_at = ? WHERE key = ?",
                         [(now_iso, now_iso, k) for k in deleted_keys],
                     )
-                for client in clients:
-                    dirty_targets.add(client.base_path)
+            dirty_targets.update(client.base_path for client in clients)
 
             finished_iso = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
             with conn:
@@ -631,6 +636,7 @@ def main() -> int:
                         LOG.info("[%s] Backfill %d/%d: %s (%d bytes) -> %s", client.base_path, b_idx, len(missing_list), pack_id, comp_size, remote_pack)
                         client.put_file(pack_file, remote_pack)
                         with conn:
+                            conn.execute("DELETE FROM published_targets WHERE target = ?", (client.base_path,))
                             conn.execute(
                                 """
                                 INSERT OR REPLACE INTO pack_uploads
@@ -643,6 +649,7 @@ def main() -> int:
                     except Exception as exc:  # noqa: BLE001
                         LOG.error("[%s] Backfill failed on %s: %s", client.base_path, pack_id, exc)
                         target_errors[client.base_path] = str(exc)
+                        dirty_targets.discard(client.base_path)  # never advertise incomplete packs
                         break
                     finally:
                         pack_file.unlink(missing_ok=True)
@@ -705,6 +712,8 @@ def main() -> int:
                             runs_summary=runs_summary,
                             namespace=args.namespace,
                         )
+                        with closing(sqlite3.connect(manifest_path, isolation_level=None)) as ack:
+                            ack.execute("INSERT INTO published_targets VALUES (?)", (client.base_path,))
                     except Exception as exc:  # noqa: BLE001
                         LOG.error("[%s] Failed syncing MinIO manifest/index: %s", client.base_path, exc)
                         target_errors[client.base_path] = str(exc)

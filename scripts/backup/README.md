@@ -15,6 +15,7 @@ ALIST_BASE_PATHS=/BaiduNetDisk/Hardsoft/Backup/hsoj-backup,/GoogleDrive/hsoj-bac
 - **同步机制**：
   - PostgreSQL（每小时 `hsoj-pg-backup.timer`）与 MinIO（每天 `03:30 UTC` `hsoj-minio-backup.timer`）会将每次全量/增量独立同步到所有目标目录。
   - 若某个网盘临时故障，健康目标照常写入；故障恢复后，PG 会通过 `/var/backups/hsoj/pg-wal-pending` 自动补传遗漏的 WAL 包，MinIO 会依据 SQLite `pack_uploads` 表自动补传缺失的历史分卷（且同时保存最近 7 份带时间戳的历史清单 `manifests/manifest_<run_id>.db.zst`）。
+  - MinIO 每个目标独立确认索引发布。首次运行新版脚本时会重新发布一次清单。若发布中断，即使对象没有变化，下次也会重试未确认的目标，已上传的分卷无需重传。
 - **恢复容灾**：恢复脚本按顺序自动尝试所有配置目录，主目录不可用或损坏时自动切换至备用目录，也支持通过 `--alist-path /GoogleDrive/hsoj-backup` 显式指定源目录。
 
 常用运维命令：
@@ -48,6 +49,7 @@ journalctl -u hsoj-pg-backup.service -u hsoj-minio-backup.service -f
    - 先完整下载并校验全部 `base.tar.zst` 与 WAL 包的 SHA-256，确认无误后才停库；
    - 原 `/var/lib/postgresql/18/main` 会自动改名为 `.pre-restore.<时间戳>` 保留兜底（不直接删除）；
    - `--target latest` 会选取索引中时间最新的恢复端点，并只使用该端点所属基备链中的 WAL。镜像仅在校验和一致时用于同一文件的故障转移。显式 `--generation` 与 `--alist-path` 仍限制候选范围；指定 bundle 或时间戳则恢复到相应点。索引无法证明历史 WAL 是否存在未记录的缺口；对历史时间点的完整性仍需单独验证。
+   - 按时间戳恢复时，脚本只选择 `completed_at` 不晚于目标的最近一次基备，显式指定 `--generation` 也要满足此条件。`--list` 中显示 `completed=unknown` 的基备缺少完成时间，不能用于按时间戳恢复，仍可按 `latest` 或 WAL 包选择。切换后请以首份有完成时间的全量备份作为新时间窗口的起点。
    - `--dry-run` 只显示计划并退出，不下载数据、不替换目录，也不执行 PITR；完整恢复会先下载并校验，再启动 PostgreSQL 重放与升主，确认目标数据目录、清理恢复参数并验证数据库后才启动 API。若恢复中断，`pg-wal-pending` 中未上传 WAL 会保留供后续备份补传。
    - 清理通过 PostgreSQL 18 支持的独立 `ALTER SYSTEM RESET` 命令完成；四项重置后统一重载一次配置。详见 [PostgreSQL 18 ALTER SYSTEM](https://www.postgresql.org/docs/18/sql-altersystem.html) 与 [PostgreSQL 18 `psql` 命令行选项](https://www.postgresql.org/docs/18/app-psql.html)。
 3. **如需补回 MinIO 缺失文件**：

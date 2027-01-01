@@ -64,40 +64,30 @@ def select_generation_and_wals(
     if not generations:
         raise RuntimeError("No PostgreSQL generations found in Alist index.json")
 
-    selected_gen: Optional[Dict[str, Any]] = None
-    target_time_sql: Optional[str] = None
-
     if generation_id:
-        for gen in generations:
-            if gen.get("id") == generation_id:
-                selected_gen = gen
-                break
-        if selected_gen is None:
+        generations = [g for g in generations if g.get("id") == generation_id]
+        if not generations:
             raise RuntimeError(f"Generation {generation_id} not found in index.json")
-    elif target and target != "latest":
-        for gen in generations:
-            for w in gen.get("wals") or []:
-                if w.get("id") == target or w.get("bundle_name") == target:
-                    selected_gen = gen
-                    break
-            if selected_gen is not None:
-                break
+
+    target_time_sql: Optional[str] = None
+    if target in ("", "latest"):
+        selected_gen = max(generations, key=lambda g: (parse_iso_utc(g["created_at"]), str(g["id"])))
+    else:
+        selected_gen = next((
+            gen for gen in generations for wal in gen.get("wals") or []
+            if target in (wal.get("id"), wal.get("bundle_name"))
+        ), None)
         if selected_gen is None:
             target_dt = parse_iso_utc(target)
-            target_time_sql = target_dt.strftime("%Y-%m-%d %H:%M:%S+00")
+            # A start time alone never establishes that a base was consistent at the target.
             candidates = [
-                g for g in generations if parse_iso_utc(g["created_at"]) <= target_dt
+                g for g in generations
+                if g.get("completed_at") and parse_iso_utc(g["completed_at"]) <= target_dt
             ]
             if not candidates:
-                raise RuntimeError(f"No base generation created at or before {target}")
-            selected_gen = max(candidates, key=lambda g: (parse_iso_utc(g["created_at"]), str(g.get("id", ""))))
-    else:
-        selected_gen = max(generations, key=lambda g: (parse_iso_utc(g["created_at"]), str(g.get("id", ""))))
-
-    if target and target != "latest" and target_time_sql is None:
-        if not any(w.get("id") == target or w.get("bundle_name") == target for w in selected_gen.get("wals") or []):
-            target_dt = parse_iso_utc(target)
-            target_time_sql = target_dt.strftime("%Y-%m-%d %H:%M:%S+00")
+                raise RuntimeError(f"No base generation with verified completion at or before {target}")
+            selected_gen = max(candidates, key=lambda g: (parse_iso_utc(g["completed_at"]), str(g["id"])))
+            target_time_sql = target_dt.isoformat(sep=" ")
 
     all_wals: List[Dict[str, Any]] = sorted(
         selected_gen.get("wals") or [],
@@ -228,7 +218,7 @@ def list_points(target_path: str, index: Dict[str, Any]) -> None:
     for gen in gens:
         wals = gen.get("wals") or []
         print(
-            f"  Generation {gen['id']}  created={gen['created_at']}  "
+            f"  Generation {gen['id']}  created={gen['created_at']}  completed={gen.get('completed_at', 'unknown')}  "
             f"timeline={gen.get('timeline_id')}  base_size={gen.get('base_size')} bytes  "
             f"lsn={gen.get('start_wal_lsn')}..{gen.get('end_wal_lsn')}"
         )
